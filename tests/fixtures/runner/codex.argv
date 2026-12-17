@@ -1,0 +1,19 @@
+codex
+exec
+-m
+gpt-6.2-sol
+-c
+model_provider="openai"
+-c
+hooks.PostToolUse=[{matcher=".*",hooks=[{type="command",command="/opt/bin/paceyard hook codex"}]}]
+-c
+hooks.state={"/<session-flags>/config.toml:post_tool_use:0:0"={trusted_hash="sha256:example"}}
+-c
+mcp_servers.paceyard.command="/opt/bin/paceyard"
+-c
+mcp_servers.paceyard.args=["serve"]
+-c
+mcp_servers.paceyard.env_vars=["PACEYARD_TOKEN","PACEYARD_DB","PACEYARD_CONFIG"]
+-c
+mcp_servers.paceyard.default_tools_approval_mode="approve"
+-

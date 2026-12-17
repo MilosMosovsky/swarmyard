@@ -1,0 +1,10 @@
+agy
+--model
+gemini-4-neon-high
+--input-format
+stream-json
+--output-format
+stream-json
+-p=
+--settings
+{"permissions":{"allow":["mcp(paceyard_paceyard/join)","mcp(paceyard_paceyard/post)","mcp(paceyard_paceyard/inbox)","mcp(paceyard_paceyard/run_close)","mcp(paceyard/join)","mcp(paceyard/post)","mcp(paceyard/inbox)","mcp(paceyard/run_close)"]}}

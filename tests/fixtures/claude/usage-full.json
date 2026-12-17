@@ -1,0 +1,41 @@
+{
+  "five_hour": {
+    "utilization": 12.5,
+    "resets_at": "2026-12-07T21:00:00Z"
+  },
+  "seven_day": {
+    "utilization": 42.0,
+    "resets_at": "2026-12-08T22:00:00.309910+00:00"
+  },
+  "limits": [
+    {
+      "scope": {
+        "model": {
+          "display_name": "Fable"
+        }
+      },
+      "percent": 7.0,
+      "resets_at": "2026-12-08T22:00:00.310109+00:00"
+    },
+    {
+      "scope": {
+        "other": "ignored"
+      },
+      "percent": 99.0,
+      "resets_at": "2026-12-09T00:00:00Z"
+    },
+    {
+      "scope": {
+        "model": {
+          "display_name": "NoPercent"
+        }
+      },
+      "percent": null,
+      "resets_at": "2026-12-09T00:00:00Z"
+    }
+  ],
+  "extra_usage": {
+    "is_enabled": true,
+    "monthly_limit": 5000
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "session_id": "01a26f98-dd74-7b60-abf9-cb96e6a589d7",
+  "turn_id": "01a26f98-e434-7551-9d45-17b8ebc1f115",
+  "transcript_path": "/home/demo/.codex/sessions/2026/12/13/rollout-2026-12-13T14-30-18-01a26f98-dd74-7b60-abf9-cb96e6a589d7.jsonl",
+  "cwd": "/workspace/demo/cx",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-6-luna",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "collaborationspawn_agent",
+  "tool_input": {
+    "task_name": "reply_ok",
+    "agent_type": "default",
+    "fork_turns": "none",
+    "message": "ENCRYPTED"
+  },
+  "tool_use_id": "call_149eb82feb3942ce8451d411ab0c8b86"
+}

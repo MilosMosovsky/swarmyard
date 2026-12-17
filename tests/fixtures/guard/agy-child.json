@@ -1,0 +1,22 @@
+{
+  "artifactDirectoryPath": "/home/demo/.gemini/antigravity-cli/brain/19fa4c8d-0ac9-40c4-993d-53df4e0fcb47",
+  "conversationId": "19fa4c8d-0ac9-40c4-993d-53df4e0fcb47",
+  "cwd": "/workspace/demo/ag",
+  "hookEventName": "PreToolUse",
+  "lastUserInput": "",
+  "modelName": "gemini-4-neon-medium",
+  "rootConversationId": "d29a97a8-167d-413f-bfff-ef565d614a9e",
+  "stepIdx": 2,
+  "toolCall": {
+    "args": {
+      "Message": "OK",
+      "Recipient": "d29a97a8-167d-413f-bfff-ef565d614a9e"
+    },
+    "id": "call_16591720779302299193",
+    "name": "send_message"
+  },
+  "transcriptPath": "/home/demo/.gemini/antigravity-cli/brain/19fa4c8d-0ac9-40c4-993d-53df4e0fcb47/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/workspace/demo/ag"
+  ]
+}

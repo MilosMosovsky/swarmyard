@@ -1,0 +1,104 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+
+project_name: paceyard
+
+before:
+  hooks:
+    - cargo fetch --locked
+
+builds:
+  - id: paceyard
+    builder: rust
+    binary: paceyard
+    # Cross-compile static Linux musl binaries alongside macOS binaries so the
+    # Linux tarballs do not depend on a specific host glibc version.
+    targets:
+      - aarch64-apple-darwin
+      - x86_64-apple-darwin
+      - aarch64-unknown-linux-musl
+      - x86_64-unknown-linux-musl
+    flags:
+      - --release
+      - --locked
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    name_template: "paceyard_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  use: git
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: Fixes
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: Other
+      order: 999
+  filters:
+    exclude:
+      - '^docs?:'
+      - '^test:'
+      - '^chore:'
+      - "Merge pull request"
+
+release:
+  github:
+    owner: MilosMosovsky
+    name: paceyard
+  prerelease: auto
+
+# Homebrew: casks are GoReleaser's current mechanism ('brews' is deprecated).
+# Published only when HOMEBREW_TAP_GITHUB_TOKEN is set and the tag is not a
+# prerelease (auto); otherwise the cask is written to dist/ and the release
+# carries on.
+homebrew_casks:
+  - name: paceyard
+    binaries: [paceyard]
+    homepage: https://github.com/MilosMosovsky/paceyard
+    description: "Paces AI coding subscription usage across Claude Code, OpenAI Codex CLI, and Google Antigravity"
+    license: MIT
+    repository:
+      owner: MilosMosovsky
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    skip_upload: '{{ if isEnvSet "HOMEBREW_TAP_GITHUB_TOKEN" }}auto{{ else }}true{{ end }}'
+    commit_author:
+      name: paceyard-release
+      email: noreply@github.com
+    # The binary is unsigned and not notarized: drop the quarantine flag so
+    # Gatekeeper does not block the first run.
+    hooks:
+      post:
+        install: |
+          if OS.mac?
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/paceyard"]
+          end
+    zap:
+      trash:
+        - ~/.config/paceyard
+        - ~/.local/state/paceyard
+    caveats: |
+      Preview the skills, hooks, and MCP config changes first:
+
+        paceyard install --dry-run
+
+      Install skills, hooks, dispatch instructions, and Codex trust (creates .bak backups):
+
+        paceyard install
+
+      Check current quota pacing and reset advice:
+
+        paceyard status

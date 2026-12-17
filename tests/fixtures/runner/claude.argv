@@ -1,0 +1,15 @@
+claude
+-p
+--model
+sonnet
+--output-format
+json
+--no-session-persistence
+--effort
+high
+--permission-mode
+acceptEdits
+--allowedTools
+Read,Edit
+--allowedTools
+mcp__paceyard

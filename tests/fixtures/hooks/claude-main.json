@@ -1,0 +1,20 @@
+{
+  "session_id": "a6c379c3-c467-4c28-ad33-f920b0989dd3",
+  "transcript_path": "/fixture/main.jsonl",
+  "cwd": "/workspace/demo",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "mcp__paceyard__join",
+  "tool_input": {
+    "token": "FIXTURE_TOKEN"
+  },
+  "tool_response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "mailbox identified"
+      }
+    ]
+  },
+  "tool_use_id": "toolu_fixture1"
+}

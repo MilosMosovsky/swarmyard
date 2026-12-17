@@ -1,0 +1,48 @@
+[package]
+name = "paceyard"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Pace AI coding subscriptions across Claude Code, Codex CLI, and Antigravity, route steps, and pass agent messages."
+repository = "https://github.com/MilosMosovsky/paceyard"
+homepage = "https://github.com/MilosMosovsky/paceyard"
+readme = "README.md"
+keywords = ["mcp", "cli", "ai", "agents", "quota"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["ref/", ".cargo/"]
+
+[lib]
+name = "paceyard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "paceyard"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+cap-std = "3.4"
+jiff = { version = "0.2", features = ["serde"] }
+libc = "0.2"
+rand = "0.10"
+regex = "1.13"
+reqwest = { version = "0.13", features = ["json"] }
+rmcp = { version = "3", default-features = false, features = ["base64", "macros", "schemars", "server", "transport-io"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+schemars = { version = "1.2", features = ["derive", "jiff02"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+serde_yaml_ng = "0.10"
+sha2 = "0.11"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["full"] }
+toml = "1.2"
+uuid = { version = "1.29", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
+[dev-dependencies]
+rmcp = { version = "3", default-features = false, features = ["client", "transport-async-rw", "transport-child-process"] }
+tempfile = "3"

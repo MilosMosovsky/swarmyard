@@ -1,0 +1,14 @@
+{
+  "hookEventName": "PostToolUse",
+  "rootConversationId": "ab54cbb1-51f7-4040-9e27-347d7c61894c",
+  "toolCall": {
+    "id": "toolu_fixture2",
+    "name": "read_file",
+    "args": {
+      "Path": "README.md"
+    }
+  },
+  "stepIdx": 4,
+  "cwd": "/workspace/demo",
+  "result": "first line\nsecond line"
+}

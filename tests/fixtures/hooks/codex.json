@@ -1,0 +1,13 @@
+{
+  "session_id": "e8650bd1-ef30-4490-b6a7-e73048a84bc9",
+  "turn_id": "turn-1",
+  "cwd": "/workspace/demo",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "pwd"
+  },
+  "tool_response": {
+    "output": "/workspace/demo"
+  }
+}

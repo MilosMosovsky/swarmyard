@@ -1,0 +1,23 @@
+{
+  "artifactDirectoryPath": "/home/demo/.gemini/antigravity-cli/brain/d29a97a8-167d-413f-bfff-ef565d614a9e",
+  "conversationId": "d29a97a8-167d-413f-bfff-ef565d614a9e",
+  "cwd": "/workspace/demo/ag",
+  "hookEventName": "PreToolUse",
+  "lastUserInput": "Start exactly one subagent whose task is to reply with the word OK, and wait for it. If the tool call is denied, follow the denial reason: call the model-pacer MCP plan tool with one step {kind: triage, difficulty: low}, then retry the subagent. Report what happened.",
+  "modelName": "gemini-4-neon-medium",
+  "rootConversationId": "d29a97a8-167d-413f-bfff-ef565d614a9e",
+  "stepIdx": 2,
+  "toolCall": {
+    "args": {
+      "Prompt": "Reply with the word OK and nothing else.",
+      "Role": "Quick Responder",
+      "TypeName": "research"
+    },
+    "id": "call_11770450380330195148",
+    "name": "invoke_subagent"
+  },
+  "transcriptPath": "/home/demo/.gemini/antigravity-cli/brain/d29a97a8-167d-413f-bfff-ef565d614a9e/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/workspace/demo/ag"
+  ]
+}

@@ -1,0 +1,146 @@
+//! Provider usage snapshot types and reader trait.
+
+pub mod antigravity;
+pub mod claude;
+pub mod codex;
+
+use crate::BoxFuture;
+use jiff::{SignedDuration, Timestamp};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+
+/// Main weekly quota name every provider records under by default.
+pub const QUOTA_WEEKLY: &str = "weekly";
+
+/// Status of a reset credit that can still be redeemed.
+pub const CREDIT_AVAILABLE: &str = "available";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingStatus {
+    /// The read succeeded; `windows` holds the measured numbers.
+    Ok,
+    /// The read was attempted and failed; usage is unknown.
+    Failed,
+    /// The provider cannot be read at all (e.g. CLI not installed).
+    Unavailable,
+}
+
+impl ReadingStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl FromStr for ReadingStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ok" => Ok(Self::Ok),
+            "failed" => Ok(Self::Failed),
+            "unavailable" => Ok(Self::Unavailable),
+            other => Err(format!("unknown reading status {other:?}")),
+        }
+    }
+}
+
+/// One quota window of one account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    pub quota: String,
+    pub account: String,
+    pub used_pct: f64,
+    pub resets_at: Timestamp,
+    pub length: SignedDuration,
+    pub read_at: Timestamp,
+    pub ok: bool,
+    pub active: bool,
+}
+
+impl Window {
+    /// Window usage at `now`: a window already past its reset counts as 0% used.
+    pub fn used_at(&self, now: Timestamp) -> f64 {
+        if now >= self.resets_at {
+            0.0
+        } else {
+            self.used_pct
+        }
+    }
+}
+
+/// A free quota-reset credit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Credit {
+    pub id: String,
+    pub status: String,
+    pub expires_at: Timestamp,
+}
+
+/// One usage snapshot of a provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reading {
+    pub provider: String,
+    pub taken_at: Timestamp,
+    pub status: ReadingStatus,
+    #[serde(default)]
+    pub err: String,
+    #[serde(default)]
+    pub windows: Vec<Window>,
+    #[serde(default)]
+    pub credits: Vec<Credit>,
+    #[serde(default)]
+    pub available_credits: i64,
+    /// Set by `store` on a last-known reading when a newer read failed.
+    #[serde(default)]
+    pub newer_err: String,
+}
+
+/// Reads fresh usage data from a provider subscription.
+pub trait ProviderReader: Send + Sync {
+    fn name(&self) -> &str;
+    fn read(&self) -> BoxFuture<'_, Reading>;
+    /// Applies the loaded config before a read. Readers without settings ignore it.
+    fn configure(&self, _cfg: &crate::config::Config) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_used_at_respects_reset_boundary() {
+        let reset: Timestamp = "2026-12-08T22:00:00Z".parse().unwrap();
+        let read_at: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let w = Window {
+            quota: QUOTA_WEEKLY.to_string(),
+            account: String::new(),
+            used_pct: 75.5,
+            resets_at: reset,
+            length: SignedDuration::from_hours(7 * 24),
+            read_at,
+            ok: true,
+            active: true,
+        };
+        assert_eq!(w.used_at(read_at), 75.5);
+        assert_eq!(w.used_at(reset), 0.0);
+        assert_eq!(w.used_at(reset + SignedDuration::from_secs(1)), 0.0);
+    }
+
+    #[test]
+    fn reading_status_roundtrip() {
+        for status in [
+            ReadingStatus::Ok,
+            ReadingStatus::Failed,
+            ReadingStatus::Unavailable,
+        ] {
+            assert_eq!(status.as_str().parse::<ReadingStatus>().unwrap(), status);
+        }
+        assert!("bogus".parse::<ReadingStatus>().is_err());
+    }
+}

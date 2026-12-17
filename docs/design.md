@@ -1,0 +1,99 @@
+# Paceyard Rust Port Design
+
+Paceyard is a single-binary CLI + stdio MCP server (`paceyard`) split into a reusable library crate (`paceyard`) and thin `src/main.rs` binary so a future Tauri desktop app can embed the library directly. All names, MCP server IDs, hooks, skills, and env vars use `paceyard` (`PACEYARD_TOKEN`, `PACEYARD_ADVISOR`, `PACEYARD_DB`, `PACEYARD_CONFIG`).
+
+## Go → Rust Module Map
+
+| Go package / file | Rust module | Notes |
+|---|---|---|
+| `internal/config` | `src/config.rs` | YAML config loader, `claude.accounts`, `ConfigReloader` |
+| `internal/pace` | `src/pace/{mod,select}.rs` | Straight-line pacing, cell bands, cursors, pending |
+| `internal/store` | `src/store/{mod.rs,schema.sql}` | Unified v1 SQLite schema, `rusqlite` WAL writer + reader pool |
+| `internal/chooser` | `src/chooser.rs` | `agy -p` JSON-schema chooser with `PACEYARD_ADVISOR=1` |
+| `internal/provider` | `src/provider/mod.rs` | `Reading`, `Window`, `Credit`, `ProviderReader` |
+| `internal/provider/claude` | `src/provider/claude.rs` | Built-in Keychain + `.credentials.json` OAuth reader (no `cswap`) |
+| `internal/provider/codex` | `src/provider/codex.rs` | `codex app-server` JSON-RPC (`read`, `redeem`, `hook_hash`) |
+| `internal/provider/antigravity` | `src/provider/antigravity.rs` | `agy usage --json` Gemini weekly bucket reader |
+| `internal/advice` | `src/advice/{mod,notify}.rs` | Free reset advice + macOS `terminal-notifier` / `osascript` |
+| `internal/hub` | `src/hub/{mod,messages,audit}.rs` | Run tokens (SHA-256), bindings, mailboxes, audit queries |
+| `internal/advisor` | `src/advisor/{mod,request,jobs,evidence,audit}.rs` | Cross-origin candidate cell, `cap-std` evidence snapshot, jobs |
+| `internal/server` | `src/server/{mod,plan,hub,advisor}.rs` | `rmcp` stdio MCP server (`PaceyardServer`) |
+| `internal/guard` | `src/guard.rs` | `PreToolUse` hook guard (`claude`, `codex`, `agy`) |
+| `internal/install` + `skills` | `src/install/*.rs`, `src/skills.rs` | Atomic installer + backups/rollback + `skills/paceyard/SKILL.md` |
+| `internal/runner` | `src/runner/{mod,args,codex,agy,agystream,advisor}.rs` | Worker & toolless advisor launchers |
+| `internal/push` | `src/push.rs` | `PostToolUse` mailbox delivery (`<paceyard-messages>`) |
+| `cmd/model-pacer/*` | `src/cli/*.rs` + `src/main.rs` | `CliEnv` + subcommands split per unit |
+
+## Crate Choices
+
+- `rmcp` (`server`, `macros`, `schemars`, `transport-io`, `default-features = false`): Official Rust MCP SDK without `chrono` (`RUSTSEC-2026-0543`).
+- `schemars` (`derive`, `jiff02`): JSON Schema 2020-12 generation for MCP tool input/output types.
+- `tokio` (`full`): Async runtime required by `rmcp`, `reqwest`, concurrent provider collection, and `inbox`/`advice` long-polling.
+- `rusqlite` (`bundled`): In-process SQLite 3 with WAL, `BEGIN IMMEDIATE`, `RETURNING`, and zero external `libsqlite3` version drift.
+- `reqwest` (`json`, default `rustls`): Read-only HTTPS `GET /api/oauth/usage` calls for built-in Claude accounts.
+- `security-framework` (`cfg(target_os = "macos")`): Read-only lookup of `"Claude Code-credentials*"` generic passwords in macOS Keychain.
+- `jiff` (`serde`): Active timezone-aware timestamps (`Timestamp`, `SignedDuration`, system TZ formatting) replacing unmaintained `chrono`.
+- `serde`, `serde_json` (`raw_value`), `serde_yaml_ng`, `toml`: Config YAML, Codex TOML verification, and order/raw-preserving JSON edits.
+- `cap-std`: Capability-based `Dir` handles matching Go's `os.Root` for symlink-safe evidence snapshotting and config installation.
+- `clap` (`derive`), `thiserror`, `regex`, `sha2`, `base64`, `rand`, `uuid`, `libc`: CLI parsing, typed errors, matchers, crypto tokens, process groups (`setpgid`/`setsid`/`killpg`/`fchmodat`).
+
+## Per-Process `rmcp` Tool Set
+
+`PaceyardServer` implements `rmcp::ServerHandler` directly (`get_info`, `list_tools`, `call_tool`) rather than `#[tool_router]`:
+- `#[tool]` requires static literal descriptions, whereas `plan`'s description embeds startup `cfg.kind_names()`.
+- Per-process tool visibility is enforced in both `list_tools` and `call_tool` by `ToolMode`:
+  - `ToolMode::Empty` (`PACEYARD_ADVISOR=1`): `get_info` omits `tools` capability, `list_tools` returns empty `ListToolsResult`, `call_tool` rejects all calls.
+  - `ToolMode::Worker` (`PACEYARD_TOKEN` non-empty): exposes `status`, `join`, `post`, `inbox`, `run_close`, `advise`, `advice`; omits and rejects `plan`.
+  - `ToolMode::Full`: exposes all eight tools including `plan`.
+- Tool execution errors return `Ok(CallToolResult::error(vec![Content::text(err)]))` (matching Go's `IsError: true`), while unknown/disallowed tools return `Err(McpError::invalid_params(...))` or `method_not_found`. Successful tool outputs populate both `structured_content` and JSON `content` via `CallToolResult::structured`.
+
+## Database Schema Rationale
+
+`src/store/schema.sql` consolidates Go's v1–v5 schema directly at `PRAGMA user_version = 1` with no legacy migration path. WAL mode + `foreign_keys = ON` + `busy_timeout = 10000` match Go's concurrency model. `Store` keeps a `Mutex<Connection>` writer (`TransactionBehavior::Immediate` inside `write_tx`) and a pool of read-only connections for `view` so concurrent `status` and `inbox` polls never block on writers. `secureDatabase` enforces `0700` state dir and `0600` regular-file permissions (`O_NOFOLLOW` / `fchmodat`) across DB and `-wal`/`-shm`/`-journal` sidecars before SQLite opens them.
+
+## Config Format
+
+Keep YAML at `~/.config/paceyard/config.yaml` (`PACEYARD_CONFIG` overrides). YAML preserves inline flow maps/lists for compact routing tables (`config/default.yaml`). `providers.claude.accounts` adds optional `{name, config_dir}` entries (`CLAUDE_CONFIG_DIR` style); empty/omitted reads `~/.claude`. Active account is whichever account's canonical `config_dir` or stored OAuth credential matches `~/.claude`; `ClaudeReader` never refreshes tokens (expired = unmeasured `ok: false` window).
+
+## Implementation Split (5 Disjoint Units)
+
+### U1: `config` + `pace` + `store` + `chooser`
+- **Owns:** `src/config.rs`, `src/pace/{mod,select}.rs`, `src/store/{mod.rs,schema.sql}`, `src/chooser.rs`.
+- **Port from `ref/`:**
+  - Code: `ref/internal/config/config.go`, `ref/internal/pace/{pace,select}.go`, `ref/internal/store/store.go`, `ref/internal/chooser/chooser.go`.
+  - Tests: `ref/internal/config/config_test.go`, `ref/internal/pace/select_test.go`, `ref/internal/store/store_test.go`, `ref/internal/chooser/chooser_test.go` (drop Go v1–v4 migration tests; add `claude.accounts` validation + v1 schema checks).
+- **Fixtures:** None (uses `config/default.yaml` + inline YAML).
+- **Depends on:** `crate::provider::{Reading, Window, Credit, ReadingStatus, QUOTA_WEEKLY}`, `crate::ADVISOR_ENV`.
+
+### U2: Providers (`claude`, `codex`, `antigravity`) + `advice` + `collect`/`status`/`redeem`
+- **Owns:** `src/provider/{mod,claude,codex,antigravity}.rs`, `src/advice/{mod,notify}.rs`, `src/cli/{collect,status,redeem}.rs`.
+- **Port from `ref/`:**
+  - Code: `ref/internal/provider/provider.go`, `ref/internal/provider/claude/claude.go` (replace `cswap` subprocess with macOS Keychain `"Claude Code-credentials[-<sha256_8>]"` + `<dir>/.credentials.json` + `GET https://api.anthropic.com/api/oauth/usage` with `anthropic-beta: oauth-2025-04-20`, parsing `five_hour`, `seven_day`, `seven_day_*`), `ref/internal/provider/codex/codex.go`, `ref/internal/provider/antigravity/antigravity.go`, `ref/internal/advice/{advice,notify}.go`, `ref/cmd/model-pacer/{collect,status,redeem}.go`.
+  - Tests: `ref/internal/provider/{claude/claude_test.go,codex/codex_test.go,antigravity/antigravity_test.go}`, `ref/internal/advice/advice_test.go`, `ref/cmd/model-pacer/{collect_test.go,redeem_test.go}`.
+- **Fixtures:** Copy `ref/testdata/codex-ratelimits.json` -> `tests/fixtures/codex-ratelimits.json`; replace `ref/testdata/cswap-list.json` with synthetic `/api/oauth/usage` + `.credentials.json` fixtures covering expired tokens, active matching, `five_hour`, `seven_day`, and scoped `seven_day_*`.
+- **Depends on:** `config::{Config, ClaudeAccount, ResetAdviceConfig}`, `store::Store`, `pace::assess`, `server::{status, fixed_config}`, `hub::Hub`, `cli::CliEnv`.
+
+### U3: MCP Server (`plan`, `hub`, `advisor`, `serve`)
+- **Owns:** `src/hub/{mod,messages,audit}.rs`, `src/advisor/{mod,request,jobs,evidence,audit}.rs`, `src/server/{mod,plan,hub,advisor}.rs`, `src/cli/serve.rs`.
+- **Port from `ref/`:**
+  - Code: `ref/internal/hub/{hub,messages,audit}.go`, `ref/internal/advisor/{request,jobs,evidence,audit}.go`, `ref/internal/server/{server,hub,advisor}.go`, `ref/cmd/model-pacer/serve.go`.
+  - Tests: `ref/internal/hub/{hub,messages}_test.go`, `ref/internal/advisor/{request,jobs}_test.go`, `ref/internal/server/{server,hub,advisor}_test.go`, `ref/cmd/model-pacer/serve_test.go`.
+  - *Note:* In `hub::envelope`, explicitly escape `<`, `>`, `&` as `\u003c`, `\u003e`, `\u0026` after `serde_json` serialization (`serde_json` does not escape HTML by default).
+- **Fixtures:** None (uses `config/default.yaml`).
+- **Depends on:** `config::*`, `pace::*`, `store::{Store, Tx, Pending}`, `chooser::Chooser`, `advice::{Advice, evaluate}`, `provider::{Reading, Credit}`, `cli::CliEnv`.
+
+### U4: `guard` + `install` + `skills`
+- **Owns:** `src/guard.rs`, `src/install/{mod,hooks,codex,agy,json,diff}.rs`, `src/skills.rs`, `skills/paceyard/SKILL.md`, `src/cli/{guard,install}.rs`.
+- **Port from `ref/`:**
+  - Code: `ref/internal/guard/guard.go`, `ref/internal/install/{install,hooks,codex,agy,json,diff}.go`, `ref/skills/{skills.go,model-pacer/SKILL.md}`, `ref/cmd/model-pacer/{guard,install}.go`.
+  - Tests: `ref/internal/guard/{guard_test.go,review_test.go}`, `ref/internal/install/{codex_test.go,rollback_test.go}`, `ref/cmd/model-pacer/{guard_test.go,install_test.go}`.
+- **Fixtures:** Copy `ref/testdata/guard/{agy-child.json,agy-spawn.json,agy-transcript.jsonl,codex-spawn.json,codex-transcript.jsonl}` -> `tests/fixtures/guard/` (preserve external transcript schemas; test `paceyard` / `paceyard_paceyard` alongside legacy server aliases if retained).
+- **Depends on:** `runner::{hook_command, shell_command, codex_hook_hash, Runner, CODEX_SESSION_CONFIG}`, `cli::CliEnv`, `TOKEN_ENV`, `ADVISOR_ENV`.
+
+### U5: `runner` + `push` + remaining CLI commands
+- **Owns:** `src/runner/{mod,args,codex,agy,agystream,advisor}.rs`, `src/push.rs`, `src/cli/{mod,exec,hook,advisor,audit}.rs`.
+- **Port from `ref/`:**
+  - Code: `ref/internal/runner/{runner,args,codex,agy,agystream,advisor}.go`, `ref/internal/push/hook.go`, `ref/cmd/model-pacer/{main,exec,hook,advisor,audit}.go`.
+  - Tests: `ref/internal/runner/{runner,args,advisor}_test.go`, `ref/cmd/model-pacer/{exec,hook,advisor,audit}_test.go`.
+- **Fixtures:** Copy and rebrand `model-pacer`/`PACER_*`/`MODEL_PACER_*` -> `paceyard`/`PACEYARD_*` from `ref/testdata/hooks/*` -> `tests/fixtures/hooks/` and `ref/internal/runner/testdata/*` -> `tests/fixtures/runner/`.
+- **Depends on:** `config::*`, `store::Store`, `pace::Assignment`, `hub::{Hub, Agent, Participant, envelope}`, `advisor::{Jobs, JobAudit}`, `server::{Deps, hub_tool_names, fixed_config}`, `advice::DesktopNotifier`, `provider::{claude::ClaudeReader, codex::CodexClient, antigravity::AntigravityReader}`, `guard::host_online`, `skills::{SKILL_PATH, paceyard_skill}`, `cli::{collect, status, redeem, serve, guard, install}::run`.

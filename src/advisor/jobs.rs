@@ -1,0 +1,769 @@
+//! Durable advisor job state transitions, supervision reconciliation, and lookup.
+
+use crate::BoxFuture;
+use crate::advisor::{AdvisorError, Prepared, evidence};
+use crate::config::provider_origin;
+use crate::hub::{Participant, post_advice_tx};
+use crate::pace::Assignment;
+use crate::store::{Store, StoreError, Tx};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jiff::Timestamp;
+use rand::TryRng;
+use rand::rngs::SysRng;
+use rusqlite::params;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const JOB_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdvisorResult {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub job_id: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+impl AdvisorResult {
+    pub fn is_terminal(&self) -> bool {
+        self.state == "done" || self.state == "failed"
+    }
+}
+
+pub(crate) fn insert_job(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    p: &Prepared,
+    a: &Assignment,
+) -> Result<AdvisorResult, AdvisorError> {
+    let mut random = [0u8; 20];
+    SysRng
+        .try_fill_bytes(&mut random)
+        .map_err(|e| AdvisorError::Execution(format!("generate job key: {e}")))?;
+    let job_id = URL_SAFE_NO_PAD.encode(random);
+    let run_id = p.agent.as_ref().map_or(0, |ag| ag.run_id);
+    let requester = p.agent.as_ref().map_or(0, |ag| ag.id);
+
+    tx.conn()
+        .execute(
+            "INSERT INTO advise_jobs(\
+                job_key, run_id, requester, model, cli_model_id, effort, wrapper, provider, \
+                state, question, rationale, evidence, created_at\
+            ) VALUES (?1, NULLIF(?2, 0), NULLIF(?3, 0), ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12)",
+            params![
+                job_id,
+                run_id,
+                requester,
+                a.model,
+                a.cli_model_id,
+                a.effort,
+                a.wrapper,
+                a.provider,
+                p.question,
+                p.rationale,
+                p.evidence,
+                now.as_millisecond(),
+            ],
+        )
+        .map_err(|e| AdvisorError::Execution(format!("queue advisor: {e}")))?;
+
+    Ok(AdvisorResult {
+        job_id,
+        model: a.model.clone(),
+        state: String::new(),
+        answer: String::new(),
+        error: String::new(),
+    })
+}
+
+pub(crate) struct ClaimedJob {
+    pub(crate) row_id: i64,
+    pub(crate) run_id: Option<i64>,
+    pub(crate) requester: Option<i64>,
+    pub(crate) assignment: Assignment,
+    pub(crate) question: String,
+    pub(crate) rationale: String,
+    pub(crate) evidence: String,
+}
+
+pub(crate) fn fail_job_tx(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    id: &str,
+    from_state: &str,
+    cause: &str,
+) -> Result<(), AdvisorError> {
+    tx.conn()
+        .execute(
+            "UPDATE advise_jobs SET state = 'failed', error = ?1, finished_at = ?2 \
+             WHERE job_key = ?3 AND state = ?4",
+            params![cause, now.as_millisecond(), id, from_state],
+        )
+        .map_err(StoreError::from)?;
+    Ok(())
+}
+
+pub(crate) fn worker_exited_tx(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    id: &str,
+    pid: i32,
+    cause: &str,
+) -> Result<(), AdvisorError> {
+    tx.conn()
+        .execute(
+            "UPDATE advise_jobs SET state = 'failed', error = ?1, finished_at = ?2 \
+             WHERE job_key = ?3 AND (state = 'queued' OR (state = 'running' AND worker_pid = ?4))",
+            params![cause, now.as_millisecond(), id, pid],
+        )
+        .map_err(StoreError::from)?;
+    Ok(())
+}
+
+pub(crate) fn claim_job_tx(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    pid: i64,
+    id: &str,
+) -> Result<ClaimedJob, AdvisorError> {
+    tx.conn()
+        .query_row(
+            "UPDATE advise_jobs SET state = 'running', started_at = ?1, worker_pid = ?2 \
+             WHERE job_key = ?3 AND state = 'queued' \
+             RETURNING id, run_id, requester, model, cli_model_id, effort, wrapper, provider, question, rationale, evidence",
+            params![now.as_millisecond(), pid, id],
+            |row| {
+                let model: String = row.get(3)?;
+                let cli_model_id: String = row.get(4)?;
+                let effort: String = row.get(5)?;
+                let wrapper: String = row.get(6)?;
+                let provider: String = row.get(7)?;
+                Ok(ClaimedJob {
+                    row_id: row.get(0)?,
+                    run_id: row.get(1)?,
+                    requester: row.get(2)?,
+                    assignment: Assignment {
+                        kind: "advise".to_string(),
+                        difficulty: String::new(),
+                        cell: String::new(),
+                        model,
+                        cli_model_id,
+                        effort,
+                        wrapper,
+                        provider,
+                        reason: String::new(),
+                        warning: String::new(),
+                        fallback: false,
+                        unavailable: false,
+                    },
+                    question: row.get(8)?,
+                    rationale: row.get(9)?,
+                    evidence: row.get(10)?,
+                })
+            },
+        )
+        .map_err(|e| AdvisorError::Execution(format!("claim queued advisor job: {e}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_job_tx(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    id: &str,
+    claimed: &ClaimedJob,
+    origin: &str,
+    answer: &str,
+) -> Result<(), AdvisorError> {
+    let n = tx
+        .conn()
+        .execute(
+            "UPDATE advise_jobs SET state = 'done', answer = ?1, finished_at = ?2 \
+             WHERE job_key = ?3 AND state = 'running'",
+            params![answer, now.as_millisecond(), id],
+        )
+        .map_err(StoreError::from)?;
+    if n != 1 {
+        return Err(AdvisorError::Execution(
+            "advisor job is no longer running".to_string(),
+        ));
+    }
+    if let (Some(run_id), Some(requester)) = (claimed.run_id, claimed.requester) {
+        post_advice_tx(
+            tx,
+            now,
+            run_id,
+            requester,
+            claimed.row_id,
+            &Participant {
+                cli_model_id: String::new(),
+                model: claimed.assignment.model.clone(),
+                origin: origin.to_string(),
+            },
+            answer,
+            id,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) struct RawLookup {
+    pub(crate) result: AdvisorResult,
+    pub(crate) since_ms: i64,
+    pub(crate) worker_pid: Option<i64>,
+}
+
+pub(crate) fn lookup_raw_tx(tx: &Tx<'_>, id: &str) -> Result<RawLookup, AdvisorError> {
+    tx.conn()
+        .query_row(
+            "SELECT model, state, COALESCE(answer, ''), COALESCE(error, ''), \
+                    COALESCE(started_at, created_at), worker_pid \
+             FROM advise_jobs WHERE job_key = ?1",
+            params![id],
+            |row| {
+                Ok(RawLookup {
+                    result: AdvisorResult {
+                        job_id: id.to_string(),
+                        model: row.get(0)?,
+                        state: row.get(1)?,
+                        answer: row.get(2)?,
+                        error: row.get(3)?,
+                    },
+                    since_ms: row.get(4)?,
+                    worker_pid: row.get(5)?,
+                })
+            },
+        )
+        .map_err(|e| AdvisorError::Execution(format!("look up advisor job: {e}")))
+}
+
+/// Checks if a non-terminal job is abandoned past `JOB_TIMEOUT + 1 minute`.
+/// Returns `Ok(true)` if it should be marked failed, `Ok(false)` if still alive or within deadline.
+pub(crate) fn should_reap_abandoned(raw: &RawLookup, now: Timestamp) -> Result<bool, AdvisorError> {
+    if raw.result.is_terminal() {
+        return Ok(false);
+    }
+    let deadline_ms = (JOB_TIMEOUT + Duration::from_secs(60)).as_millis() as i64;
+    if now.as_millisecond() - raw.since_ms <= deadline_ms {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    if let Some(pid) = raw.worker_pid
+        && pid > 0
+    {
+        let rc = unsafe { libc::kill(-(pid as libc::pid_t), 0) };
+        if rc == 0 {
+            return Ok(false);
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EPERM) => return Ok(false),
+            Some(libc::ESRCH) => {}
+            _ => {
+                return Err(AdvisorError::Execution(format!(
+                    "check advisor process group: {err}"
+                )));
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[derive(Clone)]
+pub struct Jobs {
+    pub store: Store,
+    pub now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+}
+
+impl Jobs {
+    pub fn new(store: Store, now: Arc<dyn Fn() -> Timestamp + Send + Sync>) -> Self {
+        Self { store, now }
+    }
+
+    pub fn launch(
+        &self,
+        id: &str,
+        start: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), AdvisorError> {
+        if let Err(err) = start(id) {
+            let failure = format!("start advisor worker: {err}");
+            let now = (self.now)();
+            if let Err(db_err) = self
+                .store
+                .write_tx(|tx| fail_job_tx(tx, now, id, "queued", &failure))
+            {
+                return Err(AdvisorError::Execution(format!("{failure}; {db_err}")));
+            }
+            return Err(AdvisorError::Execution(failure));
+        }
+        Ok(())
+    }
+
+    pub fn worker_exited(&self, id: &str, pid: i32, cause: &str) -> Result<(), AdvisorError> {
+        let now = (self.now)();
+        self.store
+            .write_tx(|tx| worker_exited_tx(tx, now, id, pid, cause))
+    }
+
+    pub async fn run(
+        &self,
+        id: &str,
+        exec: impl FnOnce(Assignment, String) -> BoxFuture<'static, Result<String, String>> + Send,
+    ) -> Result<(), AdvisorError> {
+        let now = (self.now)();
+        let pid = std::process::id() as i64;
+        let claimed = self.store.write_tx(|tx| claim_job_tx(tx, now, pid, id))?;
+
+        let prompt =
+            evidence::build_prompt(&claimed.question, &claimed.rationale, &claimed.evidence);
+        let exec_res =
+            match tokio::time::timeout(JOB_TIMEOUT, exec(claimed.assignment.clone(), prompt)).await
+            {
+                Ok(res) => res,
+                Err(_) => Err("advisor job deadline exceeded".to_string()),
+            };
+
+        let result = match exec_res {
+            Ok(answer) => {
+                let finish_now = (self.now)();
+                let origin = provider_origin(&claimed.assignment.provider).unwrap_or("");
+                self.store
+                    .write_tx(|tx| complete_job_tx(tx, finish_now, id, &claimed, origin, &answer))
+            }
+            Err(e) => Err(AdvisorError::Execution(e)),
+        };
+
+        if let Err(err) = result {
+            let err_str = err.to_string();
+            let finish_now = (self.now)();
+            let fail_res = self
+                .store
+                .write_tx(|tx| fail_job_tx(tx, finish_now, id, "running", &err_str));
+            return match fail_res {
+                Ok(()) => Err(AdvisorError::Execution(format!(
+                    "complete advisor job: {err_str}"
+                ))),
+                Err(db_err) => Err(AdvisorError::Execution(format!(
+                    "complete advisor job: {err_str}; {db_err}"
+                ))),
+            };
+        }
+        Ok(())
+    }
+
+    pub fn lookup(&self, id: &str) -> Result<AdvisorResult, AdvisorError> {
+        let raw = self.store.view(|tx| lookup_raw_tx(tx, id))?;
+        let now = (self.now)();
+        if should_reap_abandoned(&raw, now)? {
+            self.store.write_tx(|tx| {
+                fail_job_tx(
+                    tx,
+                    now,
+                    id,
+                    &raw.result.state,
+                    "advisor worker did not finish before its deadline",
+                )
+            })?;
+            return self.store.view(|tx| Ok(lookup_raw_tx(tx, id)?.result));
+        }
+        Ok(raw.result)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::advisor::JobAudit;
+    use crate::advisor::audit::for_run_tx;
+    use crate::advisor::request::test_support::fake_provider_origin;
+    use crate::hub::test_support::TestDb;
+
+    #[derive(Clone)]
+    pub(crate) struct TestJobs {
+        pub(crate) db: Arc<TestDb>,
+        pub(crate) now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    }
+
+    impl TestJobs {
+        pub(crate) fn launch(
+            &self,
+            id: &str,
+            start: impl FnOnce(&str) -> Result<(), String>,
+        ) -> Result<(), AdvisorError> {
+            if let Err(err) = start(id) {
+                let failure = format!("start advisor worker: {err}");
+                let now = (self.now)();
+                let _ = self
+                    .db
+                    .write_tx(|tx| fail_job_tx(tx, now, id, "queued", &failure));
+                return Err(AdvisorError::Execution(failure));
+            }
+            Ok(())
+        }
+
+        pub(crate) fn worker_exited(
+            &self,
+            id: &str,
+            pid: i32,
+            cause: &str,
+        ) -> Result<(), AdvisorError> {
+            let now = (self.now)();
+            self.db
+                .write_tx(|tx| worker_exited_tx(tx, now, id, pid, cause))
+        }
+
+        pub(crate) async fn run_with_timeout(
+            &self,
+            id: &str,
+            timeout: Duration,
+            exec: impl FnOnce(Assignment, String) -> BoxFuture<'static, Result<String, String>> + Send,
+        ) -> Result<(), AdvisorError> {
+            let now = (self.now)();
+            let pid = std::process::id() as i64;
+            let claimed = self.db.write_tx(|tx| claim_job_tx(tx, now, pid, id))?;
+
+            let prompt =
+                evidence::build_prompt(&claimed.question, &claimed.rationale, &claimed.evidence);
+            let exec_res =
+                match tokio::time::timeout(timeout, exec(claimed.assignment.clone(), prompt)).await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err("advisor job deadline exceeded".to_string()),
+                };
+
+            let result = match exec_res {
+                Ok(answer) => {
+                    let finish_now = (self.now)();
+                    let origin = fake_provider_origin(&claimed.assignment.provider).unwrap_or("");
+                    self.db.write_tx(|tx| {
+                        complete_job_tx(tx, finish_now, id, &claimed, origin, &answer)
+                    })
+                }
+                Err(e) => Err(AdvisorError::Execution(e)),
+            };
+
+            if let Err(err) = result {
+                let err_str = err.to_string();
+                let finish_now = (self.now)();
+                let _ = self
+                    .db
+                    .write_tx(|tx| fail_job_tx(tx, finish_now, id, "running", &err_str));
+                return Err(AdvisorError::Execution(format!(
+                    "complete advisor job: {err_str}"
+                )));
+            }
+            Ok(())
+        }
+
+        pub(crate) fn lookup(&self, id: &str) -> Result<AdvisorResult, AdvisorError> {
+            let raw = self.db.view(|tx| lookup_raw_tx(tx, id))?;
+            let now = (self.now)();
+            if should_reap_abandoned(&raw, now)? {
+                self.db.write_tx(|tx| {
+                    fail_job_tx(
+                        tx,
+                        now,
+                        id,
+                        &raw.result.state,
+                        "advisor worker did not finish before its deadline",
+                    )
+                })?;
+                return self.db.view(|tx| Ok(lookup_raw_tx(tx, id)?.result));
+            }
+            Ok(raw.result)
+        }
+
+        pub(crate) fn for_run(&self, run_id: i64) -> Result<Vec<JobAudit>, AdvisorError> {
+            self.db.view(|tx| for_run_tx(tx, run_id))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::TestJobs;
+    use super::*;
+    use crate::config::Cell;
+    use crate::hub::test_support::TestDb;
+    use crate::hub::{ALL, Agent, Hub, HubError, Participant};
+    use crate::pace::Step;
+    use std::sync::Mutex;
+
+    fn base_time() -> Timestamp {
+        "2026-12-10T12:00:00Z".parse().unwrap()
+    }
+
+    fn make_jobs() -> (TestJobs, Arc<Mutex<Timestamp>>) {
+        let db = TestDb::open_memory();
+        let clock = Arc::new(Mutex::new(base_time()));
+        let now_fn = {
+            let c = Arc::clone(&clock);
+            Arc::new(move || *c.lock().unwrap())
+        };
+        (TestJobs { db, now: now_fn }, clock)
+    }
+
+    fn queue_job(j: &TestJobs, agent: Option<Agent>) -> AdvisorResult {
+        let now = (j.now)();
+        let p = Prepared {
+            cell: Cell {
+                key: "advise/openai/medium".to_string(),
+                entries: vec![],
+            },
+            step: Step {
+                kind: "advise".to_string(),
+                difficulty: "medium".to_string(),
+            },
+            agent,
+            question: "Which option?".to_string(),
+            rationale: "Compare costs.".to_string(),
+            evidence: "file contents".to_string(),
+        };
+        let a = Assignment {
+            kind: "advise".to_string(),
+            difficulty: "medium".to_string(),
+            cell: "advise/openai/medium".to_string(),
+            model: "opus".to_string(),
+            cli_model_id: "opus".to_string(),
+            effort: "high".to_string(),
+            wrapper: "claude-agent".to_string(),
+            provider: "claude".to_string(),
+            reason: String::new(),
+            warning: String::new(),
+            fallback: false,
+            unavailable: false,
+        };
+        j.db.write_tx(|tx| p.enqueue(tx, now, &a)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn advisor_answer_and_mailbox_commit_together() {
+        for reject in [false, true] {
+            let (j, _) = make_jobs();
+            let h = Hub::new_test(Arc::clone(&j.db), Arc::clone(&j.now));
+            let run = h
+                .create_run(
+                    &Participant::default(),
+                    &[Participant {
+                        cli_model_id: String::new(),
+                        model: "astra".to_string(),
+                        origin: "openai".to_string(),
+                    }],
+                )
+                .unwrap();
+            let a = h.resolve(&run.step_tokens[0]).unwrap();
+            let job = queue_job(&j, Some(a.clone()));
+
+            if reject {
+                // Fail on the second chunk, after both the done update and first INSERT ran.
+                j.db.write_tx::<_, _, StoreError>(|tx| {
+                    tx.conn().execute_batch(
+                        "CREATE TRIGGER reject_advice BEFORE INSERT ON messages \
+                         WHEN EXISTS(SELECT 1 FROM messages) \
+                         BEGIN SELECT RAISE(ABORT, 'mailbox unavailable'); END;",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            }
+
+            let answer = format!("{}€ useful conclusion", "x".repeat(4095));
+            let j_lookup = j.clone();
+            let job_id = job.job_id.clone();
+            let answer_clone = answer.clone();
+
+            let run_res = j
+                .run_with_timeout(&job.job_id, JOB_TIMEOUT, move |pick, prompt| {
+                    Box::pin(async move {
+                        let r = j_lookup.lookup(&job_id).unwrap();
+                        assert_eq!(r.state, "running");
+                        assert_eq!(pick.cli_model_id, "opus");
+                        assert_eq!(pick.effort, "high");
+                        assert!(prompt.contains("second opinion"));
+                        assert!(prompt.contains("see only"));
+                        assert!(prompt.contains("file contents"));
+                        Ok(answer_clone)
+                    })
+                })
+                .await;
+
+            assert_eq!(run_res.is_err(), reject, "reject={reject}, res={run_res:?}");
+
+            let res = j.lookup(&job.job_id).unwrap();
+            let mail = h.inbox(&run.step_tokens[0], 0, 0).unwrap();
+
+            if reject {
+                assert_eq!(res.state, "failed");
+                assert!(res.answer.is_empty());
+                assert!(res.error.contains("mailbox unavailable"));
+                assert!(mail.is_empty());
+            } else {
+                assert_eq!(res.state, "done");
+                assert_eq!(res.answer, answer);
+                assert_eq!(mail.len(), 2);
+                assert_eq!(format!("{}{}", mail[0].body, mail[1].body), answer);
+                for m in &mail {
+                    assert_eq!(m.topic, "advice");
+                    assert_eq!(m.to_agent, Some(a.id()));
+                    assert_ne!(m.from_agent, a.id());
+                    assert!(m.from_step.starts_with("advisor-"));
+                }
+                // Audit omits job_id (redacts job_key)
+                let audits = j.for_run(run.run_id).unwrap();
+                assert_eq!(audits.len(), 1);
+                assert!(audits[0].result.job_id.is_empty());
+                assert_eq!(audits[0].requester, "1");
+                assert_eq!(audits[0].result.answer, answer);
+            }
+
+            // Re-running a terminal job must fail without executing closure
+            let second_run = j
+                .run_with_timeout(&job.job_id, JOB_TIMEOUT, |_, _| {
+                    panic!("reran claimed job");
+                })
+                .await;
+            assert!(second_run.is_err());
+        }
+    }
+
+    #[test]
+    fn advisor_spawn_failure_and_abandoned_jobs() {
+        for state in ["spawn error", "queued", "running"] {
+            let (j, clock) = make_jobs();
+            let job = queue_job(&j, None);
+            match state {
+                "spawn error" => {
+                    let err = j
+                        .launch(&job.job_id, |_| Err("cannot start".to_string()))
+                        .expect_err("spawn error must be returned");
+                    assert!(err.to_string().contains("cannot start"));
+                }
+                "running" => {
+                    let now_ms = (j.now)().as_millisecond();
+                    j.db.write_tx::<_, _, StoreError>(|tx| {
+                        tx.conn().execute(
+                            "UPDATE advise_jobs SET state = 'running', started_at = ?1 WHERE job_key = ?2",
+                            params![now_ms, job.job_id],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                _ => {}
+            }
+            // Advance 12 minutes
+            *clock.lock().unwrap() =
+                Timestamp::from_millisecond(base_time().as_millisecond() + 12 * 60 * 1000).unwrap();
+            let r = j.lookup(&job.job_id).unwrap();
+            assert_eq!(r.state, "failed", "state={state}");
+            assert!(!r.error.is_empty(), "state={state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn advisor_timeout_marks_failed() {
+        let (j, _) = make_jobs();
+        let job = queue_job(&j, None);
+        let err = j
+            .run_with_timeout(&job.job_id, Duration::from_millis(50), |_, _| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok("too late".to_string())
+                })
+            })
+            .await
+            .expect_err("timeout should fail");
+        assert!(err.to_string().contains("deadline exceeded"));
+        let r = j.lookup(&job.job_id).unwrap();
+        assert_eq!(r.state, "failed");
+        assert!(r.error.contains("deadline exceeded"));
+    }
+
+    #[test]
+    fn worker_exited_reconciles_queued_and_matching_pid() {
+        let (j, _) = make_jobs();
+        let job = queue_job(&j, None);
+        j.worker_exited(&job.job_id, 12345, "signal killed")
+            .unwrap();
+        let r = j.lookup(&job.job_id).unwrap();
+        assert_eq!(r.state, "failed");
+        assert_eq!(r.error, "signal killed");
+    }
+
+    #[tokio::test]
+    async fn long_answer_fits_mailbox_and_retains_full_text() {
+        let (j, _) = make_jobs();
+        let h = Hub::new_test(Arc::clone(&j.db), Arc::clone(&j.now));
+        let run = h
+            .create_run(
+                &Participant::default(),
+                &[Participant {
+                    cli_model_id: String::new(),
+                    model: "astra".to_string(),
+                    origin: "openai".to_string(),
+                }],
+            )
+            .unwrap();
+        let a = h.resolve(&run.step_tokens[0]).unwrap();
+        let job = queue_job(&j, Some(a));
+        let full = "€".repeat(7000);
+        let full_clone = full.clone();
+        j.run_with_timeout(&job.job_id, JOB_TIMEOUT, move |_, _| {
+            Box::pin(async move { Ok(full_clone) })
+        })
+        .await
+        .unwrap();
+
+        let res = j.lookup(&job.job_id).unwrap();
+        assert_eq!(res.answer, full);
+        let mail = h.inbox(&run.step_tokens[0], 0, 0).unwrap();
+        assert_eq!(mail.len(), 4);
+        assert!(mail[3].body.contains(&job.job_id));
+        for m in &mail {
+            assert!(m.body.len() <= 4096);
+        }
+    }
+
+    #[tokio::test]
+    async fn advisor_reservation_at_run_limit() {
+        let (j, _) = make_jobs();
+        let h = Hub::new_test(Arc::clone(&j.db), Arc::clone(&j.now));
+        let run = h
+            .create_run(&Participant::default(), &vec![Participant::default(); 8])
+            .unwrap();
+        let a = h.resolve(&run.step_tokens[0]).unwrap();
+        let job = queue_job(&j, Some(a.clone()));
+
+        for i in 0..149 {
+            h.post(&run.step_tokens[i % 8], ALL, "", "post", None)
+                .unwrap();
+        }
+        assert!(matches!(
+            h.post(&run.step_tokens[7], ALL, "", "post", None),
+            Err(HubError::RunLimit)
+        ));
+        assert!(matches!(h.can_advise(Some(&a)), Err(HubError::RunLimit)));
+
+        let answer = "opinion ".repeat(1000);
+        let answer_clone = answer.clone();
+        j.run_with_timeout(&job.job_id, JOB_TIMEOUT, move |_, _| {
+            Box::pin(async move { Ok(answer_clone) })
+        })
+        .await
+        .unwrap();
+
+        let got = j.lookup(&job.job_id).unwrap();
+        assert_eq!(got.state, "done");
+        assert_eq!(got.answer, answer);
+
+        let mail = h.inbox(&run.step_tokens[0], 0, 0).unwrap();
+        assert!(mail.last().unwrap().body.contains(&job.job_id));
+    }
+}
