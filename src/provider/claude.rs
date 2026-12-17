@@ -211,7 +211,7 @@ impl ClaudeReader {
         let mut hard_errors = Vec::new();
         let mut any_success = false;
 
-        for (acct, creds_res) in resolved.iter().zip(loaded_creds.into_iter()) {
+        for (acct, creds_res) in resolved.iter().zip(loaded_creds) {
             let active = acct.is_default
                 || match (&creds_res, &default_creds) {
                     (Ok(Some(c)), Some(dc)) => credentials_match(c, dc),

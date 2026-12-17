@@ -414,11 +414,9 @@ fn codex_planned(file: &mut File) -> std::io::Result<bool> {
         };
         match item.item_type.as_str() {
             "UserMessage" => return false,
-            "McpToolCall" => {
-                if is_codex_server(&item.server) && item.tool == "plan" {
-                    planned = true;
-                    return false;
-                }
+            "McpToolCall" if is_codex_server(&item.server) && item.tool == "plan" => {
+                planned = true;
+                return false;
             }
             _ => {}
         }

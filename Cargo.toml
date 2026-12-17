@@ -6,7 +6,6 @@ rust-version = "1.89"
 license = "MIT"
 description = "Pace AI coding subscriptions across Claude Code, Codex CLI, and Antigravity, route steps, and pass agent messages."
 repository = "https://github.com/MilosMosovsky/paceyard"
-homepage = "https://github.com/MilosMosovsky/paceyard"
 readme = "README.md"
 keywords = ["mcp", "cli", "ai", "agents", "quota"]
 categories = ["command-line-utilities", "development-tools"]

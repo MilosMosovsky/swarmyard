@@ -87,6 +87,28 @@ paceyard collect
 paceyard status
 ```
 
+Pacing is only as good as the last reading, so run `paceyard collect` every 30 minutes. On macOS, save this as `~/Library/LaunchAgents/local.paceyard.collect.plist` and run `launchctl load` on it:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.paceyard.collect</string>
+  <key>ProgramArguments</key>
+  <array><string>/Users/you/.local/bin/paceyard</string><string>collect</string></array>
+  <key>StartInterval</key><integer>1800</integer>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+```
+
+On Linux, a cron line does the same:
+
+```sh
+*/30 * * * * $HOME/.local/bin/paceyard collect
+```
+
 ## Quick start
 
 In a multi-step job, the coordinating agent follows four steps:
@@ -256,7 +278,7 @@ All commands accept `--config PATH` (`PACEYARD_CONFIG`) and `--db PATH` (`PACEYA
 
 ## Uninstall
 
-Restore the `.bak` backups created by `paceyard install` (or remove the `paceyard` entries from `~/.claude/settings.json`, `~/.agents/INSTRUCTIONS.md`, `~/.gemini/`, and `~/.codex/`), remove any instructions symlinks `paceyard install` created (`~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md` pointing to `../.agents/INSTRUCTIONS.md`), delete `~/.local/state/paceyard/` and `~/.config/paceyard/`, and remove the binary:
+Restore the `.bak` backups created by `paceyard install` (or remove the `paceyard` entries from `~/.claude/settings.json`, `~/.agents/INSTRUCTIONS.md`, `~/.gemini/`, and `~/.codex/`), remove any instructions symlinks `paceyard install` created (`~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md` pointing to `../.agents/INSTRUCTIONS.md`), unload and delete the `collect` schedule if you set one up, delete `~/.local/state/paceyard/` and `~/.config/paceyard/`, and remove the binary:
 
 ```sh
 brew uninstall paceyard   # Homebrew

@@ -163,19 +163,15 @@ pub(crate) fn worker_args(
                     return Err(RunnerError::Invalid("unsupported worker effort".into()));
                 }
             }
-            "--allowedTools" => {
-                if any_command_regex().is_match(value) {
-                    return Err(RunnerError::Invalid(
-                        "name the commands a Claude worker may run, such as Bash(go test:*)".into(),
-                    ));
-                }
+            "--allowedTools" if any_command_regex().is_match(value) => {
+                return Err(RunnerError::Invalid(
+                    "name the commands a Claude worker may run, such as Bash(go test:*)".into(),
+                ));
             }
-            "--permission-mode" => {
-                if !CLAUDE_PERMISSION_MODES.contains(&value) {
-                    return Err(RunnerError::Invalid(
-                        "unsupported Claude permission mode".into(),
-                    ));
-                }
+            "--permission-mode" if !CLAUDE_PERMISSION_MODES.contains(&value) => {
+                return Err(RunnerError::Invalid(
+                    "unsupported Claude permission mode".into(),
+                ));
             }
             _ => {}
         }
