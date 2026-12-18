@@ -26,6 +26,7 @@
 ### Added
 
 - **Ready-made downloads and automatic updates.** One line installs the command and the app. Both update themselves from signed GitHub releases; `swarmyard update` does it at once, and `app: {auto_update: false}` turns it off.
+- **Setup on the first page.** The app opens by itself the first time, shows the coding agents it found and connects them with one click. If only the app is installed, this also puts the signed `swarmyard` command in `~/.local/bin`.
 - **Swarms.** Ask for one in Claude Code, Codex or Antigravity, and an engine works through the plan in the background with agents from all three: several angles, checks by another provider, repeats until nothing new turns up, and code changes on a local branch. See [docs/swarms.md](docs/swarms.md).
 - "Just swarm it" at the end of a request starts a swarm, and so does "zerg it". "Nuke it" counts as a hint, because it can also mean "delete it". Talking about the phrase does not.
 - **A menu bar app for macOS** with usage, settings and swarms, and a live card that shows the agents as they join.

@@ -31,7 +31,7 @@ Turn it off in the app under **Settings**, **Automatic updates**, or with `app: 
 
 ## Connect your CLIs
 
-In the app, open **Swarm** and choose **Set up**. It lists every change in plain words before it makes one. In a terminal:
+The app opens by itself the first time and shows the coding agents it found. Choose **Set up**; click an agent first to see every change in plain words. If you only installed the app, this also downloads the signed `swarmyard` command to `~/.local/bin`. In a terminal:
 
 ```sh
 swarmyard sync --check      # what is missing, changes nothing

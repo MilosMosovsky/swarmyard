@@ -56,18 +56,19 @@ async function send(key, doing, command, args, done) {
   if (busy.has(key)) return render(); // a menu may show a choice that was not sent
   busy.set(key, doing);
   const from = document.activeElement?.dataset.key;
-  if (messageView === 'swarm') feedback('');
+  const tab = view;
+  if (messageView === tab) feedback('');
   render();
   try {
     await bridge.core.invoke(command, args);
     done?.();
     await readLatest();
   } catch (error) {
-    feedback(String(error), true, 'swarm');
+    feedback(String(error), true, tab);
   }
   busy.delete(key);
   shownSwarm = null;
-  if (view !== 'swarm' || saving || pressed || fieldActive()) return; // catchUp() follows
+  if (view !== tab || saving || pressed || fieldActive()) return; // catchUp() follows
   // Snapshots on the way may have moved the focus. Only now is it clear what
   // took the place of the pressed control, unless the user went elsewhere.
   const here = document.activeElement;
@@ -154,11 +155,9 @@ function renderSetup(data, fresh) {
   const settable = data.clis.filter(c => c.state === 'out_of_date' || (c.state === 'needs_you' && c.changes?.length));
   // Nothing was ever set up as far as we can tell, so there is nothing to update.
   const states = fresh ? { ...setupStates, out_of_date: ['update', 'attention', 'Not set up'] } : setupStates;
-  content.append(section('Set up', ''));
+  content.append(section(fresh ? 'Set up Swarmyard' : 'Set up', ''));
   if (fresh) {
-    const word = exampleWord(data);
-    content.append(hint((word ? 'Include “' + word + '” in a request. ' : '') +
-      'Swarmyard splits the job between agents, checks their work and brings back one answer.'));
+    content.append(hint('Connect the coding agents on this Mac. They then share the work: each job goes to a model with room left, and a swarm puts several on one request.'));
   }
   const verb = fresh ? 'Set up' : 'Update';
   content.append(group('list', ...data.clis.map(cli => setupRow(data, cli, states, settable, verb))));
@@ -194,6 +193,7 @@ function renderRestart(data) {
   if (!done.length || working(data)) return;
   const note = group('advice restart', el('strong', '', label(together(done)) + (done.length > 1 ? ' are ready' : ' is ready')),
     el('p', '', 'Open sessions need a restart: close them and start them again.'),
+    ...(data.swarms.length ? [] : tryIt(data, done)),
     button('restarted', 'link', 'Got it', () => {
       restart = [];
       render('setup');
@@ -349,8 +349,7 @@ function renderSwarms(data, ready) {
   } else if (!active.length) {
     const word = exampleWord(data);
     if (word) {
-      content.append(hint('None yet. Try this in ' + names(ready, 'or') + '.'),
-        el('p', 'example', word + ' — review my login code'));
+      content.append(hint('None yet.'), ...tryIt(data, ready));
     } else content.append(hint(data.keywords ? 'None yet. Turn on a strong keyword to ask for one.' : 'None yet.'));
   }
 }
@@ -432,6 +431,14 @@ function exampleWord(data) {
   const strong = builtIn.find(k => k?.on && k.strength === 'strong' &&
     !(k.word.toLowerCase() === 'ultracode' && data.ultracode === 'claude'));
   return strong?.word || data.keywords?.added?.find(Boolean);
+}
+
+// A first request to copy, for the agents that are ready.
+function tryIt(data, ready) {
+  const word = exampleWord(data);
+  if (!word) return [];
+  const ask = word === 'swarm' ? 'just swarm it' : word;
+  return [hint('Then try this in ' + names(ready, 'or') + ':'), el('p', 'example', 'Review my login code, ' + ask)];
 }
 
 function showKeywords(open) {
@@ -539,17 +546,36 @@ function renderSwarmSettings(data) {
 
 // --- The tab
 
+// The snapshot's part for this tab, without what is not installed or not there.
+function swarmData(swarm) {
+  const data = { ...swarm, clis: (swarm.clis || []).filter(c => c && c.state !== 'not_installed'), swarms: (swarm.swarms || []).filter(Boolean) };
+  if (swarm.keywords) data.keywords = {
+    built_in: (swarm.keywords.built_in || []).filter(k => k?.word),
+    added: (swarm.keywords.added || []).filter(Boolean),
+  };
+  return data;
+}
+
+// Nothing was ever set up as far as we can tell.
+function isFresh(data) {
+  return !data.clis.some(c => c.state === 'ready') && !data.swarms.length;
+}
+
+// The app opens on Usage, so a new user sets it up there.
+function renderWelcome() {
+  if (!snapshot.swarm) return;
+  const data = swarmData(snapshot.swarm);
+  renderRestart(data);
+  if (data.clis.length && isFresh(data)) renderSetup(data, true);
+}
+
 function renderSwarm() {
   const { swarm } = snapshot;
   if (!swarm) {
     content.append(el('p', 'empty', 'Swarms aren’t available yet.'));
     return;
   }
-  const data = { ...swarm, clis: (swarm.clis || []).filter(c => c && c.state !== 'not_installed'), swarms: (swarm.swarms || []).filter(Boolean) };
-  if (swarm.keywords) data.keywords = {
-    built_in: (swarm.keywords.built_in || []).filter(k => k?.word),
-    added: (swarm.keywords.added || []).filter(Boolean),
-  };
+  const data = swarmData(swarm);
   for (const id of stopping) {
     if (!data.swarms.some(s => s.id === id && isOpen(s))) stopping.delete(id);
   }
@@ -561,7 +587,7 @@ function renderSwarm() {
   }
   const ready = data.clis.filter(c => c.state === 'ready');
   const settled = !!ready.length && data.clis.every(c => c.state === 'ready');
-  const fresh = !ready.length && !data.swarms.length;
+  const fresh = isFresh(data);
   renderRestart(data);
   if (swarm.clis?.length && !data.clis.length) content.append(el('p', 'empty', 'Install Claude Code, Codex or Antigravity. It shows up here by itself.'));
   if (data.clis.length && !settled) renderSetup(data, fresh);
@@ -582,16 +608,22 @@ function heirs(key) {
   return place.keywords ? ['keyword', 'back'] : ['restarted', 'sync', 'setup'];
 }
 
+function closeRow() {
+  const { cli } = place;
+  if (!cli) return false;
+  place.cli = null;
+  render('cli-' + cli);
+  return true;
+}
+
 // Escape closes the innermost open thing. False when there is none left.
 function swarmEscape() {
-  const { confirming, id, cli, setup } = place;
+  const { confirming, id, setup } = place;
   if (place.keywords) showKeywords(false);
   else if (confirming != null) ask(null, confirming === 'remove' ? 'remove-all' : 'stop-' + confirming);
   else if (id != null) closeSwarm();
-  else if (cli) {
-    place.cli = null;
-    render('cli-' + cli);
-  } else if (setup) {
+  else if (closeRow()) return true;
+  else if (setup) {
     place.setup = false;
     render('setup');
   } else return false;

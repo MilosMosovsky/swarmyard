@@ -262,6 +262,7 @@ function allTogether({ ahead, gap, providers }) {
 function renderPace() {
   const { status, error, refresh_error, usage } = snapshot;
   if (activity) return renderActivity(usage);
+  renderWelcome();
   if (refresh_error) content.append(el('p', 'alert', 'Refresh failed · ' + refresh_error));
   if (error) content.append(el('p', 'alert', 'Couldn’t read usage · ' + error));
   // They arrive in the order they get work.
@@ -1168,7 +1169,7 @@ function showFeedback() {
   $('#dismiss').hidden = !failed;
   $('#save-message').textContent = text || (undo.hidden ? '' : 'Last config change');
   box.classList.toggle('failed', failed);
-  box.hidden = (view === 'pace' && !activity) || (!text && undo.hidden);
+  box.hidden = (view === 'pace' && !activity && !failed) || (!text && undo.hidden);
 }
 
 function feedback(text, failed = false, where = view, undoable = true) {
@@ -1345,7 +1346,7 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
       // while leaving the model and the focused action in the same list.
       const sameModel = () => entry && controls.find(b => !b.disabled && b.dataset.key.split('-')[0] === focus.split('-')[0]
         && b.closest('.picked')?.dataset.entry === entry);
-      const target = named(focus) || sameModel() || (view === 'pace' ? named('keep-records') || named('back')
+      const target = named(focus) || sameModel() || (view === 'pace' ? named('keep-records') || named('back') || heirs(focus).map(named).find(Boolean)
         : view === 'swarm' ? heirs(focus).map(named).find(Boolean)
         : at.page === 'advisor' ? named('enable-advisor') || named('back')
         : named('new-model') || named('back'));
@@ -1393,7 +1394,7 @@ for (const end of ['pointerup', 'pointercancel', 'blur']) {
 // The second half of a double click must not press what the first half put under it.
 let lastClick;
 content.addEventListener('click', event => {
-  if (view !== 'swarm' || !event.detail) return; // 0: from the keyboard
+  if (view === 'config' || !event.detail) return; // 0: from the keyboard
   const { timeStamp, clientX, clientY } = event;
   if (lastClick && timeStamp - lastClick.timeStamp < 400 &&
       Math.hypot(clientX - lastClick.clientX, clientY - lastClick.clientY) < 8) event.stopPropagation();
@@ -1493,7 +1494,7 @@ document.addEventListener('keydown', event => {
       else backToPace();
       return;
     }
-    if (view === 'swarm' && swarmEscape()) return;
+    if (view === 'swarm' ? swarmEscape() : view === 'pace' && closeRow()) return;
     if (view !== 'config') action('hide');
     else if (at.confirming) confirmRemoval(false);
     else if (at.page === 'task' && at.draft) cancelDescription();

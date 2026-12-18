@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use swarmyard::APP_NAME;
 use swarmyard::cli::CliEnv;
 use swarmyard::cli::swarm::deps_for_binary;
-use swarmyard::install::{self, CliSync, SyncEnv, SyncOptions, UltracodeChoice, UninstallOptions};
+use swarmyard::install::{
+    self, CliSync, SyncEnv, SyncOptions, SyncState, UltracodeChoice, UninstallOptions,
+};
 use swarmyard::installed::{self, runnable};
 use swarmyard::store::{Store, default_db_path};
 use swarmyard::swarm::{self, Action, SwarmState, SwarmView};
@@ -154,8 +156,48 @@ pub fn revive_and_load_swarms_at(
 pub fn sync_clis(cli: Option<&str>) -> Result<(), String> {
     let home = home_dir()?;
     let db_path = default_db_path();
-    let dirs = installed::path_dirs();
+    let mut dirs = installed::path_dirs();
+    if resolve_swarmyard_binary(&state_dir_for(&db_path)?, &dirs).is_none() {
+        dirs.push(fetch_command(&home)?);
+    }
     sync_clis_in(&home, &db_path, &dirs, cli)
+}
+
+/// Somebody who only installed the app has no `swarmyard` command yet, and the
+/// coding agents run that one. Gets the signed command of the app's own version
+/// and returns its folder, the one the install script uses too.
+fn fetch_command(home: &Path) -> Result<PathBuf, String> {
+    let version = swarmyard::VERSION
+        .parse()
+        .map_err(|e| format!("The version of this app could not be read: {e}"))?;
+    let dir = home.join(".local/bin");
+    let target = dir.join(APP_NAME);
+    let got = std::fs::create_dir_all(&dir)
+        .map_err(|e| e.to_string())
+        // On its own thread: the download blocks, and this one belongs to Tauri.
+        .and_then(|()| {
+            std::thread::spawn(move || swarmyard::update::install(&version, &target))
+                .join()
+                .unwrap_or_else(|_| Err("the download stopped".to_string()))
+        });
+    got.map(|()| dir)
+        .map_err(|e| format!("The swarmyard command could not be downloaded: {e}."))
+}
+
+/// Whether to open the popup by itself: once, for somebody who has coding agents
+/// and has not set up any of them.
+pub fn is_first_start(check: &CliCheck) -> bool {
+    Store::open(default_db_path()).is_ok_and(|store| first_start_in(&store, check))
+}
+
+fn first_start_in(store: &Store, check: &CliCheck) -> bool {
+    let has = |state| check.clis.iter().any(|c| c.state == state);
+    has(SyncState::OutOfDate)
+        && !has(SyncState::Ready)
+        && matches!(
+            store.claim_notification("welcome", Timestamp::now()),
+            Ok(true)
+        )
 }
 
 pub fn sync_clis_in(
@@ -554,6 +596,34 @@ mod tests {
         let refusal =
             control_swarm_in(&db, &cfg, std::slice::from_ref(&bins), 999, "resume").unwrap_err();
         assert_eq!(refusal, "There is no swarm 999.");
+    }
+
+    #[test]
+    fn the_popup_opens_by_itself_once_and_only_when_nothing_is_set_up() {
+        let store = Store::open_memory().unwrap();
+        let check = |states: &[SyncState]| CliCheck {
+            clis: [Host::Claude, Host::Codex, Host::Agy]
+                .into_iter()
+                .zip(states)
+                .map(|(cli, &state)| CliSync {
+                    cli,
+                    state,
+                    reason: String::new(),
+                    changes: Vec::new(),
+                    notes: Vec::new(),
+                })
+                .collect(),
+            ultracode: None,
+        };
+        use SyncState::{NotInstalled, OutOfDate, Ready};
+        assert!(!first_start_in(&store, &check(&[NotInstalled; 3])));
+        assert!(!first_start_in(
+            &store,
+            &check(&[Ready, OutOfDate, NotInstalled])
+        ));
+        let new = check(&[OutOfDate, NotInstalled, NotInstalled]);
+        assert!(first_start_in(&store, &new));
+        assert!(!first_start_in(&store, &new));
     }
 
     #[test]

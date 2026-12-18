@@ -400,10 +400,16 @@ fn poll(app: AppHandle) {
         // Initial CLI check and swarm load happen off the main thread right away.
         let initial_clis = swarm_view::check_clis();
         let initial_swarms = swarm_view::revive_and_load_swarms();
+        let welcome = swarm_view::is_first_start(&initial_clis);
         update(&app, move |tray| {
             tray.set_cli_check(initial_clis);
             tray.swarms = initial_swarms;
         });
+        if welcome {
+            // macOS needs a moment to give a new menu bar icon its place.
+            std::thread::sleep(CONFIG_INTERVAL);
+            on_main(&app, open_popup);
+        }
 
         let mut last_poll = Instant::now();
         let mut last_swarm = Instant::now();
