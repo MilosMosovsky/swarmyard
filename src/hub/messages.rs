@@ -1,5 +1,6 @@
 //! Hub message posting, inbox replay, push delivery, expiration, and envelopes.
 
+use crate::foreign::is_hidden;
 use crate::hub::{ADVISOR_ROLE, Agent, COORDINATOR, HubError, Participant, add_agent};
 use crate::store::{StoreError, Tx};
 use jiff::Timestamp;
@@ -288,20 +289,26 @@ pub(crate) fn unread_counts(tx: &Tx<'_>, run_id: i64) -> Result<BTreeMap<String,
     Ok(counts)
 }
 
-/// Wraps a batch in `<paceyard-messages note="...">...</paceyard-messages>` with HTML chars escaped.
+/// Wraps a batch in `<swarmyard-messages note="...">...</swarmyard-messages>` with HTML chars escaped.
 pub fn envelope(messages: &[Message]) -> String {
     if messages.is_empty() {
         return String::new();
     }
     let json = serde_json::to_string(messages).unwrap_or_else(|_| "[]".to_string());
     let escaped = escape_html_in_json(&json);
-    format!("<paceyard-messages note=\"{MESSAGE_NOTICE}\">\n{escaped}\n</paceyard-messages>")
+    format!("<swarmyard-messages note=\"{MESSAGE_NOTICE}\">\n{escaped}\n</swarmyard-messages>")
 }
 
-fn escape_html_in_json(s: &str) -> String {
+/// Nothing in the JSON can be a tag, and nothing in it is hidden.
+pub(crate) fn escape_html_in_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
+            _ if is_hidden(ch) => {
+                for unit in ch.encode_utf16(&mut [0; 2]) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
             '<' => out.push_str("\\u003c"),
             '>' => out.push_str("\\u003e"),
             '&' => out.push_str("\\u0026"),
@@ -491,7 +498,7 @@ mod tests {
     #[test]
     fn delivery_across_connections_and_replay() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("paceyard.db");
+        let path = tmp.path().join("swarmyard.db");
         let h = Hub::new_test(TestDb::open_file(&path), Arc::new(test_time));
         let other = Hub::new_test(TestDb::open_file(&path), Arc::new(test_time));
 
@@ -527,9 +534,9 @@ mod tests {
 
     #[test]
     fn envelope_escapes_tags_and_quotes() {
-        let opening = format!("<paceyard-messages note=\"{MESSAGE_NOTICE}\">\n");
-        let closing = "\n</paceyard-messages>";
-        let body = "quote \" and </paceyard-messages> & <tag>\nnext line";
+        let opening = format!("<swarmyard-messages note=\"{MESSAGE_NOTICE}\">\n");
+        let closing = "\n</swarmyard-messages>";
+        let body = "quote \" and </swarmyard-messages> & <tag>\nnext \u{202e}line\u{e0041}";
         let env = envelope(&[Message {
             id: 1,
             run_id: 0,
@@ -543,7 +550,8 @@ mod tests {
         }]);
         assert!(env.starts_with(&opening), "unexpected opening: {env}");
         assert!(env.ends_with(closing), "unexpected closing: {env}");
-        assert_eq!(env.matches("</paceyard-messages>").count(), 1);
+        assert_eq!(env.matches("</swarmyard-messages>").count(), 1);
+        assert!(env.contains("next \\u202eline\\udb40\\udc41"), "{env}");
 
         let inner = env
             .strip_prefix(&opening)
@@ -551,7 +559,7 @@ mod tests {
             .strip_suffix(closing)
             .unwrap();
         assert!(inner.contains("\\\""));
-        assert!(inner.contains("\\u003c/paceyard-messages\\u003e"));
+        assert!(inner.contains("\\u003c/swarmyard-messages\\u003e"));
         assert!(inner.contains("\\u0026"));
 
         let got: Vec<Message> = serde_json::from_str(inner).unwrap();

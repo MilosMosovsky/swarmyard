@@ -1,0 +1,24 @@
+{
+  "identifier": "popup",
+  "description": "The popup page: its own commands, and listening for the snapshot event.",
+  "windows": ["popup"],
+  "permissions": [
+    "allow-snapshot",
+    "allow-refresh",
+    "allow-set-autostart",
+    "allow-resize",
+    "allow-hide",
+    "allow-open-config",
+    "allow-edit-config",
+    "allow-undo-config",
+    "allow-sync-clis",
+    "allow-remove-from-clis",
+    "allow-set-ultracode",
+    "allow-control-swarm",
+    "allow-open-result",
+    "allow-clear-usage",
+    "allow-quit",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

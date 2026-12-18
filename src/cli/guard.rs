@@ -1,4 +1,4 @@
-//! `paceyard guard [claude|codex|agy]` command: PreToolUse hook enforcing `plan` first.
+//! `swarmyard guard [claude|codex|agy]` command: PreToolUse hook enforcing `plan` first.
 
 use crate::cli::CliEnv;
 use crate::guard::Guard;
@@ -123,6 +123,7 @@ mod tests {
             notifier: Arc::new(NoopNotifier),
             now: Arc::new(Timestamp::now),
             guard_online: Arc::new(move |_| -> OnlineCheck { Arc::new(move || Ok(online)) }),
+            missing: std::sync::Arc::new(Default::default),
         };
         let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
         let code = run_with_env(&mut env, &owned_args, |_| None);
@@ -173,13 +174,13 @@ mod tests {
         for args in [&[][..], &["claude"][..]] {
             let got = invoke_guard(true, &claude_in, args);
             assert!(
-                got.contains("mcp__paceyard__plan"),
+                got.contains("mcp__swarmyard__plan"),
                 "guard {args:?} = {got}"
             );
         }
         let got_codex = invoke_guard(true, &codex_in, &["codex"]);
         assert!(
-            got_codex.contains("mcp__paceyard__plan"),
+            got_codex.contains("mcp__swarmyard__plan"),
             "guard codex = {got_codex}"
         );
         let got_agy = invoke_guard(true, &agy_in, &["agy"]);

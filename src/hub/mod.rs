@@ -9,6 +9,7 @@ pub use messages::{
     envelope, post_advice_tx,
 };
 
+use crate::live;
 use crate::store::{Store, StoreError, Tx};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -48,6 +49,8 @@ pub enum HubError {
     BindingInUse,
     #[error("coordinator token required")]
     NotCoord,
+    #[error("swarm runs are closed by the swarm engine, not run_close")]
+    SwarmRun,
     #[error("message body exceeds {MAX_BODY_BYTES} bytes")]
     BodyLimit,
     #[error("agent has posted {MAX_AGENT_POSTS} messages")]
@@ -154,15 +157,31 @@ pub(crate) fn add_agent(
     role: &str,
     p: &Participant,
 ) -> Result<String, StoreError> {
+    let (_id, token) = insert_agent_row(tx, run_id, step, role, p)?;
+    Ok(token)
+}
+
+fn generate_agent_token() -> Result<(String, [u8; 32]), StoreError> {
     let mut random = [0u8; 32];
     SysRng
         .try_fill_bytes(&mut random)
         .map_err(|e| StoreError::Invalid(format!("generate token: {e}")))?;
     let token = URL_SAFE_NO_PAD.encode(random);
-    let hash = Sha256::digest(token.as_bytes());
-    tx.conn().execute(
+    let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    Ok((token, hash))
+}
+
+fn insert_agent_row(
+    tx: &Tx<'_>,
+    run_id: i64,
+    step: &str,
+    role: &str,
+    p: &Participant,
+) -> Result<(i64, String), StoreError> {
+    let (token, hash) = generate_agent_token()?;
+    let id: i64 = tx.conn().query_row(
         "INSERT INTO agents(run_id, step, model, origin, token_hash, role, cli_model_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id",
         params![
             run_id,
             step,
@@ -172,23 +191,92 @@ pub(crate) fn add_agent(
             role,
             p.cli_model_id
         ],
+        |row| row.get(0),
     )?;
+    Ok((id, token))
+}
+
+/// Adds a worker to an open run. Returns its ID and token.
+pub(crate) fn add_worker_tx(
+    tx: &Tx<'_>,
+    run_id: i64,
+    step: &str,
+    p: &Participant,
+) -> Result<(i64, String), HubError> {
+    require_open_run(tx, run_id)?;
+    Ok(insert_agent_row(tx, run_id, step, "worker", p)?)
+}
+
+/// Makes a worker somebody else: a new token and model, and the messages of the
+/// run are delivered again.
+pub(crate) fn retoken_agent_tx(
+    tx: &Tx<'_>,
+    agent_id: i64,
+    p: &Participant,
+) -> Result<String, HubError> {
+    let run_id = (tx.conn())
+        .query_row("SELECT run_id FROM agents WHERE id = ?1", [agent_id], |r| {
+            r.get(0)
+        })
+        .map_err(StoreError::from)?;
+    require_open_run(tx, run_id)?;
+    let (token, hash) = generate_agent_token()?;
+    tx.conn()
+        .execute(
+            "UPDATE agents SET model = ?1, origin = ?2, cli_model_id = ?3, token_hash = ?4, \
+                               last_seen = NULL \
+             WHERE id = ?5",
+            params![p.model, p.origin, p.cli_model_id, hash.as_slice(), agent_id],
+        )
+        .map_err(StoreError::from)?;
+    // The session of the old worker must not get the messages of the new one.
+    for table in ["deliveries", "native_bindings"] {
+        tx.conn()
+            .execute(
+                &format!("DELETE FROM {table} WHERE agent_id = ?1"),
+                [agent_id],
+            )
+            .map_err(StoreError::from)?;
+    }
     Ok(token)
 }
 
-/// Adds a run and its mailboxes inside an existing write transaction.
-pub fn create_run_tx(
+/// Closes a run. Closing it again keeps the first time.
+pub(crate) fn close_run_tx(tx: &Tx<'_>, run_id: i64, now: Timestamp) -> Result<(), HubError> {
+    tx.conn()
+        .execute(
+            "UPDATE runs SET closed_at = COALESCE(closed_at, ?1) WHERE id = ?2",
+            params![now.as_millisecond(), run_id],
+        )
+        .map_err(StoreError::from)?;
+    Ok(())
+}
+
+/// For a stopped swarm that goes on.
+pub(crate) fn reopen_run_tx(tx: &Tx<'_>, run_id: i64) -> Result<(), StoreError> {
+    tx.conn()
+        .execute("UPDATE runs SET closed_at = NULL WHERE id = ?1", [run_id])?;
+    Ok(())
+}
+
+/// Adds a run and its mailboxes for an explicit workspace path inside a write tx.
+pub fn create_run_for_workspace_tx(
     tx: &Tx<'_>,
     now: Timestamp,
+    workspace: &std::path::Path,
     coordinator: &Participant,
     steps: &[Participant],
 ) -> Result<RunCredentials, HubError> {
-    let cwd =
-        std::env::current_dir().map_err(|e| HubError::InvalidArg(format!("get workspace: {e}")))?;
-    let root = std::fs::canonicalize(&cwd)
+    let root = std::fs::canonicalize(workspace)
         .map_err(|e| HubError::InvalidArg(format!("resolve workspace: {e}")))?;
-    let info = std::fs::metadata(".")
+    let info = std::fs::metadata(&root)
         .map_err(|e| HubError::InvalidArg(format!("identify workspace: {e}")))?;
+    if !info.is_dir() {
+        return Err(HubError::InvalidArg(format!(
+            "workspace is not a directory: {}",
+            root.display()
+        )));
+    }
     let root_str = root.to_string_lossy();
     let identity = directory_identity(&info);
 
@@ -218,6 +306,18 @@ pub fn create_run_tx(
         coordinator_token,
         step_tokens,
     })
+}
+
+/// Adds a run and its mailboxes inside an existing write transaction.
+pub fn create_run_tx(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    coordinator: &Participant,
+    steps: &[Participant],
+) -> Result<RunCredentials, HubError> {
+    let cwd =
+        std::env::current_dir().map_err(|e| HubError::InvalidArg(format!("get workspace: {e}")))?;
+    create_run_for_workspace_tx(tx, now, &cwd, coordinator, steps)
 }
 
 pub(crate) fn scan_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Agent, bool)> {
@@ -450,8 +550,19 @@ impl Hub {
                     params![now, agent.id],
                 )
                 .map_err(StoreError::from)?;
+            live::joined(tx, agent.id)?;
             Ok(())
         })
+    }
+
+    /// The agent is at work from now on.
+    pub fn mark_joined(&self, agent: &Agent) -> Result<(), HubError> {
+        self.write_tx(|tx| Ok(live::joined(tx, agent.id)?))
+    }
+
+    /// The process of the agent ended.
+    pub fn mark_ended(&self, agent: &Agent, ok: bool) -> Result<(), HubError> {
+        self.write_tx(|tx| Ok(live::ended(tx, agent.id, ok)?))
     }
 
     pub fn lookup(
@@ -565,21 +676,17 @@ impl Hub {
     }
 
     pub fn close(&self, coordinator_token: &str) -> Result<BTreeMap<String, i64>, HubError> {
-        let now = self.now().as_millisecond();
+        let now = self.now();
         self.write_tx(|tx| {
-            let (agent, closed) = agent_by_token(tx, coordinator_token)?;
+            let (agent, _) = agent_by_token(tx, coordinator_token)?;
             if agent.role != COORDINATOR {
                 return Err(HubError::NotCoord);
             }
-            let counts = messages::unread_counts(tx, agent.run_id)?;
-            if !closed {
-                tx.conn()
-                    .execute(
-                        "UPDATE runs SET closed_at = ?1 WHERE id = ?2",
-                        params![now, agent.run_id],
-                    )
-                    .map_err(StoreError::from)?;
+            if is_swarm_run(tx, agent.run_id)? {
+                return Err(HubError::SwarmRun);
             }
+            let counts = messages::unread_counts(tx, agent.run_id)?;
+            close_run_tx(tx, agent.run_id, now)?;
             Ok(counts)
         })
     }
@@ -593,10 +700,28 @@ impl Hub {
     }
 }
 
+fn is_swarm_run(tx: &Tx<'_>, run_id: i64) -> Result<bool, StoreError> {
+    let has_table: bool = tx.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'swarms')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(false);
+    }
+    tx.conn()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM swarms WHERE run_id = ?1)",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use crate::store::SCHEMA_SQL;
+    use crate::store::{LIVE_SCHEMA_SQL, SCHEMA_SQL, SWARM_SCHEMA_SQL, USAGE_SCHEMA_SQL};
     use rusqlite::Connection;
     use std::path::Path;
     use std::sync::Mutex;
@@ -612,6 +737,12 @@ pub(crate) mod test_support {
             conn.execute_batch("PRAGMA foreign_keys = ON;")
                 .expect("enable foreign keys");
             conn.execute_batch(SCHEMA_SQL).expect("apply schema");
+            conn.execute_batch(SWARM_SCHEMA_SQL)
+                .expect("apply swarm schema");
+            conn.execute_batch(USAGE_SCHEMA_SQL)
+                .expect("apply usage schema");
+            conn.execute_batch(LIVE_SCHEMA_SQL)
+                .expect("apply live schema");
             Arc::new(Self {
                 writer: Mutex::new(conn),
                 reader_path: None,
@@ -625,6 +756,12 @@ pub(crate) mod test_support {
             )
             .expect("configure sqlite");
             conn.execute_batch(SCHEMA_SQL).expect("apply schema");
+            conn.execute_batch(SWARM_SCHEMA_SQL)
+                .expect("apply swarm schema");
+            conn.execute_batch(USAGE_SCHEMA_SQL)
+                .expect("apply usage schema");
+            conn.execute_batch(LIVE_SCHEMA_SQL)
+                .expect("apply live schema");
             Arc::new(Self {
                 writer: Mutex::new(conn),
                 reader_path: Some(path.to_path_buf()),
@@ -871,5 +1008,57 @@ mod tests {
         assert_eq!(audit.agents[1].unread, 1);
         assert_eq!(audit.messages.len(), 1);
         assert_eq!(audit.messages[0].id, msg_id);
+    }
+
+    #[test]
+    fn a_worker_of_a_swarm_can_be_replaced_and_only_the_engine_closes_its_run() {
+        let part = |model: &str, origin: &str| Participant {
+            cli_model_id: model.to_string(),
+            model: model.to_string(),
+            origin: origin.to_string(),
+        };
+        let db = TestDb::open_memory();
+        let h = Hub::new_test(Arc::clone(&db), Arc::new(test_time));
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        let swarm = "INSERT INTO swarms(run_id, goal, project, plan_json, weekly_share, state, \
+                                        progress_at, started_at) \
+                     VALUES (?1, 'g', 'p', '{}', 10, 'running', 1, 1)";
+        let (run, (id, old)) = h
+            .write_tx(|tx| {
+                let lead = Participant::default();
+                let run = create_run_for_workspace_tx(tx, test_time(), &ws, &lead, &[])?;
+                tx.conn()
+                    .execute(swarm, [run.run_id])
+                    .map_err(StoreError::from)?;
+                let worker = add_worker_tx(tx, run.run_id, "step", &part("first", "openai"))?;
+                Ok::<_, HubError>((run, worker))
+            })
+            .unwrap();
+        let sent = h
+            .post(&run.coordinator_token, "step", "brief", "hello", None)
+            .unwrap();
+        let first = receive_msgs(&h, &h.resolve(&old).unwrap()).unwrap();
+        assert_eq!(first.len(), 1);
+
+        // The second worker is somebody else and gets the message as well.
+        let new = h
+            .write_tx(|tx| retoken_agent_tx(tx, id, &part("second", "anthropic")))
+            .unwrap();
+        assert!(matches!(h.resolve(&old), Err(HubError::InvalidToken)));
+        let agent = h.resolve(&new).unwrap();
+        assert_eq!((agent.model(), agent.origin()), ("second", "anthropic"));
+        assert_eq!(receive_msgs(&h, &agent).unwrap()[0].id, sent);
+
+        assert!(matches!(
+            h.close(&run.coordinator_token),
+            Err(HubError::SwarmRun)
+        ));
+        h.write_tx(|tx| close_run_tx(tx, run.run_id, test_time()))
+            .unwrap();
+        let late = h.write_tx(|tx| add_worker_tx(tx, run.run_id, "late", &part("x", "openai")));
+        assert!(matches!(late, Err(HubError::RunClosed)));
+        let late = h.write_tx(|tx| retoken_agent_tx(tx, id, &part("x", "openai")));
+        assert!(matches!(late, Err(HubError::RunClosed)));
     }
 }

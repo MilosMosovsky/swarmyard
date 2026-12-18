@@ -1,4 +1,4 @@
-//! Unified diff renderer for `paceyard install --dry-run`.
+//! Unified diff renderer for `swarmyard install --dry-run`.
 
 use crate::install::{Change, ChangeKind, CreatedLink, InstallError};
 use std::fmt::Write as FmtWrite;
@@ -9,12 +9,22 @@ impl Change {
     pub(crate) fn write_diff(&self, home: &Path, out: &mut dyn Write) -> Result<(), InstallError> {
         let (before, after) = match &self.kind {
             ChangeKind::File { before, after, .. } => (before.as_deref(), after.as_slice()),
+            ChangeKind::Delete { before, .. } => (Some(before.as_slice()), &[][..]),
+            ChangeKind::Unlink { .. } => {
+                writeln!(out, "remove link {}", home.join(&self.path).display())?;
+                return Ok(());
+            }
             ChangeKind::Symlink { display_target, .. } => {
                 let created = CreatedLink {
                     link: home.join(&self.path),
                     target: home.join(display_target),
                 };
                 writeln!(out, "{created}")?;
+                return Ok(());
+            }
+            ChangeKind::Replace { summary, .. } => {
+                // Never print instruction file contents; show the plain-words summary only.
+                writeln!(out, "{summary}")?;
                 return Ok(());
             }
         };

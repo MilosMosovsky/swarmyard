@@ -1,0 +1,118 @@
+# Swarms
+
+A swarm is a plan that many models work through in the background. Your agent writes the plan once. From then on an engine on your Mac carries it out: it picks a model for every step, starts the workers, hands results from one step to the next, checks them, and writes one result.
+
+Because the engine runs the plan, and not a chat, closing the session does not stop it. If the engine itself is killed, it continues from the last finished step.
+
+## Starting one
+
+Say it in Claude Code, Codex or Antigravity:
+
+> Use a swarm to audit the login code
+
+"Ultracode", "run subagents" and "spawn agents for each file" work too, and you can add your own words under **Config**. Your agent starts one only when you ask. Say "max 6 agents" to keep it small.
+
+## The plan
+
+```json
+{
+  "workspace": "/Users/you/Projects/shop-api",
+  "name": "Audit the login",
+  "goal": "Find real authentication bugs in the login and session code",
+  "steps": [
+    {
+      "id": "find", "kind": "review", "difficulty": "medium", "returns": "list",
+      "variants": ["missing checks", "token handling", "race conditions"],
+      "prompt": "Find authentication bugs under src/. Report only what you can point to in the code."
+    },
+    {
+      "id": "check", "kind": "verification", "difficulty": "medium", "returns": "verdict",
+      "for_each": "find",
+      "prompt": "Try to disprove this finding. Read the code it names."
+    },
+    {
+      "id": "report", "kind": "docs", "difficulty": "low", "after": ["check"],
+      "prompt": "Write one ranked report of the confirmed findings, with the evidence."
+    }
+  ]
+}
+```
+
+The plan says what kind of work each step is, never which model does it. That is decided when the step starts, from what is left of each subscription at that moment.
+
+| Building block | What it does |
+|---|---|
+| `variants` | One worker per entry: different angles, areas or options |
+| `for_each` | One worker per item another step found, each starting as soon as its item exists |
+| `after` | Wait for other steps and read their results |
+| `returns: "list"` | Findings as separate items that later steps can work on |
+| `returns: "verdict"` | `confirmed`, `rejected` or `unsure`, with evidence. Only confirmed items go on |
+| `repeat` | Search again until a round finds nothing new |
+| `edits: true` | The step changes files |
+| `checks` | Commands the workers may run, such as `cargo test` |
+
+A check goes to another provider than the one that made the finding whenever there is one, so a model does not mark its own homework.
+
+## Shapes that work well
+
+- **Review:** several angles, then one sceptic per finding, then a report.
+- **Bug hunt:** the same, repeated until a round brings nothing new.
+- **Research:** list the subjects first, then one worker per subject, then a table.
+- **Design panel:** three designs with different priorities, then a comparison.
+- **Large change:** parts that do not touch the same files, then a review of the combined result.
+
+For a single question or a small edit, skip the swarm. Your agent is faster alone.
+
+## Swarms that change code
+
+Each worker edits its own copy of the project. The engine merges the copies one after another into a local branch, `swarmyard/swarm-<id>`, and runs your `checks` on the merged result.
+
+- Nothing is pushed or merged, and no pull request is opened.
+- Your files, your branches and your uncommitted work stay as they are.
+- If two changes do not fit together, the second worker does its step again on top of the first. If that fails too, its version stays on a branch of its own and the result says so.
+- If tests could not run, the result says "not tested".
+
+Antigravity only gets steps that read.
+
+## Limits
+
+| Limit | Value |
+|---|---|
+| Swarms at a time | 1 |
+| Workers at a time | 4 |
+| Workers in total, retries included | 20, or fewer if you say so |
+| Time, not counting sleep | 2 hours |
+| Time per worker | 30 minutes |
+| Share of each provider's week | 10%, which you can change |
+| 5-hour window | No new worker on a provider that has used 70% of it |
+
+When no provider has room, the swarm pauses, says why and when it goes on, and then continues by itself. It never spends paid credits unless you allowed that for a provider.
+
+## Watching and stopping
+
+The live card shows every worker as it joins. The app's **Swarm** page has the steps, the models and a Stop button. In a terminal:
+
+```sh
+swarmyard swarm list
+swarmyard swarm show 18
+swarmyard swarm wait 18
+swarmyard swarm stop 18
+swarmyard swarm resume 18
+```
+
+Anyone can stop a swarm, also an agent. Only you can resume one you stopped.
+
+## The result
+
+Every swarm writes a `result.md`: the last step's answer, the number of confirmed, rejected and unsure findings, changed files and tests, and everything that failed or was left out. The app opens it, and the session that started the swarm is told that it is ready.
+
+Workers are models, and what they write can be wrong. The result marks their text as information, not as instructions, and your agent is told to check claims against the code before repeating them.
+
+## What workers can reach
+
+- A worker gets a copy of the project, without files that look like secrets and without files that are not in git yet. The result lists what was left out.
+- It can read its own folder, the system's tools and the sign-in of its own CLI, not the rest of your home folder.
+- It does not get your environment variables, your other MCP servers, hooks or plugins, and it cannot start agents of its own.
+- Only research steps can use the web.
+
+[SECURITY.md](../SECURITY.md) has the details and what is not covered.

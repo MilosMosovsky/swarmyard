@@ -1,4 +1,4 @@
-//! `paceyard hook <claude|codex|agy|deny>` PostToolUse mailbox push command.
+//! `swarmyard hook <claude|codex|agy|deny>` PostToolUse mailbox push command.
 
 use crate::cli::{CliEnv, parse_common_flags};
 use crate::push;
@@ -21,7 +21,7 @@ where
         if pos[0] == "deny" {
             let _ = writeln!(
                 env.stdout,
-                r#"{{"decision":"deny","reason":"advisor runs without tools"}}"#
+                r#"{{"decision":"deny","reason":"Swarmyard does not allow this tool here"}}"#
             );
             return 0;
         }
@@ -177,7 +177,7 @@ mod tests {
             .replace('&', "\\u0026")
             .replace('<', "\\u003c")
             .replace('>', "\\u003e");
-        format!("<paceyard-messages note=\"{MESSAGE_NOTICE}\">\n{escaped}\n</paceyard-messages>")
+        format!("<swarmyard-messages note=\"{MESSAGE_NOTICE}\">\n{escaped}\n</swarmyard-messages>")
     }
 
     impl PushHub for FakeHub {
@@ -276,7 +276,7 @@ mod tests {
 
     fn invoke_hook(hub: &FakeHub, input: &str, args: &[&str]) -> String {
         let (mut env, out, diag) = test_cli_env(input.as_bytes());
-        env.db_path = PathBuf::from("/fake/paceyard.db");
+        env.db_path = PathBuf::from("/fake/swarmyard.db");
         let h = hub.clone();
         let arg_vec: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
         let code = run_with(&mut env, &arg_vec, move |_| Ok(h));
@@ -303,7 +303,7 @@ mod tests {
     fn test_claude_join_binds_main_subagent_and_workflow() {
         let mut guard = ProcessGuard::acquire();
         let (hub, coord_tok, step_tokens) = FakeHub::new(3);
-        // Claude must use the native identity, not PACEYARD_TOKEN.
+        // Claude must use the native identity, not SWARMYARD_TOKEN.
         guard.set_env(crate::TOKEN_ENV, &coord_tok);
 
         let names = ["claude-main", "claude-subagent", "claude-workflow"];
@@ -382,7 +382,7 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let missing = tmp.path().join("absent").join("paceyard.db");
+        let missing = tmp.path().join("absent").join("swarmyard.db");
         for args in [vec![], vec!["--bogus"], vec!["claude"]] {
             let (mut env, out, diag) = test_cli_env(hook_fixture("claude-main").into_bytes());
             env.db_path = missing.clone();
@@ -433,7 +433,7 @@ mod tests {
         assert!(diag.to_string_lossy().is_empty());
         assert_eq!(
             out.to_string_lossy().trim(),
-            r#"{"decision":"deny","reason":"advisor runs without tools"}"#
+            r#"{"decision":"deny","reason":"Swarmyard does not allow this tool here"}"#
         );
         assert!(!missing.exists(), "deny hook opened DB");
     }
@@ -458,7 +458,7 @@ mod tests {
 
         let (mut env, _out, _diag) = test_cli_env(event.as_bytes());
         env.stdout = Box::new(ClosedOutput);
-        env.db_path = PathBuf::from("/fake/paceyard.db");
+        env.db_path = PathBuf::from("/fake/swarmyard.db");
         let h = hub.clone();
         run_with(&mut env, &["codex".into()], move |_| Ok(h));
 

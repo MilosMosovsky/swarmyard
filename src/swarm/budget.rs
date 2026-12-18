@@ -1,0 +1,369 @@
+//! What a swarm may spend: its fixed limits, and whether a provider may take a
+//! step now.
+
+use crate::config::Config;
+use crate::forecast::SAME_WINDOW;
+use crate::pace::{self, ProviderState};
+use crate::provider::claude::QUOTA_FIVE_HOUR;
+use crate::provider::{Reading, ReadingStatus, Window, product_name};
+use crate::runner::worker::Cli;
+use crate::swarm::plan::PlanStepSpec;
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_WORKERS: usize = 20;
+
+/// The limits of a swarm. Only `weekly_share` is a setting, and only the user's.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SwarmLimits {
+    /// Workers at the same time.
+    pub max_concurrent: usize,
+    /// Workers in total, retries included.
+    pub max_total_workers: usize,
+    /// Time in which this Mac was awake.
+    pub max_awake_ms: i64,
+    pub worker_deadline_ms: u64,
+    /// Percent of each provider's week.
+    pub weekly_share: f64,
+    /// From here on a provider's 5-hour window is left to the user.
+    pub five_hour_limit_pct: f64,
+}
+
+impl SwarmLimits {
+    /// `max_workers` is what the user allowed this swarm; it can only lower the limit.
+    pub fn new(weekly_share: f64, max_workers: Option<usize>) -> Self {
+        Self {
+            max_concurrent: 4,
+            max_total_workers: max_workers.unwrap_or(MAX_WORKERS).min(MAX_WORKERS),
+            max_awake_ms: 2 * 60 * 60 * 1000,
+            worker_deadline_ms: 30 * 60 * 1000,
+            weekly_share,
+            five_hour_limit_pct: 70.0,
+        }
+    }
+}
+
+/// The long windows of each provider when the swarm began.
+pub(crate) type Usage = BTreeMap<String, Vec<Window>>;
+
+/// Adds the first good reading of each provider. Says whether there was one.
+pub(crate) fn note_first_use(usage: &mut Usage, readings: &BTreeMap<String, Reading>) -> bool {
+    let before = usage.len();
+    for (provider, reading) in readings {
+        if reading.status == ReadingStatus::Ok && !usage.contains_key(provider) {
+            let windows = long_windows(reading).filter(|w| w.ok).cloned();
+            usage.insert(provider.clone(), windows.collect());
+        }
+    }
+    usage.len() > before
+}
+
+fn long_windows(reading: &Reading) -> impl Iterator<Item = &Window> {
+    (reading.windows.iter()).filter(|w| w.quota != QUOTA_FIVE_HOUR)
+}
+
+/// How far the fullest window of a provider rose since the swarm began. The
+/// user's own work counts too: nobody can tell the two apart.
+fn risen(before: &[Window], reading: &Reading, now: Timestamp) -> f64 {
+    let one_active = reading.windows.iter().any(|w| w.active);
+    long_windows(reading)
+        .filter(|w| w.ok && (w.active || !one_active))
+        .filter_map(|w| {
+            let b = (before.iter()).find(|b| b.quota == w.quota && b.account == w.account)?;
+            let same = w.resets_at.duration_since(b.resets_at).abs() <= SAME_WINDOW;
+            Some(w.used_at(now) - if same { b.used_pct } else { 0.0 })
+        })
+        .fold(0.0, f64::max)
+}
+
+/// When a provider may be free again, as far as that is known, and why it is not.
+pub(crate) type Blocked = (Option<Timestamp>, String);
+
+/// What stands between a step and one provider.
+pub(crate) enum Standing {
+    Free,
+    /// Waiting helps.
+    Later(Option<Timestamp>, String),
+    /// The swarm has used its share.
+    Used(String),
+    /// Disabled, not installed or not made for this step.
+    Out(String),
+}
+
+/// What a step can do.
+pub(crate) enum Options {
+    /// Start with one of these providers.
+    Start(BTreeSet<String>),
+    Wait(Vec<Blocked>),
+    /// Waiting does not help.
+    Never(String),
+}
+
+pub(crate) struct Budget<'a> {
+    pub input: &'a pace::Input<'a>,
+    pub state: &'a pace::Assessment,
+    pub limits: SwarmLimits,
+    pub usage: &'a Usage,
+    pub spent: &'a BTreeMap<String, f64>,
+}
+
+impl Budget<'_> {
+    pub fn options(&self, step: &PlanStepSpec) -> Options {
+        let cfg = self.input.config;
+        let cell = match cfg.cell(&step.kind, &step.difficulty) {
+            Ok(cell) => cell,
+            Err(e) => return Options::Never(e.to_string()),
+        };
+        let providers: BTreeSet<&String> = (cell.entries.iter())
+            .map(|e| &cfg.models[&e.model].provider)
+            .collect();
+        let (mut free, mut later, mut used, mut out) =
+            (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new());
+        for provider in providers {
+            match self.standing(step, provider) {
+                Standing::Free => drop(free.insert(provider.clone())),
+                Standing::Later(at, why) => later.push((at, why)),
+                Standing::Used(why) => used.push(why),
+                Standing::Out(why) => out.push((None, why)),
+            }
+        }
+        if !free.is_empty() {
+            Options::Start(free)
+        } else if !later.is_empty() {
+            Options::Wait(later)
+        } else if !used.is_empty() {
+            Options::Never(used.join("; "))
+        } else {
+            // The user may enable or install one.
+            Options::Wait(out)
+        }
+    }
+
+    pub fn standing(&self, step: &PlanStepSpec, provider: &str) -> Standing {
+        let cfg = self.input.config;
+        let name = product_name(provider);
+        let for_edits = step.edits && provider == "antigravity";
+        if !cfg.enabled(provider) || Cli::from_provider(provider).is_none() || for_edits {
+            return Standing::Out(format!("{name} is not used for this step"));
+        }
+        let share = self.limits.weekly_share;
+        let spent = self.spent.get(provider).copied().unwrap_or_default();
+        if spent + estimate(cfg, step) > share + 1e-9 {
+            return Standing::Used(format!(
+                "{name}: the swarm used its share, {share}% of the week"
+            ));
+        }
+        let risen = match (self.usage.get(provider), self.input.readings.get(provider)) {
+            (Some(before), Some(reading)) => risen(before, reading, self.input.now),
+            _ => 0.0,
+        };
+        if risen >= 2.0 * share {
+            return Standing::Used(format!(
+                "{name}: its use rose by {risen:.0}%, twice the swarm's share of the week"
+            ));
+        }
+        match self.state.providers.get(provider) {
+            Some(ProviderState::Fresh) => {}
+            Some(ProviderState::Unavailable) => {
+                return Standing::Out(format!("{name} is not set up on this Mac"));
+            }
+            _ => return Standing::Later(None, format!("{name}: its usage could not be read")),
+        }
+        // The short window alone says nothing about the share of the week.
+        let mut long = (self.state.quotas.values())
+            .filter(|q| q.provider == provider && q.quota != QUOTA_FIVE_HOUR);
+        if !long.any(|q| q.known) {
+            let why = format!("{name}: its use of the week could not be read");
+            return Standing::Later(None, why);
+        }
+        if let Some(window) = self.state.quota(provider, QUOTA_FIVE_HOUR) {
+            let old = window.accounts.iter().any(|a| a.pooled && a.stale);
+            if !window.known || old {
+                let why = format!("{name}: its 5-hour window could not be read");
+                return Standing::Later(None, why);
+            }
+            let limit = self.limits.five_hour_limit_pct;
+            let full = (window.accounts.iter()).filter(|a| a.pooled && a.used >= limit);
+            if let Some(reset) = full.map(|a| a.resets_at).max() {
+                let why = format!("{name}: its 5-hour window is at {limit}% or more");
+                return Standing::Later(Some(reset), why);
+            }
+        }
+        let cell = cfg.cell(&step.kind, &step.difficulty);
+        let full = (cell.iter().flat_map(|c| &c.entries))
+            .map(|e| &cfg.models[&e.model])
+            .filter(|m| m.provider == provider)
+            .map(|m| {
+                let full = self
+                    .state
+                    .limit_reached(cfg, provider, &m.quotas, &m.cli_model_id);
+                full.map(|(_, until)| until)
+            })
+            .min();
+        match full {
+            None => Standing::Out(format!("{name} has no model for this step")),
+            Some(None) => Standing::Free,
+            Some(Some(until)) => {
+                Standing::Later(Some(until), format!("{name} is at its usage limit"))
+            }
+        }
+    }
+}
+
+/// Percent of a week one worker is expected to use.
+pub(crate) fn estimate(cfg: &Config, step: &PlanStepSpec) -> f64 {
+    (cfg.pending_estimates.get(&step.difficulty))
+        .copied()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::SignedDuration;
+
+    #[test]
+    fn use_is_measured_from_the_start_of_the_swarm_or_of_the_week() {
+        let now: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
+        let reading = |used_pct: f64, resets_in: SignedDuration, quota: &str| Reading {
+            provider: "claude".into(),
+            taken_at: now,
+            status: ReadingStatus::Ok,
+            err: String::new(),
+            windows: vec![Window {
+                quota: quota.into(),
+                account: "a".into(),
+                used_pct,
+                resets_at: now + resets_in,
+                length: SignedDuration::from_hours(168),
+                read_at: now,
+                ok: true,
+                active: true,
+            }],
+            credits: Vec::new(),
+            available_credits: 0,
+            newer_err: String::new(),
+        };
+        let day = SignedDuration::from_hours(24);
+        let week = |used| reading(used, day, "weekly");
+        let mut usage = Usage::new();
+        let first = BTreeMap::from([("claude".to_string(), week(30.0))]);
+        assert!(note_first_use(&mut usage, &first));
+        let later = BTreeMap::from([("claude".to_string(), week(40.0))]);
+        assert!(!note_first_use(&mut usage, &later));
+        let risen = |r: Reading| risen(&usage["claude"], &r, now);
+        assert_eq!(risen(week(42.0)), 12.0);
+        assert_eq!(risen(week(20.0)), 0.0);
+        // Providers report the same reset a few seconds apart.
+        let jitter = day + SignedDuration::from_secs(2);
+        assert_eq!(risen(reading(42.0, jitter, "weekly")), 12.0);
+        // A new week starts at zero.
+        assert_eq!(risen(reading(5.0, day * 7, "weekly")), 5.0);
+        assert_eq!(risen(reading(90.0, day, QUOTA_FIVE_HOUR)), 0.0);
+    }
+
+    #[test]
+    fn a_provider_is_free_by_its_week_and_its_short_window_if_it_has_one() {
+        // With paid use switched on, pacing itself stops at no limit.
+        let yaml = crate::config::DEFAULT_YAML;
+        let mut config = Config::from_yaml(yaml, "default").unwrap();
+        let codex = config.providers.get_mut("codex").unwrap();
+        codex.allow_paid_usage = true;
+        assert!(config.allows_paid_usage("codex"));
+        let now: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
+        let window = |quota: &str, used_pct: f64, hours: i64, ok: bool| Window {
+            quota: quota.into(),
+            account: String::new(),
+            used_pct,
+            resets_at: now + SignedDuration::from_hours(hours / 2),
+            length: SignedDuration::from_hours(hours),
+            read_at: now,
+            ok,
+            active: false,
+        };
+        let is_free = |windows: Vec<Window>| {
+            let reading = Reading {
+                provider: "codex".into(),
+                taken_at: now,
+                status: ReadingStatus::Ok,
+                err: String::new(),
+                windows,
+                credits: Vec::new(),
+                available_credits: 0,
+                newer_err: String::new(),
+            };
+            let input = pace::Input {
+                config: &config,
+                now,
+                readings: BTreeMap::from([("codex".to_string(), reading)]),
+                pending: Vec::new(),
+                cursors: Default::default(),
+                prefer: Vec::new(),
+                exclude: BTreeSet::new(),
+            };
+            let budget = Budget {
+                input: &input,
+                state: &pace::assess(&input),
+                limits: SwarmLimits::new(10.0, None),
+                usage: &Usage::new(),
+                spent: &BTreeMap::new(),
+            };
+            let step = serde_json::json!({
+                "id": "a", "kind": "implementation", "difficulty": "low", "prompt": "p",
+            });
+            let step = serde_json::from_value(step).unwrap();
+            matches!(budget.standing(&step, "codex"), Standing::Free)
+        };
+        let week = || window("weekly", 20.0, 168, true);
+        assert!(is_free(vec![week()]));
+        assert!(is_free(vec![
+            week(),
+            window(QUOTA_FIVE_HOUR, 10.0, 5, true)
+        ]));
+        assert!(!is_free(vec![
+            week(),
+            window(QUOTA_FIVE_HOUR, 100.0, 5, true)
+        ]));
+        assert!(!is_free(vec![
+            week(),
+            window(QUOTA_FIVE_HOUR, 0.0, 5, false)
+        ]));
+        let no_week = window("weekly", 0.0, 168, false);
+        assert!(!is_free(vec![
+            no_week,
+            window(QUOTA_FIVE_HOUR, 10.0, 5, true)
+        ]));
+    }
+
+    #[test]
+    fn antigravity_gets_no_step_that_edits() {
+        let config = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let input = pace::Input {
+            config: &config,
+            now: "2026-12-10T12:00:00Z".parse().unwrap(),
+            readings: BTreeMap::new(),
+            pending: Vec::new(),
+            cursors: Default::default(),
+            prefer: Vec::new(),
+            exclude: BTreeSet::new(),
+        };
+        let budget = Budget {
+            input: &input,
+            state: &pace::assess(&input),
+            limits: SwarmLimits::new(10.0, None),
+            usage: &Usage::new(),
+            spent: &BTreeMap::new(),
+        };
+        let is_out = |provider: &str, edits: bool| {
+            let step = serde_json::json!({
+                "id": "a", "kind": "implementation", "difficulty": "low", "prompt": "p", "edits": edits,
+            });
+            let step = serde_json::from_value(step).unwrap();
+            matches!(budget.standing(&step, provider), Standing::Out(_))
+        };
+        assert!(is_out("antigravity", true));
+        assert!(!is_out("antigravity", false));
+        assert!(!is_out("claude", true));
+    }
+}

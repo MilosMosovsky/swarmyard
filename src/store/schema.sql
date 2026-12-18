@@ -1,4 +1,4 @@
--- Paceyard SQLite schema (version 1).
+-- Swarmyard SQLite schema (version 1).
 
 -- One row per provider read attempt.
 CREATE TABLE IF NOT EXISTS readings (

@@ -1,5 +1,6 @@
 //! Confined toolless advisor invocation across `claude`, `codex`, and `agy`.
 
+use crate::git::Git;
 use crate::pace::Assignment;
 use crate::runner::agy::{AGY_HOOKS, agy_hook};
 use crate::runner::agystream::{AGY_STREAM_ARGS, agy_input, agy_result};
@@ -9,7 +10,7 @@ use crate::runner::{CommandSpec, Runner, RunnerError, TempDir, hook_command};
 use serde::Deserialize;
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -26,6 +27,7 @@ pub(crate) fn advisor_env() -> (Vec<(String, String)>, Vec<String>) {
             }
         })
         .collect();
+    removals.extend(super::paid_api_env());
     removals.push(crate::TOKEN_ENV.into());
     removals.push(crate::ADVISOR_ENV.into());
     removals.sort();
@@ -181,84 +183,162 @@ fn trim_ascii_start(mut data: &[u8]) -> &[u8] {
     data
 }
 
+pub(crate) struct ConfinedInvocation {
+    pub(crate) spec: CommandSpec,
+    pub(crate) stdin: Vec<u8>,
+    pub(crate) output_file: Option<PathBuf>,
+    pub(crate) _temp: TempDir,
+}
+
+pub(crate) fn claude_toolless_invocation(
+    model_id: &str,
+    effort: Option<&str>,
+    prompt: &str,
+    prefix: &str,
+    set_pgid: bool,
+) -> Result<ConfinedInvocation, RunnerError> {
+    let temp = TempDir::new_in(&std::env::temp_dir(), prefix)?;
+    let cwd = temp.path().join("cwd");
+    create_dir_all_0700(&cwd)?;
+    let (env_overrides, env_removals) = advisor_env();
+    let mut args = vec![
+        "--safe-mode".into(),
+        "--setting-sources".into(),
+        String::new(),
+        "--settings".into(),
+        r#"{"disableAllHooks":true}"#.into(),
+        "--disable-slash-commands".into(),
+        "--verbose".into(),
+        "--no-session-persistence".into(),
+        "-p".into(),
+        "--model".into(),
+        model_id.to_string(),
+    ];
+    if let Some(effort) = effort.filter(|e| !e.is_empty()) {
+        args.push("--effort".into());
+        args.push(effort.to_string());
+    }
+    args.extend([
+        "--tools".into(),
+        String::new(),
+        "--strict-mcp-config".into(),
+        "--mcp-config".into(),
+        r#"{"mcpServers":{}}"#.into(),
+        "--output-format".into(),
+        "json".into(),
+    ]);
+    Ok(ConfinedInvocation {
+        spec: CommandSpec {
+            program: "claude".into(),
+            args,
+            dir: Some(cwd),
+            env_overrides,
+            env_removals,
+            set_pgid,
+            wait_delay: Some(Duration::from_secs(1)),
+        },
+        stdin: prompt.as_bytes().to_vec(),
+        output_file: None,
+        _temp: temp,
+    })
+}
+
+pub(crate) fn codex_toolless_invocation(
+    model_id: &str,
+    effort: Option<&str>,
+    prompt: &str,
+    schema_json: Option<&str>,
+    prefix: &str,
+    set_pgid: bool,
+) -> Result<ConfinedInvocation, RunnerError> {
+    let temp = TempDir::new_in(&std::env::temp_dir(), prefix)?;
+    let cwd = temp.path().join("cwd");
+    create_dir_all_0700(&cwd)?;
+    let output = temp.path().join("answer");
+    let (env_overrides, env_removals) = advisor_env();
+    let mut args = vec![
+        "exec".into(),
+        "--tools".into(),
+        String::new(),
+        "-m".into(),
+        model_id.to_string(),
+    ];
+    if let Some(effort) = effort.filter(|e| !e.is_empty()) {
+        args.push("-c".into());
+        args.push(format!("model_reasoning_effort={effort}"));
+    }
+    args.extend([
+        "-s".into(),
+        "read-only".into(),
+        "--skip-git-repo-check".into(),
+        "--ephemeral".into(),
+        "--ignore-user-config".into(),
+        "-c".into(),
+        "features.shell_tool=false".into(),
+        "-c".into(),
+        "features.unified_exec=false".into(),
+        "-c".into(),
+        "features.code_mode=false".into(),
+        "-c".into(),
+        "features.code_mode_host=false".into(),
+        "-c".into(),
+        "mcp_servers={}".into(),
+    ]);
+    if let Some(schema) = schema_json {
+        let schema_path = temp.path().join("schema.json");
+        fs::write(&schema_path, schema)?;
+        args.push("--output-schema".into());
+        args.push(schema_path.to_string_lossy().into_owned());
+    }
+    args.extend([
+        "-o".into(),
+        output.to_string_lossy().into_owned(),
+        "-".into(),
+    ]);
+    Ok(ConfinedInvocation {
+        spec: CommandSpec {
+            program: "codex".into(),
+            args,
+            dir: Some(cwd),
+            env_overrides,
+            env_removals,
+            set_pgid,
+            wait_delay: Some(Duration::from_secs(1)),
+        },
+        stdin: prompt.as_bytes().to_vec(),
+        output_file: Some(output),
+        _temp: temp,
+    })
+}
+
 impl Runner {
     pub(crate) fn advise_impl(
         &mut self,
         assignment: &Assignment,
         prompt: &str,
     ) -> Result<String, RunnerError> {
-        let temp = TempDir::new_in(&std::env::temp_dir(), "paceyard-advisor-")?;
-        let cwd = temp.path().join("cwd");
-        create_dir_all_0700(&cwd)?;
-        let output = temp.path().join("answer");
-
-        let (env_overrides, env_removals) = advisor_env();
-        let cli: &str;
-        let args: Vec<String>;
-        let stdin_bytes: Vec<u8>;
-
-        match assignment.wrapper.as_str() {
-            "claude-agent" => {
-                cli = "claude";
-                args = vec![
-                    "--safe-mode".into(),
-                    "--setting-sources".into(),
-                    String::new(),
-                    "--settings".into(),
-                    r#"{"disableAllHooks":true}"#.into(),
-                    "--disable-slash-commands".into(),
-                    "--verbose".into(),
-                    "--no-session-persistence".into(),
-                    "-p".into(),
-                    "--model".into(),
-                    assignment.cli_model_id.clone(),
-                    "--effort".into(),
-                    assignment.effort.clone(),
-                    "--tools".into(),
-                    String::new(),
-                    "--strict-mcp-config".into(),
-                    "--mcp-config".into(),
-                    r#"{"mcpServers":{}}"#.into(),
-                    "--output-format".into(),
-                    "json".into(),
-                ];
-                stdin_bytes = prompt.as_bytes().to_vec();
-            }
+        let invocation = match assignment.wrapper.as_str() {
+            "claude-agent" => claude_toolless_invocation(
+                &assignment.cli_model_id,
+                Some(&assignment.effort),
+                prompt,
+                "swarmyard-advisor-",
+                !self.supervised,
+            )?,
             "codex-wrapper" => {
                 if !codex_advisor_available() {
                     return Err(RunnerError::Invalid(
                         "Codex exec lacks a native tool allowlist".into(),
                     ));
                 }
-                cli = "codex";
-                args = vec![
-                    "exec".into(),
-                    "--tools".into(),
-                    String::new(),
-                    "-m".into(),
-                    assignment.cli_model_id.clone(),
-                    "-c".into(),
-                    format!("model_reasoning_effort={}", assignment.effort),
-                    "-s".into(),
-                    "read-only".into(),
-                    "--skip-git-repo-check".into(),
-                    "--ephemeral".into(),
-                    "--ignore-user-config".into(),
-                    "-c".into(),
-                    "features.shell_tool=false".into(),
-                    "-c".into(),
-                    "features.unified_exec=false".into(),
-                    "-c".into(),
-                    "features.code_mode=false".into(),
-                    "-c".into(),
-                    "features.code_mode_host=false".into(),
-                    "-c".into(),
-                    "mcp_servers={}".into(),
-                    "-o".into(),
-                    output.to_string_lossy().into_owned(),
-                    "-".into(),
-                ];
-                stdin_bytes = prompt.as_bytes().to_vec();
+                codex_toolless_invocation(
+                    &assignment.cli_model_id,
+                    Some(&assignment.effort),
+                    prompt,
+                    None,
+                    "swarmyard-advisor-",
+                    !self.supervised,
+                )?
             }
             "agy-wrapper" => {
                 if !is_agy_model(&assignment.cli_model_id) {
@@ -267,30 +347,13 @@ impl Runner {
                         assignment.cli_model_id
                     )));
                 }
-                cli = "agy";
-                let mut init = Command::new("git");
-                init.args(["init", "--quiet", "--template=", "."])
-                    .current_dir(&cwd)
-                    .stdin(Stdio::null());
-                for k in &env_removals {
-                    init.env_remove(k);
-                }
-                for (k, v) in &env_overrides {
-                    init.env(k, v);
-                }
-                let init_out = init.output()?;
-                if !init_out.status.success() {
-                    let combined = format!(
-                        "{}{}",
-                        String::from_utf8_lossy(&init_out.stdout),
-                        String::from_utf8_lossy(&init_out.stderr)
-                    );
-                    return Err(RunnerError::Invalid(format!(
-                        "initialize advisor workspace: {}: {}",
-                        init_out.status,
-                        combined.trim()
-                    )));
-                }
+                let temp = TempDir::new_in(&std::env::temp_dir(), "swarmyard-advisor-")?;
+                let cwd = temp.path().join("cwd");
+                create_dir_all_0700(&cwd)?;
+                let (env_overrides, env_removals) = advisor_env();
+                Git::init(&cwd).map_err(|e| {
+                    RunnerError::Invalid(format!("initialize advisor workspace: {e}"))
+                })?;
                 let hooks_dir = temp.path().join("hooks");
                 self.advisor_hook(&hooks_dir)
                     .map_err(|e| RunnerError::Invalid(format!("create advisor deny hook: {e}")))?;
@@ -302,32 +365,45 @@ impl Runner {
                     hooks_dir.to_string_lossy().into_owned(),
                 ];
                 agy_args.extend(AGY_STREAM_ARGS.iter().map(|s| (*s).to_string()));
-                args = agy_args;
-                stdin_bytes = agy_input(prompt.as_bytes())?;
+                ConfinedInvocation {
+                    spec: CommandSpec {
+                        program: "agy".into(),
+                        args: agy_args,
+                        dir: Some(cwd),
+                        env_overrides,
+                        env_removals,
+                        set_pgid: !self.supervised,
+                        wait_delay: Some(Duration::from_secs(1)),
+                    },
+                    stdin: agy_input(prompt.as_bytes())?,
+                    output_file: None,
+                    _temp: temp,
+                }
             }
             other => {
                 return Err(RunnerError::Invalid(format!(
                     "unknown advisor wrapper {other:?}"
                 )));
             }
-        }
-
-        let spec = CommandSpec {
-            program: cli.into(),
-            args,
-            dir: Some(cwd),
-            env_overrides,
-            env_removals,
-            set_pgid: !self.supervised,
-            wait_delay: Some(Duration::from_secs(1)),
         };
 
+        let cli = invocation.spec.program.clone();
         let mut stdout_buf = Vec::new();
-        let mut reader = Cursor::new(stdin_bytes);
+        let mut reader = Cursor::new(invocation.stdin);
         let status = if cli == "codex" {
-            (self.exec)(spec, &mut reader, &mut *self.stdout, &mut *self.stderr)
+            (self.exec)(
+                invocation.spec,
+                &mut reader,
+                &mut *self.stdout,
+                &mut *self.stderr,
+            )
         } else {
-            (self.exec)(spec, &mut reader, &mut stdout_buf, &mut *self.stderr)
+            (self.exec)(
+                invocation.spec,
+                &mut reader,
+                &mut stdout_buf,
+                &mut *self.stderr,
+            )
         }
         .map_err(|e| RunnerError::Invalid(format!("run {cli} advisor: {e}")))?;
 
@@ -339,9 +415,10 @@ impl Runner {
             });
         }
 
-        let answer = match cli {
+        let answer = match cli.as_str() {
             "codex" => {
-                let bytes = fs::read(&output)
+                let output = invocation.output_file.as_ref().expect("codex output file");
+                let bytes = fs::read(output)
                     .map_err(|e| RunnerError::Invalid(format!("read {cli} advisor answer: {e}")))?;
                 String::from_utf8(bytes).map_err(|_| {
                     RunnerError::Invalid(format!("invalid UTF-8 in {cli} advisor answer"))
@@ -370,7 +447,7 @@ impl Runner {
             create_dir_all_0700(parent)?;
         }
         let payload = serde_json::json!({
-            "paceyard": agy_hook("PreToolUse", &hook_command(&self.binary.to_string_lossy(), "deny"))
+            "swarmyard": agy_hook("PreToolUse", "*", &hook_command(&self.binary.to_string_lossy(), "deny"))
         });
         let data = serde_json::to_vec(&payload)
             .map_err(|e| RunnerError::Invalid(format!("encode advisor hook: {e}")))?;
@@ -426,8 +503,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let r = Runner {
             supervised: false,
-            binary: PathBuf::from("/path with space/paceyard"),
-            db_path: tmp.path().join("paceyard.db"),
+            binary: PathBuf::from("/path with space/swarmyard"),
+            db_path: tmp.path().join("swarmyard.db"),
             config_path: tmp.path().join("routing.yaml"),
             hub_tools: vec!["join".into()],
             stdin: Box::new(Cursor::new(Vec::new())),
@@ -503,6 +580,7 @@ mod tests {
                     spec.env_overrides
                         .contains(&(crate::ADVISOR_ENV.into(), "1".into()))
                         && spec.env_removals.contains(&crate::TOKEN_ENV.into())
+                        && spec.env_removals.contains(&"ANTHROPIC_API_KEY".into())
                         && spec.set_pgid,
                     "missing process isolation"
                 );
@@ -591,13 +669,13 @@ mod tests {
                         assert_eq!(entries, vec![".git".to_string()]);
                         let hooks_raw = fs::read_to_string(Path::new(&add_dir).join(AGY_HOOKS))?;
                         let hooks: Value = serde_json::from_str(&hooks_raw).unwrap();
-                        let h = &hooks["paceyard"]["PreToolUse"];
+                        let h = &hooks["swarmyard"]["PreToolUse"];
                         assert_eq!(h.as_array().unwrap().len(), 1);
                         assert_eq!(h[0]["matcher"], "*");
                         assert_eq!(h[0]["hooks"][0]["type"], "command");
                         assert_eq!(
                             h[0]["hooks"][0]["command"],
-                            "'/path with space/paceyard' hook deny"
+                            "'/path with space/swarmyard' hook deny"
                         );
                         let mut v: Vec<String> = vec![
                             "agy".into(),

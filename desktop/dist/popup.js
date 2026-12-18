@@ -1,0 +1,1526 @@
+'use strict';
+
+const main = $('main');
+const login = $('#login');
+const refresh = $('#refresh');
+const tiers = ['light', 'standard', 'frontier'];
+const percent = new Intl.NumberFormat('en', { maximumFractionDigits: 0, roundingMode: 'halfEven' });
+const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' });
+const weekday = new Intl.DateTimeFormat('en', { weekday: 'short' });
+const date = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' });
+let snapshot;
+let view = 'pace';
+let requesting = false;
+let changingLogin = false;
+
+function providerName(name, tag = 'span', text = label(name)) {
+  const node = group('name');
+  if (providers.includes(name)) node.append(providerLogo(name));
+  node.append(el(tag, '', text));
+  return node;
+}
+
+function when(time) {
+  const day = new Date(time).toDateString() === new Date(now).toDateString() ? 'today'
+    : time - now < 6 * 86400000 ? weekday.format(time) : date.format(time);
+  return day + ' at ' + clock.format(time);
+}
+
+function ago(time) {
+  const age = now - time;
+  return age < 60000 ? 'Just now' :
+    age < 3600000 ? Math.floor(age / 60000) + 'm ago' :
+    age < 86400000 ? Math.floor(age / 3600000) + 'h ago' : date.format(time);
+}
+
+function reading(value) {
+  const time = Date.parse(value);
+  if (!finite(time)) return el('span', 'read', 'Never read');
+  const stamp = el('span', 'read', ago(time));
+  stamp.title = 'Last read ' + date.format(time) + ' at ' + clock.format(time);
+  return stamp;
+}
+
+function pace(ahead) {
+  if (!finite(ahead)) return 'unknown';
+  return ahead > 0 ? 'ahead' : ahead < 0 ? 'under' : 'even';
+}
+
+// The menu and meter show measured usage. Pending work may shift the
+// scheduler's pace across zero, in which case its direction takes priority.
+function gap(quota) {
+  if (!finite(quota?.ahead)) return null;
+  const first = [...(quota.accounts || [])].sort(accountOrder)[0];
+  if (!finite(first?.used_pct) || !finite(first.line_pct)) return quota.ahead;
+  const measured = first.used_pct - first.line_pct;
+  return Math.sign(measured) === Math.sign(quota.ahead) ? measured : quota.ahead;
+}
+
+function verdict(ahead) {
+  const key = pace(ahead);
+  const amount = Math.abs(ahead) < .5 ? '<1' : String(Math.round(Math.abs(ahead)));
+  const words = { unknown: 'Not known yet', ahead: amount + '% too fast',
+    under: amount + '% to spare', even: 'On track' };
+  const node = group('verdict', el('span', '', words[key]));
+  node.title = 'Compared with using the limit evenly until it resets';
+  if (key !== 'unknown') node.prepend(icon(key));
+  return node;
+}
+
+function forecast(account, estimate) {
+  const limit = Date.parse(estimate?.hits_limit_at);
+  const reset = Date.parse(account?.resets_at);
+  let text = 'No estimate yet';
+  let tone = 'muted';
+  if (reset <= now) {
+    text = 'Waiting for a new reading';
+  } else if (account?.used_pct >= 100) {
+    text = 'Limit reached';
+    tone = 'risk';
+  } else if (finite(limit)) {
+    text = limit > now ? 'Limit likely ' + when(limit) : 'Limit may be reached';
+    tone = 'risk';
+  } else if (estimate?.hits_limit_at === null) {
+    text = 'Should last until reset';
+    tone = '';
+  }
+  const node = el('p', 'forecast ' + tone, text);
+  if (finite(estimate?.pct_per_day)) {
+    const basis = estimate.basis === 'last_24h' ? 'last 24 hours' : 'average since reset';
+    const projection = estimate.projected_pct_at_reset;
+    const detail = finite(projection) && projection < 100
+      ? ' · About ' + percent.format(projection) + '% used at reset' : '';
+    node.title = estimate.pct_per_day + '% per day (' + basis + ')' + detail;
+  }
+  return node;
+}
+
+function point(pct) {
+  return Math.max(0, Math.min(100, pct)) + '%';
+}
+
+function meter(used) {
+  const node = svg('svg', { class: 'bar', 'aria-hidden': true });
+  const track = { y: '25%', height: '50%', rx: 3.5 };
+  node.append(svg('rect', { ...track, class: 'track', width: '100%' }));
+  if (finite(used)) node.append(svg('rect', { ...track, class: 'fill', width: point(used) }));
+  return node;
+}
+
+// A fixed 0–100 scale, with a separate cursor for today's target.
+function bar(used, target) {
+  const node = meter(used);
+  for (let n = 10; n < 100; n += 10) {
+    node.append(svg('line', { class: 'notch', x1: point(n), x2: point(n), y1: '25%', y2: '75%' }));
+  }
+  if (finite(target)) {
+    node.append(svg('rect', { class: 'marker', x: point(target), transform: 'translate(-1 0)',
+      width: 2, height: '100%', rx: 1 }));
+  }
+  return node;
+}
+
+function numbers(account, quotaName) {
+  const { used_pct: used, line_pct: target, resets_at } = account;
+  const reset = Date.parse(resets_at);
+  const row = group('row numbers');
+  if (quotaName) row.append(el('span', '', label(quotaName)));
+  row.append(el('strong', '', finite(used) ? percent.format(used) + '% used' : 'Usage unknown'));
+  if (finite(target)) {
+    const even = el('span', 'legend', 'On track: ' + percent.format(target) + '%');
+    even.title = 'Used evenly until the reset, ' + percent.format(target) + '% would be gone by now';
+    row.append(even);
+  }
+  if (finite(reset)) {
+    const countdown = el('span', '', reset > now ? 'Resets in ' + span(reset - now) : 'Reset due');
+    countdown.title = 'Reset ' + date.format(reset) + ' at ' + clock.format(reset);
+    row.append(countdown);
+  }
+  return row;
+}
+
+function note(symbol, text) {
+  return group('note ' + symbol, icon(symbol), el('span', '', text));
+}
+
+// Match the menu bar: active accounts first, then fresh, then furthest under pace.
+function accountOrder(a, b) {
+  if (a.inactive || b.inactive) return Number(!!a.inactive) - Number(!!b.inactive);
+  return Number(!!a.stale) - Number(!!b.stale) || a.ahead - b.ahead;
+}
+
+function showAccount(section, provider, quota, account, first, primary) {
+  const key = account?.account || '';
+  const ahead = primary ? gap(quota) : account?.ahead;
+  const box = first ? section : group('extra ' + pace(ahead));
+  const parts = [];
+  if (!first && primary) parts.push(label(quota.quota));
+  if (key) parts.push(key);
+  if (account?.inactive) parts.push('Inactive');
+  else if (key) parts.push('Active');
+  if (account?.stale && provider.state !== 'stale') parts.push('Stale');
+  const estimate = snapshot.forecasts?.find(f =>
+    f.provider === provider.provider && f.quota === quota.quota && (f.account || '') === key);
+  const outlook = forecast(account, estimate);
+  if (first) {
+    if (parts.length) box.append(el('p', 'account', parts.join(' · ')));
+    box.append(outlook);
+  } else {
+    const heading = el('h3', '', parts.join(' · ') || label(quota.quota));
+    const projected = estimate?.projected_pct_at_reset;
+    if (estimate?.hits_limit_at === null && finite(projected) && projected < 99.5 &&
+        Date.parse(account?.resets_at) > now && account.used_pct < 100) {
+      outlook.textContent = '≈' + percent.format(projected) + '% at reset';
+      box.append(group('row', group('summary', heading, outlook), verdict(ahead)));
+    } else {
+      box.append(group('row', heading, verdict(ahead)), outlook);
+    }
+    section.append(box);
+  }
+  if (account) {
+    box.append(bar(account.used_pct, account.line_pct), numbers(account, first ? quota.quota : ''));
+  }
+  const stopped = Date.parse(quota.stopped_until);
+  if (first && stopped > now) {
+    box.append(note('pause', 'At its limit · Not used until ' + when(stopped)));
+  } else if (primary && quota.depleted) {
+    const free = Date.parse(quota.free_at);
+    if (!finite(free) || free > now) {
+      box.append(note('pause', finite(free) ? 'New work goes elsewhere until ' + when(free) : 'New work goes elsewhere for now'));
+    }
+  }
+}
+
+function credits(section, provider) {
+  const available = (provider.credits || [])
+    .filter(c => c.status === 'available' && Date.parse(c.expires_at) > now)
+    .sort((a, b) => Date.parse(a.expires_at) - Date.parse(b.expires_at));
+  const n = provider.credits?.length ? available.length : provider.available_credits;
+  if (n > 0) {
+    let text = n === 1 ? '1 reset credit' : n + ' reset credits';
+    if (available.length) {
+      text += (n === 1 ? ' · Expires in ' : ' · First expires in ') + span(Date.parse(available[0].expires_at) - now);
+    }
+    section.append(note('credit', text));
+  }
+  for (const advice of snapshot.status.reset_advice || []) {
+    if (advice.provider !== provider.provider) continue;
+    const block = group('advice', el('strong', '', 'Reset advice'), el('p', '', advice.message));
+    if (advice.command && !advice.message?.includes(advice.command)) {
+      block.append(el('p', '', advice.command));
+    }
+    section.append(block);
+  }
+}
+
+function orderedQuotas(provider) {
+  const rank = q => q.quota === 'gemini' && provider.provider === 'antigravity' ? 0
+    : q.quota === 'weekly' ? 1 : 2;
+  return [...(provider.quotas || [])].sort((a, b) => rank(a) - rank(b));
+}
+
+function providerSection(provider) {
+  const quotas = orderedQuotas(provider);
+  const ahead = provider.state === 'unknown' ? null : gap(quotas[0]);
+  const section = el('section', pace(ahead));
+  const name = providerName(provider.provider, 'h2');
+  name.append(reading(provider.reading_taken_at));
+  section.append(group('row', name, verdict(ahead)));
+
+  if (provider.state !== 'fresh' || provider.reason) {
+    const state = provider.state === 'stale' ? 'Stale reading' : 'Reading failed';
+    section.append(el('p', 'alert', state + (provider.reason ? ' · ' + provider.reason : '')));
+  }
+  if (!quotas.length && provider.state === 'fresh') section.append(el('p', 'note', 'No usage data yet'));
+  for (const [index, quota] of quotas.entries()) {
+    const accounts = [...(quota.accounts || [])].sort(accountOrder);
+    if (!accounts.length) accounts.push(null);
+    accounts.forEach((account, i) => showAccount(section, provider, quota, account, !index && !i, !i));
+  }
+  credits(section, provider);
+  return section;
+}
+
+// One line for all providers: is there a time when none of them is left?
+function allTogether({ ahead, gap, providers }) {
+  const from = Date.parse(gap?.from);
+  const until = Date.parse(gap?.until);
+  if (until <= now) return null;
+  const node = group('row together ' + (gap ? 'ahead' : pace(ahead)));
+  if (gap) {
+    const out = from <= now;
+    node.append(el('strong', 'risk', out ? 'No AI left right now' : 'No AI left from ' + when(from)),
+      el('span', 'read', 'Back ' + when(until)));
+  } else {
+    node.append(el('strong', '', 'Enough AI at this rate'), verdict(ahead));
+  }
+  node.title = providers.join(', ') + ' together, at the rate you use them now. When one runs out, its work '
+    + 'moves to the others until it resets. Every plan counts as equally large.';
+  return node;
+}
+
+function renderPace() {
+  const { status, error, refresh_error, usage } = snapshot;
+  if (activity) return renderActivity(usage);
+  if (refresh_error) content.append(el('p', 'alert', 'Refresh failed · ' + refresh_error));
+  if (error) content.append(el('p', 'alert', 'Couldn’t read usage · ' + error));
+  // They arrive in the order they get work.
+  const visible = (status?.providers || []).filter(p => p.state !== 'unavailable');
+  const known = snapshot.config?.providers || [];
+  const none = known.length && known.every(p => p.installed === false);
+  if (!visible.length && !error) content.append(el('p', 'empty', none
+    ? 'Install Claude Code, Codex or Antigravity. It shows up here by itself.'
+    : 'No readings yet. Refresh to check usage.'));
+  const all = snapshot.together && allTogether(snapshot.together);
+  if (all) content.append(all);
+  for (const provider of visible) content.append(providerSection(provider));
+  if (usage) content.append(activityPreview(usage));
+}
+
+// The coding agent gives every job one of these ratings.
+const ratings = ['low', 'medium', 'ultrahard'];
+const taglines = { light: 'Cheap and fast', standard: 'Everyday work', frontier: 'The strongest' };
+const taskNames = {
+  mechanical: ['Mechanical edits', 'Renames, formatting'],
+  triage: ['Triage', 'Summaries, sorting logs'],
+  exploration: ['Exploration', 'Code search, test runs'],
+  research: ['Research', 'Find and compare sources'],
+  browser: ['Browser', 'Interact with websites'],
+  implementation: ['Implementation', 'Features, fixes, tests'],
+  docs: ['Documentation', 'Specs, guides, reports'],
+  ui: ['Interface design', 'Layout and visual polish'],
+  review: ['Code review', 'Find defects in changes'],
+  architecture: ['Architecture', 'System design, refactoring'],
+  scientific: ['Scientific work', 'Calculations, data analysis'],
+  verification: ['Verification', 'Fact checks'],
+  animation: ['Animation', 'Motion and transitions'],
+  critique: ['Visual review', 'Critique a design'],
+};
+
+// The open page with everything open on it, and the pages behind it. Keeping
+// this out of the DOM lets a new snapshot redraw the page as the user left it.
+let at = { page: 'home' };
+let trail = [];
+let saving = false;
+let message = '';
+let rejected = false;
+let showUndo = true;
+let messageView = 'config'; // the tab the message belongs to
+let pressed = false; // a button is held down
+let shownPace;
+let shownConfig;
+let shownSwarm;
+
+function outdated() {
+  if (view === 'pace') return snapshot !== shownPace;
+  if (view === 'swarm') return JSON.stringify(snapshot?.swarm) !== shownSwarm;
+  return JSON.stringify(snapshot?.config) !== JSON.stringify(shownConfig);
+}
+
+function button(key, classes, text, click) {
+  const b = el('button', classes, text);
+  b.dataset.key = key;
+  b.addEventListener('click', () => {
+    b.focus({ preventScroll: true }); // WebKit doesn't focus a clicked button.
+    click();
+  });
+  return b;
+}
+
+function toggle(key, name, checked, click) {
+  const b = button(key, 'toggle', '', click);
+  b.setAttribute('role', 'switch');
+  b.setAttribute('aria-label', name);
+  b.setAttribute('aria-checked', String(checked));
+  b.append(el('span', 'switch'));
+  return b;
+}
+
+function switchRow(key, name, checked, edit) {
+  return group('row ai-switch', el('h3', '', name), toggle(key, name, checked, () => save([edit])));
+}
+
+function select(key, name, options, current, change) {
+  const menu = el('select');
+  menu.dataset.key = key;
+  menu.setAttribute('aria-label', name);
+  for (const [value, text] of options) {
+    const option = el('option', '', text);
+    option.value = value;
+    menu.append(option);
+  }
+  menu.value = current;
+  // The page can't ask whether a native menu is open, so note what may open it.
+  const opening = event => {
+    if (event.key !== 'Tab') menu.dataset.open = 'true';
+  };
+  menu.addEventListener('mousedown', opening);
+  menu.addEventListener('keydown', opening);
+  menu.addEventListener('blur', () => delete menu.dataset.open);
+  menu.addEventListener('change', () => {
+    delete menu.dataset.open;
+    menu.focus({ preventScroll: true });
+    change(menu.value);
+  });
+  return menu;
+}
+
+function hint(text) {
+  return el('p', 'description', text);
+}
+
+function rowAction(key, symbol, name, click) {
+  const b = button(key, 'model-action ' + symbol, '', click);
+  b.title = name;
+  b.setAttribute('aria-label', name);
+  b.append(icon(symbol));
+  return b;
+}
+
+function addLink(key, text, click) {
+  const b = button(key, 'link', text, click);
+  b.prepend(icon('add'));
+  return b;
+}
+
+function openPage(next) {
+  at.top = main.scrollTop;
+  at.focus = document.activeElement?.dataset.key;
+  delete at.issue;
+  trail.push(at);
+  at = next;
+  if (!rejected) message = '';
+  render(next.start || (next.draft ? 'name' : 'title'), 0);
+}
+
+function leave() {
+  at = trail.pop() || { page: 'home' };
+}
+
+function back() {
+  leave();
+  render(at.focus, at.top);
+}
+
+function openTask(kind) {
+  openPage({ page: 'task', kind });
+}
+
+function openNewTask() {
+  openPage({ page: 'add', draft: { name: '', description: '', tier: 'standard', models: [] } });
+}
+
+// --- What the config means. Every screen words it through these functions.
+
+function list(words, last = 'and') {
+  return words.length < 2 ? words.join('')
+    : words.slice(0, -1).join(', ') + ' ' + last + ' ' + words.at(-1);
+}
+
+function ownList(task, rating = 'default') {
+  return task?.pinned?.find(p => p?.difficulty === rating && p.models?.length)?.models;
+}
+
+// A list for every job wins over the level the task also names.
+function levelOf(task) {
+  return ownList(task) || !task.min_tier ? 'own' : task.min_tier;
+}
+
+function exceptions(task) {
+  return ratings.filter(rating => ownList(task, rating));
+}
+
+function words(key) {
+  const text = (key || '').replaceAll('-', ' ').replace(/\bxhigh$/, 'x-high');
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+// Keep summaries short even when the editor holds dozens of entries.
+function order(config, picks, joiner = ', then ') {
+  const names = picks.slice(0, 2).map(p => entryName(config, p));
+  if (picks.length > 2) names.push(picks.length - 2 + ' more');
+  return names.join(joiner);
+}
+
+function levelRule(config, tier) {
+  const [first, next] = tiers.slice(tiers.indexOf(tier))
+    .filter(t => levelEntries(config, t).some(p => canWork(config, p)));
+  if (!first) return tier === 'frontier'
+    ? 'Without a Frontier model, Frontier tasks and ultrahard jobs can’t run unless they have their own list.'
+    : 'No model can take these tasks. Add one here or at a stronger level.';
+  if (first !== tier) return label(first) + ' takes these tasks until ' + label(tier) + ' has a model in use.';
+  return 'Models with some to spare go first.' + (next ? ' If all are used too fast, ' + label(next) + ' steps in.' : '');
+}
+
+function listRule(config, picks) {
+  const active = picks.filter(p => canWork(config, p));
+  if (!active.length) return 'No model in this list can work now. Turn on a provider or add another model.';
+  if (active.length === 1) return 'Only ' + entryName(config, active[0]) + ' does this, even when it’s used too fast.';
+  return 'Models are tried in order. If all are used too fast, the one closest to on track does it.';
+}
+
+// The closed line on a task page: who does jobs the main answer doesn't cover.
+function ratingSummary(config, task) {
+  const special = exceptions(task);
+  const orders = new Set(special.map(rating => order(config, ownList(task, rating))));
+  const frontier = levelOf(task) !== 'own' && task.min_tier !== 'frontier' && !special.includes('ultrahard');
+  const parts = [];
+  if (orders.size === 1) parts.push(label(list(special)) + ' jobs: ' + [...orders][0]);
+  else if (orders.size) parts.push(label(list(special)) + ' jobs have their own lists');
+  if (frontier) parts.push('Ultrahard jobs always use Frontier');
+  return parts.join(' · ') || 'No, the same for every job';
+}
+
+// The ratings the main answer still decides.
+function covered(task) {
+  const special = exceptions(task);
+  return ratings.filter(r => !special.includes(r) &&
+    (r !== 'ultrahard' || levelOf(task) === 'own' || task.min_tier === 'frontier'));
+}
+
+function taskName(key) {
+  return Object.hasOwn(taskNames, key) ? taskNames[key][0] : words(key);
+}
+
+function taskHint(task) {
+  return task.description?.trim() || taskNames[task.kind]?.[1] || '';
+}
+
+// --- Home
+
+// By shown name, so a task keeps its place when its level changes.
+const alphabet = new Intl.Collator('en', { numeric: true });
+function sortedTasks(config) {
+  return [...config.kinds || []].sort((a, b) =>
+    alphabet.compare(taskName(a.kind), taskName(b.kind)) || (a.kind < b.kind ? -1 : 1));
+}
+
+function symbol(where) {
+  if (where === 'own') return icon('list');
+  const node = svg('svg', { class: 'strength', viewBox: '0 0 16 16', 'aria-hidden': true });
+  tiers.forEach((tier, i) => node.append(svg('rect', { x: 1 + i * 5, y: 10 - i * 4, width: 4,
+    height: 5 + i * 4, rx: 1, class: i <= tiers.indexOf(where) ? 'on' : 'off' })));
+  return node;
+}
+
+function lineup(config, where) {
+  const row = el('span', 'lineup');
+  const entries = levelEntries(config, where).filter(e => shown(config, e));
+  for (const pick of entries.slice(0, 4)) {
+    const model = findModel(config, pick.model);
+    const item = el('span', canWork(config, pick) ? '' : 'idle');
+    if (providers.includes(model?.provider)) item.append(providerLogo(model.provider));
+    const name = el('span', 'short-name', model?.name || pick.model);
+    const effort = pick.effort && pick.effort !== 'auto' ? effortName(pick.effort) : '';
+    name.title = name.textContent + (effort ? ' · ' + effort : '');
+    item.append(name);
+    if (effort) item.append(el('span', 'muted', effort));
+    if (item.className) item.append('Off');
+    row.append(item);
+  }
+  if (entries.length > 4) row.append(el('span', 'muted', '+' + (entries.length - 4) + ' more'));
+  if (!entries.length) row.append('No models yet');
+  return row;
+}
+
+function levelRow(config, tier) {
+  const row = button('level-' + tier, 'line level-row', '', () => openPage({ page: 'level', tier }));
+  row.append(symbol(tier), el('strong', '', label(tier)),
+    el('span', 'tagline', taglines[tier]), icon('next'), lineup(config, tier));
+  return row;
+}
+
+function setLevel(kind, level) {
+  if (level === 'own') return openPage({ page: 'task', kind, own: true });
+  // The menu may have been open while the config changed elsewhere.
+  const task = snapshot.config?.kinds?.find(t => t.kind === kind);
+  if (task) moveTask(task, level);
+  else render();
+}
+
+// The native menu lies unseen over our drawing of its value.
+function picker(mark, value, menu) {
+  const drawn = group('level-value', el('span', '', value), icon('choose'));
+  if (mark) drawn.prepend(mark);
+  drawn.setAttribute('aria-hidden', 'true');
+  return group('level', drawn, menu);
+}
+
+// Two targets: the name opens the task, its level is a menu.
+function taskRow(config, task) {
+  const { kind } = task;
+  const level = levelOf(task);
+  const own = level === 'own';
+  const names = own ? (ownList(task) || []).filter(p => shown(config, p)).map(p => findModel(config, p.model)?.name || p.model) : [];
+  const value = own ? names.slice(0, 2).join(', ') + (names.length > 2 ? ' +' + (names.length - 2) : '') || 'Own list' : label(level);
+  const open = button('task-' + kind, 'task', '', () => openTask(kind));
+  const name = el('span', 'identity', taskName(kind));
+  name.append(icon('next'));
+  const special = exceptions(task);
+  if (special.length) name.append(el('span', 'detail', 'Own list: ' + special.join(', ')));
+  open.append(name);
+  open.title = taskHint(task);
+  const menu = select('set-' + kind, 'Level for ' + taskName(kind),
+    [...tiers.map(tier => [tier, label(tier)]), ['own', own ? 'Own list: ' + value : 'Own list…']],
+    level, next => setLevel(kind, next));
+  menu.title = own ? value : 'Change level';
+  const row = group('task-row', open, picker(symbol(level), value, menu));
+  row.setAttribute('role', 'listitem');
+  return row;
+}
+
+function section(title, caption, action) {
+  const row = group('row home-head', el('h2', '', title), el('span', 'caption', caption));
+  if (action) row.append(action);
+  return row;
+}
+
+function setting(key, name, value, logo) {
+  const row = button(key, 'line', '', () => openPage({ page: key }));
+  row.append(el('span', 'identity', name));
+  if (providers.includes(logo)) row.append(providerLogo(logo));
+  row.append(el('span', 'muted', value), icon('next'));
+  return row;
+}
+
+function fileRow(config) {
+  const edit = button('file', 'link', 'Open file', () => action('open_config'));
+  edit.append(icon('edit'));
+  return group('row file', el('span', 'path', config?.path), edit);
+}
+
+function renderHome(config) {
+  const tasks = group('list', ...sortedTasks(config).map(task => taskRow(config, task)));
+  tasks.setAttribute('role', 'list');
+  tasks.setAttribute('aria-label', 'Tasks');
+  const models = button('models', 'link', 'Models (' + catalog(config).length + ')', () => openPage({ page: 'models' }));
+  models.append(icon('next'));
+  content.append(section('Levels', '', models),
+    group('list', ...tiers.map(tier => levelRow(config, tier))),
+    section('Tasks', 'and the level each starts at', addLink('add', 'Add task', openNewTask)));
+  content.append(config.kinds?.length ? tasks : el('p', 'empty', 'No tasks yet.'));
+  const { chooser, advisor } = config;
+  const settings = group('list settings');
+  if (chooser) {
+    const current = chooser.options?.find(option => isChosen(chooser, option));
+    const picks = chooser.enabled && isHere(config, chooser.provider);
+    settings.append(setting('chooser', 'Pacer AI',
+      picks ? current?.label || chooser.cli_model_id : 'Off', picks && chooser.provider));
+  }
+  if (advisor) settings.append(setting('advisor', 'Advisor', advisor.enabled ? 'On' : 'Off'));
+  if (typeof config.live_card === 'boolean') {
+    const live = toggle('live-card', 'Live card', config.live_card,
+      () => save([{ op: 'set_live_card', enabled: !config.live_card }]));
+    live.className = 'line';
+    live.prepend(el('span', 'identity', 'Live card'));
+    settings.append(live);
+  }
+  const here = (config.providers || []).filter(p => isHere(config, p.name));
+  const count = here.length;
+  const on = here.filter(p => p.enabled).length || 0;
+  settings.append(setting('providers', 'Providers',
+    !count ? 'None installed' : on === count ? 'All on' : on + ' of ' + count + ' on'));
+  content.append(settings, el('p', 'chat-hint said', 'You can also change settings in chat.'), fileRow(config));
+}
+
+// --- Models
+
+// --- Changing a task's level
+
+function moveEdits(task, tier) {
+  // The level comes first: without one, Rust refuses to clear the only list.
+  // Until the list is cleared it still decides, so stopping halfway, or undoing
+  // the last step, leaves the task working as before.
+  const edits = [];
+  if (task.min_tier !== tier) edits.push({ op: 'set_kind_tier', kind: task.kind, tier });
+  if (ownList(task)) edits.push({ op: 'set_pins', kind: task.kind, difficulty: 'default', models: [] });
+  return edits;
+}
+
+function moveTask(task, tier, options) {
+  const special = exceptions(task);
+  const lists = ownList(task) ? '. Its own list was removed'
+    : special.length ? '. Its own list for ' + list(special) + ' jobs stays' : '';
+  save(moveEdits(task, tier), { ...options, text: taskName(task.kind) + ' now uses ' + label(tier) + lists });
+}
+
+// --- Choosing who does a task
+
+function choice(key, mark, name, detail, chosen, click) {
+  const row = button(key, 'choice', '', () => { if (!chosen) click(); });
+  row.setAttribute('aria-pressed', String(chosen));
+  const text = el('span', 'identity', name);
+  if (detail) text.append(el('span', 'detail', detail));
+  row.append(el('span', 'radio'), text);
+  if (mark) row.append(mark);
+  return row;
+}
+
+function choices(question, ...rows) {
+  const title = el('h3', '', question);
+  title.id = 'question';
+  const box = group('choices', ...rows);
+  box.setAttribute('role', 'group');
+  box.setAttribute('aria-labelledby', title.id);
+  content.append(group('section-title', title), box);
+}
+
+function result(config, title, text, tier) {
+  const box = group('result', el('h3', '', title), el('p', '', text));
+  if (tier) {
+    const entries = levelEntries(config, tier);
+    const models = group('members');
+    for (const pick of entries.slice(0, at.allEntries ? undefined : 4)) {
+      const model = findModel(config, pick.model);
+      if (model) models.append(group('member', providerName(model.provider, 'span', model.name),
+        el('span', 'fixed', entryEffort(config, pick))));
+    }
+    if (models.childElementCount) box.append(models);
+    if (entries.length > 4) box.append(button('show-models', 'link more', at.allEntries ? 'Show less' : 'Show all ' + entries.length,
+      () => { at.allEntries = !at.allEntries; render('show-models'); }));
+  }
+  content.append(box);
+}
+
+// The one question on a task page, also used for a new task.
+function renderQuestion(config, task) {
+  const creating = at.page === 'add';
+  const saved = levelOf(task);
+  const own = at.own ?? saved === 'own';
+  const pick = tier => {
+    if (creating) {
+      at.own = false;
+      at.draft.tier = tier;
+      at.modelError = '';
+      render();
+    } else if (tier === saved) {
+      at.own = undefined;
+      render();
+    } else moveTask(task, tier, { done: () => { at.own = undefined; } });
+  };
+  choices('Which models may do this?',
+    ...tiers.map(tier => choice('use-' + tier, symbol(tier), label(tier),
+      order(config, levelEntries(config, tier), ', ') || 'No models yet', !own && task.min_tier === tier, () => pick(tier))),
+    choice('use-own', symbol('own'), 'Own list', 'Choose the exact models and their order', own, () => {
+      at.own = true;
+      render();
+    }));
+  if (at.modelError) content.append(fieldError(at.modelError));
+  const scope = covered(task);
+  const title = !exceptions(task).length ? 'What happens'
+    : scope.length ? 'What happens with jobs rated ' + list(scope) : 'Not used now';
+  if (!own) {
+    result(config, title, scope.length ? levelRule(config, task.min_tier)
+      : 'Low, medium and ultrahard jobs all have their own list below.', scope.length && task.min_tier);
+    return;
+  }
+  const picks = ownList(task) || [];
+  result(config, picks.length ? title : 'Add the first model', picks.length ? listRule(config, picks)
+    : creating || saved === 'own' ? 'Add models in the order they should be tried.'
+      : label(saved) + ' keeps doing this until you add one.');
+  listEditor(config, 'default');
+}
+
+function renderRatings(config, task) {
+  const opened = !!at.ratings;
+  const head = button('ratings', 'line', '', () => {
+    at.ratings = !opened;
+    render('ratings');
+    if (at.ratings) content.querySelector('.ratings')?.scrollIntoView({ block: 'nearest' });
+  });
+  head.setAttribute('aria-expanded', String(opened));
+  const text = el('span', 'identity', 'Different models for easy or hard jobs?');
+  text.append(el('span', 'detail', ratingSummary(config, task)));
+  head.append(text, icon(opened ? 'up' : 'down'));
+  const box = group('list ratings', head);
+  if (opened) {
+    const grouped = levelOf(task) !== 'own';
+    box.append(hint('Your coding agent rates each job low, medium or ultrahard. You can give a rating its own list.' +
+      (grouped ? ' Without one, ultrahard jobs always go to Frontier.' : '')));
+    for (const rating of ratings) {
+      const picks = ownList(task, rating);
+      const row = button('rating-' + rating, 'line', '', () => openPage({ page: 'rating', kind: task.kind, rating }));
+      row.append(el('span', 'identity', label(rating)), el('span', picks ? 'set' : 'muted',
+        picks ? order(config, picks) : grouped && rating === 'ultrahard' ? 'Frontier' : 'Same as above'), icon('next'));
+      box.append(row);
+    }
+  }
+  content.append(box);
+}
+
+function renderRating(config, task, rating) {
+  const picks = ownList(task, rating) || [];
+  const own = at.own || !!picks.length;
+  const base = ownList(task);
+  const tier = base ? null : rating === 'ultrahard' ? 'frontier' : task.min_tier;
+  content.append(hint('For ' + taskName(task.kind) + ' jobs your coding agent rates ' + rating + '.'));
+  choices('Which models may do these?',
+    choice('same', tier && symbol(tier), tier ? label(tier) : 'Same as other jobs',
+      tier ? rating === 'ultrahard' && task.min_tier !== tier ? 'Ultrahard jobs go here by default' : 'Same as other jobs'
+        : base ? order(config, base) : '', !own, () => {
+        if (picks.length) changeList(config, rating, [], 'same');
+        else {
+          at.own = undefined;
+          render();
+        }
+      }),
+    choice('use-own', symbol('own'), 'Own list', 'Choose the exact models and their order', own, () => {
+      at.own = true;
+      render();
+    }));
+  if (!own) {
+    result(config, 'What happens', tier ? levelRule(config, tier) : listRule(config, base || []), tier);
+    return;
+  }
+  result(config, picks.length ? 'What happens' : 'Add the first model', picks.length ? listRule(config, picks)
+    : 'Nothing changes until you add one.');
+  listEditor(config, rating);
+}
+
+// --- Name, description, create, remove
+
+function fieldError(text) {
+  const error = el('p', 'field-error', text);
+  error.setAttribute('role', 'alert');
+  return error;
+}
+
+function taskField(key, title, placeholder) {
+  const draft = at.draft;
+  const multiline = key === 'description';
+  const field = el(multiline ? 'textarea' : 'input');
+  field.id = 'task-' + key;
+  field.dataset.key = key;
+  field.placeholder = placeholder;
+  field.value = draft[key];
+  const caption = el('label', '', title);
+  caption.htmlFor = field.id;
+  const head = group('row', caption);
+  const box = group('task-field', head, field);
+  const count = el('span', 'muted');
+  if (multiline) {
+    field.rows = at.page === 'add' ? 2 : 5;
+    field.maxLength = 500;
+    count.textContent = field.value.length + ' / 500';
+    head.append(count);
+    const help = el('p', 'field-hint', 'Coding agents read this to decide when a step fits this task.');
+    help.id = 'description-hint';
+    field.setAttribute('aria-describedby', help.id);
+    box.append(help);
+  } else {
+    field.autocomplete = 'off';
+    field.required = true;
+  }
+  const error = fieldError(draft.error?.key === key ? draft.error.message : '');
+  error.id = field.id + '-error';
+  error.hidden = draft.error?.key !== key;
+  if (!error.hidden) {
+    field.setAttribute('aria-invalid', 'true');
+    field.setAttribute('aria-errormessage', error.id);
+  }
+  box.append(error);
+  field.addEventListener('input', () => {
+    draft[key] = field.value;
+    if (multiline) count.textContent = field.value.length + ' / 500';
+    if (!error.hidden) {
+      draft.error = null;
+      error.hidden = true;
+      field.removeAttribute('aria-invalid');
+      field.removeAttribute('aria-errormessage');
+      resize();
+    }
+  });
+  field.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing) {
+      event.preventDefault();
+      if (at.page === 'add') createTask();
+      else saveDescription();
+    }
+  });
+  return box;
+}
+
+function createTask() {
+  if (saving || at.created) return;
+  const { name, description, tier, models } = at.draft;
+  if (!name.trim()) {
+    at.draft.error = { key: 'name', message: 'Enter a task name.' };
+    render('name', 0);
+  } else if (at.own && !models.length) {
+    at.modelError = 'Add at least one model, or choose a level.';
+    render('use-own');
+    content.querySelector('.choices + .field-error')?.scrollIntoView({ block: 'nearest' });
+  } else {
+    const known = new Set((snapshot.config.kinds || []).map(t => t.kind));
+    save([{ op: 'add_kind', kind: name, description, tier: at.own ? null : tier, models: at.own ? models : [] }], {
+      field: 'name',
+      // Only Rust knows the stored name: the new task is the one that was not
+      // there before, even if its snapshot arrives late.
+      done: () => { at.created = known; },
+    });
+  }
+}
+
+function saveDescription() {
+  save([{ op: 'set_kind_description', kind: at.kind, description: at.draft.description }],
+    { field: 'description', focus: 'edit-description', top: 0, done: () => { at.draft = null; } });
+}
+
+function renderNewTask(config) {
+  const { draft } = at;
+  content.append(taskField('name', 'Task name', 'Write release notes'),
+    taskField('description', 'Description', 'Summarize what changed in a release for users.'));
+  renderQuestion(config, { min_tier: draft.tier,
+    pinned: at.own ? [{ difficulty: 'default', models: draft.models }] : [] });
+}
+
+function cancelDescription() {
+  at.draft = null;
+  render('edit-description', 0);
+}
+
+function renderDescription(task) {
+  if (at.draft) {
+    content.append(taskField('description', 'Description', taskNames[task.kind]?.[1] || 'When should agents use this task?'),
+      group('row description-actions', button('cancel', 'link', 'Cancel', cancelDescription),
+        button('save-description', 'primary', 'Save description', saveDescription)));
+    return;
+  }
+  const text = taskHint(task);
+  const edit = button('edit-description', 'link', text ? 'Edit' : 'Add description', () => {
+    at.draft = { description: task.description || '' };
+    at.confirming = false;
+    if (!rejected) message = '';
+    render('description', 0);
+  });
+  edit.setAttribute('aria-label', text ? 'Edit description' : 'Add description');
+  const row = group('row task-description');
+  if (text) row.append(el('p', '', text));
+  row.append(edit);
+  content.append(row);
+}
+
+function confirmRemoval(key) {
+  const page = editPage();
+  const focus = key ? 'cancel-removal' : page.confirming;
+  delete page.issue;
+  page.allow = false;
+  page.confirming = key;
+  render(focus);
+  content.querySelector('.removal')?.scrollIntoView({ block: 'nearest' });
+}
+
+function renderRemoval(key, action, question, explanation, confirm) {
+  const row = group('removal');
+  if (editPage().confirming) {
+    row.append(el('h3', '', question), hint(explanation),
+      group('row', button('cancel-removal', 'link', 'Cancel', () => confirmRemoval(false)),
+        button('confirm-removal', 'destructive', action, confirm)));
+  } else {
+    const remove = button(key, 'destructive', action, () => confirmRemoval(key));
+    remove.prepend(icon('trash'));
+    row.append(remove);
+  }
+  content.append(row);
+}
+
+function renderTaskRemoval(task) {
+  if (at.draft) return;
+  renderRemoval('remove-task', 'Remove task', 'Remove “' + taskName(task.kind) + '”?',
+    'This removes the task and its model choices. You can undo this change.', () => {
+      const tasks = sortedTasks(snapshot.config);
+      const index = tasks.findIndex(t => t.kind === task.kind);
+      const next = tasks[index + 1] || tasks[index - 1];
+      save([{ op: 'remove_kind', kind: task.kind }],
+        { done: leave, focus: next && 'task-' + next.kind, text: taskName(task.kind) + ' removed' });
+    });
+}
+
+// --- Pacer AI, Advisor and providers
+
+function isChosen(chooser, option) {
+  return option.provider === chooser.provider && option.cli_model_id === chooser.cli_model_id;
+}
+
+function renderChooser(chooser) {
+  const { enabled } = chooser;
+  content.append(switchRow('enable-chooser', 'Let AI pick between models', enabled,
+    { op: 'set_chooser_enabled', enabled: !enabled }),
+    hint('When several models may do a job and aren’t used too fast, Pacer AI picks one. If it’s off or fails, they take turns.'));
+  choices('Which AI picks?', ...(chooser.options || []).filter(o => isHere(snapshot.config, o.provider)).map(option => {
+    const { provider, cli_model_id } = option;
+    const row = choice('choice-' + provider + '-' + cli_model_id, null, '', '', isChosen(chooser, option), () =>
+      save([{ op: 'set_chooser_model', provider, cli_model_id }]));
+    row.lastChild.replaceWith(modelIdentity(option));
+    return row;
+  }));
+  content.append(hint('Each pick uses a little of that provider’s quota.'));
+}
+
+function renderProviders(config) {
+  content.append(hint('Reserve part of each weekly quota for your own sessions. You can set aside up to 90%.'));
+  for (const p of config.providers || []) {
+    if (!isHere(config, p.name)) continue;
+    const name = label(p.name);
+    const enabled = toggle('enable-' + p.name, name, p.enabled, () =>
+      save([{ op: 'set_provider_enabled', provider: p.name, enabled: !p.enabled }]));
+    const field = el('input');
+    field.type = 'number';
+    field.min = '0';
+    field.max = '90';
+    field.step = 'any';
+    field.value = p.reserve;
+    field.dataset.key = 'reserve-' + p.name;
+    field.setAttribute('aria-label', name + ' reserve percent');
+    field.addEventListener('change', () => {
+      if (!field.value || !field.checkValidity()) {
+        field.value = p.reserve;
+        feedback('Enter a reserve from 0 to 90%.', true);
+      } else if (field.valueAsNumber !== p.reserve) {
+        save([{ op: 'set_reserve', provider: p.name, reserve: field.valueAsNumber }]);
+      }
+    });
+    field.addEventListener('keydown', e => {
+      if (e.key === 'Enter') field.blur();
+    });
+    content.append(group('provider-settings',
+      group('row', providerName(p.name, 'h3'), enabled),
+      group('row', el('span', 'caption', 'Reserve'), group('reserve', field, el('span', '', '%')))));
+  }
+  if (config.pace_slack > 0) {
+    content.append(hint('A provider may run ' + config.pace_slack + '% too fast before others take over.'));
+  }
+}
+
+// --- Activity
+
+function activityPeriod(usage) {
+  return 'Last ' + (usage.days || 7) + ' days';
+}
+
+// Pace owns this page independently of the Config and Swarm navigation stacks.
+let activity = null;
+
+function backToPace() {
+  const { top } = activity;
+  activity = null;
+  if (messageView === 'pace') message = '';
+  render('activity', top);
+}
+
+function activityTable(key, title, columns, items, draw) {
+  const table = el('table', key);
+  table.setAttribute('aria-label', title);
+  const header = table.createTHead().insertRow();
+  for (const name of columns) {
+    const cell = el('th', '', name);
+    cell.scope = 'col';
+    header.append(cell);
+  }
+  const body = table.createTBody();
+  for (const item of items) draw(body.insertRow(), item);
+  return table;
+}
+
+function taskActivity(row, pick) {
+  const name = el('th', '', taskName(pick.kind));
+  name.scope = 'row';
+  row.append(name);
+  const model = providerName(pick.provider, 'span', findModel(snapshot.config, pick.model)?.name || words(pick.model));
+  const logo = model.querySelector('img');
+  if (logo) logo.alt = logo.title = label(pick.provider);
+  row.insertCell().append(model);
+  row.insertCell().textContent = pick.count;
+}
+
+function toolActivity(row, item) {
+  const name = el('th', '', label(item.tool));
+  name.scope = 'row';
+  row.append(name);
+  row.insertCell().textContent = item.calls;
+  row.insertCell().textContent = item.failed ?? 0;
+}
+
+function hasRecords(usage) {
+  return usage.calls || usage.tools?.length || usage.picks?.length;
+}
+
+function activityCounts(box, usage, limit) {
+  // Each list ranks individual rows, including each task/model combination.
+  const tools = (usage.tools || []).filter(Boolean).sort((a, b) => b.calls - a.calls);
+  const picks = (usage.picks || []).filter(Boolean).sort((a, b) => b.count - a.count);
+  if (usage.calls || tools.length) {
+    const calls = usage.calls ?? tools.reduce((total, item) => total + item.calls, 0);
+    const failed = usage.failed ?? tools.reduce((total, item) => total + (item.failed ?? 0), 0);
+    const total = el('p', 'call-count', calls + (calls === 1 ? ' tool call' : ' tool calls'));
+    total.append(el('span', failed ? 'risk' : 'muted', ' · ' + failed + ' failed'));
+    box.append(total);
+  }
+  if (tools.length) box.append(activityTable('tools', 'Tool calls',
+    ['Tool', 'Calls', 'Failed'], tools.slice(0, limit), toolActivity));
+  if (picks.length) box.append(group('list assignments', activityTable('tasks', 'Work by task and model',
+    ['Task', 'Model', 'Times'], picks.slice(0, limit), taskActivity)));
+}
+
+function activityPreview(usage) {
+  const box = el('section', 'activity');
+  const records = hasRecords(usage);
+  const open = button('activity', 'link', records ? 'See all' : 'Manage', () => {
+    activity = { top: main.scrollTop };
+    render('title', 0);
+  });
+  open.setAttribute('aria-label', open.textContent + ' activity');
+  open.append(icon('next'));
+  const period = activityPeriod(usage);
+  const caption = records ? period : usage.error ? 'Records unavailable'
+    : usage.enabled === false ? 'Recording off' : 'None in the ' + period.toLowerCase();
+  box.append(group('row', el('h2', '', 'Activity'), el('span', 'caption', caption), open));
+  if (records) activityCounts(box, usage, 3);
+  return box;
+}
+
+function renderActivity(usage) {
+  const head = subhead('Activity', 'Back to Usage', backToPace);
+  head.append(el('span', 'caption', activityPeriod(usage)));
+  const { enabled, error } = usage;
+  if (error) content.append(el('p', 'alert', error));
+  if (hasRecords(usage)) activityCounts(content, usage);
+  else if (!error) content.append(el('p', 'empty', 'No activity recorded in the ' + activityPeriod(usage).toLowerCase() + '.'));
+  content.append(group('records', switchRow('keep-records', 'Keep records', enabled,
+    { op: 'set_usage_enabled', enabled: !enabled }),
+    hint('Records stay on this Mac, and Swarmyard never saves prompts or results.')));
+  renderRemoval('delete-records', 'Delete records', 'Delete all activity records?',
+    'This permanently deletes the records on this Mac. You can’t undo this.', clearUsage);
+}
+
+function pageTitle() {
+  if (at.page === 'level') return label(at.tier);
+  if (at.page === 'models') return 'Models';
+  if (at.page === 'suggestions') return 'Add model';
+  if (at.page === 'model') return at.original ? 'Edit model' : 'New model';
+  if (at.page === 'pick') return tiers.includes(at.slot) ? 'Add to ' + label(at.slot)
+    : at.slot === 'last_resort' ? 'Last resort' : at.slot === 'normal' ? 'Ask first' : 'Add to list';
+  if (at.page === 'task') return taskName(at.kind);
+  if (at.page === 'rating') return label(at.rating) + ' jobs';
+  return { add: 'Add task', chooser: 'Pacer AI', advisor: 'Advisor', providers: 'Providers' }[at.page];
+}
+
+function subhead(name, text, goBack) {
+  const previous = button('back', 'link', text, goBack);
+  previous.prepend(icon('back'));
+  const title = el('h2', '', name);
+  title.dataset.key = 'title';
+  title.tabIndex = -1;
+  const head = group('row subhead', previous, title);
+  content.append(head);
+  return head;
+}
+
+function renderConfig() {
+  const config = snapshot.config;
+  if (!config || config.error) {
+    content.append(el('p', 'alert', config?.error || 'Configuration unavailable'), fileRow(config));
+    return;
+  }
+  if (at.page === 'home') return renderHome(config);
+  const head = subhead(pageTitle(), 'Back', back);
+  const task = config.kinds?.find(t => t.kind === at.kind);
+  if (at.page === 'add') {
+    head.append(button('create', 'primary', 'Create task', createTask));
+    renderNewTask(config);
+  } else if (at.page === 'level') {
+    head.querySelector('h2').prepend(symbol(at.tier));
+    renderLevel(config, at.tier, head);
+  } else if (at.page === 'models') renderModels(config, head);
+  else if (at.page === 'suggestions') renderSuggestions(config, head);
+  else if (at.page === 'model') renderModel(config, head);
+  else if (at.page === 'pick') renderPicker(config, head);
+  else if (at.page === 'providers') renderProviders(config);
+  else if (at.page === 'advisor') renderAdvisor(config);
+  else if (at.page === 'chooser') {
+    if (config.chooser) renderChooser(config.chooser);
+  } else if (!task) content.append(el('p', 'empty', 'This task is no longer configured.'));
+  else if (at.page === 'rating') renderRating(config, task, at.rating);
+  else {
+    renderDescription(task);
+    renderQuestion(config, task);
+    renderRatings(config, task);
+    renderTaskRemoval(task);
+  }
+}
+
+function showFeedback() {
+  const box = $('#feedback');
+  const undo = $('#undo');
+  const text = messageView === view ? message : '';
+  const failed = !!text && rejected;
+  // Outside Config, only offer to undo the change just made here.
+  undo.hidden = !snapshot?.config?.can_undo || (text && !showUndo) || (view !== 'config' && (!text || failed));
+  undo.disabled = saving || !!at.created;
+  $('#dismiss').hidden = !failed;
+  $('#save-message').textContent = text || (undo.hidden ? '' : 'Last config change');
+  box.classList.toggle('failed', failed);
+  box.hidden = (view === 'pace' && !activity) || (!text && undo.hidden);
+}
+
+function feedback(text, failed = false, where = view, undoable = true) {
+  message = text;
+  rejected = failed;
+  showUndo = undoable;
+  messageView = where;
+  showFeedback();
+  resize();
+}
+
+// Keep edit errors with the control that submitted them across snapshots.
+function controlFor(key) {
+  return [...content.querySelectorAll('[data-key]')].find(node => node.dataset.key === key);
+}
+
+function editPage() {
+  if (view === 'pace') return activity;
+  return view === 'swarm' ? place : at;
+}
+
+function clearIssue(key) {
+  if (!editPage().issue || (key && key !== editPage().issue.key)) return;
+  const control = controlFor(editPage().issue.key);
+  if (control) {
+    const hint = control.closest('.task-field')?.querySelector('.field-hint');
+    if (hint) control.setAttribute('aria-describedby', hint.id);
+    else control.removeAttribute('aria-describedby');
+  }
+  delete editPage().issue;
+  content.querySelector('.edit-error')?.remove();
+  resize();
+}
+
+function showIssue() {
+  const issue = editPage().issue;
+  if (!issue) return;
+  const control = controlFor(issue.key);
+  const target = control?.closest('.task-field, .item, .task-row, .ai-switch, .choice, .line, .row, .subhead') || control;
+  const error = fieldError(issue.message);
+  error.classList.add('edit-error');
+  error.id = 'edit-error';
+  control?.setAttribute('aria-describedby', error.id);
+  if (target) target.after(error);
+  else content.prepend(error);
+}
+
+function revealControl() {
+  const error = content.querySelector('.edit-error');
+  const current = document.activeElement;
+  const row = current?.closest('.item, .line, .task-row, .confirm-use, .removal');
+  const target = error || row || (content.contains(current) && current);
+  if (target) target.scrollIntoView({ block: 'nearest' });
+}
+
+function rejectHere(message, key = document.activeElement?.dataset.key) {
+  editPage().issue = { key, message };
+  render(key);
+  revealControl();
+}
+
+// Stop and Resume must still work during a Swarm settings change.
+function lockEditor() {
+  const controls = view === 'swarm' ? 'select, .keywords button, .keywords input' : 'button, select, input, textarea';
+  for (const control of content.querySelectorAll(controls)) control.disabled = true;
+}
+
+// The snapshot event may come after the answer to a command, or not cover all of it.
+async function readLatest() {
+  const current = snapshot;
+  const latest = await Promise.resolve(bridge.core.invoke('snapshot')).catch(() => null);
+  if (snapshot === current && latest) accept(latest);
+}
+
+// Sends the edits in order, or undoes the last one when there are none.
+function save(edits, options) {
+  if (!edits) return runChange(async () => { await bridge.core.invoke('undo_config'); }, {
+    text: 'Undone',
+    done: () => {
+      while (at.kind && snapshot.config?.kinds && !snapshot.config.kinds.some(t => t.kind === at.kind)) leave();
+    },
+  });
+  return runChange(async () => {
+    for (const edit of edits) await bridge.core.invoke('edit_config', { edit });
+  }, options);
+}
+
+function clearUsage() {
+  const page = activity;
+  return runChange(() => bridge.core.invoke('clear_usage', {}), {
+    undoable: false, progress: 'Deleting…', text: 'Records deleted', focus: 'keep-records',
+    done: () => { page.confirming = false; },
+  });
+}
+
+// `done` may change the open page; `field` names the field a rejection belongs to.
+async function runChange(run, { focus: nextFocus, top, field, errorKey, done, text = 'Saved',
+  progress = 'Saving…', undoable = true } = {}) {
+  if (saving) return;
+  const focus = document.activeElement?.dataset.key;
+  const from = at;
+  const owner = editPage();
+  delete owner.issue;
+  const tab = view;
+  let target = focus;
+  let position;
+  saving = true;
+  lockEditor();
+  feedback(progress, false, tab, undoable);
+  try {
+    const reply = await run();
+    await readLatest(); // before accepting another edit
+    done?.();
+    target = nextFocus || (at === from ? focus : at.focus);
+    position = at === from ? top : at.top;
+    feedback(reply || text, false, tab, undoable);
+  } catch (error) {
+    if (field) {
+      at.draft.error = { key: field, message: String(error) };
+      target = field;
+      position = 0;
+      feedback('');
+    } else if (errorKey || focus) {
+      target = errorKey || focus;
+      owner.issue = { key: target, message: String(error) };
+      feedback('', false, tab);
+    } else feedback(String(error), true, tab, undoable);
+  } finally {
+    saving = false;
+    if (view !== tab) render(undefined);
+    else {
+      const ours = document.activeElement === document.body || content.contains(document.activeElement);
+      render(ours ? target : undefined, position);
+      if (ours) revealControl();
+    }
+  }
+}
+
+$('#undo').addEventListener('click', () => save());
+$('#dismiss').addEventListener('click', () => feedback(''));
+
+function render(focus = document.activeElement?.dataset.key, position = main.scrollTop) {
+  if (!snapshot?.usage) activity = null;
+  const added = at.created && snapshot.config?.kinds?.find(t => !at.created.has(t.kind));
+  if (added) {
+    at = { page: 'task', kind: added.kind };
+    if (view === 'config') {
+      focus = 'title';
+      position = 0;
+    }
+  }
+  controls();
+  showFeedback();
+  if (snapshot) {
+    const entry = document.activeElement?.closest('.picked')?.dataset.entry;
+    content.replaceChildren();
+    tick();
+    if (view === 'pace') {
+      shownPace = snapshot;
+      renderPace();
+    } else if (view === 'swarm') {
+      shownSwarm = JSON.stringify(snapshot.swarm);
+      renderSwarm();
+    } else {
+      shownConfig = snapshot.config;
+      renderConfig();
+    }
+    if (editPage()) showIssue();
+    if (saving || (view === 'config' && at.created)) lockEditor();
+    else if (focus) {
+      const controls = [...content.querySelectorAll('[data-key]')];
+      const named = key => controls.find(b => b.dataset.key === key && !b.disabled && !b.closest('[hidden]'));
+      // Match the exact effort first. An external edit can replace it
+      // while leaving the model and the focused action in the same list.
+      const sameModel = () => entry && controls.find(b => !b.disabled && b.dataset.key.split('-')[0] === focus.split('-')[0]
+        && b.closest('.picked')?.dataset.entry === entry);
+      const target = named(focus) || sameModel() || (view === 'pace' ? named('keep-records') || named('back')
+        : view === 'swarm' ? heirs(focus).map(named).find(Boolean)
+        : at.page === 'advisor' ? named('enable-advisor') || named('back')
+        : named('new-model') || named('back'));
+      (target || main).focus({ preventScroll: true });
+    }
+    main.scrollTop = position;
+  }
+  resize();
+}
+
+function fieldActive() {
+  return document.activeElement?.matches('#content input, #content textarea, #content select[data-open]');
+}
+
+function accept(data) {
+  snapshot = { ...data, config: editorConfig(data?.config) };
+  syncClock(snapshot.status?.now);
+  // Leave native menus, a held button and in-progress text intact across periodic
+  // readings. Defer other changes until the active control is finished.
+  if (saving || pressed || !outdated() || fieldActive()) {
+    tick();
+    controls();
+    showFeedback();
+    if (view === 'swarm') updateTimes();
+    resize();
+  } else render();
+}
+
+// Shows what accept() held back.
+function catchUp() {
+  if (snapshot && !saving && !pressed && outdated() && !fieldActive()) render();
+}
+
+document.addEventListener('pointerdown', event => {
+  pressed = !!event.target.closest('#content button');
+});
+for (const end of ['pointerup', 'pointercancel', 'blur']) {
+  addEventListener(end, () => {
+    if (!pressed) return;
+    pressed = false;
+    setTimeout(catchUp, 0); // after the click
+  });
+}
+
+// The second half of a double click must not press what the first half put under it.
+let lastClick;
+content.addEventListener('click', event => {
+  if (view !== 'swarm' || !event.detail) return; // 0: from the keyboard
+  const { timeStamp, clientX, clientY } = event;
+  if (lastClick && timeStamp - lastClick.timeStamp < 400 &&
+      Math.hypot(clientX - lastClick.clientX, clientY - lastClick.clientY) < 8) event.stopPropagation();
+  lastClick = { timeStamp, clientX, clientY };
+}, true);
+
+// Captured blur, unlike focusout, also tells when the popup itself loses focus.
+content.addEventListener('blur', () => {
+  // A blur may be the pointer-down half of a click on Create or Save.
+  // Let that action render the current snapshot without replacing its target.
+  setTimeout(catchUp, 0);
+}, true);
+
+for (const tab of document.querySelectorAll('nav button')) {
+  tab.addEventListener('click', () => {
+    if (view === tab.id) return;
+    $('#' + view).setAttribute('aria-pressed', 'false');
+    view = tab.id;
+    tab.setAttribute('aria-pressed', 'true');
+    main.setAttribute('aria-label', tab.textContent);
+    render(null, 0);
+  });
+}
+
+// A click on the live card leads to its swarm.
+function showSwarm(id) {
+  if (view !== 'swarm') $('#swarm').click();
+  if (snapshot?.swarm.swarms.some(s => s.id === id)) openSwarm(id);
+}
+
+// Measure unconstrained content even when the host clips the window to the screen.
+function resize() {
+  if (!bridge) return;
+  const height = Math.ceil($('#panel').getBoundingClientRect().height -
+    main.getBoundingClientRect().height + content.getBoundingClientRect().height);
+  Promise.resolve(bridge.core.invoke('resize', { height })).catch(() => {});
+}
+
+function report(error) {
+  const box = $('#error');
+  box.hidden = !error;
+  box.textContent = error ? String(error) : '';
+  resize();
+}
+
+async function action(command, args) {
+  try {
+    if (!$('#error').hidden) report(null);
+    await bridge.core.invoke(command, args);
+  } catch (error) {
+    report(error);
+  }
+}
+
+function controls() {
+  const busy = requesting || !!snapshot?.refreshing;
+  // Disabling a keyboard-focused button would drop focus onto the document.
+  refresh.disabled = busy && document.activeElement !== refresh;
+  refresh.setAttribute('aria-disabled', String(busy));
+  refresh.setAttribute('aria-busy', String(busy));
+  refresh.title = busy ? 'Refreshing…' : 'Refresh usage';
+  refresh.setAttribute('aria-label', refresh.title);
+  login.disabled = changingLogin || typeof snapshot?.autostart !== 'boolean';
+  login.setAttribute('aria-checked', String(!!snapshot?.autostart));
+  const unread = !!snapshot?.swarm?.swarms?.some(s => s && isNew(s));
+  $('#swarm').classList.toggle('unread', unread);
+  $('#swarm').setAttribute('aria-label', unread ? 'Swarm, new result' : 'Swarm');
+}
+
+refresh.addEventListener('mousedown', event => {
+  if (view === 'pace' && main.contains(document.activeElement)) event.preventDefault();
+});
+refresh.addEventListener('click', async () => {
+  if (requesting || snapshot?.refreshing) return;
+  requesting = true;
+  controls();
+  await action('refresh');
+  requesting = false;
+  controls();
+});
+login.addEventListener('click', async () => {
+  changingLogin = true;
+  controls();
+  await action('set_autostart', { enabled: !snapshot.autostart });
+  changingLogin = false;
+  controls();
+});
+$('#quit').addEventListener('click', () => action('quit'));
+document.addEventListener('keydown', event => {
+  // Holding Enter must not also press what takes the place of a button.
+  if (event.key === 'Enter' && event.repeat) event.preventDefault();
+  if (event.key === 'Escape' && !event.isComposing) {
+    event.preventDefault();
+    if (editPage() && saving) return;
+    if (view === 'pace' && activity) {
+      if (activity.confirming) confirmRemoval(false);
+      else backToPace();
+      return;
+    }
+    if (view === 'swarm' && swarmEscape()) return;
+    if (view !== 'config') action('hide');
+    else if (at.confirming) confirmRemoval(false);
+    else if (at.page === 'task' && at.draft) cancelDescription();
+    else if (at.allow) allowTasks(false);
+    else if (at.page !== 'home') back();
+    else action('hide');
+  }
+});
+
+async function start() {
+  if (!bridge) {
+    content.replaceChildren(el('p', 'empty', 'Open Swarmyard from the menu bar to see usage.'));
+    refresh.disabled = $('#quit').disabled = true;
+    return;
+  }
+  try {
+    await bridge.event.listen('snapshot', event => accept(event.payload));
+    await bridge.event.listen('open-swarm', event => showSwarm(event.payload));
+  } catch (error) {
+    report(error);
+  }
+  try {
+    const initial = await bridge.core.invoke('snapshot');
+    if (!snapshot) accept(initial);
+  } catch (error) {
+    if (!snapshot) accept({ error: String(error) });
+  }
+  setInterval(() => {
+    if (!document.hidden && view === 'pace' && !activity && !pressed && snapshot?.status) render();
+  }, 60000);
+  setInterval(() => {
+    if (document.hidden || view !== 'swarm' || !snapshot) return;
+    tick();
+    updateTimes();
+  }, 5000);
+}
+
+start();

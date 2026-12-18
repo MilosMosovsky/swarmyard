@@ -1,7 +1,10 @@
 //! Adapts native PostToolUse hook events to hub mailbox deliveries.
 
 use crate::hub::{Agent, Hub, HubError, JOIN_TOOL, JoinInput, Message};
+use crate::server::SWARM_RESULT_NOTICE;
 use crate::store::Store;
+use crate::swarm::{self, FinishedNotice, name_of};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::io::{Read, Write};
@@ -23,6 +26,8 @@ struct PostToolUse<'a> {
 
 #[derive(Deserialize)]
 struct AgyEvent<'a> {
+    #[serde(rename = "conversationId", default)]
+    current_conversation: String,
     #[serde(rename = "rootConversationId", default)]
     conversation: String,
     #[serde(rename = "hookEventName", default)]
@@ -54,13 +59,19 @@ pub(crate) trait PushHub {
         send: &mut dyn FnMut(&[Message]) -> Result<(), String>,
     ) -> Result<(), HubError>;
     fn envelope(&self, messages: &[Message]) -> String;
+    fn take_finished_notes(&self, _cli: &str, _session: &str) -> Vec<FinishedNotice> {
+        Vec::new()
+    }
 }
 
-pub(crate) struct RealPushHub(Hub);
+pub(crate) struct RealPushHub {
+    hub: Hub,
+    store: Store,
+}
 
 impl PushHub for RealPushHub {
     fn resolve(&self, token: &str) -> Result<Agent, HubError> {
-        self.0.resolve(token)
+        self.hub.resolve(token)
     }
 
     fn bind(
@@ -70,7 +81,7 @@ impl PushHub for RealPushHub {
         native_session: &str,
         native_agent: &str,
     ) -> Result<(), HubError> {
-        self.0.bind(agent, cli, native_session, native_agent)
+        self.hub.bind(agent, cli, native_session, native_agent)
     }
 
     fn lookup(
@@ -79,7 +90,7 @@ impl PushHub for RealPushHub {
         native_session: &str,
         native_agent: &str,
     ) -> Result<Agent, HubError> {
-        self.0.lookup(cli, native_session, native_agent)
+        self.hub.lookup(cli, native_session, native_agent)
     }
 
     fn deliver(
@@ -87,11 +98,15 @@ impl PushHub for RealPushHub {
         agent: &Agent,
         send: &mut dyn FnMut(&[Message]) -> Result<(), String>,
     ) -> Result<(), HubError> {
-        self.0.deliver(agent, |msgs| send(msgs))
+        self.hub.deliver(agent, |msgs| send(msgs))
     }
 
     fn envelope(&self, messages: &[Message]) -> String {
         crate::hub::envelope(messages)
+    }
+
+    fn take_finished_notes(&self, cli: &str, session: &str) -> Vec<FinishedNotice> {
+        swarm::take_finished_notes(&self.store, cli, session, Timestamp::now()).unwrap_or_default()
     }
 }
 
@@ -105,7 +120,10 @@ const HOOK_DB_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 /// Opens the mailbox hub over an existing database; the hook never creates one.
 pub(crate) fn open_hub(db_path: &Path) -> Result<RealPushHub, String> {
     let st = Store::open_existing_with_wait(db_path, HOOK_DB_WAIT).map_err(|e| e.to_string())?;
-    Ok(RealPushHub(Hub::with_system_clock(st)))
+    Ok(RealPushHub {
+        hub: Hub::with_system_clock(st.clone()),
+        store: st,
+    })
 }
 
 pub fn hook(cli: &str, token: &str, db_path: &Path, input: &mut dyn Read, output: &mut dyn Write) {
@@ -141,9 +159,13 @@ enum ParsedEvent<'a> {
         tool: String,
         input: Option<&'a RawValue>,
     },
-    Codex,
+    Codex {
+        session: String,
+        is_main: bool,
+    },
     Agy {
         conversation: String,
+        is_root: bool,
         result: String,
     },
 }
@@ -158,9 +180,6 @@ fn deliver<H, F>(
     H: PushHub,
     F: FnOnce() -> Result<H, String>,
 {
-    if cli == "codex" && token.is_empty() {
-        return;
-    }
     let mut raw = Vec::new();
     if input.read_to_end(&mut raw).is_err() {
         return;
@@ -192,7 +211,14 @@ fn deliver<H, F>(
                     input: ev.input,
                 }
             } else {
-                ParsedEvent::Codex
+                let is_main = ev.agent.as_deref().unwrap_or("").is_empty();
+                if token.is_empty() && (ev.session.is_empty() || !is_main) {
+                    return;
+                }
+                ParsedEvent::Codex {
+                    session: ev.session,
+                    is_main,
+                }
             }
         }
         "agy" => {
@@ -222,8 +248,17 @@ fn deliver<H, F>(
                     None => return,
                 }
             };
+            let is_root = ev.current_conversation.is_empty()
+                || ev.conversation.is_empty()
+                || ev.current_conversation == ev.conversation;
+            let conversation = if ev.conversation.is_empty() {
+                ev.current_conversation
+            } else {
+                ev.conversation
+            };
             ParsedEvent::Agy {
-                conversation: ev.conversation,
+                conversation,
+                is_root,
                 result,
             }
         }
@@ -241,7 +276,13 @@ fn deliver<H, F>(
             tool,
             input,
         } => claude_mailbox(&hub, session, agent, tool, *input),
-        ParsedEvent::Codex => hub.resolve(token),
+        ParsedEvent::Codex { .. } => {
+            if token.is_empty() {
+                Err(HubError::NoBinding)
+            } else {
+                hub.resolve(token)
+            }
+        }
         ParsedEvent::Agy { conversation, .. } => {
             if !token.is_empty() {
                 match hub.resolve(token) {
@@ -262,24 +303,99 @@ fn deliver<H, F>(
         }
     };
 
-    let Ok(agent) = agent_res else {
-        return;
-    };
-
-    let _ = hub.deliver(&agent, &mut |messages| {
-        let envelope = hub.envelope(messages);
-        match &parsed {
-            ParsedEvent::Agy { result, .. } => {
-                send(json!({ "overwriteResult": format!("{result}\n\n{envelope}") }))
-            }
-            ParsedEvent::Claude { .. } | ParsedEvent::Codex => send(json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PostToolUse",
-                    "additionalContext": envelope,
-                }
-            })),
+    let lead_session = match &parsed {
+        ParsedEvent::Claude { session, agent, .. } if token.is_empty() && agent == "main" => {
+            Some(session.as_str())
         }
-    });
+        ParsedEvent::Codex { session, is_main } if token.is_empty() && *is_main => {
+            Some(session.as_str())
+        }
+        ParsedEvent::Agy {
+            conversation,
+            is_root,
+            ..
+        } if token.is_empty() && *is_root => Some(conversation.as_str()),
+        _ => None,
+    };
+    let finished_notes = lead_session
+        .filter(|s| !s.is_empty())
+        .map(|s| hub.take_finished_notes(cli, s))
+        .unwrap_or_default();
+    let finished_text = format_finished_notes(&finished_notes);
+
+    let mut sent_with_mailbox = false;
+    if let Ok(agent) = agent_res {
+        let _ = hub.deliver(&agent, &mut |messages| {
+            sent_with_mailbox = true;
+            let envelope = hub.envelope(messages);
+            let combined = if finished_text.is_empty() {
+                envelope
+            } else {
+                format!("{envelope}\n\n{finished_text}")
+            };
+            emit(&parsed, &combined, send)
+        });
+    }
+    if !sent_with_mailbox && !finished_text.is_empty() {
+        let _ = emit(&parsed, &finished_text, send);
+    }
+}
+
+fn emit(
+    parsed: &ParsedEvent<'_>,
+    context: &str,
+    send: &mut dyn FnMut(Value) -> Result<(), String>,
+) -> Result<(), String> {
+    match parsed {
+        ParsedEvent::Agy { result, .. } => {
+            send(json!({ "overwriteResult": format!("{result}\n\n{context}") }))
+        }
+        ParsedEvent::Claude { .. } | ParsedEvent::Codex { .. } => send(json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": context,
+            }
+        })),
+    }
+}
+
+fn format_finished_notes(notes: &[FinishedNotice]) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let clean = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let mut lines = Vec::with_capacity(notes.len());
+    for n in notes {
+        let state = name_of(n.state);
+        let why = if n.why.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", clean(&n.why))
+        };
+        let where_result = if n.result_path.is_empty() {
+            format!("Call swarm_wait with id {} to read the result.", n.swarm_id)
+        } else {
+            format!(
+                "Result file: {} (or call swarm_wait with id {}).",
+                clean(&n.result_path),
+                n.swarm_id
+            )
+        };
+        lines.push(format!(
+            "Swarm {} finished — {state}{why}: {}\nProject: {}\n{where_result}",
+            n.swarm_id,
+            clean(&n.goal),
+            clean(&n.project),
+        ));
+    }
+    format!(
+        "<swarmyard-swarm-finished note=\"{SWARM_RESULT_NOTICE}\">\n{}\n</swarmyard-swarm-finished>",
+        lines.join("\n\n")
+    )
 }
 
 /// Resolves subsequent calls by native identity. Only an authenticated
@@ -329,4 +445,268 @@ fn compact_json_preserving_order(raw: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::advice::{AdviceError, Notifier};
+    use crate::config::{Config, DEFAULT_YAML};
+    use crate::runner::worker::{RunningWorker, WorkerEnd, WorkerSpec, Workers};
+    use crate::swarm::{Action, PlanStepSpec, StartRequest, Starter, SwarmDeps};
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct DummyNotifier;
+    impl Notifier for DummyNotifier {
+        fn notify(&self, _title: &str, _message: &str) -> Result<(), AdviceError> {
+            Ok(())
+        }
+    }
+
+    struct DoneWorkers;
+    struct DoneWorker;
+    impl RunningWorker for DoneWorker {
+        fn process(&self) -> Option<crate::runner::worker::ProcessId> {
+            None
+        }
+        fn wait(&mut self, _at_most: Duration) -> Option<WorkerEnd> {
+            Some(WorkerEnd::Done {
+                text: "done".into(),
+                structured: None,
+            })
+        }
+        fn stop(&mut self) {}
+    }
+    impl Workers for DoneWorkers {
+        fn start(&self, _spec: WorkerSpec) -> Result<Box<dyn RunningWorker>, String> {
+            Ok(Box::new(DoneWorker))
+        }
+    }
+
+    fn seed_finished_swarm(
+        dir: &Path,
+        db_path: &Path,
+        cli: &str,
+        session: &str,
+        goal: &str,
+    ) -> i64 {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let store = Store::open(db_path).unwrap();
+        let cfg = Arc::new(Config::from_yaml(DEFAULT_YAML, "default").unwrap());
+        let now: Timestamp = "2026-12-18T12:00:00Z".parse().unwrap();
+        let deps = SwarmDeps {
+            store,
+            state_dir: dir.to_path_buf(),
+            config: Arc::new(move || Ok(Arc::clone(&cfg))),
+            readers: HashMap::new(),
+            notifier: Arc::new(DummyNotifier),
+            now: Arc::new(move || now),
+            awake_ms: Arc::new(|| 0),
+            chooser: None,
+            workers: Arc::new(DoneWorkers),
+            end_leftover: Arc::new(|_| {}),
+            launch_engine: Arc::new(|_| Ok(())),
+            keep_awake: false,
+        };
+        let req = StartRequest {
+            workspace: repo,
+            name: goal.to_string(),
+            goal: goal.to_string(),
+            steps: vec![PlanStepSpec {
+                id: "s1".to_string(),
+                kind: "exploration".to_string(),
+                difficulty: "low".to_string(),
+                prompt: "look".to_string(),
+                returns: Default::default(),
+                after: Vec::new(),
+                for_each: None,
+                variants: None,
+                repeat: None,
+                edits: false,
+            }],
+            ..Default::default()
+        };
+        let id = swarm::start(
+            &deps,
+            req,
+            Starter {
+                cli: cli.to_string(),
+                session: session.to_string(),
+            },
+        )
+        .unwrap()
+        .swarm_id
+        .unwrap();
+        swarm::control(&deps, id, Action::Stop).unwrap();
+        id
+    }
+
+    fn call_hook(cli: &str, token: &str, db_path: &Path, payload: Value) -> String {
+        let raw = payload.to_string();
+        let mut input = Cursor::new(raw.into_bytes());
+        let mut output = Vec::new();
+        hook(cli, token, db_path, &mut input, &mut output);
+        String::from_utf8(output).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn finished_swarm_is_announced_once_only_to_starting_session_across_all_three_clis() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("swarmyard.db");
+
+        // 1. Claude session "c-starter".
+        let id_claude = seed_finished_swarm(
+            tmp.path(),
+            &db,
+            "claude",
+            "c-starter",
+            "Review <auth> & tokens",
+        );
+
+        // Other Claude session, subagent in starting session, worker with token, and Codex with same session id get nothing.
+        assert_eq!(
+            call_hook(
+                "claude",
+                "",
+                &db,
+                json!({"session_id": "c-other", "tool_name": "Read", "hook_event_name": "PostToolUse"})
+            ),
+            "{}"
+        );
+        assert_eq!(
+            call_hook(
+                "claude",
+                "",
+                &db,
+                json!({"session_id": "c-starter", "agent_id": "sub-1", "tool_name": "Read", "hook_event_name": "PostToolUse"})
+            ),
+            "{}"
+        );
+        assert_eq!(
+            call_hook(
+                "claude",
+                "worker-token",
+                &db,
+                json!({"session_id": "c-starter", "tool_name": "Read", "hook_event_name": "PostToolUse"})
+            ),
+            "{}"
+        );
+        assert_eq!(
+            call_hook(
+                "codex",
+                "",
+                &db,
+                json!({"session_id": "c-starter", "tool_name": "Bash", "hook_event_name": "PostToolUse"})
+            ),
+            "{}"
+        );
+
+        // Starting session receives the finished notice once, HTML-escaped and tagged as data.
+        let first = call_hook(
+            "claude",
+            "",
+            &db,
+            json!({"session_id": "c-starter", "tool_name": "Read", "hook_event_name": "PostToolUse"}),
+        );
+        let parsed: Value = serde_json::from_str(&first).unwrap();
+        let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.contains(&format!("Swarm {id_claude} finished")));
+        assert!(ctx.contains("Review &lt;auth&gt; &amp; tokens"));
+        assert!(ctx.contains("result.md"));
+        assert!(ctx.contains("<swarmyard-swarm-finished"));
+
+        // Never announced a second time.
+        assert_eq!(
+            call_hook(
+                "claude",
+                "",
+                &db,
+                json!({"session_id": "c-starter", "tool_name": "Read", "hook_event_name": "PostToolUse"})
+            ),
+            "{}"
+        );
+
+        // 2. Codex session "cx-starter".
+        let id_codex = seed_finished_swarm(tmp.path(), &db, "codex", "cx-starter", "Audit parser");
+        assert_eq!(
+            call_hook(
+                "codex",
+                "",
+                &db,
+                json!({"session_id": "cx-starter", "agent_id": "child", "hook_event_name": "PostToolUse"})
+            ),
+            "{}"
+        );
+        let cx_out = call_hook(
+            "codex",
+            "",
+            &db,
+            json!({"session_id": "cx-starter", "hook_event_name": "PostToolUse"}),
+        );
+        assert!(cx_out.contains(&format!("Swarm {id_codex} finished")));
+        assert_eq!(
+            call_hook(
+                "codex",
+                "",
+                &db,
+                json!({"session_id": "cx-starter", "hook_event_name": "PostToolUse"})
+            ),
+            "{}"
+        );
+
+        // 3. Antigravity root conversation "agy-root".
+        let id_agy = seed_finished_swarm(tmp.path(), &db, "agy", "agy-root", "Inspect retries");
+        // Subagent conversation inside agy-root does not consume the root's notice.
+        assert_eq!(
+            call_hook(
+                "agy",
+                "",
+                &db,
+                json!({
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "agy-sub",
+                    "rootConversationId": "agy-root",
+                    "toolCall": {"name": "read_file"},
+                    "result": "ok"
+                })
+            ),
+            "{}"
+        );
+        let agy_out = call_hook(
+            "agy",
+            "",
+            &db,
+            json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": "agy-root",
+                "rootConversationId": "agy-root",
+                "toolCall": {"name": "read_file"},
+                "result": "tool output"
+            }),
+        );
+        let agy_val: Value = serde_json::from_str(&agy_out).unwrap();
+        let overwrite = agy_val["overwriteResult"].as_str().unwrap();
+        assert!(overwrite.starts_with("tool output\n\n<swarmyard-swarm-finished"));
+        assert!(overwrite.contains(&format!("Swarm {id_agy} finished")));
+        assert_eq!(
+            call_hook(
+                "agy",
+                "",
+                &db,
+                json!({
+                    "hookEventName": "PostToolUse",
+                    "rootConversationId": "agy-root",
+                    "toolCall": {"name": "read_file"},
+                    "result": "tool output"
+                })
+            ),
+            "{}"
+        );
+    }
 }

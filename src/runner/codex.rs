@@ -24,57 +24,61 @@ pub(crate) fn codex_hook_override(binary: &Path) -> String {
     )
 }
 
+/// The mailbox for one Codex session: its server and, when the hook is
+/// trusted, the hook that delivers messages. The second value says whether it is.
+pub(crate) fn codex_mailbox(
+    binary: &Path,
+    trust_path: &Path,
+) -> Result<(Vec<String>, bool), RunnerError> {
+    let mut args = Vec::new();
+    let mut set = |value: String| args.extend(["-c".to_string(), value]);
+    let trusted = match fs::read(trust_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(RunnerError::Invalid(format!("read Codex hook trust: {e}")));
+        }
+        Ok(data) => {
+            let trust: BTreeMap<String, String> = serde_json::from_slice(&data)
+                .map_err(|e| RunnerError::Invalid(format!("parse Codex hook trust: {e}")))?;
+            let hash = trust.get(TRUST_KEY).map(String::as_str).unwrap_or("");
+            if hash.is_empty() {
+                return Err(RunnerError::Invalid(format!(
+                    "{TRUST_FILE}: missing hash for {TRUST_KEY}"
+                )));
+            }
+            set(codex_hook_override(binary));
+            set(format!(
+                "hooks.state={{{}={{trusted_hash={}}}}}",
+                toml_quote(TRUST_KEY),
+                toml_quote(hash)
+            ));
+            true
+        }
+    };
+    set(format!(
+        "mcp_servers.swarmyard.command={}",
+        toml_quote(&binary.to_string_lossy())
+    ));
+    set(r#"mcp_servers.swarmyard.args=["serve"]"#.into());
+    set(format!(
+        r#"mcp_servers.swarmyard.env_vars=["{}","{}","{}"]"#,
+        crate::TOKEN_ENV,
+        crate::DB_ENV,
+        crate::CONFIG_ENV
+    ));
+    set(r#"mcp_servers.swarmyard.default_tools_approval_mode="approve""#.into());
+    Ok((args, trusted))
+}
+
 impl Runner {
     pub(crate) fn codex_overrides(&mut self) -> Result<Vec<String>, RunnerError> {
-        let mut args = Vec::new();
-        match fs::read(self.trust_path()) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                let _ = writeln!(
-                    self.stderr,
-                    "warning: Codex push hook unavailable; run paceyard install-codex-trust"
-                );
-            }
-            Err(e) => {
-                return Err(RunnerError::Invalid(format!("read Codex hook trust: {e}")));
-            }
-            Ok(data) => {
-                let trust: BTreeMap<String, String> = serde_json::from_slice(&data)
-                    .map_err(|e| RunnerError::Invalid(format!("parse Codex hook trust: {e}")))?;
-                let hash = trust.get(TRUST_KEY).map(String::as_str).unwrap_or("");
-                if hash.is_empty() {
-                    return Err(RunnerError::Invalid(format!(
-                        "{TRUST_FILE}: missing hash for {TRUST_KEY}"
-                    )));
-                }
-                let state = format!(
-                    "hooks.state={{{}={{trusted_hash={}}}}}",
-                    toml_quote(TRUST_KEY),
-                    toml_quote(hash)
-                );
-                args.push("-c".into());
-                args.push(codex_hook_override(&self.binary));
-                args.push("-c".into());
-                args.push(state);
-            }
+        let (args, trusted) = codex_mailbox(&self.binary, &self.trust_path())?;
+        if !trusted {
+            let _ = writeln!(
+                self.stderr,
+                "warning: Codex push hook unavailable; run swarmyard install-codex-trust"
+            );
         }
-        args.extend([
-            "-c".into(),
-            format!(
-                "mcp_servers.paceyard.command={}",
-                toml_quote(&self.binary.to_string_lossy())
-            ),
-            "-c".into(),
-            r#"mcp_servers.paceyard.args=["serve"]"#.into(),
-            "-c".into(),
-            format!(
-                r#"mcp_servers.paceyard.env_vars=["{}","{}","{}"]"#,
-                crate::TOKEN_ENV,
-                crate::DB_ENV,
-                crate::CONFIG_ENV
-            ),
-            "-c".into(),
-            r#"mcp_servers.paceyard.default_tools_approval_mode="approve""#.into(),
-        ]);
         Ok(args)
     }
 
@@ -138,7 +142,7 @@ pub(crate) fn create_dir_all_0700(path: &Path) -> std::io::Result<()> {
 
 /// Queries `codex app-server` in an isolated temp dir for a hook trust hash.
 pub fn codex_hook_hash(override_cfg: &str, key: &str) -> Result<String, RunnerError> {
-    let temp = TempDir::new_in(&std::env::temp_dir(), "paceyard-trust-")?;
+    let temp = TempDir::new_in(&std::env::temp_dir(), "swarmyard-trust-")?;
     let dir = temp.path().to_path_buf();
     let mut client = CodexClient::new(vec!["-c".into(), override_cfg.into()]);
     let base_cmd = Arc::clone(&client.command);

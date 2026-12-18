@@ -1,4 +1,4 @@
-//! `paceyard exec` and `paceyard install-codex-trust` commands.
+//! `swarmyard exec` and `swarmyard install-codex-trust` commands.
 
 use crate::cli::{CliEnv, parse_common_flags};
 use crate::hub::{Agent, Hub};
@@ -12,9 +12,10 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     let now = Arc::clone(&env.now);
     run_with(env, args, move |db_path, token| {
         let st = Store::open_existing(db_path).map_err(|e| format!("open database: {e}"))?;
-        let agent = Hub::new(st, Arc::clone(&now))
-            .resolve(token)
-            .map_err(|e| e.to_string())?;
+        let hub = Hub::new(st, Arc::clone(&now));
+        let agent = hub.resolve(token).map_err(|e| e.to_string())?;
+        // Only for the live card: never a reason not to run.
+        let _ = hub.mark_joined(&agent);
         Ok(agent)
     })
 }
@@ -74,6 +75,9 @@ where
     };
 
     let run_res = runner.run(&token, &agent, cli, worker_args);
+    if let Ok(store) = Store::open_existing(&runner.db_path) {
+        let _ = Hub::new(store, Arc::clone(&env.now)).mark_ended(&agent, run_res.is_ok());
+    }
     env.restore_outputs(runner.stdout, runner.stderr);
     match run_res {
         Ok(()) => 0,
@@ -158,7 +162,7 @@ mod tests {
     fn test_exec_streams_and_returns_child_exit_code() {
         let mut guard = ProcessGuard::acquire();
         let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("paceyard.db");
+        let db = tmp.path().join("swarmyard.db");
         let bin = tempfile::tempdir().unwrap();
         let fake = format!(
             "#!/bin/sh\nprintf '%s\\n' \"${}\" \"${}\"\nprintf 'fixture stderr\\n' >&2\nexit 37\n",
@@ -192,7 +196,7 @@ mod tests {
     fn test_exec_accepts_issued_dash_token_privately_and_enforces_assignment() {
         let mut guard = ProcessGuard::acquire();
         let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("paceyard.db");
+        let db = tmp.path().join("swarmyard.db");
 
         // A valid 32-byte raw URL-base64 capability starting with '-'.
         let mut raw = [0u8; 32];
@@ -280,7 +284,7 @@ mod tests {
     fn test_exec_claude_dispatches_headless_in_caller_dir() {
         let mut guard = ProcessGuard::acquire();
         let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("paceyard.db");
+        let db = tmp.path().join("swarmyard.db");
         let cfg = tmp.path().join("routing.yaml");
         let bin = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
@@ -337,12 +341,15 @@ mod tests {
             "arg=--tools".into(),
             "arg=".into(),
             "arg=--allowedTools".into(),
-            "arg=mcp__paceyard".into(),
-            "in=[pacer] prompt body\n".into(),
+            "arg=mcp__swarmyard".into(),
+            "arg=--restricted".into(),
+            "arg=--strict-mcp-config".into(),
         ]
         .join("\n");
 
-        assert_eq!(out.to_string_lossy(), want);
+        let got = out.to_string_lossy();
+        assert!(got.starts_with(&want), "{got}");
+        assert!(got.ends_with("\nin=[pacer] prompt body\n"), "{got}");
         assert!(diag.to_string_lossy().is_empty());
         let _ = PathBuf::from(&cwd);
     }

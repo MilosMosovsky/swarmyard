@@ -1,0 +1,134 @@
+# Reference
+
+## MCP tools
+
+Tool visibility depends on process environment variables:
+
+| Tool | Full (default) | Worker (`SWARMYARD_TOKEN` set) | Advisor (`SWARMYARD_ADVISOR=1`) | Purpose |
+|---|---|---|---|---|
+| `plan` | Yes | No | No | Assign model, effort, and wrapper per step; optionally create a run and tokens |
+| `swarm_start` | Yes | No | No | Check a swarm plan and start it |
+| `swarm_wait` | Yes | No | No | Progress of a swarm, and its result once it ended |
+| `swarm_control` | Yes | No | No | Stop a swarm or resume it |
+| `status` | Yes | Yes | No | Show provider usage against pace lines, pending estimates, credits, and reset advice |
+| `join` | Yes | Yes | No | Identify your mailbox in a run with your token |
+| `post` | Yes | Yes | No | Send a message to a step, `coord`, or `all` |
+| `inbox` | Yes | Yes | No | Read messages after `after_id`, optionally waiting up to 50 seconds |
+| `run_close` | Yes | Yes | No | Close a run with `coordinator_token` and return unread counts per step |
+| `advise` | Yes | Yes | No | Request a tool-less second opinion from a cross-origin frontier model |
+| `advice` | Yes | Yes | No | Read an advisor job by `job_id`, optionally waiting up to 50 seconds |
+| `config_show` | Yes | No | No | Show the routing settings in plain words with the allowed values (your own session only) |
+| `config_change` | Yes | No | No | Make one change to the config file, undoably; never paid usage or a premium model in a task (your own session only) |
+| `config_undo` | Yes | No | No | Take back the last change (your own session only) |
+| `usage` | Yes | No | No | Counts of tool calls and of the models `plan` chose in the last days (your own session only) |
+
+## Commands
+
+All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARMYARD_DB`).
+
+| Command | Summary |
+|---|---|
+| `swarmyard swarm start` | Start a swarm; the plan comes as JSON on stdin |
+| `swarmyard swarm list` | The last swarms |
+| `swarmyard swarm show <id>` | One swarm and its result |
+| `swarmyard swarm wait <id>` | Wait until it ends |
+| `swarmyard swarm stop <id>`, `resume <id>` | Stop it, or let it go on |
+| `swarmyard runs` | List hub runs as JSON |
+| `swarmyard show <run>` | Inspect a hub run and its advisor jobs as JSON |
+| `swarmyard serve` | Run the MCP server over stdio |
+| `swarmyard advise-worker` | Execute a supervised advisor job (reads job ID from stdin) |
+| `swarmyard advise-run` | Supervise a queued advisor job (reads job ID from stdin) |
+| `swarmyard hook <claude\|codex\|agy\|deny>` | Deliver unread messages at a `PostToolUse` boundary |
+| `swarmyard prompt <claude\|codex\|agy>` | Prompt hook that notices when you ask for a swarm |
+| `swarmyard guard [claude\|codex\|agy]` | `PreToolUse` hook blocking subagent spawns before `plan` |
+| `swarmyard exec -- <claude\|codex\|agy> [options]` | Run a worker with mailbox env and stdin token + prompt |
+| `swarmyard install [--home DIR] [--db PATH] [--dry-run]` | Install dispatch instructions, skills, hooks, and Codex trust |
+| `swarmyard sync [--check] [--json] [--only claude\|codex\|agy] [--dry-run]` | Check or update every CLI's Swarmyard setup |
+| `swarmyard uninstall [--home DIR] [--db PATH] [--dry-run] [--reset-instructions]` | Remove Swarmyard from CLI files, optionally resetting global instructions to their saved originals |
+| `swarmyard install-codex-trust` | Cache the Codex `PostToolUse` hook trust hash |
+| `swarmyard collect` | Take one usage snapshot per enabled provider and expire old messages |
+| `swarmyard status [--json]` | Print pools, pace lines, credits, and reset advice |
+| `swarmyard redeem codex [--credit ID]` | Redeem a free Codex quota reset credit |
+| `swarmyard usage [--days N] [--json] [--clear]` | Show the usage records of the last days, or delete them |
+| `swarmyard config` | Print the built-in default `config.yaml` |
+| `swarmyard version` | Print the version (also `--version`) |
+
+## Planning your own subagents
+
+An agent that starts its own subagents does not need a swarm. It asks `plan` which model to use for each, and the agents share a mailbox:
+
+1. **Plan**: call `plan` once with all steps and `run: true`. `project`, `name` and a `title` for each step are required: you see them in the live card. Then call `join` with the returned `coordinator_token`.
+2. **Dispatch**: Start each step using its returned `model`, `cli_model_id`, `effort`, and `wrapper` (`claude-agent`, `codex-wrapper`, or `agy-wrapper`). Put this header on line 1 of the step prompt:
+   ```text
+   [swarmyard run=<run_id> step=<n> token=<step_token>] First call the swarmyard join tool with this token.
+   ```
+   For CLI workers (`swarmyard exec -- <claude|codex|agy> [options]`), send the step token on line 1 of stdin followed by the prompt.
+3. **Coordinate**: Agents exchange findings with `post` and `inbox`. Unread messages are also delivered at tool boundaries as `<swarmyard-messages>` blocks.
+4. **Close**: Call `run_close` with `coordinator_token` at the end and inspect the returned `unread` counts.
+
+Example `plan` input:
+
+```json
+{
+  "run": true,
+  "project": "/Users/you/Projects/shop-api",
+  "name": "Fix the login redirect",
+  "steps": [
+    { "title": "Find the redirect code", "kind": "exploration", "difficulty": "low" },
+    { "title": "Fix it and add a test", "kind": "implementation", "difficulty": "medium" },
+    { "title": "Review the change", "kind": "review", "difficulty": "ultrahard" }
+  ]
+}
+```
+
+Example `plan` output:
+
+```json
+{
+  "steps": [
+    {
+      "kind": "exploration",
+      "difficulty": "low",
+      "cell": "exploration/low",
+      "model": "haiku",
+      "cli_model_id": "haiku",
+      "effort": "medium",
+      "wrapper": "claude-agent",
+      "provider": "claude",
+      "reason": "haiku: 1.4x normal speed needed to use it up by the reset; 12.4 points under pace (band 50)",
+      "token": "<step-1-token>"
+    },
+    {
+      "kind": "implementation",
+      "difficulty": "medium",
+      "cell": "implementation/medium",
+      "model": "sol",
+      "cli_model_id": "gpt-6.2-sol",
+      "effort": "high",
+      "wrapper": "codex-wrapper",
+      "provider": "codex",
+      "reason": "sol: 1.2x normal speed needed to use it up by the reset; 8.1 points under pace (band 50)",
+      "token": "<step-2-token>"
+    },
+    {
+      "kind": "review",
+      "difficulty": "ultrahard",
+      "cell": "review/ultrahard",
+      "model": "opus",
+      "cli_model_id": "opus",
+      "effort": "xhigh",
+      "wrapper": "claude-agent",
+      "provider": "claude",
+      "reason": "opus: 1.1x normal speed needed to use it up by the reset; 5.0 points under pace (band 50)",
+      "token": "<step-3-token>"
+    }
+  ],
+  "reset_advice": [],
+  "stale_providers": [],
+  "run_id": 1,
+  "coordinator_token": "<coordinator-token>",
+  "chosen_by": "gemini-4-neon-low"
+}
+```
+
+`warning` appears on a step when every eligible model is ahead of pace; `fallback: true` appears when usage is unknown and pacing was skipped.

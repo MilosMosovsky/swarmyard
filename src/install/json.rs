@@ -77,6 +77,20 @@ impl JsonObject {
         }
     }
 
+    pub(crate) fn remove(&mut self, key: &str) -> bool {
+        let before = self.0.len();
+        self.0.retain(|m| m.key != key);
+        self.0.len() != before
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|m| m.key.as_str())
+    }
+
     /// Renders the object as compact JSON without re-encoding untouched values.
     pub(crate) fn to_raw_value(&self) -> Result<Box<RawValue>, InstallError> {
         let mut s = String::from("{");

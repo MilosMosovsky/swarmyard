@@ -1,0 +1,160 @@
+//! What the pages may ask of the app. Each command is also listed in `build.rs`
+//! and allowed in `capabilities/`, for the popup or for the live card.
+
+use crate::live;
+use crate::popup;
+use crate::swarm_view;
+use crate::tray::{self, Snapshot};
+use crate::usage_view;
+use swarmyard::config_edit::{self, ConfigEdit};
+use swarmyard::live::{GroupKind, Live};
+use tauri::AppHandle;
+
+#[tauri::command]
+pub fn snapshot(app: AppHandle) -> Snapshot {
+    tray::current(&app)
+}
+
+/// Starts one collection. Progress arrives as snapshots.
+#[tauri::command]
+pub fn refresh(app: AppHandle) {
+    tray::start_refresh(&app);
+}
+
+#[tauri::command]
+pub fn set_autostart(app: AppHandle, enabled: bool) {
+    tray::set_autostart(&app, enabled);
+}
+
+/// The height the page needs, in CSS px. The popup keeps it on the screen.
+#[tauri::command]
+pub fn resize(app: AppHandle, height: f64) {
+    tray::on_main(&app, move |app| popup::resize(app, height));
+}
+
+#[tauri::command]
+pub fn hide(app: AppHandle) {
+    tray::on_main(&app, popup::hide);
+}
+
+/// Opens the config file in the user's text editor.
+#[tauri::command(async)]
+pub fn open_config() -> Result<(), String> {
+    let path = swarmyard::config::default_path();
+    if !path.exists() {
+        return Err("There is no config file yet: the built-in settings are in use.".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        cmd.arg("-t");
+        cmd
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    match cmd.arg(&path).status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("Opening the config file failed: {status}")),
+        Err(err) => Err(format!("Opening the config file failed: {err}")),
+    }
+}
+
+/// Saves one change to the config. The error is a sentence for the user.
+#[tauri::command(async)]
+pub fn edit_config(app: AppHandle, edit: ConfigEdit) -> Result<(), String> {
+    config_edit::apply(&swarmyard::config::default_path(), &edit)?;
+    tray::reread(&app);
+    Ok(())
+}
+
+/// Takes back the last change made with `edit_config`.
+#[tauri::command(async)]
+pub fn undo_config(app: AppHandle) -> Result<(), String> {
+    config_edit::undo(&swarmyard::config::default_path())?;
+    tray::reread(&app);
+    Ok(())
+}
+
+/// Sets up Swarmyard in one CLI or all installed CLIs, then refreshes the cached CLI check.
+#[tauri::command(async)]
+pub fn sync_clis(app: AppHandle, cli: Option<String>) -> Result<(), String> {
+    tray::begin_sync(&app)?;
+    let res = swarm_view::sync_clis(cli.as_deref());
+    let check = swarm_view::check_clis();
+    tray::finish_sync(&app, check);
+    res
+}
+
+/// Removes Swarmyard from all CLIs, then refreshes the cached CLI check.
+#[tauri::command(async)]
+pub fn remove_from_clis(app: AppHandle) -> Result<(), String> {
+    tray::begin_sync(&app)?;
+    let res = swarm_view::remove_from_clis();
+    let check = swarm_view::check_clis();
+    tray::finish_sync(&app, check);
+    res
+}
+
+/// Sets whether `"ultracode"` in Claude Code starts Swarmyard or Claude's own workflow.
+#[tauri::command(async)]
+pub fn set_ultracode(app: AppHandle, choice: String) -> Result<(), String> {
+    swarm_view::set_ultracode(&choice)?;
+    tray::apply_cli_check(&app, swarm_view::check_clis());
+    Ok(())
+}
+
+/// Stops or resumes a swarm from the app.
+#[tauri::command(async)]
+pub fn control_swarm(app: AppHandle, id: i64, action: String) -> Result<(), String> {
+    let res = swarm_view::control_swarm(id, &action);
+    tray::refresh_swarms(&app);
+    res
+}
+
+/// Opens only that swarm's result file recorded in the database, then marks it opened.
+#[tauri::command(async)]
+pub fn open_result(app: AppHandle, id: i64) -> Result<(), String> {
+    swarm_view::open_result(id)?;
+    tray::refresh_swarms(&app);
+    Ok(())
+}
+
+/// Deletes the usage records, then shows the empty counts.
+#[tauri::command(async)]
+pub fn clear_usage(app: AppHandle) -> Result<(), String> {
+    usage_view::clear()?;
+    tray::reread(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn live_snapshot(app: AppHandle) -> Live {
+    tray::lock(&app).live.now.clone()
+}
+
+/// The size the live card needs, in CSS px, its shadow included.
+#[tauri::command]
+pub fn live_resize(app: AppHandle, width: f64, height: f64) {
+    tray::on_main(&app, move |app| live::resize(app, width, height));
+}
+
+/// Whether the pointer is over the live card.
+#[tauri::command]
+pub fn live_pointed(app: AppHandle) -> bool {
+    live::pointed(&app)
+}
+
+#[tauri::command]
+pub fn live_hide(app: AppHandle) {
+    tray::on_main(&app, live::hide);
+}
+
+#[tauri::command]
+pub fn live_open(app: AppHandle, id: i64, kind: GroupKind) {
+    tray::on_main(&app, move |app| live::open(app, id, kind));
+}
+
+#[tauri::command]
+pub fn quit(app: AppHandle) {
+    app.exit(0);
+}

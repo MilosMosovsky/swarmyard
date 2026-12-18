@@ -4,16 +4,32 @@ exec
 gpt-6.2-sol
 -c
 model_provider="openai"
+-s
+read-only
+--ignore-user-config
+--ignore-rules
 -c
-hooks.PostToolUse=[{matcher=".*",hooks=[{type="command",command="/opt/bin/paceyard hook codex"}]}]
+agents.enabled=false
+--disable
+multi_agent_v2
+-c
+features.apps=false
+-c
+features.plugins=false
+-c
+approval_policy="never"
+-c
+project_doc_max_bytes=0
+-c
+hooks.PostToolUse=[{matcher=".*",hooks=[{type="command",command="/opt/bin/swarmyard hook codex"}]}]
 -c
 hooks.state={"/<session-flags>/config.toml:post_tool_use:0:0"={trusted_hash="sha256:example"}}
 -c
-mcp_servers.paceyard.command="/opt/bin/paceyard"
+mcp_servers.swarmyard.command="/opt/bin/swarmyard"
 -c
-mcp_servers.paceyard.args=["serve"]
+mcp_servers.swarmyard.args=["serve"]
 -c
-mcp_servers.paceyard.env_vars=["PACEYARD_TOKEN","PACEYARD_DB","PACEYARD_CONFIG"]
+mcp_servers.swarmyard.env_vars=["SWARMYARD_TOKEN","SWARMYARD_DB","SWARMYARD_CONFIG"]
 -c
-mcp_servers.paceyard.default_tools_approval_mode="approve"
+mcp_servers.swarmyard.default_tools_approval_mode="approve"
 -

@@ -1,15 +1,15 @@
-# Paceyard Rust Port Design
+# Swarmyard Rust Port Design
 
-Paceyard is a single-binary CLI + stdio MCP server (`paceyard`) split into a reusable library crate (`paceyard`) and thin `src/main.rs` binary so a future Tauri desktop app can embed the library directly. All names, MCP server IDs, hooks, skills, and env vars use `paceyard` (`PACEYARD_TOKEN`, `PACEYARD_ADVISOR`, `PACEYARD_DB`, `PACEYARD_CONFIG`).
+Swarmyard is a single-binary CLI + stdio MCP server (`swarmyard`) split into a reusable library crate (`swarmyard`) and thin `src/main.rs` binary so a future Tauri desktop app can embed the library directly. All names, MCP server IDs, hooks, skills, and env vars use `swarmyard` (`SWARMYARD_TOKEN`, `SWARMYARD_ADVISOR`, `SWARMYARD_DB`, `SWARMYARD_CONFIG`).
 
 ## Go → Rust Module Map
 
 | Go package / file | Rust module | Notes |
 |---|---|---|
 | `internal/config` | `src/config.rs` | YAML config loader, `claude.accounts`, `ConfigReloader` |
-| `internal/pace` | `src/pace/{mod,select}.rs` | Straight-line pacing, cell bands, cursors, pending |
+| `internal/pace` | `src/pace/{mod,select}.rs` | Straight-line pace, needed speed, cell bands, cursors, pending |
 | `internal/store` | `src/store/{mod.rs,schema.sql}` | Unified v1 SQLite schema, `rusqlite` WAL writer + reader pool |
-| `internal/chooser` | `src/chooser.rs` | `agy -p` JSON-schema chooser with `PACEYARD_ADVISOR=1` |
+| `internal/chooser` | `src/chooser.rs` | `agy -p` JSON-schema chooser with `SWARMYARD_ADVISOR=1` |
 | `internal/provider` | `src/provider/mod.rs` | `Reading`, `Window`, `Credit`, `ProviderReader` |
 | `internal/provider/claude` | `src/provider/claude.rs` | Built-in Keychain + `.credentials.json` OAuth reader (no `cswap`) |
 | `internal/provider/codex` | `src/provider/codex.rs` | `codex app-server` JSON-RPC (`read`, `redeem`, `hook_hash`) |
@@ -17,11 +17,11 @@ Paceyard is a single-binary CLI + stdio MCP server (`paceyard`) split into a reu
 | `internal/advice` | `src/advice/{mod,notify}.rs` | Free reset advice + macOS `terminal-notifier` / `osascript` |
 | `internal/hub` | `src/hub/{mod,messages,audit}.rs` | Run tokens (SHA-256), bindings, mailboxes, audit queries |
 | `internal/advisor` | `src/advisor/{mod,request,jobs,evidence,audit}.rs` | Cross-origin candidate cell, `cap-std` evidence snapshot, jobs |
-| `internal/server` | `src/server/{mod,plan,hub,advisor}.rs` | `rmcp` stdio MCP server (`PaceyardServer`) |
+| `internal/server` | `src/server/{mod,plan,hub,advisor}.rs` | `rmcp` stdio MCP server (`SwarmyardServer`) |
 | `internal/guard` | `src/guard.rs` | `PreToolUse` hook guard (`claude`, `codex`, `agy`) |
-| `internal/install` + `skills` | `src/install/*.rs`, `src/skills.rs` | Atomic installer + backups/rollback + `skills/paceyard/SKILL.md` |
+| `internal/install` + `skills` | `src/install/*.rs`, `src/skills.rs` | Atomic installer + backups/rollback + `skills/swarmyard/SKILL.md` |
 | `internal/runner` | `src/runner/{mod,args,codex,agy,agystream,advisor}.rs` | Worker & toolless advisor launchers |
-| `internal/push` | `src/push.rs` | `PostToolUse` mailbox delivery (`<paceyard-messages>`) |
+| `internal/push` | `src/push.rs` | `PostToolUse` mailbox delivery (`<swarmyard-messages>`) |
 | `cmd/model-pacer/*` | `src/cli/*.rs` + `src/main.rs` | `CliEnv` + subcommands split per unit |
 
 ## Crate Choices
@@ -31,7 +31,6 @@ Paceyard is a single-binary CLI + stdio MCP server (`paceyard`) split into a reu
 - `tokio` (`full`): Async runtime required by `rmcp`, `reqwest`, concurrent provider collection, and `inbox`/`advice` long-polling.
 - `rusqlite` (`bundled`): In-process SQLite 3 with WAL, `BEGIN IMMEDIATE`, `RETURNING`, and zero external `libsqlite3` version drift.
 - `reqwest` (`json`, default `rustls`): Read-only HTTPS `GET /api/oauth/usage` calls for built-in Claude accounts.
-- `security-framework` (`cfg(target_os = "macos")`): Read-only lookup of `"Claude Code-credentials*"` generic passwords in macOS Keychain.
 - `jiff` (`serde`): Active timezone-aware timestamps (`Timestamp`, `SignedDuration`, system TZ formatting) replacing unmaintained `chrono`.
 - `serde`, `serde_json` (`raw_value`), `serde_yaml_ng`, `toml`: Config YAML, Codex TOML verification, and order/raw-preserving JSON edits.
 - `cap-std`: Capability-based `Dir` handles matching Go's `os.Root` for symlink-safe evidence snapshotting and config installation.
@@ -39,11 +38,11 @@ Paceyard is a single-binary CLI + stdio MCP server (`paceyard`) split into a reu
 
 ## Per-Process `rmcp` Tool Set
 
-`PaceyardServer` implements `rmcp::ServerHandler` directly (`get_info`, `list_tools`, `call_tool`) rather than `#[tool_router]`:
+`SwarmyardServer` implements `rmcp::ServerHandler` directly (`get_info`, `list_tools`, `call_tool`) rather than `#[tool_router]`:
 - `#[tool]` requires static literal descriptions, whereas `plan`'s description embeds startup `cfg.kind_names()`.
 - Per-process tool visibility is enforced in both `list_tools` and `call_tool` by `ToolMode`:
-  - `ToolMode::Empty` (`PACEYARD_ADVISOR=1`): `get_info` omits `tools` capability, `list_tools` returns empty `ListToolsResult`, `call_tool` rejects all calls.
-  - `ToolMode::Worker` (`PACEYARD_TOKEN` non-empty): exposes `status`, `join`, `post`, `inbox`, `run_close`, `advise`, `advice`; omits and rejects `plan`.
+  - `ToolMode::Empty` (`SWARMYARD_ADVISOR=1`): `get_info` omits `tools` capability, `list_tools` returns empty `ListToolsResult`, `call_tool` rejects all calls.
+  - `ToolMode::Worker` (`SWARMYARD_TOKEN` non-empty): exposes `status`, `join`, `post`, `inbox`, `run_close`, `advise`, `advice`; omits and rejects `plan`.
   - `ToolMode::Full`: exposes all eight tools including `plan`.
 - Tool execution errors return `Ok(CallToolResult::error(vec![Content::text(err)]))` (matching Go's `IsError: true`), while unknown/disallowed tools return `Err(McpError::invalid_params(...))` or `method_not_found`. Successful tool outputs populate both `structured_content` and JSON `content` via `CallToolResult::structured`.
 
@@ -53,7 +52,17 @@ Paceyard is a single-binary CLI + stdio MCP server (`paceyard`) split into a reu
 
 ## Config Format
 
-Keep YAML at `~/.config/paceyard/config.yaml` (`PACEYARD_CONFIG` overrides). YAML preserves inline flow maps/lists for compact routing tables (`config/default.yaml`). `providers.claude.accounts` adds optional `{name, config_dir}` entries (`CLAUDE_CONFIG_DIR` style); empty/omitted reads `~/.claude`. Active account is whichever account's canonical `config_dir` or stored OAuth credential matches `~/.claude`; `ClaudeReader` never refreshes tokens (expired = unmeasured `ok: false` window).
+Keep YAML at `~/.config/swarmyard/config.yaml` (`SWARMYARD_CONFIG` overrides). YAML preserves inline flow maps/lists for compact routing tables (`config/default.yaml`). `providers.claude.accounts` adds optional `{name, config_dir}` entries (`CLAUDE_CONFIG_DIR` style); empty/omitted reads `~/.claude`. Active account is whichever account's canonical `config_dir` or stored OAuth credential matches `~/.claude`; `ClaudeReader` never refreshes tokens (expired = unmeasured `ok: false` window).
+
+## Pacing
+
+`swarmyard` tracks both straight-line `ahead` (percentage points relative to the straight pace line) for eligibility and **needed speed** (`(target - used - pending) / time until reset`, divided by `target / window length`) for ranking models:
+
+- `1.0` means steady use from now until reset hits the target exactly; below `1.0` is ahead of pace. For example, `80%` remaining with `3` of `7` days left is `1.87x` normal speed.
+- Within a quota's pooled accounts, `swarmyard` uses fresh accounts over stale ones and takes the best pooled account (lowest `ahead`, highest `speed`). For a model with multiple quotas, it uses the most constrained quota (highest `ahead`, lowest `speed`).
+- Within the highest eligible weight band, the model with the highest needed speed wins. Models within `0.10` of the top speed count as tied: they rotate by cursor, and only those tied models are sent to the optional AI chooser (single-candidate steps skip the chooser).
+- As each step in a batch is assigned, its `pending_estimates` is added immediately so later steps see the lower speed and spread across providers automatically.
+- When every model in a cell is ahead of pace, `swarmyard` picks the one with the highest needed speed and keeps the `warning` showing when its quota frees up.
 
 ## Implementation Split (5 Disjoint Units)
 
@@ -83,11 +92,11 @@ Keep YAML at `~/.config/paceyard/config.yaml` (`PACEYARD_CONFIG` overrides). YAM
 - **Depends on:** `config::*`, `pace::*`, `store::{Store, Tx, Pending}`, `chooser::Chooser`, `advice::{Advice, evaluate}`, `provider::{Reading, Credit}`, `cli::CliEnv`.
 
 ### U4: `guard` + `install` + `skills`
-- **Owns:** `src/guard.rs`, `src/install/{mod,hooks,codex,agy,json,diff}.rs`, `src/skills.rs`, `skills/paceyard/SKILL.md`, `src/cli/{guard,install}.rs`.
+- **Owns:** `src/guard.rs`, `src/install/{mod,hooks,codex,agy,json,diff}.rs`, `src/skills.rs`, `skills/swarmyard/SKILL.md`, `src/cli/{guard,install}.rs`.
 - **Port from `ref/`:**
   - Code: `ref/internal/guard/guard.go`, `ref/internal/install/{install,hooks,codex,agy,json,diff}.go`, `ref/skills/{skills.go,model-pacer/SKILL.md}`, `ref/cmd/model-pacer/{guard,install}.go`.
   - Tests: `ref/internal/guard/{guard_test.go,review_test.go}`, `ref/internal/install/{codex_test.go,rollback_test.go}`, `ref/cmd/model-pacer/{guard_test.go,install_test.go}`.
-- **Fixtures:** Copy `ref/testdata/guard/{agy-child.json,agy-spawn.json,agy-transcript.jsonl,codex-spawn.json,codex-transcript.jsonl}` -> `tests/fixtures/guard/` (preserve external transcript schemas; test `paceyard` / `paceyard_paceyard` alongside legacy server aliases if retained).
+- **Fixtures:** Copy `ref/testdata/guard/{agy-child.json,agy-spawn.json,agy-transcript.jsonl,codex-spawn.json,codex-transcript.jsonl}` -> `tests/fixtures/guard/` (preserve external transcript schemas; test `swarmyard` / `swarmyard_swarmyard` alongside legacy server aliases if retained).
 - **Depends on:** `runner::{hook_command, shell_command, codex_hook_hash, Runner, CODEX_SESSION_CONFIG}`, `cli::CliEnv`, `TOKEN_ENV`, `ADVISOR_ENV`.
 
 ### U5: `runner` + `push` + remaining CLI commands
@@ -95,5 +104,5 @@ Keep YAML at `~/.config/paceyard/config.yaml` (`PACEYARD_CONFIG` overrides). YAM
 - **Port from `ref/`:**
   - Code: `ref/internal/runner/{runner,args,codex,agy,agystream,advisor}.go`, `ref/internal/push/hook.go`, `ref/cmd/model-pacer/{main,exec,hook,advisor,audit}.go`.
   - Tests: `ref/internal/runner/{runner,args,advisor}_test.go`, `ref/cmd/model-pacer/{exec,hook,advisor,audit}_test.go`.
-- **Fixtures:** Copy and rebrand `model-pacer`/`PACER_*`/`MODEL_PACER_*` -> `paceyard`/`PACEYARD_*` from `ref/testdata/hooks/*` -> `tests/fixtures/hooks/` and `ref/internal/runner/testdata/*` -> `tests/fixtures/runner/`.
-- **Depends on:** `config::*`, `store::Store`, `pace::Assignment`, `hub::{Hub, Agent, Participant, envelope}`, `advisor::{Jobs, JobAudit}`, `server::{Deps, hub_tool_names, fixed_config}`, `advice::DesktopNotifier`, `provider::{claude::ClaudeReader, codex::CodexClient, antigravity::AntigravityReader}`, `guard::host_online`, `skills::{SKILL_PATH, paceyard_skill}`, `cli::{collect, status, redeem, serve, guard, install}::run`.
+- **Fixtures:** Copy and rebrand `model-pacer`/`PACER_*`/`MODEL_PACER_*` -> `swarmyard`/`SWARMYARD_*` from `ref/testdata/hooks/*` -> `tests/fixtures/hooks/` and `ref/internal/runner/testdata/*` -> `tests/fixtures/runner/`.
+- **Depends on:** `config::*`, `store::Store`, `pace::Assignment`, `hub::{Hub, Agent, Participant, envelope}`, `advisor::{Jobs, JobAudit}`, `server::{Deps, hub_tool_names, fixed_config}`, `advice::DesktopNotifier`, `provider::{claude::ClaudeReader, codex::CodexClient, antigravity::AntigravityReader}`, `guard::host_online`, `skills::{SKILL_PATH, swarmyard_skill}`, `cli::{collect, status, redeem, serve, guard, install}::run`.

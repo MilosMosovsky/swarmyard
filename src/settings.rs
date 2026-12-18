@@ -1,0 +1,450 @@
+//! The settings in plain words: the one place that says what the config means
+//! to a person. The chat tools and the app both read it, and a change is
+//! reported as the difference between two readings, so what the answer says
+//! is what the file now says.
+
+use crate::config::{
+    AdvisorWho, Config, DEFAULT_DIFFICULTY, DIFFICULTIES, EFFORT_AUTO, KNOWN_EFFORTS, ModelConfig,
+    ModelEntry, ModelUse, TIERS, by_preference,
+};
+use crate::provider::product_name;
+use crate::trigger::BUILT_IN_KEYWORDS;
+use serde::{Deserialize, Serialize};
+
+const NOT_SET: &str = "not set";
+const NONE_TEXT: &str = "none";
+/// A description in an answer is cut here; the file keeps all of it.
+const SHORT_TEXT: usize = 80;
+
+/// One line of the settings: what it is and what it is now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Setting {
+    pub what: String,
+    pub value: String,
+}
+
+/// One setting that is not what it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Difference {
+    pub what: String,
+    pub old: String,
+    pub new: String,
+}
+
+fn setting(what: impl Into<String>, value: impl Into<String>) -> Setting {
+    Setting {
+        what: what.into(),
+        value: value.into(),
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+fn percent(v: f64) -> String {
+    format!("{v}%")
+}
+
+fn short(text: &str) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return NOT_SET.to_string();
+    }
+    if flat.chars().count() <= SHORT_TEXT {
+        return flat;
+    }
+    let cut: String = flat.chars().take(SHORT_TEXT - 1).collect();
+    format!("{cut}…")
+}
+
+fn model_label(id: &str, m: &ModelConfig) -> String {
+    format!("{id} ({})", product_name(&m.provider))
+}
+
+fn format_model_summary(m: &ModelConfig) -> String {
+    let efforts = if m.efforts.is_empty() {
+        "no effort flag".to_string()
+    } else {
+        format!("efforts {}", m.efforts.join("/"))
+    };
+    let quotas = format!("quotas {}", m.quotas.join("+"));
+    let use_text = match m.model_use {
+        ModelUse::Tasks => "for tasks",
+        ModelUse::OnRequest => "on request only",
+    };
+    format!(
+        "{}, id {}, {efforts}, {quotas}, {use_text}",
+        m.name, m.cli_model_id
+    )
+}
+
+fn format_entries(entries: &[ModelEntry]) -> String {
+    if entries.is_empty() {
+        NONE_TEXT.to_string()
+    } else {
+        entries
+            .iter()
+            .map(|e| format!("{} ({})", e.model, e.effort))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn format_word_list(words: &[String]) -> String {
+    if words.is_empty() {
+        NONE_TEXT.to_string()
+    } else {
+        words.join(", ")
+    }
+}
+
+/// Every setting a person can ask about, in reading order.
+pub fn describe(cfg: &Config) -> Vec<Setting> {
+    let mut out = Vec::new();
+    for (name, p) in &cfg.providers {
+        let product = product_name(name);
+        if !cfg.installed(name) {
+            out.push(setting(
+                format!("{product}: used for work"),
+                "no, it is not installed",
+            ));
+            continue;
+        }
+        out.push(setting(
+            format!("{product}: used for work"),
+            if cfg.enabled(name) { "yes" } else { "no" },
+        ));
+        out.push(setting(
+            format!("{product}: weekly quota kept for you"),
+            percent(p.reserve.unwrap_or(0.0)),
+        ));
+    }
+    for (id, m) in &cfg.models {
+        out.push(setting(
+            format!("Model {}", model_label(id, m)),
+            format_model_summary(m),
+        ));
+    }
+    for &tier in TIERS {
+        let entries = cfg.levels.get(tier).map_or(&[][..], Vec::as_slice);
+        out.push(setting(
+            format!("Level {tier}: models"),
+            format_entries(entries),
+        ));
+    }
+    for kind in cfg.kind_names() {
+        out.push(setting(
+            format!("Task {kind}: lowest level"),
+            cfg.kinds.get(&kind).map_or(NOT_SET, String::as_str),
+        ));
+        for (difficulty, entries) in cfg.cells.get(&kind).into_iter().flatten() {
+            let models: Vec<String> = by_preference(entries)
+                .iter()
+                .map(|e| format!("{} ({})", e.model, e.effort))
+                .collect();
+            out.push(setting(
+                format!("Task {kind}: pinned models ({difficulty})"),
+                if models.is_empty() {
+                    NOT_SET.to_string()
+                } else {
+                    models.join(", ")
+                },
+            ));
+        }
+        out.push(setting(
+            format!("Task {kind}: description"),
+            short(cfg.descriptions.get(&kind).map_or("", String::as_str)),
+        ));
+    }
+    out.push(setting(
+        "Swarm: share of each weekly quota",
+        percent(cfg.swarm.weekly_share),
+    ));
+    let kw_view = crate::trigger::keywords_view(&cfg.swarm.keywords);
+    let off_words: Vec<String> = kw_view
+        .built_in
+        .iter()
+        .filter(|k| !k.on)
+        .map(|k| k.word.to_string())
+        .collect();
+    out.push(setting(
+        "Swarm: built-in trigger words switched off",
+        format_word_list(&off_words),
+    ));
+    out.push(setting(
+        "Swarm: custom trigger words",
+        format_word_list(&kw_view.added),
+    ));
+    out.push(setting(
+        "Chooser (AI picks between close models)",
+        if cfg.chooser.cli_model_id.is_empty() {
+            on_off(cfg.chooser.enabled).to_string()
+        } else {
+            format!(
+                "{}, {} {}",
+                on_off(cfg.chooser.enabled),
+                product_name(&cfg.chooser.provider),
+                cfg.chooser.cli_model_id
+            )
+        },
+    ));
+    let (normal, last_resort) = cfg.effective_advisors();
+    out.push(setting("Advisor", on_off(cfg.advisor.enabled)));
+    out.push(setting(
+        "Advisor: who may advise",
+        match cfg.advisor.who {
+            AdvisorWho::OtherCompany => "another company's model (other_company)",
+            AdvisorWho::AnyOtherModel => "any other model (any_other_model)",
+        },
+    ));
+    out.push(setting(
+        "Advisor: selection",
+        if cfg.advisor.automatic {
+            "automatic (frontier models, on-request models as last resort)"
+        } else {
+            "custom list"
+        },
+    ));
+    out.push(setting("Advisor: normal models", format_entries(&normal)));
+    out.push(setting(
+        "Advisor: last-resort models",
+        format_entries(&last_resort),
+    ));
+    out.push(setting("Usage records", on_off(cfg.usage.enabled)));
+    out.push(setting("Live card", on_off(cfg.app.live_card)));
+    out
+}
+
+/// What differs between two readings of the file, in reading order of `after`
+/// and then of what was taken away.
+pub fn differences(before: &Config, after: &Config) -> Vec<Difference> {
+    let (old, new) = (describe(before), describe(after));
+    let find = |list: &[Setting], what: &str| {
+        list.iter()
+            .find(|s| s.what == what)
+            .map(|s| s.value.clone())
+            .unwrap_or_else(|| NOT_SET.to_string())
+    };
+    let mut out = Vec::new();
+    for s in &new {
+        let was = find(&old, &s.what);
+        if was != s.value {
+            out.push(Difference {
+                what: s.what.clone(),
+                old: was,
+                new: s.value.clone(),
+            });
+        }
+    }
+    for s in &old {
+        if !new.iter().any(|n| n.what == s.what) {
+            out.push(Difference {
+                what: s.what.clone(),
+                old: s.value.clone(),
+                new: NOT_SET.to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// The advisor configuration, as `snapshot.config.advisor` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct AdvisorView {
+    pub enabled: bool,
+    pub automatic: bool,
+    pub who: AdvisorWho,
+    pub normal: Vec<ModelEntry>,
+    pub last_resort: Vec<ModelEntry>,
+}
+
+pub fn advisor_view(cfg: &Config) -> AdvisorView {
+    let (normal, last_resort) = cfg.effective_advisors();
+    AdvisorView {
+        enabled: cfg.advisor.enabled,
+        automatic: cfg.advisor.automatic,
+        who: cfg.advisor.who,
+        normal,
+        last_resort,
+    }
+}
+
+/// What a person may ask for, one entry for each [`ConfigEdit`] operation. A
+/// test keeps this list and the operations the same.
+///
+/// [`ConfigEdit`]: crate::config_edit::ConfigEdit
+#[derive(Debug, Clone, Copy)]
+pub struct ChangeKind {
+    pub op: &'static str,
+    pub does: &'static str,
+    pub example: &'static str,
+}
+
+pub const CHANGES: &[ChangeKind] = &[
+    ChangeKind {
+        op: "set_level",
+        does: "Replace the model-and-effort entries of one level (light, standard or frontier).",
+        example: r#"{"op":"set_level","level":"standard","entries":[{"model":"fast","effort":"auto"}]}"#,
+    },
+    ChangeKind {
+        op: "add_model",
+        does: "Add a model with its display name, provider, CLI model ID, supported efforts, quotas, use (tasks or on_request) and initial levels.",
+        example: r#"{"op":"add_model","name":"Fast","provider":"claude","cli_model_id":"claude-fast","efforts":["low","medium","high"],"quotas":null,"use":"tasks","levels":[{"level":"light","effort":"auto"}]}"#,
+    },
+    ChangeKind {
+        op: "edit_model",
+        does: "Edit an existing model's display name, CLI model ID, supported efforts, quotas or use (switching to on_request removes it from levels, tasks and chooser).",
+        example: r#"{"op":"edit_model","model":"fast","name":"Fast Coder","efforts":["medium","high"]}"#,
+    },
+    ChangeKind {
+        op: "remove_model",
+        does: "Remove a model from the config and from any levels, task pins, advisor lists and chooser that use it.",
+        example: r#"{"op":"remove_model","model":"fast"}"#,
+    },
+    ChangeKind {
+        op: "set_kind_tier",
+        does: "Set the lowest level of models a kind of task may use (light, standard or frontier).",
+        example: r#"{"op":"set_kind_tier","kind":"docs","tier":"standard"}"#,
+    },
+    ChangeKind {
+        op: "set_pins",
+        does: "Name the models a kind of task uses, best first, for one difficulty (default, low, medium or ultrahard). An empty list removes the pin.",
+        example: r#"{"op":"set_pins","kind":"docs","difficulty":"default","models":[{"model":"fast","effort":"auto"}]}"#,
+    },
+    ChangeKind {
+        op: "set_reserve",
+        does: "Keep a share of a provider's weekly quota for the user, from 0 to 90 percent.",
+        example: r#"{"op":"set_reserve","provider":"claude","reserve":20}"#,
+    },
+    ChangeKind {
+        op: "set_provider_enabled",
+        does: "Use a provider for work, or stop using it.",
+        example: r#"{"op":"set_provider_enabled","provider":"codex","enabled":false}"#,
+    },
+    ChangeKind {
+        op: "set_chooser_enabled",
+        does: "Switch the AI that picks between models that are close on pace.",
+        example: r#"{"op":"set_chooser_enabled","enabled":false}"#,
+    },
+    ChangeKind {
+        op: "add_kind",
+        does: "Add a kind of task, with a lowest level or pinned models.",
+        example: r#"{"op":"add_kind","kind":"translation","description":"translate texts","tier":"light"}"#,
+    },
+    ChangeKind {
+        op: "set_kind_description",
+        does: "Change what a kind of task is for. An empty text removes it.",
+        example: r#"{"op":"set_kind_description","kind":"docs","description":"docs and specs"}"#,
+    },
+    ChangeKind {
+        op: "remove_kind",
+        does: "Remove a kind of task.",
+        example: r#"{"op":"remove_kind","kind":"translation"}"#,
+    },
+    ChangeKind {
+        op: "set_chooser_model",
+        does: "Choose the model of the AI that picks between close models.",
+        example: r#"{"op":"set_chooser_model","provider":"antigravity","cli_model_id":"gemini-fast-low"}"#,
+    },
+    ChangeKind {
+        op: "set_swarm_weekly_share",
+        does: "Set how much of each provider's weekly quota one swarm may use, in percent.",
+        example: r#"{"op":"set_swarm_weekly_share","weekly_share":15}"#,
+    },
+    ChangeKind {
+        op: "set_advisors",
+        does: "Save explicit normal and last-resort advisor lists, ending automatic advisor selection.",
+        example: r#"{"op":"set_advisors","normal":[{"model":"strong","effort":"auto"}],"last_resort":[]}"#,
+    },
+    ChangeKind {
+        op: "set_advisors_automatic",
+        does: "Return advisor selection to automatic (all frontier models, plus on-request models as last resort).",
+        example: r#"{"op":"set_advisors_automatic"}"#,
+    },
+    ChangeKind {
+        op: "set_advisor_who",
+        does: "Set who may answer an advisor request: another company's model (other_company) or any other model (any_other_model).",
+        example: r#"{"op":"set_advisor_who","who":"any_other_model"}"#,
+    },
+    ChangeKind {
+        op: "set_advisor_enabled",
+        does: "Switch the advisor (second opinions) on or off.",
+        example: r#"{"op":"set_advisor_enabled","enabled":false}"#,
+    },
+    ChangeKind {
+        op: "set_keyword",
+        does: "Switch a built-in swarm trigger word on or off, or add/remove your own trigger word or phrase.",
+        example: r#"{"op":"set_keyword","word":"ultracode","on":false}"#,
+    },
+    ChangeKind {
+        op: "set_usage_enabled",
+        does: "Record the tool calls of this server for the usage view, or stop recording.",
+        example: r#"{"op":"set_usage_enabled","enabled":false}"#,
+    },
+    ChangeKind {
+        op: "set_live_card",
+        does: "Show a small card in the app while agents are at work, or not.",
+        example: r#"{"op":"set_live_card","enabled":false}"#,
+    },
+];
+
+/// Names that go into a change, so nobody has to guess them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ValidValues {
+    pub levels: Vec<String>,
+    pub difficulties: Vec<String>,
+    pub providers: Vec<String>,
+    /// Models with `use: tasks` that levels and task pins can use.
+    pub models: Vec<String>,
+    /// Models with `use: on_request` (usable as advisors, never placed in levels or task pins).
+    pub on_request_models: Vec<String>,
+    pub efforts: Vec<String>,
+    pub model_uses: Vec<String>,
+    pub advisor_who: Vec<String>,
+    pub tasks: Vec<String>,
+    pub built_in_keywords: Vec<String>,
+}
+
+pub fn valid_values(cfg: &Config) -> ValidValues {
+    let strings = |list: &[&str]| list.iter().map(|s| (*s).to_string()).collect();
+    let mut difficulties: Vec<String> = vec![DEFAULT_DIFFICULTY.to_string()];
+    difficulties.extend(DIFFICULTIES.iter().map(|d| (*d).to_string()));
+    let mut efforts = vec![EFFORT_AUTO.to_string()];
+    efforts.extend(KNOWN_EFFORTS.iter().map(|e| (*e).to_string()));
+    ValidValues {
+        levels: strings(TIERS),
+        difficulties,
+        providers: cfg.providers.keys().cloned().collect(),
+        models: cfg
+            .models
+            .iter()
+            .filter(|(_, m)| m.model_use == ModelUse::Tasks)
+            .map(|(id, _)| id.clone())
+            .collect(),
+        on_request_models: cfg
+            .models
+            .iter()
+            .filter(|(_, m)| m.model_use == ModelUse::OnRequest)
+            .map(|(id, _)| id.clone())
+            .collect(),
+        efforts,
+        model_uses: strings(&["tasks", "on_request"]),
+        advisor_who: strings(&["other_company", "any_other_model"]),
+        tasks: cfg.kind_names(),
+        built_in_keywords: BUILT_IN_KEYWORDS
+            .iter()
+            .map(|k| k.word.to_string())
+            .collect(),
+    }
+}
+
+/// Said whenever someone asks for what the tools cannot do.
+pub fn not_possible_here(path: &str) -> String {
+    format!(
+        "Allowing paid usage, turning an on-request model into a tasks model, and anything outside the config file cannot be changed with these tools. You can switch an on-request model to tasks in the app's Config tab, or edit the config file ({path}) yourself."
+    )
+}
+
+#[cfg(test)]
+mod tests;

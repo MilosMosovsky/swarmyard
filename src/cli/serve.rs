@@ -1,13 +1,12 @@
-//! `paceyard serve` command: runs the MCP server over stdio.
+//! `swarmyard serve` command: runs the MCP server over stdio.
 
 use crate::cli::CliEnv;
-use crate::config::{Config, ConfigError, ConfigReloader};
-use crate::server::{PaceyardServer, ToolMode, build_server};
+use crate::server::{SwarmyardServer, ToolMode, build_server};
+use crate::usage::UsageLog;
 use crate::{ADVISOR_ENV, TOKEN_ENV, VERSION};
 use rmcp::ServiceExt;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 pub(crate) fn tool_mode_from_env(advisor_env: Option<&str>, token_env: Option<&str>) -> ToolMode {
     if advisor_env == Some("1") {
@@ -72,7 +71,7 @@ fn parse_flags(args: &[String]) -> Result<ServeFlags, String> {
 }
 
 fn print_usage(stderr: &mut dyn Write) {
-    let _ = writeln!(stderr, "usage: paceyard serve [--config PATH] [--db PATH]");
+    let _ = writeln!(stderr, "usage: swarmyard serve [--config PATH] [--db PATH]");
 }
 
 pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
@@ -100,7 +99,7 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     let mode = tool_mode_from_env(advisor_env.as_deref(), token_env.as_deref());
 
     if mode == ToolMode::Empty {
-        return run_server(env, PaceyardServer::empty(VERSION));
+        return run_server(env, SwarmyardServer::empty(VERSION));
     }
 
     let (_cfg, store) = match env.open() {
@@ -111,29 +110,20 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
         }
     };
 
-    // The server outlives edits to config.yaml, so it reloads the file when it changes.
-    let config_path = env.config_file();
-    let reader_names: Vec<String> = env.readers.keys().cloned().collect();
-    let reloader_path = config_path.clone();
-    let reloader = Arc::new(ConfigReloader::new(config_path, move || {
-        let cfg = Config::load_or_builtin(&reloader_path)?;
-        let adapters: Vec<&str> = reader_names.iter().map(String::as_str).collect();
-        cfg.require_adapters(&adapters)
-            .map_err(|e| ConfigError::Invalid {
-                path: reloader_path.display().to_string(),
-                msg: e.to_string(),
-            })?;
-        Ok(cfg)
-    }));
-    let cfg_fn: Arc<dyn Fn() -> Result<Arc<Config>, ConfigError> + Send + Sync> =
-        Arc::new(move || reloader.get());
-
-    let mut deps = env.server_deps(cfg_fn, store);
+    let mut deps = env.server_deps(env.config_source(), store.clone());
     deps.mode = mode;
-    run_server(env, build_server(deps, VERSION))
+    let mut server = build_server(deps, VERSION).with_usage(UsageLog::background(store.clone()));
+    if mode == ToolMode::Full {
+        // The settings tools change the file this server itself reads.
+        server = server.with_config_file(env.config_file());
+        if let Ok(swarm_deps) = crate::cli::swarm::deps(env, env.config_source(), store) {
+            server = server.with_swarm(swarm_deps);
+        }
+    }
+    run_server(env, server)
 }
 
-fn run_server(env: &mut CliEnv, server: PaceyardServer) -> i32 {
+fn run_server(env: &mut CliEnv, server: SwarmyardServer) -> i32 {
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(err) => {
@@ -142,7 +132,10 @@ fn run_server(env: &mut CliEnv, server: PaceyardServer) -> i32 {
         }
     };
 
-    rt.block_on(async move {
+    let code = rt.block_on(async {
+        // One for the whole time, so that no signal falls between two of them.
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
         let running = tokio::select! {
             res = server.serve(rmcp::transport::stdio()) => match res {
                 Ok(r) => r,
@@ -151,7 +144,7 @@ fn run_server(env: &mut CliEnv, server: PaceyardServer) -> i32 {
                     return 1;
                 }
             },
-            _ = shutdown_signal() => return 0,
+            _ = &mut shutdown => return 0,
         };
 
         let ct = running.cancellation_token();
@@ -163,12 +156,15 @@ fn run_server(env: &mut CliEnv, server: PaceyardServer) -> i32 {
                     1
                 }
             },
-            _ = shutdown_signal() => {
+            _ = &mut shutdown => {
                 ct.cancel();
                 0
             }
         }
-    })
+    });
+    // A thread may still wait for a line on stdin; do not wait for it in turn.
+    rt.shutdown_background();
+    code
 }
 
 async fn shutdown_signal() {
@@ -235,7 +231,7 @@ mod tests {
         for (advisor_env, token_env, want_plan, want_join) in cases {
             let mode = tool_mode_from_env(advisor_env, token_env);
             let server = match mode {
-                ToolMode::Empty => PaceyardServer::empty("test"),
+                ToolMode::Empty => SwarmyardServer::empty("test"),
                 other => env.server(other),
             };
             let (client_io, server_io) = tokio::io::duplex(65536);

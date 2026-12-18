@@ -1,8 +1,8 @@
-//! Advisor request validation, cross-origin candidate selection, and enqueueing.
+//! Advisor request validation, candidate selection, and enqueueing.
 
 use crate::BoxFuture;
 use crate::advisor::{AdvisorResult, evidence, jobs};
-use crate::config::{Cell, Config, ConfigError, DIFFICULTIES, Entry, ModelConfig};
+use crate::config::{AdvisorWho, Cell, Config, ConfigError, DIFFICULTIES, Entry, ModelConfig};
 use crate::hub::{ADVISOR_ROLE, Agent, COORDINATOR, Hub, HubError, check_advisor_limit};
 use crate::pace::{Assignment, Step};
 use crate::store::{StoreError, Tx};
@@ -16,6 +16,9 @@ use thiserror::Error;
 pub enum AdvisorError {
     #[error("no_advisor")]
     NoAdvisor,
+    /// The user's own settings leave no advisor; the sentence says where to change that.
+    #[error("{0}")]
+    Switched(&'static str),
     #[error("advisor recursion rejected")]
     RecursionRejected,
     #[error("{0}")]
@@ -78,6 +81,9 @@ impl Prepared {
     }
 }
 
+const ADVISOR_OFF: &str = "The advisor is switched off in your settings, so there is no second opinion. Turn it on under Config > Advisor in the app, or ask your assistant to switch it on.";
+const NO_ADVISOR_LEFT: &str = "No advisor is left in your settings: every eligible model is off the advisor list, excluded by the company rule, or its subscription is not in use. Change that under Config > Advisor in the app, or ask your assistant to update the advisor settings.";
+
 pub type CodexAdvisorCheck = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
 
 pub(crate) trait AdvisorConfigOps: Send + Sync {
@@ -100,7 +106,7 @@ impl AdvisorConfigOps for RealConfigOps {
     }
 }
 
-/// Authenticates the requester, resolves cross-origin candidates, and snapshots evidence.
+/// Authenticates the requester, resolves advisor candidates, and snapshots evidence.
 pub async fn prepare(
     hub: &Hub,
     cfg: &Config,
@@ -217,43 +223,71 @@ pub(crate) fn candidate_cell_with(
             "unknown difficulty {difficulty:?}"
         )));
     }
-    let mut caller = cfg.models.get(model);
-    if caller.is_none() && !model.is_empty() {
-        caller = cfg.models.values().find(|m| m.cli_model_id == model);
+    if !cfg.advisor.enabled {
+        return Err(AdvisorError::Switched(ADVISOR_OFF));
     }
-    let Some(caller) = caller else {
+    let Some((caller_id, caller)) = cfg.model_called(model) else {
         return Err(AdvisorError::InvalidRequest(format!(
             "unknown caller model {model:?}"
         )));
     };
-    let resolved_origin: &str = if origin.is_empty() {
-        ops.model_origin(caller).unwrap_or("")
+    let resolved_origin: String = if !origin.is_empty() {
+        origin.to_string()
+    } else if let Some(o) = ops.model_origin(caller) {
+        o.to_string()
+    } else if cfg.advisor.who == AdvisorWho::AnyOtherModel {
+        caller.provider.clone()
     } else {
-        origin
-    };
-    if resolved_origin.is_empty() {
         return Err(AdvisorError::InvalidRequest(format!(
             "unknown origin for caller {model:?}"
         )));
-    }
+    };
 
+    let same_as_caller = |id: &str, m: &ModelConfig| -> bool {
+        id == caller_id.as_str()
+            || (m.provider == caller.provider && m.cli_model_id == caller.cli_model_id)
+    };
+    let company_allows = |m: &ModelConfig| -> bool {
+        match cfg.advisor.who {
+            AdvisorWho::AnyOtherModel => true,
+            AdvisorWho::OtherCompany => {
+                let m_origin = ops.model_origin(m).unwrap_or("");
+                !m_origin.is_empty() && m_origin != resolved_origin
+            }
+        }
+    };
+
+    let key = match cfg.advisor.who {
+        AdvisorWho::OtherCompany => format!("advise/{resolved_origin}/{difficulty}"),
+        AdvisorWho::AnyOtherModel => format!("advise/{caller_id}/{difficulty}"),
+    };
     let mut cell = Cell {
-        key: format!("advise/{resolved_origin}/{difficulty}"),
+        stand_in: false,
+        key,
         entries: Vec::new(),
     };
     for e in ops.advisor_entries(cfg, difficulty) {
-        if let Some(m) = cfg.models.get(&e.model) {
-            let m_origin = ops.model_origin(m).unwrap_or("");
-            if !m_origin.is_empty()
-                && m_origin != resolved_origin
-                && ops.provider_enabled(cfg, &m.provider)
-            {
-                cell.entries.push(e);
-            }
+        if let Some(m) = cfg.models.get(&e.model)
+            && !same_as_caller(&e.model, m)
+            && company_allows(m)
+            && ops.provider_enabled(cfg, &m.provider)
+        {
+            cell.entries.push(e);
         }
     }
     if cell.entries.is_empty() {
-        return Err(AdvisorError::NoAdvisor);
+        let another_enabled_model_exists = cfg.models.iter().any(|(id, m)| {
+            !same_as_caller(id, m)
+                && ops.provider_enabled(cfg, &m.provider)
+                && (!cfg.advisor.automatic || company_allows(m))
+        });
+        return Err(
+            if cfg.has_advisor_exclusions() && another_enabled_model_exists {
+                AdvisorError::Switched(NO_ADVISOR_LEFT)
+            } else {
+                AdvisorError::NoAdvisor
+            },
+        );
     }
     Ok(cell)
 }
@@ -261,17 +295,12 @@ pub(crate) fn candidate_cell_with(
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use crate::config::AGY_MODEL_PREFIX;
+    use crate::config::{AGY_MODEL_PREFIX, DEFAULT_YAML};
 
     pub(crate) struct FakeConfigOps;
 
     pub(crate) fn fake_provider_origin(provider: &str) -> Option<&'static str> {
-        match provider {
-            "claude" => Some("anthropic"),
-            "codex" => Some("openai"),
-            "antigravity" => Some("google"),
-            _ => None,
-        }
+        crate::config::provider_origin(provider)
     }
 
     pub(crate) fn fake_is_agy_model_id(id: &str) -> bool {
@@ -279,31 +308,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn fake_load_default_config() -> Config {
-        let raw = include_str!("../../config/default.yaml");
-        let mut cfg: Config = serde_yaml_ng::from_str(raw).expect("parse default.yaml");
-        // Mirror Go's mergeAdvisors + applyDefaults so unit tests do not call U1's Config::load.
-        let advisors = std::mem::take(&mut cfg.advisors);
-        for (id, mut m) in advisors {
-            m.premium = true;
-            cfg.models.insert(id, m);
-        }
-        for (name, p) in &mut cfg.providers {
-            if p.enabled.is_none() {
-                p.enabled = Some(true);
-            }
-            if p.reserve.is_none() {
-                p.reserve = Some(if name == "claude" { 10.0 } else { 0.0 });
-            }
-            if p.stale_minutes == 0 {
-                p.stale_minutes = 75;
-            }
-        }
-        for m in cfg.models.values_mut() {
-            if m.quotas.is_empty() {
-                m.quotas = vec!["weekly".to_string()];
-            }
-        }
-        cfg
+        Config::from_yaml(DEFAULT_YAML, "default").expect("parse default.yaml")
     }
 
     impl AdvisorConfigOps for FakeConfigOps {
@@ -312,77 +317,58 @@ pub(crate) mod test_support {
         }
 
         fn advisor_entries(&self, cfg: &Config, difficulty: &str) -> Vec<Entry> {
-            let diff_effort = match difficulty {
-                "low" => "medium",
-                "medium" => "high",
-                "ultrahard" => "xhigh",
-                _ => "high",
-            };
-            let mut entries = Vec::new();
-            for (name, m) in &cfg.models {
-                if !m.premium && m.tier == "frontier" {
-                    let effort = if m.effort.is_empty() {
-                        diff_effort.to_string()
-                    } else {
-                        m.effort.clone()
-                    };
-                    entries.push(Entry {
-                        model: name.clone(),
-                        weight: 50,
-                        effort,
-                    });
-                }
-            }
-            if difficulty == "ultrahard" {
-                for (name, m) in &cfg.models {
-                    if m.premium && m.tier == "frontier" {
-                        let effort = if m.effort.is_empty() {
-                            diff_effort.to_string()
-                        } else {
-                            m.effort.clone()
-                        };
-                        entries.push(Entry {
-                            model: name.clone(),
-                            weight: 1,
-                            effort,
-                        });
-                    }
-                }
-            }
-            entries
+            cfg.advisor_entries(difficulty)
         }
 
         fn provider_enabled(&self, cfg: &Config, provider: &str) -> bool {
-            cfg.providers
-                .get(provider)
-                .and_then(|p| p.enabled)
-                .unwrap_or(false)
+            cfg.enabled(provider)
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{FakeConfigOps, fake_is_agy_model_id, fake_load_default_config};
+    use super::test_support::{FakeConfigOps, fake_is_agy_model_id};
     use super::*;
+    use crate::config::{ModelEntry, ModelUse};
+
+    const LEGACY_YAML: &str = r#"
+providers:
+  claude: {reserve: 10}
+  codex: {}
+  antigravity: {}
+models:
+  haiku:  {provider: claude, cli_model_id: haiku,  wrapper: claude-agent, tier: light}
+  sonnet: {provider: claude, cli_model_id: sonnet, wrapper: claude-agent, tier: standard}
+  opus:   {provider: claude, cli_model_id: opus,   wrapper: claude-agent, tier: frontier}
+  luna:   {provider: codex, cli_model_id: gpt-6-luna,    wrapper: codex-wrapper, tier: light}
+  sol:    {provider: codex, cli_model_id: gpt-6.2-sol,   wrapper: codex-wrapper, tier: standard}
+  astra:  {provider: codex, cli_model_id: gpt-6.3-astra, wrapper: codex-wrapper, tier: frontier}
+  neon-medium:    {provider: antigravity, quotas: [gemini], cli_model_id: gemini-4-neon-medium,    wrapper: agy-wrapper, tier: light,    effort: medium}
+  hydrogen-xhigh: {provider: antigravity, quotas: [gemini], cli_model_id: gemini-4-hydrogen-xhigh, wrapper: agy-wrapper, tier: frontier, effort: xhigh}
+  carbon:    {provider: antigravity, quotas: [gemini], cli_model_id: gemini-4-carbon,    wrapper: agy-wrapper, tier: frontier, effort: high}
+advisors:
+  fable: {provider: claude, cli_model_id: fable, wrapper: claude-agent, tier: frontier, quotas: [weekly, fable]}
+kinds:
+  review: frontier
+"#;
+
+    fn legacy_config() -> Config {
+        Config::from_yaml(LEGACY_YAML, "legacy").unwrap()
+    }
 
     #[test]
     fn cross_origin_frontier_cell() {
-        let mut cfg = fake_load_default_config();
+        let mut cfg = legacy_config();
         let cases: &[(&str, &str, &str, &[&str])] = &[
-            (
-                "opus",
-                "anthropic",
-                "low",
-                &["astra", "carbon-high", "hydrogen-xhigh"],
-            ),
+            ("opus", "anthropic", "low", &["astra", "carbon", "hydrogen"]),
             (
                 "gpt-6.3-astra",
                 "openai",
                 "ultrahard",
-                &["carbon-high", "hydrogen-xhigh", "opus", "fable"],
+                &["carbon", "hydrogen", "opus", "fable"],
             ),
-            ("carbon-high", "google", "medium", &["astra", "opus"]),
+            ("carbon", "google", "medium", &["astra", "opus"]),
             ("gemini-4-neon-medium", "google", "low", &["astra", "opus"]),
         ];
 
@@ -392,12 +378,14 @@ mod tests {
             let mut got = Vec::new();
             for e in &cell.entries {
                 let m = cfg.models.get(&e.model).unwrap();
-                assert_eq!(m.tier, "frontier");
                 assert_ne!(FakeConfigOps.model_origin(m), Some(origin));
-                assert_ne!(e.weight == cell.entries[0].weight, m.premium);
+                assert_ne!(
+                    e.weight == cell.entries[0].weight,
+                    m.model_use == ModelUse::OnRequest
+                );
                 assert!(!e.effort.is_empty());
                 if m.wrapper == "agy-wrapper" {
-                    assert!(fake_is_agy_model_id(&m.cli_model_id));
+                    assert!(fake_is_agy_model_id(&m.resolved_cli_model_id(&e.effort)));
                 }
                 got.push(e.model.as_str());
             }
@@ -409,6 +397,70 @@ mod tests {
         }
         assert!(matches!(
             candidate_cell_with(&cfg, "opus", "", "medium", &FakeConfigOps),
+            Err(AdvisorError::NoAdvisor)
+        ));
+    }
+
+    fn cell_of(cfg: &Config, caller: &str, difficulty: &str) -> Result<Vec<String>, AdvisorError> {
+        candidate_cell_with(cfg, caller, "", difficulty, &RealConfigOps)
+            .map(|c| c.entries.into_iter().map(|e| e.model).collect())
+    }
+
+    #[test]
+    fn custom_advisor_list_and_any_other_model_work() {
+        let mut cfg = legacy_config();
+        cfg.advisor.automatic = false;
+        cfg.advisor.normal = vec![
+            ModelEntry {
+                model: "carbon".into(),
+                effort: "auto".into(),
+            },
+            ModelEntry {
+                model: "sonnet".into(),
+                effort: "high".into(),
+            },
+        ];
+        cfg.advisor.last_resort = vec![ModelEntry {
+            model: "fable".into(),
+            effort: "auto".into(),
+        }];
+        // Under `other_company`, opus gets carbon only (sonnet is same company).
+        assert_eq!(cell_of(&cfg, "opus", "low").unwrap(), ["carbon"]);
+
+        // Under `any_other_model`, opus gets both carbon and sonnet, never opus itself.
+        cfg.advisor.who = AdvisorWho::AnyOtherModel;
+        assert_eq!(cell_of(&cfg, "opus", "low").unwrap(), ["carbon", "sonnet"]);
+        assert_eq!(cell_of(&cfg, "sonnet", "low").unwrap(), ["carbon"]);
+    }
+
+    #[test]
+    fn an_advisor_that_is_off_or_has_nobody_left_says_where_to_change_it() {
+        let mut cfg = legacy_config();
+        cfg.advisor.enabled = false;
+        let off = cell_of(&cfg, "opus", "low").unwrap_err();
+        assert!(matches!(off, AdvisorError::Switched(_)));
+        let said = off.to_string();
+        assert!(
+            said.contains("switched off") && said.contains("Config > Advisor"),
+            "{said}"
+        );
+
+        // User clears the advisor list: reports where to change it.
+        cfg.advisor.enabled = true;
+        cfg.advisor.automatic = false;
+        cfg.advisor.normal.clear();
+        cfg.advisor.last_resort.clear();
+        let none = cell_of(&cfg, "opus", "low").unwrap_err();
+        assert!(matches!(none, AdvisorError::Switched(_)), "{none}");
+        assert!(none.to_string().contains("No advisor is left"), "{none}");
+
+        // Nobody left only because other providers are disabled stays `no_advisor`.
+        let mut plain = legacy_config();
+        for provider in ["codex", "antigravity"] {
+            plain.providers.get_mut(provider).unwrap().enabled = Some(false);
+        }
+        assert!(matches!(
+            cell_of(&plain, "opus", "low"),
             Err(AdvisorError::NoAdvisor)
         ));
     }

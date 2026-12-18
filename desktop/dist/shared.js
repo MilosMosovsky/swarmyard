@@ -1,0 +1,132 @@
+'use strict';
+
+const $ = selector => document.querySelector(selector);
+const bridge = window.__TAURI__;
+const content = $('#content');
+const providers = ['claude', 'codex', 'antigravity'];
+const finite = Number.isFinite;
+let now;
+
+function el(tag, classes, text) {
+  const node = document.createElement(tag);
+  if (classes) node.className = classes;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function group(classes, ...children) {
+  const node = el('div', classes);
+  node.append(...children);
+  return node;
+}
+
+function svg(tag, attributes) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+  return node;
+}
+
+const paths = {
+  under: 'M4 4l8 8m-7 0h7V5',
+  ahead: 'M4 12l8-8M5 4h7v7',
+  even: 'M2 8h12m-5-5 5 5-5 5',
+  pause: 'M6 5.5v5M10 5.5v5M1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
+  credit: 'M2 6a6.2 6.2 0 1 1 .6 5M2 2.5V6h3.5M8 5.5v5M5.5 8h5',
+  edit: 'M3 13 13 3M5 3h8v8',
+  next: 'M6 3l5 5-5 5',
+  back: 'M10 3 5 8l5 5',
+  up: 'M3 10l5-5 5 5',
+  down: 'M3 6l5 5 5-5',
+  choose: 'M5 6l3-3 3 3M5 10l3 3 3-3',
+  add: 'M3 8h10M8 3v10',
+  remove: 'M3 8h10',
+  list: 'M2 3.5h.01M6 3.5h8M2 8h.01M6 8h8M2 12.5h.01M6 12.5h8',
+  trash: 'M2 4h12M6 4V2h4v2M4 4l.7 10h6.6L12 4M7 7v4M9 7v4',
+  check: 'M3 8.5 6.5 12 13 4.5',
+  cross: 'M4 4l8 8M12 4l-8 8',
+  run: 'M6.5 5.2v5.6L11 8zM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
+  stop: 'M6 6h4v4H6zM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
+  wait: 'M8 4.5V8l2.5 1.5M1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
+  update: 'M8 11V5M5.5 7.5 8 5l2.5 2.5M1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
+  you: 'M8 4.5V9M8 11.4v.1M1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
+};
+
+function icon(name) {
+  const node = svg('svg', { class: 'glyph', viewBox: '0 0 16 16', 'aria-hidden': true });
+  node.append(svg('path', { d: paths[name] }));
+  return node;
+}
+
+function label(value) {
+  if (!value) return '';
+  if (value === 'ui') return 'UI';
+  if (value === 'xhigh') return 'X-high';
+  if (value === 'five_hour') return '5-hour';
+  return value.charAt(0).toUpperCase() + value.slice(1).replaceAll('_', ' ');
+}
+
+function providerLogo(name) {
+  const logo = el('img', 'logo');
+  logo.alt = '';
+  logo.src = name + '.svg';
+  return logo;
+}
+
+const swarmStates = {
+  running: ['run', 'good', 'Running'],
+  paused: ['pause', 'attention', 'Paused'],
+  done: ['check', 'good', 'Done'],
+  failed: ['cross', 'bad', 'Failed'],
+  stopped: ['stop', 'quiet', 'Stopped'],
+};
+const stepStates = {
+  waiting: ['wait', 'quiet', 'Waiting'],
+  running: ['run', 'good', 'Working'],
+  done: ['check', 'good', 'Done'],
+  failed: ['cross', 'bad', 'Failed'],
+  skipped: ['remove', 'quiet', 'Skipped'],
+  conflict: ['you', 'attention', 'Not merged'],
+};
+
+function isOpen(swarm) {
+  return swarm.state === 'running' || swarm.state === 'paused';
+}
+
+function status([symbol, tone, text], live) {
+  return group('status ' + tone, icon(symbol), live || el('span', '', text));
+}
+
+// Keep ticking from the host's reading between snapshots.
+let offset = 0;
+function syncClock(timestamp) {
+  const local = Date.now();
+  offset = (Date.parse(timestamp) || local) - local;
+  tick();
+}
+
+function tick() {
+  now = Date.now() + offset;
+}
+
+function span(ms) {
+  const minutes = Math.floor(ms / 60000);
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+  if (days) return days + 'd' + (hours % 24 ? ' ' + hours % 24 + 'h' : '');
+  if (hours) return hours + 'h' + (minutes % 60 ? ' ' + minutes % 60 + 'm' : '');
+  return minutes > 0 ? minutes + 'm' : '<1m';
+}
+
+// Text that changes as time goes by, updated in place.
+function timed(text) {
+  const node = el('span', 'timed', text());
+  node.text = text;
+  return node;
+}
+
+function updateTimes() {
+  for (const node of content.querySelectorAll('.timed')) {
+    const text = node.text();
+    if (node.textContent !== text) node.textContent = text;
+  }
+}

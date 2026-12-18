@@ -14,6 +14,9 @@ use thiserror::Error;
 
 pub const SCHEMA_VERSION: i32 = 1;
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
+pub const SWARM_SCHEMA_SQL: &str = include_str!("swarm.sql");
+pub const USAGE_SCHEMA_SQL: &str = include_str!("usage.sql");
+pub const LIVE_SCHEMA_SQL: &str = include_str!("live.sql");
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(10_000);
 const MAX_READER_POOL: usize = 8;
@@ -40,7 +43,7 @@ pub struct Pending {
     pub cell: String,
 }
 
-/// Thread-safe handle to the Paceyard SQLite database.
+/// Thread-safe handle to the Swarmyard SQLite database.
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<StoreInner>,
@@ -92,6 +95,7 @@ impl Store {
             }
             tx.commit()?;
         }
+        ensure_added_tables(&mut conn)?;
 
         Ok(Self {
             inner: Arc::new(StoreInner {
@@ -106,10 +110,11 @@ impl Store {
 
     /// Open an isolated in-memory database (suitable for tests).
     pub fn open_memory() -> Result<Self, StoreError> {
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA_SQL)?;
+        ensure_added_tables(&mut conn)?;
         Ok(Self {
             inner: Arc::new(StoreInner {
                 path: PathBuf::from(":memory:"),
@@ -149,6 +154,24 @@ impl Store {
     }
 
     /// Open an existing prepared database in read-only mode.
+    /// Open for reading without creating or changing anything on disk. A missing
+    /// database, or one whose schema was never applied, reads as empty.
+    pub fn open_read_only_or_empty(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if path == Path::new(":memory:") {
+            return Self::open_memory();
+        }
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Self::open_memory(),
+            Err(e) => return Err(StoreError::Io(e)),
+            Ok(meta) => require_regular_file(path, &meta)?,
+        }
+        match Self::open_read_only(path) {
+            Err(StoreError::SchemaVersion { found: 0, .. }) => Self::open_memory(),
+            other => other,
+        }
+    }
+
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let abs = absolutize(path.as_ref())?;
         let conn = open_ro_conn(&abs, BUSY_TIMEOUT)?;
@@ -162,6 +185,10 @@ impl Store {
                 busy_timeout: BUSY_TIMEOUT,
             }),
         })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
     }
 
     pub fn save_reading(&self, reading: &Reading) -> Result<i64, StoreError> {
@@ -380,6 +407,33 @@ impl<'a> Tx<'a> {
         Ok(out)
     }
 
+    /// Successful readings taken at or after `since`, oldest first, with their windows.
+    pub fn readings_since(&self, since: Timestamp) -> Result<Vec<Reading>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, provider, taken_at, available_credits FROM readings \
+             WHERE status = ?1 AND taken_at >= ?2 ORDER BY taken_at, id",
+        )?;
+        let rows: Vec<(i64, String, i64, i64)> = stmt
+            .query_map(params![ReadingStatus::Ok.as_str(), to_ms(since)], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, provider, taken, available_credits) in rows {
+            out.push(Reading {
+                provider,
+                taken_at: from_ms(taken)?,
+                status: ReadingStatus::Ok,
+                err: String::new(),
+                windows: windows_of(self.conn, id)?,
+                credits: Vec::new(),
+                available_credits,
+                newer_err: String::new(),
+            });
+        }
+        Ok(out)
+    }
+
     pub fn pending(&self) -> Result<Vec<Pending>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT provider, quota, pct, created_at, model, cell FROM pending ORDER BY id",
@@ -428,7 +482,7 @@ impl<'a> Tx<'a> {
     }
 }
 
-/// Returns `PACEYARD_DB` or `~/.local/state/paceyard/paceyard.db`.
+/// Returns `SWARMYARD_DB` or `~/.local/state/swarmyard/swarmyard.db`.
 pub fn default_db_path() -> PathBuf {
     if let Ok(p) = std::env::var(crate::DB_ENV)
         && !p.is_empty()
@@ -445,7 +499,7 @@ pub fn home_db_path(home: &Path) -> PathBuf {
     home.join(".local")
         .join("state")
         .join(crate::APP_NAME)
-        .join("paceyard.db")
+        .join("swarmyard.db")
 }
 
 fn open_rw_conn(path: &Path, busy: Duration) -> Result<Connection, StoreError> {
@@ -476,6 +530,37 @@ fn check_version(conn: &Connection) -> Result<(), StoreError> {
             found,
             expected: SCHEMA_VERSION,
         });
+    }
+    Ok(())
+}
+
+const ADDED_SQL: [&str; 3] = [SWARM_SCHEMA_SQL, USAGE_SCHEMA_SQL, LIVE_SCHEMA_SQL];
+
+/// The tables a script creates, so that no list of them can fall behind.
+fn table_names(sql: &str) -> impl Iterator<Item = &str> {
+    sql.split("CREATE TABLE IF NOT EXISTS ")
+        .skip(1)
+        .filter_map(|rest| rest.split([' ', '(']).next())
+}
+
+/// The tables that came after version 1. They are created without raising
+/// `user_version`, so an older Swarmyard can still open the file.
+fn ensure_added_tables(conn: &mut Connection) -> Result<(), StoreError> {
+    let complete = {
+        let mut exists =
+            conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?;
+        let mut complete = true;
+        for name in ADDED_SQL.iter().flat_map(|sql| table_names(sql)) {
+            complete &= exists.exists([name])?;
+        }
+        complete
+    };
+    if !complete {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for sql in ADDED_SQL {
+            tx.execute_batch(sql)?;
+        }
+        tx.commit()?;
     }
     Ok(())
 }
@@ -586,12 +671,7 @@ fn secure_database(path: &Path, create: bool) -> Result<(), StoreError> {
             Err(e) if !suffix.is_empty() && e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(StoreError::Io(e)),
         };
-        if !meta.file_type().is_file() {
-            return Err(StoreError::Invalid(format!(
-                "{}: expected a regular database file",
-                file_path.display()
-            )));
-        }
+        require_regular_file(&file_path, &meta)?;
         if meta.permissions().mode() & 0o777 == 0o600 {
             continue;
         }
@@ -631,13 +711,17 @@ fn secure_database(path: &Path, create: bool) -> Result<(), StoreError> {
         }
     }
     let meta = std::fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
-        return Err(StoreError::Invalid(format!(
-            "{}: expected a regular database file",
-            path.display()
-        )));
+    require_regular_file(path, &meta)
+}
+
+fn require_regular_file(path: &Path, meta: &std::fs::Metadata) -> Result<(), StoreError> {
+    if meta.file_type().is_file() {
+        return Ok(());
     }
-    Ok(())
+    Err(StoreError::Invalid(format!(
+        "{}: expected a regular database file",
+        path.display()
+    )))
 }
 
 #[cfg(test)]
@@ -656,14 +740,14 @@ mod tests {
 
     fn open_temp() -> (TempDir, Store) {
         let dir = TempDir::new().unwrap();
-        let s = Store::open(dir.path().join("paceyard.db")).unwrap();
+        let s = Store::open(dir.path().join("swarmyard.db")).unwrap();
         (dir, s)
     }
 
     #[test]
     fn bounded_wait_gives_up_on_a_held_lock() {
         let (dir, _s) = open_temp();
-        let path = dir.path().join("paceyard.db");
+        let path = dir.path().join("swarmyard.db");
         let holder = rusqlite::Connection::open(&path).unwrap();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
 
@@ -859,7 +943,7 @@ mod tests {
     #[test]
     fn v1_schema_reopen_keeps_rows_and_checks_version() {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("paceyard.db");
+        let path = dir.path().join("swarmyard.db");
         let s = Store::open(&path).unwrap();
 
         // Check all consolidated v1 tables and PRAGMA user_version.
@@ -1004,7 +1088,7 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let parent = dir.path().join("state");
-        let path = parent.join("paceyard.db");
+        let path = parent.join("swarmyard.db");
         let s = Store::open(&path).unwrap();
         // Trigger WAL/SHM creation.
         s.claim_notification("init", t0()).unwrap();
@@ -1166,7 +1250,101 @@ mod tests {
         );
         assert_eq!(
             home_db_path(Path::new("/tmp/fakehome")),
-            PathBuf::from("/tmp/fakehome/.local/state/paceyard/paceyard.db")
+            PathBuf::from("/tmp/fakehome/.local/state/swarmyard/swarmyard.db")
         );
+    }
+
+    #[test]
+    fn any_one_missing_table_is_added_to_an_existing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swarmyard.db");
+        drop(Store::open(&path).unwrap());
+        let names: Vec<&str> = ADDED_SQL.iter().flat_map(|sql| table_names(sql)).collect();
+        assert!(
+            names.contains(&"swarms") && names.contains(&"run_task"),
+            "{names:?}"
+        );
+        for name in names {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; DROP TABLE {name};"))
+                .unwrap();
+            drop(conn);
+            drop(Store::open(&path).unwrap());
+            let conn = Connection::open(&path).unwrap();
+            let sql = "SELECT 1 FROM sqlite_schema WHERE name = ?1";
+            assert!(conn.prepare(sql).unwrap().exists([name]).unwrap(), "{name}");
+        }
+    }
+
+    #[test]
+    fn v1_swarm_tables_keep_user_version_and_older_reader_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("swarmyard.db");
+
+        // Simulate an older v1 database that only ran SCHEMA_SQL (no swarm tables yet).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA_SQL).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO cursors(cell, model) VALUES (?1, ?2)",
+                params!["old/key", "claude"],
+            )
+            .unwrap();
+        }
+
+        // Opening via current Store adds swarm tables idempotently while keeping user_version = 1.
+        let store = Store::open(&db_path).unwrap();
+        let ver: i32 = store
+            .view::<_, _, StoreError>(|tx| {
+                tx.conn()
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(StoreError::from)
+            })
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let has_swarm_tables: (i64, i64) = store
+            .view::<_, _, StoreError>(|tx| {
+                let s: i64 = tx.conn().query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'swarms'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let t: i64 = tx.conn().query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'swarm_tasks'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((s, t))
+            })
+            .unwrap();
+        assert_eq!(has_swarm_tables, (1, 1));
+
+        // An older reader checking user_version == 1 and reading existing tables still works.
+        let ro = Store::open_read_only(&db_path).unwrap();
+        let cursor = ro
+            .view::<_, _, StoreError>(|tx| tx.cursor("old/key"))
+            .unwrap();
+        assert_eq!(cursor.as_deref(), Some("claude"));
+
+        // Older v1 reader without swarm tables opened read-only via open_read_only works.
+        let old_only = dir.path().join("old_only.db");
+        {
+            let conn = Connection::open(&old_only).unwrap();
+            conn.execute_batch(SCHEMA_SQL).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
+        }
+        let ro_old = Store::open_read_only(&old_only).unwrap();
+        let ver_old: i32 = ro_old
+            .view::<_, _, StoreError>(|tx| {
+                tx.conn()
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(StoreError::from)
+            })
+            .unwrap();
+        assert_eq!(ver_old, SCHEMA_VERSION);
     }
 }

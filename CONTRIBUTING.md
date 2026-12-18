@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping. `paceyard` is a single Rust binary and library crate. Changes that keep it small, direct, and well-tested are easy to merge.
+Thanks for helping. `swarmyard` is a single Rust binary and library crate. Changes that keep it small, direct, and well-tested are easy to merge.
 
 ## Ground rules
 

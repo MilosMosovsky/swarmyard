@@ -1,8 +1,12 @@
 //! Loads and validates the routing configuration (YAML).
 
 use crate::provider::QUOTA_WEEKLY;
+use crate::provider::antigravity::QUOTA_GEMINI;
+use crate::provider::claude::QUOTA_FIVE_HOUR;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -10,36 +14,46 @@ use thiserror::Error;
 
 pub const DIFFICULTIES: &[&str] = &["low", "medium", "ultrahard"];
 pub const DEFAULT_DIFFICULTY: &str = "default";
+pub const EFFORT_AUTO: &str = "auto";
+pub const KNOWN_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+pub const AGY_DEFAULT_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 pub const DEFAULT_STALE_MINUTES: u64 = 75;
 pub const CLAUDE_DEFAULT_RESERVE: f64 = 10.0;
 pub const WRAPPERS: &[&str] = &["claude-agent", "codex-wrapper", "agy-wrapper"];
 pub const AGY_MODEL_PREFIX: &str = "gemini-";
 pub const TIERS: &[&str] = &["light", "standard", "frontier"];
 pub const ULTRAHARD_TIER: &str = "frontier";
+pub const MAX_DESCRIPTION_CHARS: usize = 500;
+pub const CHOOSER_PROVIDERS: &[&str] = &["claude", "codex", "antigravity"];
+pub const DEFAULT_CHOOSER_PROVIDER: &str = "antigravity";
 
 const TIER_WEIGHTS: &[i32] = &[50, 30, 10];
-const PREMIUM_WEIGHT: i32 = 1;
+const LAST_RESORT_WEIGHT: i32 = 1;
 const DEFAULT_CHOOSER_TIMEOUT_SECONDS: u64 = 45;
 const DEFAULT_USAGE_THRESHOLD: f64 = 95.0;
 const DEFAULT_MIN_HOURS_TO_RESET: f64 = 12.0;
 const DEFAULT_EXPIRY_WARNING_HOURS: f64 = 48.0;
+pub const DEFAULT_SWARM_WEEKLY_SHARE: f64 = 10.0;
+pub const MAX_SWARM_WEEKLY_SHARE: f64 = 100.0;
+const MAX_KEYWORD_CHARS: usize = 80;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("read config: {0}")]
+    #[error("Could not read config: {0}.")]
     Io(#[from] std::io::Error),
-    #[error("parse config {path}: {source}")]
+    #[error("Config {path} is not valid YAML: {source}.")]
     Parse {
         path: String,
         source: serde_yaml_ng::Error,
     },
-    #[error("config {path}: {msg}")]
+    #[error("Config {path} is not valid: {msg}")]
     Invalid { path: String, msg: String },
     #[error("{0}")]
     Message(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClaudeAccount {
     #[serde(default)]
     pub name: String,
@@ -48,12 +62,16 @@ pub struct ClaudeAccount {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     #[serde(default)]
     pub enabled: Option<bool>,
     /// Percent of the weekly quota kept free for interactive use.
     #[serde(default)]
     pub reserve: Option<f64>,
+    /// Keep using the provider at its limit, where extra usage or credits cost money.
+    #[serde(default)]
+    pub allow_paid_usage: bool,
     /// How old the newest reading may be before the provider counts as unknown.
     #[serde(default)]
     pub stale_minutes: u64,
@@ -62,8 +80,49 @@ pub struct ProviderConfig {
     pub accounts: Vec<ClaudeAccount>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Whether the pacer may give a model regular work or keep it for explicit requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelUse {
+    #[default]
+    Tasks,
+    OnRequest,
+}
+
+impl ModelUse {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tasks => "tasks",
+            Self::OnRequest => "on_request",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "tasks" => Some(Self::Tasks),
+            "on_request" => Some(Self::OnRequest),
+            _ => None,
+        }
+    }
+}
+
+fn default_auto_effort() -> String {
+    EFFORT_AUTO.to_string()
+}
+
+/// Shared `{model, effort}` entry used by levels, task pins, and advisor lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelEntry {
+    pub model: String,
+    #[serde(default = "default_auto_effort")]
+    pub effort: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelConfig {
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub provider: String,
     #[serde(default)]
@@ -71,15 +130,11 @@ pub struct ModelConfig {
     #[serde(default)]
     pub wrapper: String,
     #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
     pub quotas: Vec<String>,
-    #[serde(default)]
-    pub tier: String,
-    /// Fixed effort for models whose CLI ID carries it; empty means follow step difficulty.
-    #[serde(default)]
-    pub effort: String,
-    /// Set for models listed under `advisors`.
-    #[serde(skip)]
-    pub premium: bool,
+    #[serde(rename = "use", default)]
+    pub model_use: ModelUse,
 }
 
 impl ModelConfig {
@@ -87,23 +142,87 @@ impl ModelConfig {
         provider_origin(&self.provider)
     }
 
-    pub fn effort_for(&self, difficulty: &str) -> &str {
-        if !self.effort.is_empty() {
-            return &self.effort;
+    pub fn is_agy(&self) -> bool {
+        self.wrapper == "agy-wrapper" || self.provider == "antigravity"
+    }
+
+    /// Resolves `"auto"` (or a fixed entry effort) against what this model supports.
+    pub fn resolve_effort(&self, entry_effort: &str, difficulty: &str) -> String {
+        if self.efforts.is_empty() {
+            return String::new();
         }
-        match difficulty {
-            "low" => "medium",
-            "medium" => "high",
-            "ultrahard" => "xhigh",
-            _ => "",
+        if !entry_effort.is_empty() && entry_effort != EFFORT_AUTO {
+            return entry_effort.to_string();
         }
+        let target = difficulty_effort(difficulty);
+        if self.efforts.iter().any(|e| e == target) {
+            return target.to_string();
+        }
+        let target_idx = effort_rank(target);
+        let below = self
+            .efforts
+            .iter()
+            .filter(|e| effort_rank(e) <= target_idx)
+            .max_by_key(|e| effort_rank(e));
+        if let Some(best) = below {
+            return best.clone();
+        }
+        self.efforts
+            .iter()
+            .min_by_key(|e| effort_rank(e))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The one place that builds the CLI model ID when the CLI carries effort as a suffix.
+    pub fn resolved_cli_model_id(&self, effort: &str) -> String {
+        if self.is_agy() && !self.efforts.is_empty() && !effort.is_empty() && effort != EFFORT_AUTO
+        {
+            format!("{}-{effort}", self.cli_model_id)
+        } else {
+            self.cli_model_id.clone()
+        }
+    }
+
+    /// Matches either the base CLI model ID or any assembled Antigravity `<base>-<effort>` ID.
+    pub fn matches_cli_model_id(&self, asked: &str) -> bool {
+        if asked.is_empty() {
+            return false;
+        }
+        if self.cli_model_id == asked {
+            return true;
+        }
+        self.is_agy()
+            && self
+                .efforts
+                .iter()
+                .any(|e| self.resolved_cli_model_id(e) == asked)
     }
 }
 
+pub fn difficulty_effort(difficulty: &str) -> &'static str {
+    match difficulty {
+        "low" => "medium",
+        "medium" => "high",
+        "ultrahard" => "xhigh",
+        _ => "high",
+    }
+}
+
+fn effort_rank(effort: &str) -> usize {
+    KNOWN_EFFORTS
+        .iter()
+        .position(|e| *e == effort)
+        .unwrap_or(KNOWN_EFFORTS.len())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ChooserConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub provider: String,
     #[serde(default)]
     pub cli_model_id: String,
     #[serde(default)]
@@ -118,9 +237,12 @@ pub struct Entry {
     pub weight: i32,
     #[serde(default)]
     pub effort: String,
+    #[serde(skip)]
+    pub level: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ResetAdviceConfig {
     #[serde(default)]
     pub usage_threshold: f64,
@@ -134,6 +256,128 @@ pub struct ResetAdviceConfig {
 pub struct Cell {
     pub key: String,
     pub entries: Vec<Entry>,
+    /// The models listed for this need a CLI that is not installed; these are others.
+    pub stand_in: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmKeywordsConfig {
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub off: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmConfig {
+    #[serde(default = "default_swarm_weekly_share")]
+    pub weekly_share: f64,
+    #[serde(default)]
+    pub keywords: SwarmKeywordsConfig,
+}
+
+fn default_swarm_weekly_share() -> f64 {
+    DEFAULT_SWARM_WEEKLY_SHARE
+}
+
+impl Default for SwarmConfig {
+    fn default() -> Self {
+        Self {
+            weekly_share: DEFAULT_SWARM_WEEKLY_SHARE,
+            keywords: SwarmKeywordsConfig::default(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Who may answer a second-opinion request; never the asking model itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisorWho {
+    #[default]
+    OtherCompany,
+    AnyOtherModel,
+}
+
+impl AdvisorWho {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OtherCompany => "other_company",
+            Self::AnyOtherModel => "any_other_model",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "other_company" => Some(Self::OtherCompany),
+            "any_other_model" => Some(Self::AnyOtherModel),
+            _ => None,
+        }
+    }
+}
+
+/// How `advise` picks its helpers (`advisor:`). Without an explicit list,
+/// `automatic` is `true` and Frontier models (plus `on_request` models as last
+/// resort) are used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdvisorConfig {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default = "yes")]
+    pub automatic: bool,
+    #[serde(default)]
+    pub who: AdvisorWho,
+    #[serde(default)]
+    pub normal: Vec<ModelEntry>,
+    #[serde(default)]
+    pub last_resort: Vec<ModelEntry>,
+}
+
+impl Default for AdvisorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            automatic: true,
+            who: AdvisorWho::OtherCompany,
+            normal: Vec::new(),
+            last_resort: Vec::new(),
+        }
+    }
+}
+
+/// Usage records (`usage:`): what the user's own tool calls were, never what
+/// they said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageConfig {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+impl Default for UsageConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// The menu bar app (`app:`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppConfig {
+    /// Show a small card while agents are at work.
+    #[serde(default = "yes")]
+    pub live_card: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self { live_card: true }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,11 +387,13 @@ pub struct Config {
     #[serde(default)]
     pub models: BTreeMap<String, ModelConfig>,
     #[serde(default)]
-    pub advisors: BTreeMap<String, ModelConfig>,
+    pub levels: BTreeMap<String, Vec<ModelEntry>>,
     #[serde(default)]
     pub kinds: BTreeMap<String, String>,
     #[serde(default)]
     pub cells: BTreeMap<String, BTreeMap<String, Vec<Entry>>>,
+    #[serde(default)]
+    pub descriptions: BTreeMap<String, String>,
     #[serde(default)]
     pub chooser: ChooserConfig,
     #[serde(default)]
@@ -156,25 +402,109 @@ pub struct Config {
     pub pace_slack: f64,
     #[serde(default)]
     pub reset_advice: ResetAdviceConfig,
+    #[serde(default)]
+    pub swarm: SwarmConfig,
+    #[serde(default)]
+    pub advisor: AdvisorConfig,
+    #[serde(default)]
+    pub usage: UsageConfig,
+    #[serde(default)]
+    pub app: AppConfig,
+    /// Legacy Part H advisor switches, kept only while an old file stays in automatic mode.
+    #[serde(skip)]
+    advisor_legacy_off: BTreeSet<String>,
+    #[serde(skip)]
+    advisor_legacy_no_last_resort: bool,
+    /// Providers whose CLI is not on this Mac, as of now. Never read from or written to the file.
+    #[serde(skip)]
+    missing: BTreeSet<String>,
 }
 
-type RawDiffMap = BTreeMap<String, Option<Vec<Entry>>>;
+// ---------------------------------------------------------------------------
+// Raw YAML decoding: the one place that also reads the older file form.
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawModelConfig {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    cli_model_id: String,
+    #[serde(default)]
+    wrapper: Option<String>,
+    #[serde(default)]
+    efforts: Option<Vec<String>>,
+    #[serde(default)]
+    quotas: Vec<String>,
+    #[serde(rename = "use", default)]
+    model_use: Option<ModelUse>,
+    // Legacy fields on models (`tier:` and `effort:`), converted into `levels:`.
+    #[serde(default)]
+    tier: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCellEntry {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    weight: Option<i32>,
+    #[serde(default)]
+    effort: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSwarmConfig {
+    #[serde(default)]
+    weekly_share: Option<f64>,
+    #[serde(default)]
+    keywords: Option<SwarmKeywordsConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAdvisorConfig {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    who: Option<AdvisorWho>,
+    #[serde(default)]
+    normal: Option<Vec<ModelEntry>>,
+    #[serde(default)]
+    last_resort: Option<Vec<ModelEntry>>,
+    // Legacy Part H fields (`premium` and `models`).
+    #[serde(default)]
+    premium: Option<bool>,
+    #[serde(default)]
+    models: Option<BTreeMap<String, bool>>,
+}
+
+type RawDiffMap = BTreeMap<String, Option<Vec<RawCellEntry>>>;
 type RawCells = BTreeMap<String, Option<RawDiffMap>>;
 
-/// Raw YAML shape allowing null mapping entries (e.g. `claude:` or `foo:`) so validation
-/// handles them identically to the Go YAML loader.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawConfig {
     #[serde(default)]
     providers: BTreeMap<String, Option<ProviderConfig>>,
     #[serde(default)]
-    models: BTreeMap<String, Option<ModelConfig>>,
+    models: BTreeMap<String, Option<RawModelConfig>>,
     #[serde(default)]
-    advisors: BTreeMap<String, Option<ModelConfig>>,
+    advisors: BTreeMap<String, Option<RawModelConfig>>,
+    #[serde(default)]
+    levels: Option<BTreeMap<String, Option<Vec<ModelEntry>>>>,
     #[serde(default)]
     kinds: BTreeMap<String, String>,
     #[serde(default)]
     cells: RawCells,
+    #[serde(default)]
+    descriptions: Option<BTreeMap<String, String>>,
     #[serde(default)]
     chooser: Option<ChooserConfig>,
     #[serde(default)]
@@ -183,6 +513,118 @@ struct RawConfig {
     pace_slack: f64,
     #[serde(default)]
     reset_advice: Option<ResetAdviceConfig>,
+    #[serde(default)]
+    swarm: Option<RawSwarmConfig>,
+    #[serde(default)]
+    advisor: Option<RawAdvisorConfig>,
+    #[serde(default)]
+    usage: Option<UsageConfig>,
+    #[serde(default)]
+    app: Option<AppConfig>,
+}
+
+fn empty_levels() -> BTreeMap<String, Vec<ModelEntry>> {
+    TIERS
+        .iter()
+        .map(|t| ((*t).to_string(), Vec::new()))
+        .collect()
+}
+
+pub fn default_wrapper(provider: &str) -> &'static str {
+    match provider {
+        "claude" => "claude-agent",
+        "codex" => "codex-wrapper",
+        "antigravity" => "agy-wrapper",
+        _ => "",
+    }
+}
+
+pub fn default_quotas_for_provider(provider: &str) -> Vec<String> {
+    match provider {
+        "antigravity" => vec![QUOTA_GEMINI.to_string()],
+        _ => vec![QUOTA_WEEKLY.to_string()],
+    }
+}
+
+pub fn quota_choices_for_provider<'a>(
+    provider: &str,
+    extra: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut out: Vec<String> = match provider {
+        "claude" => vec![QUOTA_WEEKLY.to_string(), QUOTA_FIVE_HOUR.to_string()],
+        "antigravity" => vec![QUOTA_GEMINI.to_string()],
+        _ => vec![QUOTA_WEEKLY.to_string()],
+    };
+    for q in extra {
+        if !q.is_empty() && !out.iter().any(|existing| existing == q) {
+            out.push(q.to_string());
+        }
+    }
+    out
+}
+
+pub fn default_efforts_for_provider(provider: &str) -> Vec<String> {
+    let list = match provider {
+        "antigravity" => AGY_DEFAULT_EFFORTS,
+        _ => KNOWN_EFFORTS,
+    };
+    list.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub fn default_model_name(id: &str) -> String {
+    if id.chars().any(|c| c.is_uppercase()) {
+        return id.to_string();
+    }
+    let parts: Vec<String> = id
+        .split(['-', '_'])
+        .filter(|p| !p.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        id.to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// Splits an Antigravity `<base>-<effort>` CLI model ID when `<base>` is still a valid `gemini-*` ID.
+pub fn split_agy_effort_suffix(cli_model_id: &str) -> Option<(&str, &'static str)> {
+    for &effort in KNOWN_EFFORTS {
+        if let Some(base) = cli_model_id
+            .strip_suffix(effort)
+            .and_then(|s| s.strip_suffix('-'))
+            && is_agy_model_id(base)
+        {
+            return Some((base, effort));
+        }
+    }
+    None
+}
+
+/// The efforts the shipped config lists for a CLI model; empty when it has none.
+fn builtin_efforts(provider: &str, cli_model_id: &str) -> Vec<String> {
+    static BUILTIN: std::sync::OnceLock<Option<Config>> = std::sync::OnceLock::new();
+    BUILTIN
+        .get_or_init(|| Config::from_yaml(DEFAULT_YAML, "built-in default config").ok())
+        .iter()
+        .flat_map(|c| c.models.values())
+        .find(|m| m.provider == provider && m.cli_model_id == cli_model_id)
+        .map(|m| m.efforts.clone())
+        .unwrap_or_default()
+}
+
+fn default_pin_weight(index: usize) -> i32 {
+    match index {
+        0 => 50,
+        1 => 20,
+        _ => (20 - index as i32).max(1),
+    }
 }
 
 impl Config {
@@ -218,35 +660,173 @@ impl Config {
             .map(|(k, v)| (k, v.unwrap_or_default()))
             .collect();
 
+        let mut errs: Vec<String> = Vec::new();
         let mut empty_models = BTreeSet::new();
-        let mut models = BTreeMap::new();
-        for (id, m) in raw.models {
-            match m {
-                Some(mc) => {
-                    models.insert(id, mc);
-                }
-                None => {
-                    empty_models.insert(id);
+        let has_explicit_levels = raw.levels.is_some();
+        let mut levels = empty_levels();
+        if let Some(raw_levels) = raw.levels {
+            for (level, entries) in raw_levels {
+                if !TIERS.contains(&level.as_str()) {
+                    errs.push(format!(
+                        "level {level:?} must be one of {}",
+                        TIERS.join(", ")
+                    ));
+                } else {
+                    levels.insert(level, entries.unwrap_or_default());
                 }
             }
         }
 
-        let mut advisors = BTreeMap::new();
+        let any_legacy_tier = raw
+            .models
+            .values()
+            .flatten()
+            .any(|m| m.tier.is_some() || m.effort.is_some())
+            || !raw.advisors.is_empty();
+        let any_new_model_field = raw
+            .models
+            .values()
+            .flatten()
+            .any(|m| m.name.is_some() || m.efforts.is_some() || m.model_use.is_some());
+        let legacy_mode = !has_explicit_levels && (any_legacy_tier || !any_new_model_field);
+
+        let mut models = BTreeMap::new();
+        // Old Antigravity models, one per effort, that nobody gave a name of their own.
+        let mut one_per_effort: Vec<String> = Vec::new();
+        let mut all_raw_models: Vec<(String, Option<RawModelConfig>, bool)> = raw
+            .models
+            .into_iter()
+            .map(|(id, m)| (id, m, false))
+            .collect();
         for (id, m) in raw.advisors {
-            if models.contains_key(&id) || empty_models.contains(&id) {
+            if all_raw_models
+                .iter()
+                .any(|(existing, _, _)| existing == &id)
+            {
                 return Err(ConfigError::Invalid {
                     path: label.to_string(),
-                    msg: format!("model {id:?} is listed under both models and advisors"),
+                    msg: format!("model {id:?} is listed under both models and advisors."),
                 });
             }
-            match m {
-                Some(mc) => {
-                    advisors.insert(id, mc);
+            all_raw_models.push((id, m, true));
+        }
+
+        for (id, opt_rm, from_legacy_advisors) in all_raw_models {
+            let Some(rm) = opt_rm else {
+                empty_models.insert(id);
+                continue;
+            };
+            if has_explicit_levels && (rm.tier.is_some() || rm.effort.is_some()) {
+                errs.push(format!(
+                    "model {id:?}: tier and effort belong under levels, not on the model"
+                ));
+            }
+            let model_use = match (from_legacy_advisors, rm.model_use) {
+                (true, Some(ModelUse::Tasks)) => {
+                    errs.push(format!(
+                        "model {id:?}: models under advisors cannot have use: tasks"
+                    ));
+                    ModelUse::OnRequest
                 }
-                None => {
-                    empty_models.insert(id);
+                (true, _) => ModelUse::OnRequest,
+                (false, Some(u)) => u,
+                (false, None) => ModelUse::Tasks,
+            };
+            let wrapper = rm
+                .wrapper
+                .unwrap_or_else(|| default_wrapper(&rm.provider).to_string());
+            let is_agy = wrapper == "agy-wrapper" || rm.provider == "antigravity";
+
+            let (cli_model_id, efforts, legacy_entry_effort) = if !has_explicit_levels {
+                let legacy_eff = rm.effort.clone().unwrap_or_default();
+                if is_agy
+                    && rm.efforts.is_none()
+                    && let Some((base, suffix)) = split_agy_effort_suffix(&rm.cli_model_id)
+                {
+                    if !legacy_eff.is_empty() && legacy_eff != suffix {
+                        errs.push(format!(
+                            "model {id:?}: effort {legacy_eff:?} does not match cli_model_id suffix {suffix:?}"
+                        ));
+                    }
+                    if rm.name.is_none() {
+                        one_per_effort.push(id.clone());
+                    }
+                    (
+                        base.to_string(),
+                        vec![suffix.to_string()],
+                        suffix.to_string(),
+                    )
+                } else if !legacy_eff.is_empty() {
+                    let effs = rm.efforts.unwrap_or_else(|| vec![legacy_eff.clone()]);
+                    (rm.cli_model_id, effs, legacy_eff)
+                } else {
+                    let effs = rm
+                        .efforts
+                        .unwrap_or_else(|| default_efforts_for_provider(&rm.provider));
+                    (rm.cli_model_id, effs, EFFORT_AUTO.to_string())
+                }
+            } else {
+                let had_explicit_efforts = rm.efforts.is_some();
+                let effs = rm
+                    .efforts
+                    .unwrap_or_else(|| default_efforts_for_provider(&rm.provider));
+                if is_agy
+                    && had_explicit_efforts
+                    && !effs.is_empty()
+                    && split_agy_effort_suffix(&rm.cli_model_id).is_some()
+                {
+                    errs.push(format!(
+                        "model {id:?}: cli_model_id {:?} must be the base Gemini ID without an effort suffix when efforts are listed",
+                        rm.cli_model_id
+                    ));
+                }
+                (rm.cli_model_id, effs, EFFORT_AUTO.to_string())
+            };
+
+            if !has_explicit_levels {
+                match rm.tier.as_deref() {
+                    Some(t) if TIERS.contains(&t) => {
+                        if model_use == ModelUse::Tasks {
+                            levels.get_mut(t).expect("tier exists").push(ModelEntry {
+                                model: id.clone(),
+                                effort: legacy_entry_effort,
+                            });
+                        }
+                    }
+                    Some(bad) => {
+                        errs.push(format!(
+                            "model {id:?}: tier {bad:?} must be one of {}",
+                            TIERS.join(", ")
+                        ));
+                    }
+                    None if legacy_mode && model_use == ModelUse::Tasks => {
+                        errs.push(format!(
+                            "model {id:?}: tier must be one of {}",
+                            TIERS.join(", ")
+                        ));
+                    }
+                    None => {}
                 }
             }
+
+            let name = rm
+                .name
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| default_model_name(&id));
+
+            models.insert(
+                id,
+                ModelConfig {
+                    name,
+                    provider: rm.provider,
+                    cli_model_id,
+                    wrapper,
+                    efforts,
+                    quotas: rm.quotas,
+                    model_use,
+                },
+            );
         }
 
         let cells = raw
@@ -256,46 +836,202 @@ impl Config {
                 let map = by_diff
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|(diff, entries)| (diff, entries.unwrap_or_default()))
+                    .map(|(diff, entries)| {
+                        let converted = entries
+                            .unwrap_or_default()
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, e)| Entry {
+                                model: e.model,
+                                weight: e.weight.unwrap_or_else(|| default_pin_weight(idx)),
+                                effort: e.effort,
+                                level: String::new(),
+                            })
+                            .collect();
+                        (diff, converted)
+                    })
                     .collect();
                 (kind, map)
             })
             .collect();
 
+        let (swarm_share, swarm_keywords) = match raw.swarm {
+            Some(s) => (
+                s.weekly_share.unwrap_or(DEFAULT_SWARM_WEEKLY_SHARE),
+                s.keywords.unwrap_or_default(),
+            ),
+            None => (DEFAULT_SWARM_WEEKLY_SHARE, SwarmKeywordsConfig::default()),
+        };
+        let swarm = SwarmConfig {
+            weekly_share: swarm_share,
+            keywords: swarm_keywords,
+        };
+
+        let mut advisor_legacy_off = BTreeSet::new();
+        let mut advisor_legacy_no_last_resort = false;
+        let advisor = match raw.advisor {
+            None => AdvisorConfig::default(),
+            Some(ra) => {
+                let explicit = ra.normal.is_some() || ra.last_resort.is_some();
+                if explicit && (ra.premium.is_some() || ra.models.is_some()) {
+                    errs.push(
+                        "advisor: cannot combine normal/last_resort lists with legacy premium/models switches"
+                            .to_string(),
+                    );
+                }
+                if !explicit {
+                    if ra.premium == Some(false) {
+                        advisor_legacy_no_last_resort = true;
+                    }
+                    if let Some(map) = ra.models {
+                        for (m_id, on) in map {
+                            if !on {
+                                advisor_legacy_off.insert(m_id);
+                            }
+                        }
+                    }
+                }
+                AdvisorConfig {
+                    enabled: ra.enabled.unwrap_or(true),
+                    automatic: !explicit,
+                    who: ra.who.unwrap_or_default(),
+                    normal: ra.normal.unwrap_or_default(),
+                    last_resort: ra.last_resort.unwrap_or_default(),
+                }
+            }
+        };
+
         let mut cfg = Self {
             providers,
             models,
-            advisors,
+            levels,
             kinds: raw.kinds,
             cells,
+            descriptions: raw.descriptions.unwrap_or_default(),
             chooser: raw.chooser.unwrap_or_default(),
             pending_estimates: raw.pending_estimates.unwrap_or_default(),
             pace_slack: raw.pace_slack,
             reset_advice: raw.reset_advice.unwrap_or_default(),
+            swarm,
+            advisor,
+            usage: raw.usage.unwrap_or_default(),
+            app: raw.app.unwrap_or_default(),
+            advisor_legacy_off,
+            advisor_legacy_no_last_resort,
+            missing: BTreeSet::new(),
         };
 
-        cfg.merge_advisors(label)?;
         cfg.apply_defaults();
-        cfg.validate(label, &empty_models)?;
+        cfg.join_efforts(&one_per_effort);
+        cfg.validate(label, &empty_models, errs)?;
         Ok(cfg)
     }
 
-    fn merge_advisors(&mut self, label: &str) -> Result<(), ConfigError> {
-        let advisors = std::mem::take(&mut self.advisors);
-        for (id, mut m) in advisors {
-            if self.models.contains_key(&id) {
-                return Err(ConfigError::Invalid {
-                    path: label.to_string(),
-                    msg: format!("model {id:?} is listed under both models and advisors"),
-                });
+    /// The model a caller names: by its name here, its CLI ID, or the name it had
+    /// when each effort was a model of its own (`x-high`).
+    pub fn model_called(&self, asked: &str) -> Option<(&String, &ModelConfig)> {
+        self.models.get_key_value(asked).or_else(|| {
+            self.models.iter().find(|(id, m)| {
+                m.matches_cli_model_id(asked)
+                    || m.is_agy()
+                        && m.efforts.iter().any(|e| {
+                            asked
+                                .strip_suffix(e.as_str())
+                                .and_then(|s| s.strip_suffix('-'))
+                                == Some(id.as_str())
+                        })
+            })
+        })
+    }
+
+    /// Older files list one Antigravity model per effort (`x-medium`, `x-high`).
+    /// They are one model `x` with those efforts, so it can be shown and set like any other.
+    fn join_efforts(&mut self, ids: &[String]) {
+        let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for id in ids {
+            let Some(effort) = self.models[id].efforts.first() else {
+                continue;
+            };
+            if let Some(stem) = id
+                .strip_suffix(effort.as_str())
+                .and_then(|s| s.strip_suffix('-'))
+                .filter(|s| !s.is_empty())
+            {
+                groups
+                    .entry(stem.to_string())
+                    .or_default()
+                    .push((id.clone(), effort.clone()));
             }
-            m.premium = true;
-            self.models.insert(id, m);
         }
-        Ok(())
+        for (stem, members) in groups {
+            let first = self.models[&members[0].0].clone();
+            let member = |id: &str| members.iter().find(|(m, _)| m == id);
+            let alike = members.iter().all(|(id, _)| {
+                let m = &self.models[id];
+                m.cli_model_id == first.cli_model_id
+                    && m.provider == first.provider
+                    && m.wrapper == default_wrapper(&m.provider)
+                    && m.quotas == first.quotas
+                    && m.model_use == first.model_use
+                    && !self.advisor_legacy_off.contains(id)
+            });
+            // A cell names a model once, so one that pins two of them keeps them apart.
+            let pinned_twice = self.cells.values().flat_map(BTreeMap::values).any(|es| {
+                es.iter()
+                    .filter(|e| e.model == stem || member(&e.model).is_some())
+                    .count()
+                    > 1
+            });
+            if !alike || pinned_twice || self.models.contains_key(&stem) {
+                continue;
+            }
+            let entries = self
+                .levels
+                .values_mut()
+                .flatten()
+                .chain(&mut self.advisor.normal)
+                .chain(&mut self.advisor.last_resort)
+                .map(|e| (&mut e.model, &mut e.effort));
+            let pins = self
+                .cells
+                .values_mut()
+                .flat_map(BTreeMap::values_mut)
+                .flatten()
+                .map(|e| (&mut e.model, &mut e.effort));
+            for (model, effort) in entries.chain(pins) {
+                if let Some((_, fixed)) = member(model) {
+                    model.clone_from(&stem);
+                    if effort.is_empty() || effort == EFFORT_AUTO {
+                        effort.clone_from(fixed);
+                    }
+                }
+            }
+            // What the model can do, where we know it; at least what the file used.
+            let known = builtin_efforts(&first.provider, &first.cli_model_id);
+            let efforts = KNOWN_EFFORTS
+                .iter()
+                .filter(|e| known.iter().any(|k| k == *e) || members.iter().any(|(_, m)| m == *e))
+                .map(|e| (*e).to_string())
+                .collect();
+            for (id, _) in &members {
+                self.models.remove(id);
+            }
+            let name = default_model_name(&stem);
+            self.models.insert(
+                stem,
+                ModelConfig {
+                    name,
+                    efforts,
+                    ..first
+                },
+            );
+        }
     }
 
     fn apply_defaults(&mut self) {
+        for t in TIERS {
+            self.levels.entry((*t).to_string()).or_default();
+        }
         for (name, p) in &mut self.providers {
             if p.enabled.is_none() {
                 p.enabled = Some(true);
@@ -311,15 +1047,24 @@ impl Config {
                 p.stale_minutes = DEFAULT_STALE_MINUTES;
             }
         }
-        for m in self.models.values_mut() {
+        for (id, m) in &mut self.models {
+            if m.name.trim().is_empty() {
+                m.name = default_model_name(id);
+            }
+            if m.wrapper.is_empty() {
+                m.wrapper = default_wrapper(&m.provider).to_string();
+            }
             if m.quotas.is_empty() {
-                m.quotas = vec![QUOTA_WEEKLY.to_string()];
+                m.quotas = default_quotas_for_provider(&m.provider);
             }
         }
         for (diff, default_val) in [("low", 0.2), ("medium", 0.5), ("ultrahard", 1.5)] {
             self.pending_estimates
                 .entry(diff.to_string())
                 .or_insert(default_val);
+        }
+        if self.chooser.provider.is_empty() {
+            self.chooser.provider = DEFAULT_CHOOSER_PROVIDER.to_string();
         }
         if self.chooser.timeout_seconds == 0 {
             self.chooser.timeout_seconds = DEFAULT_CHOOSER_TIMEOUT_SECONDS;
@@ -335,9 +1080,12 @@ impl Config {
         }
     }
 
-    fn validate(&self, label: &str, empty_models: &BTreeSet<String>) -> Result<(), ConfigError> {
-        let mut errs: Vec<String> = Vec::new();
-
+    fn validate(
+        &self,
+        label: &str,
+        empty_models: &BTreeSet<String>,
+        mut errs: Vec<String>,
+    ) -> Result<(), ConfigError> {
         if self.providers.is_empty() {
             errs.push("no providers defined".to_string());
         }
@@ -403,21 +1151,78 @@ impl Config {
                     m.wrapper
                 ));
             }
-            if m.cli_model_id.is_empty() {
+            if m.cli_model_id.is_empty()
+                || m.cli_model_id
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+                || m.cli_model_id.starts_with('-')
+            {
                 errs.push(format!("model {id:?}: cli_model_id is required"));
             }
-            if m.wrapper == "agy-wrapper" && !is_agy_model_id(&m.cli_model_id) {
+            if m.is_agy() && !is_agy_model_id(&m.cli_model_id) {
                 errs.push(format!(
-                    "model {id:?}: agy-wrapper runs only Gemini models (cli_model_id {:?} must start with {AGY_MODEL_PREFIX:?})",
+                    "model {id:?}: Antigravity runs Gemini models only (cli_model_id {:?} must start with {AGY_MODEL_PREFIX:?})",
                     m.cli_model_id
                 ));
             }
-            if !TIERS.contains(&m.tier.as_str()) {
+            let mut seen_efforts = BTreeSet::new();
+            for eff in &m.efforts {
+                if !KNOWN_EFFORTS.contains(&eff.as_str()) {
+                    errs.push(format!(
+                        "model {id:?}: effort {eff:?} must be one of {}",
+                        KNOWN_EFFORTS.join(", ")
+                    ));
+                } else if !seen_efforts.insert(eff.as_str()) {
+                    errs.push(format!("model {id:?}: effort {eff:?} is listed twice"));
+                }
+            }
+            for q in &m.quotas {
+                if q.trim().is_empty() {
+                    errs.push(format!("model {id:?}: quota name cannot be empty"));
+                }
+            }
+        }
+
+        for (level, entries) in &self.levels {
+            if !TIERS.contains(&level.as_str()) {
                 errs.push(format!(
-                    "model {id:?}: tier {:?} must be one of {}",
-                    m.tier,
+                    "level {level:?} must be one of {}",
                     TIERS.join(", ")
                 ));
+                continue;
+            }
+            let mut seen = BTreeSet::new();
+            for e in entries {
+                match self.models.get(&e.model) {
+                    None if !empty_models.contains(&e.model) => {
+                        errs.push(format!(
+                            "level {level}: model {:?} is not defined under models",
+                            e.model
+                        ));
+                    }
+                    Some(m) => {
+                        if m.model_use == ModelUse::OnRequest {
+                            errs.push(format!(
+                                "level {level}: model {:?} is on-request only and cannot be placed in a level",
+                                e.model
+                            ));
+                        }
+                        self.validate_entry_effort(
+                            &format!("level {level}"),
+                            &e.model,
+                            m,
+                            &e.effort,
+                            &mut errs,
+                        );
+                    }
+                    None => {}
+                }
+                if !seen.insert((e.model.as_str(), e.effort.as_str())) {
+                    errs.push(format!(
+                        "level {level}: model {:?} with effort {:?} is listed twice",
+                        e.model, e.effort
+                    ));
+                }
             }
         }
 
@@ -432,11 +1237,46 @@ impl Config {
                 ));
             }
         }
-        if self.chooser.enabled && !is_agy_model_id(&self.chooser.cli_model_id) {
+        let known_kinds: BTreeSet<String> = self.kind_names().into_iter().collect();
+        for (kind, desc) in &self.descriptions {
+            if !known_kinds.contains(kind) {
+                errs.push(format!(
+                    "description {kind:?}: unknown task kind (must be under kinds or cells)"
+                ));
+            }
+            let count = desc.chars().count();
+            if count > MAX_DESCRIPTION_CHARS {
+                errs.push(format!(
+                    "description {kind:?}: at most {MAX_DESCRIPTION_CHARS} characters (got {count})"
+                ));
+            }
+        }
+        if !CHOOSER_PROVIDERS.contains(&self.chooser.provider.as_str())
+            && !self.providers.contains_key(&self.chooser.provider)
+        {
             errs.push(format!(
-                "chooser: cli_model_id {:?} must be a Gemini model (it runs through agy)",
-                self.chooser.cli_model_id
+                "chooser: provider {:?} must be one of {}",
+                self.chooser.provider,
+                CHOOSER_PROVIDERS.join(", ")
             ));
+        } else if self.chooser.enabled {
+            if self.chooser.cli_model_id.trim().is_empty() {
+                errs.push("chooser: cli_model_id is required when enabled".to_string());
+            } else if self.chooser.provider == "antigravity"
+                && !is_agy_model_id(&self.chooser.cli_model_id)
+            {
+                errs.push(format!(
+                    "chooser: cli_model_id {:?} must be a Gemini model (it runs through agy)",
+                    self.chooser.cli_model_id
+                ));
+            } else if self
+                .is_on_request_cli_model(&self.chooser.provider, &self.chooser.cli_model_id)
+            {
+                errs.push(format!(
+                    "chooser: {:?} is an on-request model and cannot be used as chooser",
+                    self.chooser.cli_model_id
+                ));
+            }
         }
 
         for (kind, by_diff) in &self.cells {
@@ -463,13 +1303,22 @@ impl Config {
                                 e.model
                             ));
                         }
-                        Some(m) if m.premium => {
-                            errs.push(format!(
-                                "cell {key}: model {:?} is advisor-only and cannot be pinned to a step",
-                                e.model
-                            ));
+                        Some(m) => {
+                            if m.model_use == ModelUse::OnRequest {
+                                errs.push(format!(
+                                    "cell {key}: model {:?} is on-request (advisor-only) and cannot be pinned to a step",
+                                    e.model
+                                ));
+                            }
+                            self.validate_entry_effort(
+                                &format!("cell {key}"),
+                                &e.model,
+                                m,
+                                &e.effort,
+                                &mut errs,
+                            );
                         }
-                        _ => {}
+                        None => {}
                     }
                     if !seen.insert(e.model.as_str()) {
                         errs.push(format!("cell {key}: model {:?} listed twice", e.model));
@@ -480,9 +1329,51 @@ impl Config {
                             e.model, e.weight
                         ));
                     }
-                    if e.effort.is_empty() {
-                        errs.push(format!("cell {key}: model {:?} needs an effort", e.model));
+                }
+            }
+        }
+
+        if !self.advisor.automatic {
+            let mut seen = BTreeSet::new();
+            for (which, list) in [
+                ("advisor.normal", &self.advisor.normal),
+                ("advisor.last_resort", &self.advisor.last_resort),
+            ] {
+                for e in list {
+                    match self.models.get(&e.model) {
+                        None if !empty_models.contains(&e.model) => {
+                            errs.push(format!(
+                                "{which}: model {:?} is not defined under models",
+                                e.model
+                            ));
+                        }
+                        Some(m) => {
+                            self.validate_entry_effort(which, &e.model, m, &e.effort, &mut errs);
+                        }
+                        None => {}
                     }
+                    if !seen.insert(e.model.as_str()) {
+                        errs.push(format!(
+                            "advisor: model {:?} is listed more than once across normal and last_resort",
+                            e.model
+                        ));
+                    }
+                }
+            }
+        }
+
+        for (which, words) in [
+            ("swarm.keywords.add", &self.swarm.keywords.add),
+            ("swarm.keywords.off", &self.swarm.keywords.off),
+        ] {
+            for w in words {
+                let trimmed = w.trim();
+                if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                    errs.push(format!("{which}: keyword cannot be empty"));
+                } else if trimmed.chars().count() > MAX_KEYWORD_CHARS {
+                    errs.push(format!(
+                        "{which}: keyword {trimmed:?} must be at most {MAX_KEYWORD_CHARS} characters"
+                    ));
                 }
             }
         }
@@ -498,18 +1389,138 @@ impl Config {
                 errs.push(format!("pending_estimates.{d} must not be negative"));
             }
         }
+        if !self.swarm.weekly_share.is_finite()
+            || self.swarm.weekly_share <= 0.0
+            || self.swarm.weekly_share > MAX_SWARM_WEEKLY_SHARE
+        {
+            errs.push(format!(
+                "swarm.weekly_share {} must be above 0 and at most {MAX_SWARM_WEEKLY_SHARE}",
+                self.swarm.weekly_share
+            ));
+        }
 
         if !errs.is_empty() {
             errs.sort();
             return Err(ConfigError::Invalid {
                 path: label.to_string(),
-                msg: format!("invalid:\n  {}", errs.join("\n  ")),
+                msg: format!("{}.", errs.join("; ")),
             });
         }
         Ok(())
     }
 
+    fn validate_entry_effort(
+        &self,
+        where_label: &str,
+        model_id: &str,
+        m: &ModelConfig,
+        effort: &str,
+        errs: &mut Vec<String>,
+    ) {
+        if effort.is_empty() {
+            errs.push(format!("{where_label}: model {model_id:?} needs an effort"));
+            return;
+        }
+        if effort == EFFORT_AUTO {
+            return;
+        }
+        if m.efforts.is_empty() {
+            errs.push(format!(
+                "{where_label}: model {model_id:?} does not take an effort (use {EFFORT_AUTO:?})"
+            ));
+        } else if !m.efforts.iter().any(|e| e == effort) {
+            errs.push(format!(
+                "{where_label}: effort {effort:?} is not supported by model {model_id:?} (supported: {}, {EFFORT_AUTO})",
+                m.efforts.join(", ")
+            ));
+        }
+    }
+
+    pub fn model_level(&self, id: &str) -> Option<&'static str> {
+        TIERS.iter().rev().copied().find(|&tier| {
+            self.levels
+                .get(tier)
+                .is_some_and(|es| es.iter().any(|e| e.model == id))
+        })
+    }
+
+    pub fn model_level_for_effort(&self, id: &str, effort: &str) -> Option<&'static str> {
+        if !effort.is_empty()
+            && effort != EFFORT_AUTO
+            && let Some(exact) = TIERS.iter().rev().copied().find(|&tier| {
+                self.levels
+                    .get(tier)
+                    .is_some_and(|es| es.iter().any(|e| e.model == id && e.effort == effort))
+            })
+        {
+            return Some(exact);
+        }
+        self.model_level(id)
+    }
+
+    fn resolve_cell_entries(&self, entries: &[Entry], difficulty: &str) -> Vec<Entry> {
+        entries
+            .iter()
+            .map(|e| {
+                let (effort, level) = match self.models.get(&e.model) {
+                    Some(m) => {
+                        let resolved = m.resolve_effort(&e.effort, difficulty);
+                        let lvl = if e.level.is_empty() {
+                            self.model_level_for_effort(&e.model, &resolved)
+                                .unwrap_or_default()
+                                .to_string()
+                        } else {
+                            e.level.clone()
+                        };
+                        (resolved, lvl)
+                    }
+                    None => (e.effort.clone(), e.level.clone()),
+                };
+                Entry {
+                    model: e.model.clone(),
+                    weight: e.weight,
+                    effort,
+                    level,
+                }
+            })
+            .collect()
+    }
+
+    /// The models for one kind of step, from the CLIs that are installed. When the
+    /// chosen ones all need a missing CLI, the closest level that has others steps in:
+    /// the same or a higher one first, then the strongest below.
     pub fn cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
+        let mut cell = self.listed_cell(kind, difficulty)?;
+        if cell.entries.is_empty() {
+            return Ok(cell);
+        }
+        let here =
+            |e: &Entry| (self.models.get(&e.model)).is_none_or(|m| self.installed(&m.provider));
+        cell.entries.retain(here);
+        if !cell.entries.is_empty() {
+            return Ok(cell);
+        }
+        let wanted = match self.kinds.get(kind) {
+            Some(tier) if difficulty != "ultrahard" => tier.as_str(),
+            _ => ULTRAHARD_TIER,
+        };
+        let at = TIERS.iter().position(|&t| t == wanted).unwrap_or(0);
+        for tier in TIERS[..=at].iter().rev() {
+            let mut entries = self.tier_entries(tier, difficulty);
+            entries.retain(here);
+            if !entries.is_empty() {
+                cell.entries = entries;
+                cell.stand_in = true;
+                return Ok(cell);
+            }
+        }
+        Err(ConfigError::Message(format!(
+            "no model for {kind:?} can run: none of the CLIs they need is installed on this Mac"
+        )))
+    }
+
+    /// The models for one kind of step as the settings list them.
+    fn listed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let by_diff = self.cells.get(kind);
         let min_tier = self.kinds.get(kind);
         if by_diff.is_none() && min_tier.is_none() {
@@ -528,13 +1539,15 @@ impl Config {
             if let Some(entries) = map.get(difficulty) {
                 return Ok(Cell {
                     key: cell_key(kind, difficulty),
-                    entries: entries.clone(),
+                    stand_in: false,
+                    entries: self.resolve_cell_entries(entries, difficulty),
                 });
             }
             if let Some(entries) = map.get(DEFAULT_DIFFICULTY) {
                 return Ok(Cell {
                     key: cell_key(kind, DEFAULT_DIFFICULTY),
-                    entries: entries.clone(),
+                    stand_in: false,
+                    entries: self.resolve_cell_entries(entries, difficulty),
                 });
             }
         }
@@ -550,21 +1563,106 @@ impl Config {
         };
         Ok(Cell {
             key: cell_key(kind, difficulty),
+            stand_in: false,
             entries: self.tier_entries(resolved_tier, difficulty),
         })
     }
 
-    pub fn advisor_entries(&self, difficulty: &str) -> Vec<Entry> {
-        let mut out = self.tier_entries(ULTRAHARD_TIER, difficulty);
-        if difficulty != "ultrahard" {
-            return out;
+    /// Effective `(normal, last_resort)` advisor lists, whether automatic or user-chosen.
+    pub fn effective_advisors(&self) -> (Vec<ModelEntry>, Vec<ModelEntry>) {
+        if !self.advisor.automatic {
+            return (
+                self.advisor.normal.clone(),
+                self.advisor.last_resort.clone(),
+            );
         }
-        for (id, m) in &self.models {
-            if m.premium {
-                out.push(Entry {
+        let mut normal: Vec<ModelEntry> = self
+            .levels
+            .get(ULTRAHARD_TIER)
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                self.models
+                    .get(&e.model)
+                    .is_some_and(|m| m.model_use == ModelUse::Tasks)
+                    && !self.advisor_legacy_off.contains(&e.model)
+            })
+            .cloned()
+            .collect();
+        // Deduplicate by model ID in automatic mode so a model listed twice in Frontier
+        // with different efforts advises once with its highest Frontier effort.
+        let mut deduped: Vec<ModelEntry> = Vec::with_capacity(normal.len());
+        for entry in normal.drain(..) {
+            if let Some(existing) = deduped.iter_mut().find(|e| e.model == entry.model) {
+                if effort_rank(&entry.effort) > effort_rank(&existing.effort) {
+                    existing.effort = entry.effort;
+                }
+            } else {
+                deduped.push(entry);
+            }
+        }
+        let last_resort = if self.advisor_legacy_no_last_resort {
+            Vec::new()
+        } else {
+            self.models
+                .iter()
+                .filter(|(_, m)| m.model_use == ModelUse::OnRequest)
+                .map(|(id, m)| ModelEntry {
                     model: id.clone(),
-                    weight: PREMIUM_WEIGHT,
-                    effort: m.effort_for(difficulty).to_string(),
+                    effort: if m.efforts.len() == 1 {
+                        m.efforts[0].clone()
+                    } else {
+                        EFFORT_AUTO.to_string()
+                    },
+                })
+                .collect()
+        };
+        (deduped, last_resort)
+    }
+
+    /// Whether an untouched legacy config switched off any automatic advisor.
+    pub fn has_advisor_exclusions(&self) -> bool {
+        !self.advisor.automatic
+            || !self.advisor_legacy_off.is_empty()
+            || self.advisor_legacy_no_last_resort
+    }
+
+    pub fn advisor_entries(&self, difficulty: &str) -> Vec<Entry> {
+        let (normal, last_resort) = self.effective_advisors();
+        let mut out = Vec::new();
+        for e in normal {
+            let Some(m) = self.models.get(&e.model) else {
+                continue;
+            };
+            let effort = m.resolve_effort(&e.effort, difficulty);
+            let level = if self.advisor.automatic {
+                ULTRAHARD_TIER.to_string()
+            } else {
+                self.model_level_for_effort(&e.model, &effort)
+                    .unwrap_or(ULTRAHARD_TIER)
+                    .to_string()
+            };
+            out.push(Entry {
+                model: e.model.clone(),
+                weight: TIER_WEIGHTS[0],
+                effort,
+                level,
+            });
+        }
+        if difficulty == "ultrahard" {
+            for e in last_resort {
+                let Some(m) = self.models.get(&e.model) else {
+                    continue;
+                };
+                let effort = m.resolve_effort(&e.effort, difficulty);
+                out.push(Entry {
+                    model: e.model.clone(),
+                    weight: LAST_RESORT_WEIGHT,
+                    effort: effort.clone(),
+                    level: self
+                        .model_level_for_effort(&e.model, &effort)
+                        .unwrap_or(ULTRAHARD_TIER)
+                        .to_string(),
                 });
             }
         }
@@ -576,22 +1674,29 @@ impl Config {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for (id, m) in &self.models {
-            if m.premium {
-                continue;
+        for (offset, &tier) in TIERS[lo..].iter().enumerate() {
+            let weight = TIER_WEIGHTS[offset];
+            for le in self.levels.get(tier).into_iter().flatten() {
+                let Some(m) = self.models.get(&le.model) else {
+                    continue;
+                };
+                if m.model_use != ModelUse::Tasks {
+                    continue;
+                }
+                out.push(Entry {
+                    model: le.model.clone(),
+                    weight,
+                    effort: m.resolve_effort(&le.effort, difficulty),
+                    level: tier.to_string(),
+                });
             }
-            let Some(pos) = TIERS.iter().position(|&t| t == m.tier) else {
-                continue;
-            };
-            if pos < lo {
-                continue;
-            }
-            out.push(Entry {
-                model: id.clone(),
-                weight: TIER_WEIGHTS[pos - lo],
-                effort: m.effort_for(difficulty).to_string(),
-            });
         }
+        out.sort_by(|a, b| {
+            a.model
+                .cmp(&b.model)
+                .then_with(|| b.weight.cmp(&a.weight))
+                .then_with(|| effort_rank(&a.effort).cmp(&effort_rank(&b.effort)))
+        });
         out
     }
 
@@ -606,6 +1711,45 @@ impl Config {
         set.into_iter().collect()
     }
 
+    /// True when `cli_model_id` on `provider` names an `on_request` model and no `tasks` model.
+    pub fn is_on_request_cli_model(&self, provider: &str, cli_model_id: &str) -> bool {
+        if cli_model_id.is_empty() {
+            return false;
+        }
+        if self.models.values().any(|m| {
+            m.model_use == ModelUse::Tasks
+                && m.provider == provider
+                && m.matches_cli_model_id(cli_model_id)
+        }) {
+            return false;
+        }
+        let asked = cli_model_id.to_lowercase();
+        let asked_parts: Vec<&str> = asked
+            .split(['-', '_', '.'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.models.iter().any(|(id, m)| {
+            if m.model_use != ModelUse::OnRequest || m.provider != provider {
+                return false;
+            }
+            let cid = m.cli_model_id.to_lowercase();
+            let mid = id.to_lowercase();
+            m.matches_cli_model_id(cli_model_id)
+                || asked == cid
+                || asked == mid
+                || asked_parts.contains(&cid.as_str())
+                || asked_parts.contains(&mid.as_str())
+        })
+    }
+
+    /// Whether `chooser` points at `model_id`.
+    pub fn chooser_uses_model(&self, model_id: &str) -> bool {
+        let Some(m) = self.models.get(model_id) else {
+            return false;
+        };
+        self.chooser.provider == m.provider && m.matches_cli_model_id(&self.chooser.cli_model_id)
+    }
+
     pub fn target(&self, provider: &str) -> f64 {
         if let Some(p) = self.providers.get(provider) {
             return 100.0 - p.reserve.unwrap_or(0.0);
@@ -613,10 +1757,35 @@ impl Config {
         100.0
     }
 
+    /// Whether a provider gets work: its CLI is installed and the user did not switch it off.
     pub fn enabled(&self, provider: &str) -> bool {
+        self.installed(provider)
+            && self
+                .providers
+                .get(provider)
+                .is_some_and(|p| p.enabled.unwrap_or(false))
+    }
+
+    /// Whether the provider's CLI is on this Mac. True for settings nobody looked it up for.
+    pub fn installed(&self, provider: &str) -> bool {
+        !self.missing.contains(provider)
+    }
+
+    /// The providers whose CLI was not found.
+    pub fn missing(&self) -> &BTreeSet<String> {
+        &self.missing
+    }
+
+    /// The same settings with a fresh answer to which CLIs are missing.
+    pub fn with_missing(mut self, missing: BTreeSet<String>) -> Self {
+        self.missing = missing;
+        self
+    }
+
+    pub fn allows_paid_usage(&self, provider: &str) -> bool {
         self.providers
             .get(provider)
-            .is_some_and(|p| p.enabled.unwrap_or(false))
+            .is_some_and(|p| p.allow_paid_usage)
     }
 
     pub fn stale_minutes(&self, provider: &str) -> u64 {
@@ -652,6 +1821,23 @@ impl Config {
     }
 }
 
+/// Pinned models with the preferred one first; equal weights keep file order.
+pub fn by_preference(entries: &[Entry]) -> Vec<&Entry> {
+    let mut out: Vec<&Entry> = entries.iter().collect();
+    out.sort_by_key(|e| std::cmp::Reverse(e.weight));
+    out
+}
+
+/// Provider order wherever providers are listed; others follow alphabetically.
+pub const PROVIDER_ORDER: &[&str] = &["claude", "codex", "antigravity"];
+
+pub fn provider_rank(name: &str) -> usize {
+    PROVIDER_ORDER
+        .iter()
+        .position(|p| *p == name)
+        .unwrap_or(PROVIDER_ORDER.len())
+}
+
 pub fn is_agy_model_id(id: &str) -> bool {
     id.starts_with(AGY_MODEL_PREFIX) && id.len() > AGY_MODEL_PREFIX.len()
 }
@@ -665,13 +1851,19 @@ pub fn provider_origin(provider: &str) -> Option<&'static str> {
     }
 }
 
-/// Returns `PACEYARD_CONFIG` or `~/.config/paceyard/config.yaml`.
-/// The routing config shipped with paceyard (`config/default.yaml`), used when
-/// the user has not written their own; `paceyard config` prints it.
+/// The other way round, for an origin that was stored.
+pub fn origin_provider(origin: &str) -> Option<&'static str> {
+    ["claude", "codex", "antigravity"]
+        .into_iter()
+        .find(|p| provider_origin(p) == Some(origin))
+}
+
+/// The routing config shipped with swarmyard (`config/default.yaml`), used when
+/// the user has not written their own; `swarmyard config` prints it.
 pub const DEFAULT_YAML: &str = include_str!("../config/default.yaml");
 
 /// Whether a missing `path` falls back to `DEFAULT_YAML`: only for the default
-/// location, however it was given (workers inherit it through PACEYARD_CONFIG).
+/// location, however it was given (workers inherit it through SWARMYARD_CONFIG).
 /// Any other missing path is an error, so a typo is not silently ignored.
 fn builtin_applies(path: &Path) -> bool {
     path == home_default_path()
@@ -686,26 +1878,64 @@ fn home_default_path() -> PathBuf {
         .join("config.yaml")
 }
 
-pub fn default_path() -> PathBuf {
-    if let Ok(p) = std::env::var(crate::CONFIG_ENV)
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
+/// Resolves the config path strictly from `get_env` (`SWARMYARD_CONFIG` or `$HOME/.config/swarmyard/config.yaml`),
+/// returning `None` when neither variable is set so hooks in isolated tests never touch the real home.
+pub fn path_from_env<F>(get_env: &F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if let Some(p) = get_env(crate::CONFIG_ENV).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
     }
-    home_default_path()
+    get_env("HOME").filter(|v| !v.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join(crate::APP_NAME)
+            .join("config.yaml")
+    })
 }
 
-/// Reloads the config file whenever its mtime or size changes.
+pub fn default_path() -> PathBuf {
+    path_from_env(&|k| std::env::var_os(k)).unwrap_or_else(home_default_path)
+}
+
+/// Reloads the config file whenever its mtime, size or identity changes.
+/// Identity (inode and change time) matters because an atomic save replaces the
+/// file: a same-length edit that lands in the same timestamp tick is still seen.
 pub struct ConfigReloader {
     path: PathBuf,
     load: Box<dyn Fn() -> Result<Config, ConfigError> + Send + Sync>,
     state: Mutex<Option<CachedConfig>>,
 }
 
-struct CachedConfig {
-    cfg: Arc<Config>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
     modified: SystemTime,
     len: u64,
+    /// (device, inode, ctime seconds, ctime nanoseconds); zeros off Unix.
+    ident: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn of(meta: &std::fs::Metadata) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let ident = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let ident = (0, 0, 0, 0);
+        Ok(Self {
+            modified: meta.modified()?,
+            len: meta.len(),
+            ident,
+        })
+    }
+}
+
+struct CachedConfig {
+    cfg: Arc<Config>,
+    stamp: FileStamp,
 }
 
 impl ConfigReloader {
@@ -722,11 +1952,15 @@ impl ConfigReloader {
 
     pub fn get(&self) -> Result<Arc<Config>, ConfigError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (modified, len) = match std::fs::metadata(&self.path) {
-            Ok(meta) => (meta.modified()?, meta.len()),
+        let stamp = match std::fs::metadata(&self.path) {
+            Ok(meta) => FileStamp::of(&meta)?,
             // No file at the default location: the built-in config, which never changes.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && builtin_applies(&self.path) => {
-                (SystemTime::UNIX_EPOCH, u64::MAX)
+                FileStamp {
+                    modified: SystemTime::UNIX_EPOCH,
+                    len: u64::MAX,
+                    ident: (0, 0, 0, 0),
+                }
             }
             Err(e) => {
                 return Err(ConfigError::Invalid {
@@ -736,16 +1970,14 @@ impl ConfigReloader {
             }
         };
         if let Some(cached) = guard.as_ref()
-            && cached.modified == modified
-            && cached.len == len
+            && cached.stamp == stamp
         {
             return Ok(Arc::clone(&cached.cfg));
         }
         let cfg = Arc::new((self.load)()?);
         *guard = Some(CachedConfig {
             cfg: Arc::clone(&cfg),
-            modified,
-            len,
+            stamp,
         });
         Ok(cfg)
     }
@@ -762,6 +1994,101 @@ fn is_difficulty(d: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    /// Verbatim pre-Part-I `config/default.yaml`, kept here permanently so Step 1's
+    /// parity proof still tests the exact old default file after `config/default.yaml`
+    /// moves to neutral Part I defaults.
+    pub(crate) const PREVIOUS_DEFAULT_YAML: &str = r#"# Swarmyard routing table.
+providers:
+  claude:
+    reserve: 10
+    accounts: []
+  codex: {}
+  antigravity: {}
+
+models:
+  haiku:  {provider: claude, cli_model_id: haiku,  wrapper: claude-agent, tier: light}
+  sonnet: {provider: claude, cli_model_id: sonnet, wrapper: claude-agent, tier: standard}
+  opus:   {provider: claude, cli_model_id: opus,   wrapper: claude-agent, tier: frontier}
+  luna:   {provider: codex, cli_model_id: gpt-6-luna,    wrapper: codex-wrapper, tier: light}
+  sol:    {provider: codex, cli_model_id: gpt-6.2-sol,   wrapper: codex-wrapper, tier: standard}
+  astra:  {provider: codex, cli_model_id: gpt-6.3-astra, wrapper: codex-wrapper, tier: frontier}
+  neon-medium:    {provider: antigravity, quotas: [gemini], cli_model_id: gemini-4-neon-medium,    wrapper: agy-wrapper, tier: light,    effort: medium}
+  neon-high:      {provider: antigravity, quotas: [gemini], cli_model_id: gemini-4-neon-high,      wrapper: agy-wrapper, tier: standard, effort: high}
+  hydrogen-high:  {provider: antigravity, quotas: [gemini], cli_model_id: gemini-4-hydrogen-high,  wrapper: agy-wrapper, tier: standard, effort: high}
+  hydrogen-xhigh: {provider: antigravity, quotas: [gemini], cli_model_id: gemini-4-hydrogen-xhigh, wrapper: agy-wrapper, tier: frontier, effort: xhigh}
+  carbon-high:    {provider: antigravity, quotas: [gemini], cli_model_id: gemini-4-carbon-high,    wrapper: agy-wrapper, tier: frontier, effort: high}
+
+advisors:
+  fable:  {provider: claude, cli_model_id: fable,  wrapper: claude-agent, tier: frontier, quotas: [weekly, fable]}
+
+kinds:
+  mechanical: light
+  triage: light
+  exploration: light
+  research: standard
+  browser: standard
+  implementation: standard
+  docs: standard
+  ui: standard
+  review: frontier
+  architecture: frontier
+  scientific: frontier
+  verification: frontier
+
+cells:
+  ui:
+    medium:
+      - {model: astra, weight: 50, effort: high}
+      - {model: opus,  weight: 20, effort: high}
+    ultrahard:
+      - {model: astra, weight: 50, effort: xhigh}
+      - {model: opus,  weight: 20, effort: xhigh}
+  animation:
+    default:
+      - {model: astra, weight: 50, effort: high}
+      - {model: opus,  weight: 20, effort: high}
+  critique:
+    default:
+      - {model: astra, weight: 50, effort: high}
+      - {model: opus,  weight: 20, effort: high}
+
+descriptions:
+  mechanical: edits, renames, formatting, file moves, boilerplate
+  triage: summarizing, classifying, extracting, log/diff triage, lookups
+  exploration: code search, test runs, collecting data from tools and APIs
+  research: web/market research that judges and ranks what it finds
+  browser: browser / computer-use steps
+  implementation: features, fixes, tests
+  docs: docs, specs, reports from established decisions
+  ui: UI/UX design, layouts, visual polish (small tweaks at low, pinned at medium+)
+  review: code review for bugs, regressions, and standards
+  architecture: system design, complex refactors, hard debugging
+  scientific: numerical computing, data analysis pipelines
+  verification: high-consequence factual checks
+  animation: animation, motion, and transitions
+  critique: screenshot or visual design critique
+
+chooser:
+  enabled: true
+  provider: antigravity
+  cli_model_id: gemini-4-neon-low
+  timeout_seconds: 45
+
+pace_slack: 2
+
+pending_estimates:
+  low: 0.2
+  medium: 0.5
+  ultrahard: 1.5
+
+reset_advice:
+  usage_threshold: 95
+  min_hours_to_reset: 12
+  expiry_warning_hours: 48
+"#;
 
     #[test]
     fn missing_default_config_falls_back_to_the_built_in_one() {
@@ -771,7 +2098,7 @@ mod tests {
         guard.remove_env(crate::CONFIG_ENV);
 
         let default = default_path();
-        assert_eq!(default, home.path().join(".config/paceyard/config.yaml"));
+        assert_eq!(default, home.path().join(".config/swarmyard/config.yaml"));
         let cfg = Config::load_or_builtin(&default).unwrap();
         assert!(!cfg.kind_names().is_empty());
         let reloader = ConfigReloader::new(default.clone(), {
@@ -780,20 +2107,16 @@ mod tests {
         });
         assert!(reloader.get().is_ok());
 
-        // A path given explicitly must exist.
         let other = home.path().join("typo.yaml");
         assert!(Config::load_or_builtin(&other).is_err());
-        // Workers inherit the default path through PACEYARD_CONFIG; it still falls back.
         guard.set_env(crate::CONFIG_ENV, &default);
         assert!(Config::load_or_builtin(&default).is_ok());
         guard.set_env(crate::CONFIG_ENV, &other);
         assert!(
             Config::load_or_builtin(&default_path()).is_err(),
-            "a path set through PACEYARD_CONFIG must exist"
+            "a path set through SWARMYARD_CONFIG must exist"
         );
     }
-    use std::fs;
-    use tempfile::TempDir;
 
     const VALID_YAML: &str = r#"
 providers:
@@ -875,7 +2198,7 @@ cells:
             ),
             (
                 "unknown wrapper",
-                VALID_YAML.replacen("wrapper: codex-wrapper, tier: standard", "wrapper: shell", 1),
+                VALID_YAML.replacen("wrapper: codex-wrapper, tier: standard", "wrapper: shell, tier: standard", 1),
             ),
             (
                 "unknown difficulty",
@@ -884,6 +2207,10 @@ cells:
             (
                 "unknown provider",
                 VALID_YAML.replacen("provider: codex,", "provider: grok,", 1),
+            ),
+            (
+                "unknown top-level key",
+                format!("{VALID_YAML}mystery: true\n"),
             ),
         ];
         for (name, body) in cases {
@@ -956,7 +2283,6 @@ cells:
 
         fs::write(&path, format!("{edited}  bad: [\n")).unwrap();
         assert!(reloader.get().is_err(), "invalid edit should be reported");
-        // Still reported on subsequent call until fixed.
         assert!(reloader.get().is_err());
     }
 
@@ -1097,7 +2423,7 @@ cells:
             TIERED_YAML.replacen("model: astra, weight", "model: fable, weight", 1)
         );
         let err = Config::from_yaml(&pinned, "pinned").unwrap_err();
-        assert!(err.to_string().contains("advisor-only"), "got {err}");
+        assert!(err.to_string().contains("on-request"), "got {err}");
 
         let adv_opus = "advisors:\n  opus: {provider: claude, cli_model_id: fable, wrapper: claude-agent, tier: frontier}\n";
         let dup = format!("{TIERED_YAML}{adv_opus}");
@@ -1186,5 +2512,642 @@ kinds: {review: frontier}
                 "{label}: want {want_sub:?}, got {err}"
             );
         }
+    }
+
+    #[test]
+    fn old_config_without_descriptions_or_chooser_provider_loads() {
+        let legacy = r#"
+providers: {claude: {}, codex: {}, antigravity: {}}
+models:
+  opus: {provider: claude, cli_model_id: opus, wrapper: claude-agent, tier: frontier}
+kinds: {review: frontier}
+chooser:
+  enabled: true
+  cli_model_id: gemini-4-neon-low
+  timeout_seconds: 45
+"#;
+        let cfg = Config::from_yaml(legacy, "legacy").unwrap();
+        assert!(cfg.descriptions.is_empty());
+        assert_eq!(cfg.chooser.provider, "antigravity");
+        assert_eq!(cfg.chooser.cli_model_id, "gemini-4-neon-low");
+    }
+
+    #[test]
+    fn descriptions_and_chooser_providers_are_validated() {
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config")
+            .join("default.yaml");
+        let cfg = Config::load(&shipped).unwrap();
+        for kind in cfg.kind_names() {
+            assert!(
+                cfg.descriptions
+                    .get(&kind)
+                    .is_some_and(|d| !d.trim().is_empty()),
+                "default config missing description for {kind}"
+            );
+        }
+
+        let five_hundred = "🚀".repeat(500);
+        let ok_500 = format!("{TIERED_YAML}descriptions:\n  review: \"{five_hundred}\"\n");
+        let parsed = Config::from_yaml(&ok_500, "ok500").unwrap();
+        assert_eq!(parsed.descriptions["review"].chars().count(), 500);
+
+        let five_zero_one = "🚀".repeat(501);
+        let bad_501 = format!("{TIERED_YAML}descriptions:\n  review: \"{five_zero_one}\"\n");
+        assert!(
+            Config::from_yaml(&bad_501, "bad501")
+                .unwrap_err()
+                .to_string()
+                .contains("500")
+        );
+
+        let unknown_desc = format!("{TIERED_YAML}descriptions:\n  ghost: nope\n");
+        assert!(
+            Config::from_yaml(&unknown_desc, "unknown_desc")
+                .unwrap_err()
+                .to_string()
+                .contains("ghost")
+        );
+
+        for (provider, model_id) in [("claude", "haiku"), ("codex", "gpt-6-luna")] {
+            let y = format!(
+                "{TIERED_YAML}chooser: {{enabled: true, provider: {provider}, cli_model_id: {model_id}}}\n"
+            );
+            let c = Config::from_yaml(&y, provider).unwrap();
+            assert_eq!(c.chooser.provider, provider);
+            assert_eq!(c.chooser.cli_model_id, model_id);
+        }
+
+        let adv = format!(
+            "{TIERED_YAML}advisors:\n  fable: {{provider: claude, cli_model_id: fable, wrapper: claude-agent, tier: frontier}}\nchooser: {{enabled: true, provider: claude, cli_model_id: fable}}\n"
+        );
+        assert!(
+            Config::from_yaml(&adv, "on_request_chooser")
+                .unwrap_err()
+                .to_string()
+                .contains("on-request")
+        );
+
+        let bad_prov =
+            format!("{TIERED_YAML}chooser: {{enabled: true, provider: grok, cli_model_id: x}}\n");
+        assert!(
+            Config::from_yaml(&bad_prov, "bad_prov")
+                .unwrap_err()
+                .to_string()
+                .contains("provider")
+        );
+
+        let agy_gpt = format!(
+            "{TIERED_YAML}chooser: {{enabled: true, provider: antigravity, cli_model_id: gpt-6-luna}}\n"
+        );
+        assert!(
+            Config::from_yaml(&agy_gpt, "agy_gpt")
+                .unwrap_err()
+                .to_string()
+                .contains("Gemini")
+        );
+    }
+
+    #[test]
+    fn a_config_without_the_new_blocks_behaves_as_before() {
+        let cfg = Config::from_yaml(TIERED_YAML, "old").unwrap();
+        assert_eq!(cfg.advisor, AdvisorConfig::default());
+        assert!(cfg.advisor.enabled && cfg.advisor.automatic);
+        assert!(cfg.usage.enabled);
+        let (normal, last_resort) = cfg.effective_advisors();
+        let normal_ids: Vec<&str> = normal.iter().map(|e| e.model.as_str()).collect();
+        assert_eq!(normal_ids, ["astra", "carbon", "opus"]);
+        assert!(last_resort.is_empty());
+    }
+
+    #[test]
+    fn legacy_advisor_block_switches_models_and_the_last_resort() {
+        let yaml = format!(
+            "{TIERED_YAML}advisors:\n  fable: {{provider: claude, cli_model_id: fable, wrapper: claude-agent, tier: frontier}}\nadvisor:\n  premium: false\n  models:\n    astra: false\n    opus: true\n    gone-model: false\nusage:\n  enabled: false\n"
+        );
+        let cfg = Config::from_yaml(&yaml, "block").unwrap();
+        assert!(cfg.advisor.enabled && cfg.advisor.automatic && !cfg.usage.enabled);
+        let (normal, last_resort) = cfg.effective_advisors();
+        let normal_ids: Vec<&str> = normal.iter().map(|e| e.model.as_str()).collect();
+        assert_eq!(normal_ids, ["carbon", "opus"]);
+        assert!(last_resort.is_empty(), "the last-resort switch is off");
+    }
+
+    #[test]
+    fn a_misspelled_advisor_or_usage_key_is_an_error_not_silence() {
+        for bad in [
+            "advisor:\n  enable: false\n",
+            "usage:\n  enabled: maybe\n",
+            "advisor:\n  models:\n    astra: perhaps\n",
+        ] {
+            let yaml = format!("{TIERED_YAML}{bad}");
+            assert!(Config::from_yaml(&yaml, "bad").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn swarm_weekly_share_defaults_and_validates() {
+        let cfg = Config::from_yaml(TIERED_YAML, "default_share").unwrap();
+        assert_eq!(cfg.swarm.weekly_share, DEFAULT_SWARM_WEEKLY_SHARE);
+
+        let custom = format!("{TIERED_YAML}swarm:\n  weekly_share: 25\n");
+        let parsed = Config::from_yaml(&custom, "custom_share").unwrap();
+        assert_eq!(parsed.swarm.weekly_share, 25.0);
+
+        for bad in ["0", "-5", "100.1"] {
+            let y = format!("{TIERED_YAML}swarm:\n  weekly_share: {bad}\n");
+            assert!(Config::from_yaml(&y, "bad_share").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn zero_models_and_empty_levels_load_cleanly() {
+        let empty = r#"
+providers:
+  claude: {}
+models: {}
+levels:
+  light: []
+  standard: []
+  frontier: []
+kinds:
+  docs: standard
+"#;
+        let cfg = Config::from_yaml(empty, "empty").unwrap();
+        assert!(cfg.models.is_empty());
+        assert_eq!(cfg.levels.len(), 3);
+        assert!(cfg.cell("docs", "medium").unwrap().entries.is_empty());
+    }
+
+    /// Step 1 proof: loads both the previous `default.yaml` and a rich legacy file
+    /// with tiers, fixed efforts, suffix IDs, pins and `advisors:`, and verifies
+    /// identical `plan` and `advise` candidates as before for every kind and difficulty.
+    #[test]
+    fn legacy_default_and_custom_files_preserve_plan_and_advise_candidates() {
+        use crate::advisor::request::{RealConfigOps, candidate_cell_with};
+
+        // 1. Previous default.yaml: check every (kind, difficulty) plan cell and every
+        //    (caller, difficulty) advise cell against exact pre-Part-I expectations.
+        let prev = Config::from_yaml(PREVIOUS_DEFAULT_YAML, "previous_default").unwrap();
+        assert_eq!(prev.models["fable"].model_use, ModelUse::OnRequest);
+        // One model per effort became one model, and the full IDs come out identical.
+        assert_eq!(prev.models["neon"].cli_model_id, "gemini-4-neon");
+        assert_eq!(
+            prev.models["neon"].resolved_cli_model_id("medium"),
+            "gemini-4-neon-medium"
+        );
+        assert_eq!(
+            prev.models["hydrogen"].resolved_cli_model_id("xhigh"),
+            "gemini-4-hydrogen-xhigh"
+        );
+
+        let resolve_tuple = |cfg: &Config, e: &Entry| {
+            let m = &cfg.models[&e.model];
+            (
+                e.model.clone(),
+                m.resolved_cli_model_id(&e.effort),
+                m.wrapper.clone(),
+                m.provider.clone(),
+                e.weight,
+                e.effort.clone(),
+            )
+        };
+
+        let expected_tier_cell = |min_tier: &str, diff: &str| {
+            let auto_eff = difficulty_effort(diff).to_string();
+            let lo = TIERS.iter().position(|&t| t == min_tier).unwrap();
+            let legacy_models: &[(&str, &str, &str, &str, &str, &str)] = &[
+                (
+                    "astra",
+                    "gpt-6.3-astra",
+                    "codex-wrapper",
+                    "codex",
+                    "frontier",
+                    "",
+                ),
+                (
+                    "carbon",
+                    "gemini-4-carbon-high",
+                    "agy-wrapper",
+                    "antigravity",
+                    "frontier",
+                    "high",
+                ),
+                ("haiku", "haiku", "claude-agent", "claude", "light", ""),
+                (
+                    "hydrogen",
+                    "gemini-4-hydrogen-high",
+                    "agy-wrapper",
+                    "antigravity",
+                    "standard",
+                    "high",
+                ),
+                (
+                    "hydrogen",
+                    "gemini-4-hydrogen-xhigh",
+                    "agy-wrapper",
+                    "antigravity",
+                    "frontier",
+                    "xhigh",
+                ),
+                ("luna", "gpt-6-luna", "codex-wrapper", "codex", "light", ""),
+                (
+                    "neon",
+                    "gemini-4-neon-medium",
+                    "agy-wrapper",
+                    "antigravity",
+                    "light",
+                    "medium",
+                ),
+                (
+                    "neon",
+                    "gemini-4-neon-high",
+                    "agy-wrapper",
+                    "antigravity",
+                    "standard",
+                    "high",
+                ),
+                ("opus", "opus", "claude-agent", "claude", "frontier", ""),
+                (
+                    "sol",
+                    "gpt-6.2-sol",
+                    "codex-wrapper",
+                    "codex",
+                    "standard",
+                    "",
+                ),
+                ("sonnet", "sonnet", "claude-agent", "claude", "standard", ""),
+            ];
+            let weights = [50, 30, 10];
+            let mut want = Vec::new();
+            for &(id, full_cid, wrap, prov, tier, fixed) in legacy_models {
+                let pos = TIERS.iter().position(|&t| t == tier).unwrap();
+                if pos < lo {
+                    continue;
+                }
+                let eff = if fixed.is_empty() {
+                    auto_eff.clone()
+                } else {
+                    fixed.to_string()
+                };
+                want.push((
+                    id.to_string(),
+                    full_cid.to_string(),
+                    wrap.to_string(),
+                    prov.to_string(),
+                    weights[pos - lo],
+                    eff,
+                ));
+            }
+            want
+        };
+
+        for kind in prev.kind_names() {
+            for &diff in DIFFICULTIES {
+                let cell = prev.cell(&kind, diff).unwrap();
+                let got: Vec<_> = cell
+                    .entries
+                    .iter()
+                    .map(|e| resolve_tuple(&prev, e))
+                    .collect();
+                let want = match (kind.as_str(), diff) {
+                    ("ui", "medium") => vec![
+                        (
+                            "astra".into(),
+                            "gpt-6.3-astra".into(),
+                            "codex-wrapper".into(),
+                            "codex".into(),
+                            50,
+                            "high".into(),
+                        ),
+                        (
+                            "opus".into(),
+                            "opus".into(),
+                            "claude-agent".into(),
+                            "claude".into(),
+                            20,
+                            "high".into(),
+                        ),
+                    ],
+                    ("ui", "ultrahard") => vec![
+                        (
+                            "astra".into(),
+                            "gpt-6.3-astra".into(),
+                            "codex-wrapper".into(),
+                            "codex".into(),
+                            50,
+                            "xhigh".into(),
+                        ),
+                        (
+                            "opus".into(),
+                            "opus".into(),
+                            "claude-agent".into(),
+                            "claude".into(),
+                            20,
+                            "xhigh".into(),
+                        ),
+                    ],
+                    ("animation" | "critique", _) => vec![
+                        (
+                            "astra".into(),
+                            "gpt-6.3-astra".into(),
+                            "codex-wrapper".into(),
+                            "codex".into(),
+                            50,
+                            "high".into(),
+                        ),
+                        (
+                            "opus".into(),
+                            "opus".into(),
+                            "claude-agent".into(),
+                            "claude".into(),
+                            20,
+                            "high".into(),
+                        ),
+                    ],
+                    (_, "ultrahard") => expected_tier_cell("frontier", diff),
+                    (k, d) => expected_tier_cell(&prev.kinds[k], d),
+                };
+                assert_eq!(got, want, "previous default.yaml {kind}/{diff}");
+            }
+        }
+
+        // Check `advise` candidates on previous default.yaml for callers across all 3 providers
+        // (both by config ID and by full CLI model ID including suffix IDs) and all difficulties.
+        for caller in [
+            "haiku",
+            "opus",
+            "gpt-6.3-astra",
+            "neon-medium",
+            "gemini-4-neon-medium",
+            "carbon-high",
+        ] {
+            let caller_origin = if matches!(caller, "haiku" | "opus") {
+                "anthropic"
+            } else if caller == "gpt-6.3-astra" {
+                "openai"
+            } else {
+                "google"
+            };
+            for &diff in DIFFICULTIES {
+                let cell = candidate_cell_with(&prev, caller, "", diff, &RealConfigOps).unwrap();
+                assert_eq!(cell.key, format!("advise/{caller_origin}/{diff}"));
+                let got: Vec<_> = cell
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        let m = &prev.models[&e.model];
+                        (
+                            e.model.clone(),
+                            m.resolved_cli_model_id(&e.effort),
+                            e.weight,
+                            e.effort.clone(),
+                        )
+                    })
+                    .collect();
+                let auto_eff = difficulty_effort(diff).to_string();
+                let mut want = Vec::new();
+                if caller_origin != "openai" {
+                    want.push(("astra".into(), "gpt-6.3-astra".into(), 50, auto_eff.clone()));
+                }
+                if caller_origin != "google" {
+                    want.push((
+                        "carbon".into(),
+                        "gemini-4-carbon-high".into(),
+                        50,
+                        "high".into(),
+                    ));
+                    want.push((
+                        "hydrogen".into(),
+                        "gemini-4-hydrogen-xhigh".into(),
+                        50,
+                        "xhigh".into(),
+                    ));
+                }
+                if caller_origin != "anthropic" {
+                    want.push(("opus".into(), "opus".into(), 50, auto_eff.clone()));
+                    if diff == "ultrahard" {
+                        want.push(("fable".into(), "fable".into(), 1, "xhigh".into()));
+                    }
+                }
+                assert_eq!(
+                    got, want,
+                    "previous default.yaml advise caller={caller} diff={diff}"
+                );
+            }
+        }
+
+        // 2. A custom legacy file with tiers, fixed efforts (both suffix and non-agy),
+        //    pins, `advisors:`, and legacy `advisor:` switches vs its new-format twin.
+        let legacy_custom = r#"
+providers:
+  claude: {reserve: 15}
+  codex: {}
+  antigravity: {}
+models:
+  c-fast:   {provider: claude, cli_model_id: c-fast-id, wrapper: claude-agent, tier: light}
+  c-fixed:  {provider: claude, cli_model_id: c-fixed-id, wrapper: claude-agent, tier: standard, effort: medium}
+  c-top:    {provider: claude, cli_model_id: c-top-id, wrapper: claude-agent, tier: frontier}
+  x-mid:    {provider: codex, cli_model_id: x-mid-id, wrapper: codex-wrapper, tier: standard}
+  x-top:    {provider: codex, cli_model_id: x-top-id, wrapper: codex-wrapper, tier: frontier}
+  g-med:    {provider: antigravity, quotas: [gemini], cli_model_id: gemini-custom-medium, wrapper: agy-wrapper, tier: light, effort: medium}
+  g-top:    {provider: antigravity, quotas: [gemini], cli_model_id: gemini-custom-xhigh, wrapper: agy-wrapper, tier: frontier, effort: xhigh}
+advisors:
+  c-reserve: {provider: claude, cli_model_id: c-reserve-id, wrapper: claude-agent, tier: frontier, quotas: [weekly, reserve_q]}
+  x-reserve: {provider: codex, cli_model_id: x-reserve-id, wrapper: codex-wrapper, tier: frontier, effort: high}
+kinds:
+  triage: light
+  docs: standard
+  review: frontier
+cells:
+  docs:
+    ultrahard:
+      - {model: x-top, weight: 50, effort: xhigh}
+      - {model: c-top, weight: 20, effort: high}
+  pinned:
+    default:
+      - {model: g-med, weight: 50, effort: medium}
+"#;
+
+        let new_twin = r#"
+providers:
+  claude: {reserve: 15}
+  codex: {}
+  antigravity: {}
+models:
+  c-fast:    {name: C Fast, provider: claude, cli_model_id: c-fast-id, efforts: [low, medium, high, xhigh, max]}
+  c-fixed:   {name: C Fixed, provider: claude, cli_model_id: c-fixed-id, efforts: [medium]}
+  c-top:     {name: C Top, provider: claude, cli_model_id: c-top-id, efforts: [low, medium, high, xhigh, max]}
+  x-mid:     {name: X Mid, provider: codex, cli_model_id: x-mid-id, efforts: [low, medium, high, xhigh, max]}
+  x-top:     {name: X Top, provider: codex, cli_model_id: x-top-id, efforts: [low, medium, high, xhigh, max]}
+  g-med:     {name: G Med, provider: antigravity, quotas: [gemini], cli_model_id: gemini-custom, efforts: [medium]}
+  g-top:     {name: G Top, provider: antigravity, quotas: [gemini], cli_model_id: gemini-custom, efforts: [xhigh]}
+  c-reserve: {name: C Reserve, provider: claude, cli_model_id: c-reserve-id, efforts: [low, medium, high, xhigh, max], quotas: [weekly, reserve_q], use: on_request}
+  x-reserve: {name: X Reserve, provider: codex, cli_model_id: x-reserve-id, efforts: [high], use: on_request}
+levels:
+  light:
+    - {model: c-fast, effort: auto}
+    - {model: g-med, effort: medium}
+  standard:
+    - {model: c-fixed, effort: medium}
+    - {model: x-mid, effort: auto}
+  frontier:
+    - {model: c-top, effort: auto}
+    - {model: g-top, effort: xhigh}
+    - {model: x-top, effort: auto}
+kinds:
+  triage: light
+  docs: standard
+  review: frontier
+cells:
+  docs:
+    ultrahard:
+      - {model: x-top, weight: 50, effort: xhigh}
+      - {model: c-top, weight: 20, effort: high}
+  pinned:
+    default:
+      - {model: g-med, weight: 50, effort: medium}
+"#;
+
+        let old_cfg = Config::from_yaml(legacy_custom, "legacy_custom").unwrap();
+        let new_cfg = Config::from_yaml(new_twin, "new_twin").unwrap();
+        assert_eq!(old_cfg.kind_names(), new_cfg.kind_names());
+        for kind in old_cfg.kind_names() {
+            for &diff in DIFFICULTIES {
+                let oc = old_cfg.cell(&kind, diff).unwrap();
+                let nc = new_cfg.cell(&kind, diff).unwrap();
+                assert_eq!(oc.key, nc.key);
+                let og: Vec<_> = oc
+                    .entries
+                    .iter()
+                    .map(|e| resolve_tuple(&old_cfg, e))
+                    .collect();
+                let ng: Vec<_> = nc
+                    .entries
+                    .iter()
+                    .map(|e| resolve_tuple(&new_cfg, e))
+                    .collect();
+                assert_eq!(og, ng, "plan cell mismatch for {kind}/{diff}");
+            }
+        }
+        for caller in ["c-fast", "x-mid", "gemini-custom-medium"] {
+            for &diff in DIFFICULTIES {
+                let oc = candidate_cell_with(&old_cfg, caller, "", diff, &RealConfigOps).unwrap();
+                let nc = candidate_cell_with(&new_cfg, caller, "", diff, &RealConfigOps).unwrap();
+                assert_eq!(oc.key, nc.key);
+                let og: Vec<_> = oc
+                    .entries
+                    .iter()
+                    .map(|e| resolve_tuple(&old_cfg, e))
+                    .collect();
+                let ng: Vec<_> = nc
+                    .entries
+                    .iter()
+                    .map(|e| resolve_tuple(&new_cfg, e))
+                    .collect();
+                assert_eq!(
+                    og, ng,
+                    "advise cell mismatch for caller={caller} diff={diff}"
+                );
+            }
+        }
+    }
+
+    const ONE_PER_EFFORT: &str = r#"
+providers: {antigravity: {}}
+models:
+  g-medium: {provider: antigravity, quotas: [gemini], cli_model_id: gemini-x-medium, tier: light}
+  g-high:   {provider: antigravity, quotas: [gemini], cli_model_id: gemini-x-high, tier: standard}
+kinds: {docs: light}
+"#;
+
+    #[test]
+    fn one_model_per_effort_becomes_one_model() {
+        let cfg = Config::from_yaml(ONE_PER_EFFORT, "t").unwrap();
+        assert_eq!(cfg.models.keys().collect::<Vec<_>>(), ["g"]);
+        assert_eq!(cfg.models["g"].name, "G");
+        assert_eq!(cfg.models["g"].efforts, ["medium", "high"]);
+        assert_eq!(cfg.levels["light"][0].effort, "medium");
+        assert_eq!(cfg.levels["standard"][0].effort, "high");
+    }
+
+    #[test]
+    fn models_that_differ_or_share_a_cell_stay_apart() {
+        for (from, to) in [
+            ("cli_model_id: gemini-x-high", "cli_model_id: gemini-y-high"),
+            ("gemini-x-high,", "gemini-x-high, name: Mine,"),
+            (
+                "kinds:",
+                "cells: {docs: {low: [{model: g-medium, effort: medium}, {model: g-high, effort: high}]}}\nkinds:",
+            ),
+            ("kinds:", "advisor: {models: {g-high: false}}\nkinds:"),
+        ] {
+            let yaml = ONE_PER_EFFORT.replace(from, to);
+            let cfg = Config::from_yaml(&yaml, "t").unwrap();
+            assert!(cfg.models.contains_key("g-high"), "{to}");
+        }
+    }
+
+    #[test]
+    fn steps_go_only_to_installed_clis() {
+        let gone = |names: &[&str]| {
+            Config::from_yaml(DEFAULT_YAML, "default")
+                .unwrap()
+                .with_missing(names.iter().map(|n| (*n).to_string()).collect())
+        };
+        let all = gone(&[]);
+        for names in [
+            &["codex"][..],
+            &["claude"],
+            &["antigravity"],
+            &["claude", "codex"],
+            &["claude", "antigravity"],
+            &["codex", "antigravity"],
+        ] {
+            let cfg = gone(names);
+            for kind in cfg.kind_names() {
+                for difficulty in DIFFICULTIES {
+                    let cell = cfg.cell(&kind, difficulty).unwrap();
+                    assert!(!cell.entries.is_empty(), "{kind}/{difficulty}");
+                    assert!(
+                        (cell.entries.iter())
+                            .all(|e| cfg.installed(&cfg.models[&e.model].provider)),
+                        "{kind}/{difficulty} without {names:?}: {cell:?}"
+                    );
+                    if !cell.stand_in {
+                        let mut listed = all.cell(&kind, difficulty).unwrap().entries;
+                        listed.retain(|e| cell.entries.contains(e));
+                        assert_eq!(listed, cell.entries);
+                    }
+                }
+            }
+        }
+        let err = gone(&["claude", "codex", "antigravity"])
+            .cell("review", "medium")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("is installed on this Mac"),
+            "{err}"
+        );
+
+        // An own list whose only model is gone: the strongest level steps in.
+        let mut cfg = gone(&["codex"]);
+        let codex = (cfg.models.iter())
+            .find(|(_, m)| m.provider == "codex")
+            .map(|(id, _)| id.clone())
+            .unwrap();
+        let only = Entry {
+            model: codex,
+            weight: 50,
+            effort: "high".to_string(),
+            level: String::new(),
+        };
+        cfg.cells.insert(
+            "review".to_string(),
+            BTreeMap::from([(DEFAULT_DIFFICULTY.to_string(), vec![only])]),
+        );
+        let cell = cfg.cell("review", "medium").unwrap();
+        assert!(cell.stand_in);
+        assert!(cell.entries.iter().all(|e| e.level == ULTRAHARD_TIER));
     }
 }

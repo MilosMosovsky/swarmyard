@@ -128,6 +128,7 @@ where
 
 pub(crate) fn handle_join(hub: &Hub, input: JoinInput) -> Result<JoinResult, ServerError> {
     let a = hub.resolve(&input.token)?;
+    hub.mark_joined(&a)?;
     Ok(JoinResult {
         run_id: a.run_id(),
         step: a.step().to_string(),

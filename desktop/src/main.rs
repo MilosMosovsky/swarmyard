@@ -1,0 +1,71 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+mod config_view;
+#[cfg(target_os = "macos")]
+mod glyph;
+mod live;
+#[cfg(target_os = "macos")]
+mod menubar;
+mod placement;
+mod popup;
+mod refresh;
+mod summary;
+mod swarm_view;
+mod tray;
+mod usage_view;
+
+use tauri_plugin_autostart::MacosLauncher;
+
+fn main() {
+    // SAFETY: nothing else runs yet, so no other thread reads the environment.
+    unsafe { swarmyard::installed::complete_path() };
+    if let Some(code) = refresh::run_if_child() {
+        std::process::exit(code);
+    }
+    tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .invoke_handler(tauri::generate_handler![
+            commands::snapshot,
+            commands::refresh,
+            commands::set_autostart,
+            commands::resize,
+            commands::hide,
+            commands::open_config,
+            commands::edit_config,
+            commands::undo_config,
+            commands::sync_clis,
+            commands::remove_from_clis,
+            commands::set_ultracode,
+            commands::control_swarm,
+            commands::open_result,
+            commands::clear_usage,
+            commands::live_snapshot,
+            commands::live_resize,
+            commands::live_hide,
+            commands::live_pointed,
+            commands::live_open,
+            commands::quit,
+        ])
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            tray::start(app.handle())?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while starting Swarmyard")
+        .run(|app, event| {
+            // Opening the app again, from Finder or Spotlight: the way in when
+            // macOS hides the tray item for lack of room.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                tray::open_popup(app);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
+}

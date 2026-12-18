@@ -1,3 +1,3 @@
 fn main() {
-    std::process::exit(paceyard::cli::run_cli());
+    std::process::exit(swarmyard::cli::run_cli());
 }

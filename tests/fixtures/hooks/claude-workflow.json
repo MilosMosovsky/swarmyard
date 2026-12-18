@@ -4,7 +4,7 @@
   "cwd": "/workspace/demo",
   "permission_mode": "default",
   "hook_event_name": "PostToolUse",
-  "tool_name": "mcp__paceyard__join",
+  "tool_name": "mcp__swarmyard__join",
   "tool_input": {
     "token": "FIXTURE_TOKEN"
   },

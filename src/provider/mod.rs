@@ -13,6 +13,16 @@ use std::str::FromStr;
 /// Main weekly quota name every provider records under by default.
 pub const QUOTA_WEEKLY: &str = "weekly";
 
+/// What people call a provider.
+pub fn product_name(provider: &str) -> &str {
+    match provider {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        other => other,
+    }
+}
+
 /// Status of a reset credit that can still be redeemed.
 pub const CREDIT_AVAILABLE: &str = "available";
 

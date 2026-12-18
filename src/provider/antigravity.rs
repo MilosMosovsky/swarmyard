@@ -1,6 +1,7 @@
-//! Reads Antigravity's Gemini weekly quota from `agy usage --json`.
+//! Reads Antigravity's Gemini quotas from `agy usage --json`.
 
 use crate::BoxFuture;
+use crate::provider::claude::{FIVE_HOURS, QUOTA_FIVE_HOUR};
 use crate::provider::{ProviderReader, Reading, ReadingStatus, Window};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
@@ -9,7 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const QUOTA_GEMINI: &str = "gemini";
-const GEMINI_WEEKLY: &str = "gemini-weekly";
 const WEEK: SignedDuration = SignedDuration::from_hours(7 * 24);
 
 pub type AgyUsageRunner =
@@ -81,32 +81,23 @@ impl AntigravityReader {
             return out;
         }
 
-        let mut found = false;
-        for group in parsed.command.data.groups {
-            for bucket in group.buckets {
-                if bucket.id != GEMINI_WEEKLY || bucket.window != "weekly" {
-                    continue;
-                }
-                found = true;
-                out.windows.push(to_window(
-                    QUOTA_GEMINI,
-                    bucket.remaining_fraction,
-                    bucket.reset_time.as_deref(),
-                    now,
-                ));
-            }
-        }
-        if !found {
-            out.windows.push(Window {
-                quota: QUOTA_GEMINI.to_string(),
-                account: String::new(),
-                used_pct: 0.0,
-                resets_at: Timestamp::UNIX_EPOCH,
-                length: WEEK,
-                read_at: now,
-                ok: false,
-                active: false,
+        let groups = &parsed.command.data.groups;
+        let find = |id: &str, window: &str| {
+            let mut buckets = groups.iter().flat_map(|g| &g.buckets);
+            buckets.find(|b| b.id == id && b.window == window)
+        };
+        let window = |quota, length, bucket: Option<&UsageBucket>| {
+            let (remaining, reset) = bucket.map_or((None, None), |b| {
+                (b.remaining_fraction, b.reset_time.as_deref())
             });
+            to_window(quota, length, remaining, reset, now)
+        };
+        let weekly = find("gemini-weekly", "weekly");
+        out.windows.push(window(QUOTA_GEMINI, WEEK, weekly));
+        // A plan without the short window is no reason to wait for one.
+        if let Some(short) = find("gemini-5h", "5h") {
+            let short = window(QUOTA_FIVE_HOUR, FIVE_HOURS, Some(short));
+            out.windows.push(short);
         }
 
         out.status = ReadingStatus::Ok;
@@ -167,13 +158,19 @@ struct UsageBucket {
     reset_time: Option<String>,
 }
 
-fn to_window(quota: &str, remaining: Option<f64>, reset: Option<&str>, now: Timestamp) -> Window {
+fn to_window(
+    quota: &str,
+    length: SignedDuration,
+    remaining: Option<f64>,
+    reset: Option<&str>,
+    now: Timestamp,
+) -> Window {
     let mut w = Window {
         quota: quota.to_string(),
         account: String::new(),
         used_pct: 0.0,
         resets_at: Timestamp::UNIX_EPOCH,
-        length: WEEK,
+        length,
         read_at: now,
         ok: false,
         active: false,
@@ -181,7 +178,7 @@ fn to_window(quota: &str, remaining: Option<f64>, reset: Option<&str>, now: Time
     let Some(rem) = remaining.filter(|v| v.is_finite()) else {
         return w;
     };
-    let mut resets_at = now + WEEK;
+    let mut resets_at = now + length;
     if let Some(raw) = reset.map(str::trim).filter(|s| !s.is_empty()) {
         match raw.parse::<Timestamp>() {
             Ok(ts) => resets_at = ts,
@@ -222,11 +219,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_only_the_gemini_weekly_quota() {
+    async fn reads_only_the_gemini_quotas() {
         let r = reader(Ok(RECORDED)).read_usage().await;
         assert_eq!(r.status, ReadingStatus::Ok, "err: {}", r.err);
-        assert_eq!(r.windows.len(), 1);
-        let g = &r.windows[0];
+        let [g, short] = &r.windows[..] else {
+            panic!("{:?}", r.windows);
+        };
+        assert_eq!((short.quota.as_str(), short.ok), (QUOTA_FIVE_HOUR, true));
+        assert_eq!((short.used_pct, short.length), (50.0, FIVE_HOURS));
+        let reset: Timestamp = "2026-12-10T19:19:42Z".parse().unwrap();
+        assert_eq!(short.resets_at, reset);
         assert_eq!(g.quota, QUOTA_GEMINI);
         assert!(g.ok);
         assert!((g.used_pct - 1.0).abs() < 0.01);

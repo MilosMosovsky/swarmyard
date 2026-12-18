@@ -5,6 +5,10 @@ pub mod agy;
 pub mod agystream;
 pub mod args;
 pub mod codex;
+pub(crate) mod instructions;
+mod lockdown;
+pub(crate) mod reach;
+pub mod worker;
 
 pub use advisor::codex_advisor_available;
 pub use codex::{CODEX_SESSION_CONFIG, codex_hook_hash};
@@ -41,8 +45,26 @@ pub enum RunnerError {
         status: ExitStatus,
         message: String,
     },
+    #[error(transparent)]
+    Git(#[from] crate::git::GitError),
     #[error("{0}")]
     Invalid(String),
+}
+
+/// Variables that make a provider CLI bill an API account instead of the subscription.
+pub(crate) const PAID_API_ENV: [&str; 8] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+];
+
+pub(crate) fn paid_api_env() -> Vec<String> {
+    PAID_API_ENV.map(String::from).to_vec()
 }
 
 /// Process specification passed to `Runner::exec` so tests can inspect argv, cwd, env, and pgid.
@@ -254,7 +276,7 @@ impl Runner {
                     self.config_path.to_string_lossy().into(),
                 ),
             ],
-            env_removals: Vec::new(),
+            env_removals: lockdown::exec_env_removals(),
             set_pgid: false,
             wait_delay: None,
         };
@@ -266,6 +288,17 @@ impl Runner {
                 message: format!("exit status {status}"),
             });
         }
+        Ok(())
+    }
+
+    /// Adds the instruction file of `dir` to the prompt on stdin.
+    fn add_instructions(&mut self, dir: &Path) -> Result<(), RunnerError> {
+        let mut prompt = Vec::new();
+        self.stdin.read_to_end(&mut prompt)?;
+        if let Some(found) = instructions::Instructions::in_folder(dir) {
+            found.add_to(&mut prompt);
+        }
+        self.stdin = Box::new(std::io::Cursor::new(prompt));
         Ok(())
     }
 
@@ -309,11 +342,20 @@ impl Runner {
         match cli {
             "claude" => {
                 worker.push("--allowedTools".into());
-                worker.push("mcp__paceyard".into());
+                worker.push("mcp__swarmyard".into());
+                let runs_commands = args::last_value(&worker, &["--tools"])
+                    .is_some_and(|tools| tools.split(',').any(|t| t == "Bash"));
+                worker.extend(lockdown::claude_lock(
+                    &self.binary,
+                    runs_commands.then_some(None),
+                ));
+                self.add_instructions(Path::new("."))?;
                 self.child(token, None, cli, &worker)
             }
             "codex" => {
                 let overrides = self.codex_overrides()?;
+                let dir = args::last_value(&worker, &["-C", "--cd"]).unwrap_or(".");
+                self.add_instructions(&PathBuf::from(dir))?;
                 worker.extend(overrides);
                 worker.push("-".into());
                 self.child(token, None, cli, &worker)
@@ -365,7 +407,11 @@ pub(crate) struct TempDir {
 
 impl TempDir {
     pub(crate) fn new_in(parent: &Path, prefix: &str) -> std::io::Result<Self> {
-        let path = parent.join(format!("{prefix}{}", Uuid::new_v4().simple()));
+        // Short, because Claude takes only a short path. An existing folder is
+        // an error, so a guessed name gains nothing.
+        let mut name = Uuid::new_v4().simple().to_string();
+        name.truncate(12);
+        let path = parent.join(format!("{prefix}{name}"));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -568,7 +614,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::agy::{AGY_PLUGIN, git, skill_content};
+    use super::agy::{AGY_PLUGIN, skill_content};
     use super::codex::TRUST_FILE;
     use super::test_support::{ProcessGuard, SharedBuf, exit_code_status, ok_status};
     use super::*;
@@ -623,8 +669,8 @@ mod tests {
         let diag = SharedBuf::new();
         let r = Runner {
             supervised: false,
-            binary: PathBuf::from("/opt/bin/paceyard"),
-            db_path: tmp.path().join("paceyard.db"),
+            binary: PathBuf::from("/opt/bin/swarmyard"),
+            db_path: tmp.path().join("swarmyard.db"),
             config_path: tmp.path().join("routing.yaml"),
             hub_tools: vec![
                 "join".into(),
@@ -662,22 +708,29 @@ mod tests {
         }
     }
 
-    /// Seeds a private temporary git repository without reading user git config.
+    fn git(args: &[&str]) -> String {
+        let out = Command::new("git").args(args).output().expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Seeds a private temporary git repository without reading user git config,
+    /// and an empty home, so that no test sees the user's own agy setup.
     fn test_repo(guard: &mut ProcessGuard) -> tempfile::TempDir {
         guard.clear_git_env();
         guard.set_env("GIT_CONFIG_NOSYSTEM", "1");
         guard.set_env("GIT_CONFIG_GLOBAL", "/dev/null");
         let dir = tempfile::tempdir().expect("temp repo");
         guard.chdir(dir.path());
-        git(
-            None,
-            &mut io::sink(),
-            &["init", "-q", "--template=", "-b", "main"],
-        )
-        .expect("git init");
-        let mut abs_git = Vec::new();
-        git(None, &mut abs_git, &["rev-parse", "--absolute-git-dir"]).expect("rev-parse");
-        let git_dir = PathBuf::from(String::from_utf8_lossy(&abs_git).trim());
+        git(&["init", "-q", "--template=", "-b", "main"]);
+        let home = dir.path().join(".git/test-home");
+        fs::create_dir(&home).unwrap();
+        guard.set_env("HOME", &home);
+        let git_dir = PathBuf::from(git(&["rev-parse", "--absolute-git-dir"]).trim());
         assert_eq!(
             fs::canonicalize(&git_dir).unwrap(),
             fs::canonicalize(dir.path().join(".git")).unwrap(),
@@ -708,6 +761,7 @@ mod tests {
 
     #[test]
     fn test_codex_argv_and_missing_trust() {
+        let _cwd = ProcessGuard::acquire();
         for trusted in [false, true] {
             let (mut r, _tmp, out, diag) = test_runner();
             if trusted {
@@ -725,7 +779,7 @@ mod tests {
                 } else {
                     let flags = spec.args.join("\n");
                     assert!(
-                        !flags.contains("hooks.") && flags.contains("mcp_servers.paceyard.args="),
+                        !flags.contains("hooks.") && flags.contains("mcp_servers.swarmyard.args="),
                         "missing trust flags = {flags}"
                     );
                 }
@@ -831,11 +885,13 @@ mod tests {
                 for (file, want) in [
                     (
                         ".agents/hooks.json",
-                        r#"{"paceyard":{"PostToolUse":[{"hooks":[{"command":"/opt/bin/paceyard hook agy","type":"command"}],"matcher":"*"}]}}"#,
+                        r#"{"swarmyard":{"PostToolUse":[{"hooks":[{"command":"/opt/bin/swarmyard hook agy","type":"command"}],"matcher":"*"}]},
+                            "swarmyard-no-agents":{"PreToolUse":[{"hooks":[{"command":"/opt/bin/swarmyard hook deny","type":"command"}],
+                            "matcher":"^(invoke_subagent|define_subagent|manage_subagents|browser_subagent|run_workflow|schedule|swarm)$"}]}}"#,
                     ),
                     (
-                        ".agents/plugins/paceyard/mcp_config.json",
-                        r#"{"mcpServers":{"paceyard":{"args":["serve"],"command":"/opt/bin/paceyard"}}}"#,
+                        ".agents/plugins/swarmyard/mcp_config.json",
+                        r#"{"mcpServers":{"swarmyard":{"args":["serve"],"command":"/opt/bin/swarmyard"}}}"#,
                     ),
                 ] {
                     let raw = fs::read_to_string(checkout.join(file)).expect("read generated");
@@ -845,11 +901,11 @@ mod tests {
                 }
 
                 let manifest: Value = serde_json::from_str(
-                    &fs::read_to_string(checkout.join(".agents/plugins/paceyard/plugin.json"))
+                    &fs::read_to_string(checkout.join(".agents/plugins/swarmyard/plugin.json"))
                         .unwrap(),
                 )
                 .unwrap();
-                assert_eq!(manifest["name"], "paceyard");
+                assert_eq!(manifest["name"], "swarmyard");
 
                 let skill =
                     fs::read_to_string(checkout.join(AGY_PLUGIN).join(crate::skills::SKILL_PATH))
@@ -919,9 +975,7 @@ mod tests {
                 );
             }
 
-            let mut list_buf = Vec::new();
-            git(None, &mut list_buf, &["worktree", "list", "--porcelain"]).unwrap();
-            let list = String::from_utf8_lossy(&list_buf);
+            let list = git(&["worktree", "list", "--porcelain"]);
             let base = checkout.file_name().unwrap().to_string_lossy().into_owned();
             assert_eq!(list.contains(&base), !success, "worktree list = {list}");
         }
@@ -977,8 +1031,8 @@ mod tests {
             .map(|v| v.as_str().unwrap().to_string())
             .collect();
 
-        assert!(allow.contains(&"mcp(paceyard_paceyard/join)".to_string()));
-        assert!(allow.contains(&"mcp(paceyard/join)".to_string()));
+        assert!(allow.contains(&"mcp(swarmyard_swarmyard/join)".to_string()));
+        assert!(allow.contains(&"mcp(swarmyard/join)".to_string()));
         assert!(allow.contains(&"read_file(/tmp/ref-a)".to_string()));
         assert!(allow.contains(&"read_file(/tmp/ref-b)".to_string()));
         let expected_rel = format!(
@@ -996,6 +1050,7 @@ mod tests {
 
     #[test]
     fn test_claude_argv_and_env() {
+        let _cwd = ProcessGuard::acquire();
         let (mut r, _tmp, out, diag) = test_runner();
         let db_path = r.db_path.to_string_lossy().into_owned();
         let config_path = r.config_path.to_string_lossy().into_owned();
@@ -1006,24 +1061,15 @@ mod tests {
                 "expected caller cwd, got {:?}",
                 spec.dir
             );
-            for bad in [
-                "--mcp-config",
-                "--strict-mcp-config",
-                "--settings",
-                "--setting-sources",
-            ] {
-                assert!(
-                    !spec.args.iter().any(|a| a == bad),
-                    "unexpected flag {bad} in {:?}",
-                    spec.args
-                );
-            }
             for want_env in [
                 (crate::TOKEN_ENV.to_string(), "worker-token".to_string()),
                 (crate::DB_ENV.to_string(), db_path.clone()),
                 (crate::CONFIG_ENV.to_string(), config_path.clone()),
             ] {
                 assert!(spec.env_overrides.contains(&want_env));
+                for key in PAID_API_ENV {
+                    assert!(spec.env_removals.iter().any(|k| k == key), "{key}");
+                }
             }
             io::copy(stdin, stdout)?;
             Ok(ok_status())
@@ -1055,6 +1101,148 @@ mod tests {
         .expect("claude run");
         assert_eq!(out.to_string_lossy(), "input");
         assert!(diag.to_string_lossy().is_empty());
+    }
+
+    /// Runs a worker against a recorder and returns its arguments and its input.
+    fn record(cli: &str, origin: &str, args: &[&str]) -> (Vec<String>, String) {
+        let (mut r, _tmp, _out, _diag) = test_runner();
+        let seen = Arc::new(Mutex::new((Vec::new(), String::new())));
+        let recorder = Arc::clone(&seen);
+        r.exec = Arc::new(move |spec, stdin, stdout, _stderr| {
+            let mut input = String::new();
+            stdin.read_to_string(&mut input)?;
+            *recorder.lock().unwrap() = (spec.args, input);
+            writeln!(
+                stdout,
+                r#"{{"event":"result","result":{{"status":"SUCCESS"}}}}"#
+            )?;
+            Ok(ok_status())
+        });
+        let model = if cli == "agy" { "gemini-x" } else { "x" };
+        let agent = worker_agent(1, "1", origin, "x", model);
+        let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        r.run("worker-token", &agent, cli, &args)
+            .unwrap_or_else(|e| panic!("{cli}: {e}"));
+        drop(r);
+        Arc::try_unwrap(seen).unwrap().into_inner().unwrap()
+    }
+
+    #[test]
+    fn every_worker_gets_the_instructions_of_the_project_it_works_in() {
+        let mut guard = ProcessGuard::acquire();
+        let repo = test_repo(&mut guard);
+        fs::write(repo.path().join("AGENTS.md"), "committed rules\n").unwrap();
+        git(&["add", "AGENTS.md"]);
+        git(&[
+            "-c",
+            "user.name=x",
+            "-c",
+            "user.email=x@localhost",
+            "commit",
+            "-qm",
+            "x",
+        ]);
+        let (_, input) = record("claude", "anthropic", &[]);
+        assert!(input.starts_with("input\n") && input.contains("\ncommitted rules\n"));
+        // It reads what agy will see: the checkout, not the folder next to it.
+        fs::write(repo.path().join("AGENTS.md"), "edited rules\n").unwrap();
+        let (_, input) = record("agy", "google", &[]);
+        let event: Value = serde_json::from_str(&input).unwrap();
+        let prompt = event["message"]["content"].as_str().unwrap();
+        assert!(prompt.starts_with("input\n") && prompt.contains("\ncommitted rules\n"));
+
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("CLAUDE.md"), "other rules\n").unwrap();
+        let dir = other.path().to_str().unwrap();
+        for flag in ["-C", "--cd"] {
+            let (_, input) = record("codex", "openai", &["exec", flag, dir]);
+            assert!(input.starts_with("input\n") && input.contains("\nother rules\n"));
+        }
+    }
+
+    #[test]
+    fn a_claude_worker_that_may_run_commands_is_sandboxed() {
+        let mut guard = ProcessGuard::acquire();
+        let _repo = test_repo(&mut guard);
+        let sandboxed = |args: &[&str]| {
+            let (args, _) = record("claude", "anthropic", args);
+            let settings = args::last_value(&args, &["--settings"]).unwrap();
+            let settings: Value = serde_json::from_str(settings).unwrap();
+            settings["sandbox"]["enabled"] == true
+        };
+        assert!(!sandboxed(&[]));
+        assert!(!sandboxed(&["--permission-mode", "acceptEdits"]));
+        assert!(sandboxed(&["--allowedTools", "Bash(cargo test:*)"]));
+        assert!(sandboxed(&["--tools", "Read,Bash"]));
+    }
+
+    #[test]
+    fn an_agy_worker_loses_the_users_other_servers() {
+        let mut guard = ProcessGuard::acquire();
+        let repo = test_repo(&mut guard);
+        let config = repo.path().join(".git/test-home/.gemini/config");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("mcp_config.json"),
+            r#"{"mcpServers":{"swarmyard":{},"mail":{}}}"#,
+        )
+        .unwrap();
+        let (args, _) = record("agy", "google", &[]);
+        let settings = args::last_value(&args, &["--settings"]).unwrap();
+        let settings: Value = serde_json::from_str(settings).unwrap();
+        assert_eq!(
+            settings["permissions"]["deny"],
+            serde_json::json!(["mcp(mail/*)"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agy_worktree_does_not_run_the_projects_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut guard = ProcessGuard::acquire();
+        let repo = test_repo(&mut guard);
+        let marker = repo.path().join(".git/marker");
+        let hook = repo.path().join("hooks/post-checkout");
+        fs::create_dir(repo.path().join("hooks")).unwrap();
+        fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        git(&[
+            "config",
+            "core.hooksPath",
+            hook.parent().unwrap().to_str().unwrap(),
+        ]);
+
+        record("agy", "google", &[]);
+        assert!(!marker.exists());
+        let control = repo.path().join(".git/control");
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            control.to_str().unwrap(),
+        ]);
+        assert!(marker.exists(), "the trap does not work");
+    }
+
+    #[test]
+    fn a_worker_does_not_inherit_the_session_that_started_it() {
+        let mut guard = ProcessGuard::acquire();
+        guard.set_env("CLAUDE_CODE_MESSAGING_TOKEN", "secret");
+        guard.set_env("GIT_DIR", "/elsewhere");
+        guard.set_env("CLAUDE_CONFIG_DIR", "/kept");
+        let removed = lockdown::exec_env_removals();
+        for key in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "GIT_DIR",
+            "OPENAI_API_KEY",
+        ] {
+            assert!(removed.iter().any(|k| k == key), "{key}");
+        }
+        // Without it, Claude would not find the subscription.
+        assert!(!removed.iter().any(|k| k == "CLAUDE_CONFIG_DIR"));
     }
 
     #[test]

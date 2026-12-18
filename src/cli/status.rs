@@ -1,10 +1,57 @@
-//! `paceyard status [--json]` command: print pools, pace lines, credits, and reset advice.
+//! `swarmyard status [--json]` command: print pools, pace lines, credits, and reset advice.
 
-use crate::cli::{CliEnv, Flag, parse_flags};
+use crate::cli::{CliEnv, CliError, Flag, parse_flags, resolve_default_db_path};
+use crate::forecast::{self, Forecast};
+use crate::provider::Credit;
 use crate::server::{self, StatusResult};
+use crate::store::Store;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use std::io::Write;
+use std::path::Path;
+
+/// Load the current pacing status using the CLI's default config and database
+/// paths when `config_path` or `db_path` is `None`.
+///
+/// Opens an existing database read-only; when the database file does not exist
+/// yet, evaluates against an empty in-memory store without creating files.
+pub fn load_status(
+    config_path: Option<&Path>,
+    db_path: Option<&Path>,
+) -> Result<StatusResult, CliError> {
+    let mut env = CliEnv::new_default();
+    if let Some(p) = config_path {
+        env.config_path = p.to_path_buf();
+    }
+    if let Some(p) = db_path {
+        env.db_path = p.to_path_buf();
+    }
+    load_status_with_env(&env)
+}
+
+/// The status and the limit forecasts, read from the same store.
+pub fn load_status_and_forecasts() -> Result<(StatusResult, Vec<Forecast>), CliError> {
+    let (status, store) = load_with_store(&CliEnv::new_default())?;
+    let forecasts = forecast::load(&store, &status)?;
+    Ok((status, forecasts))
+}
+
+pub(crate) fn load_status_with_env(env: &CliEnv) -> Result<StatusResult, CliError> {
+    Ok(load_with_store(env)?.0)
+}
+
+fn load_with_store(env: &CliEnv) -> Result<(StatusResult, Store), CliError> {
+    let cfg = env.load_config()?;
+    let db = if env.db_path.as_os_str().is_empty() {
+        resolve_default_db_path()
+    } else {
+        env.db_path.clone()
+    };
+    let store = Store::open_read_only_or_empty(&db)?;
+    let deps = env.server_deps(server::fixed_config(cfg), store.clone());
+    let status = server::status(&deps).map_err(|e| CliError::Message(format!("status: {e}")))?;
+    Ok((status, store))
+}
 
 pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     let json = match parse_flags(env, args, true, &[Flag::Bool("json")]) {
@@ -16,19 +63,10 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
         Err(code) => return code,
     };
 
-    let (cfg, store) = match env.open() {
-        Ok(pair) => pair,
-        Err(e) => {
-            let _ = writeln!(env.stderr, "{e}");
-            return 1;
-        }
-    };
-
-    let deps = env.server_deps(server::fixed_config(cfg), store);
-    let res = match server::status(&deps) {
+    let res = match load_status_with_env(env) {
         Ok(r) => r,
         Err(e) => {
-            let _ = writeln!(env.stderr, "status: {e}");
+            let _ = writeln!(env.stderr, "{e}");
             return 1;
         }
     };
@@ -50,13 +88,14 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
 }
 
 pub fn format_status(res: &StatusResult, stdout: &mut dyn Write) -> std::io::Result<()> {
+    let tz = TimeZone::system();
     for p in &res.providers {
         let mut line = format!("{}: {}", p.provider, p.state);
         if !p.reason.is_empty() {
             line.push_str(&format!(" ({})", p.reason));
         }
         if let Some(t) = p.reading_taken_at {
-            line.push_str(&format!(", read {}", local_md_hm(t)));
+            line.push_str(&format!(", read {}", format_local_md_hm(t, &tz)));
         }
         writeln!(stdout, "{line}")?;
 
@@ -64,11 +103,18 @@ pub fn format_status(res: &StatusResult, stdout: &mut dyn Write) -> std::io::Res
             let state = match q.ahead {
                 Some(ahead) => {
                     let mut s = format!("{ahead:+.1} vs pace");
-                    if q.depleted {
-                        let free_str = q.free_at.map(local_md_hm).unwrap_or_default();
-                        s.push_str(&format!(", ahead until {free_str}"));
+                    if let Some(t) = q.stopped_until {
+                        s.push_str(&format!(
+                            ", at its limit, not used until {}",
+                            format_local_md_hm(t, &tz)
+                        ));
+                    } else if q.depleted {
+                        s.push_str(&format!(", {}", format_ahead_until(q.free_at, &tz)));
                     } else {
                         s.push_str(", eligible");
+                    }
+                    if let Some(speed) = q.speed {
+                        s.push_str(&format!(", {speed:.1}x speed"));
                     }
                     s
                 }
@@ -97,19 +143,13 @@ pub fn format_status(res: &StatusResult, stdout: &mut dyn Write) -> std::io::Res
                     tags.join(" "),
                     a.used_pct,
                     a.line_pct,
-                    local_md_hm(a.resets_at)
+                    format_local_md_hm(a.resets_at, &tz)
                 )?;
             }
         }
 
         for c in &p.credits {
-            writeln!(
-                stdout,
-                "  credit {}: {}, expires {}",
-                c.id,
-                c.status,
-                local_weekday_md_hm(c.expires_at)
-            )?;
+            writeln!(stdout, "  {}", format_credit(c, &tz))?;
         }
     }
 
@@ -122,16 +162,34 @@ pub fn format_status(res: &StatusResult, stdout: &mut dyn Write) -> std::io::Res
     Ok(())
 }
 
-fn local_md_hm(t: Timestamp) -> String {
-    t.to_zoned(TimeZone::system())
-        .strftime("%b %-d %H:%M")
+/// Format a timestamp as `Dec 18 09:28` in `tz`.
+fn format_local_md_hm(t: Timestamp, tz: &TimeZone) -> String {
+    t.to_zoned(tz.clone()).strftime("%b %-d %H:%M").to_string()
+}
+
+/// Format a timestamp as `Fri Dec 18 09:28` in `tz`.
+fn format_local_weekday_md_hm(t: Timestamp, tz: &TimeZone) -> String {
+    t.to_zoned(tz.clone())
+        .strftime("%a %b %-d %H:%M")
         .to_string()
 }
 
-fn local_weekday_md_hm(t: Timestamp) -> String {
-    t.to_zoned(TimeZone::system())
-        .strftime("%a %b %-d %H:%M")
-        .to_string()
+/// Format the depleted `ahead until <time>` phrase used by the status output.
+fn format_ahead_until(free_at: Option<Timestamp>, tz: &TimeZone) -> String {
+    let free_str = free_at
+        .map(|t| format_local_md_hm(t, tz))
+        .unwrap_or_default();
+    format!("ahead until {free_str}")
+}
+
+/// Format a single reset credit line (used by the status output).
+fn format_credit(c: &Credit, tz: &TimeZone) -> String {
+    format!(
+        "credit {}: {}, expires {}",
+        c.id,
+        c.status,
+        format_local_weekday_md_hm(c.expires_at, tz)
+    )
 }
 
 #[cfg(test)]
@@ -139,6 +197,40 @@ mod tests {
     use super::*;
     use crate::provider::Credit;
     use crate::server::{AccountStatus, ProviderStatus, QuotaStatus};
+
+    #[cfg(unix)]
+    #[test]
+    fn status_reads_an_uninitialised_database_as_empty_and_refuses_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        std::fs::write(&config, crate::config::DEFAULT_YAML).unwrap();
+
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        let res = load_status(Some(&config), Some(&empty)).expect("empty database");
+        assert!(res.providers.iter().all(|p| p.reading_taken_at.is_none()));
+        assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0, "written to");
+
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&empty, &link).unwrap();
+        let err = load_status(Some(&config), Some(&link)).unwrap_err();
+        assert!(
+            err.to_string().contains("expected a regular database file"),
+            "{err}"
+        );
+
+        // The command itself: same exit codes as the loader's results.
+        for (db, want) in [(&empty, 0), (&link, 1)] {
+            let mut env = CliEnv::with_io(
+                Box::new(std::io::empty()),
+                Box::new(std::io::sink()),
+                Box::new(std::io::sink()),
+            );
+            env.config_path = config.clone();
+            env.db_path = db.clone();
+            assert_eq!(run(&mut env, &[]), want, "{}", db.display());
+        }
+    }
 
     #[test]
     fn format_status_renders_providers_quotas_credits_and_advice() {
@@ -154,9 +246,11 @@ mod tests {
                     quota: "weekly".to_string(),
                     target_pct: 100.0,
                     ahead: Some(5.2),
+                    speed: None,
                     pending_pct: 1.5,
                     depleted: true,
                     free_at: Some("2026-12-08T12:00:00Z".parse().unwrap()),
+                    stopped_until: None,
                     accounts: vec![AccountStatus {
                         account: String::new(),
                         used_pct: 80.0,
@@ -185,5 +279,111 @@ mod tests {
         assert!(text.contains("used 80.0%, line 74.8%, resets "));
         assert!(text.contains("credit credit-1: available, expires "));
         assert!(text.contains("reset advice: none"));
+    }
+
+    #[test]
+    fn load_status_handles_missing_and_existing_db() {
+        use crate::provider::{QUOTA_WEEKLY, Reading, ReadingStatus, Window};
+        use jiff::SignedDuration;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        std::fs::write(&cfg_path, crate::config::DEFAULT_YAML).unwrap();
+        let db_path = dir.path().join("swarmyard.db");
+
+        // Missing DB: succeeds without creating the file; all providers unknown with no reading.
+        let empty = load_status(Some(&cfg_path), Some(&db_path)).unwrap();
+        assert!(!db_path.exists(), "read-only status must not create the DB");
+        assert!(!empty.providers.is_empty());
+        assert!(
+            empty
+                .providers
+                .iter()
+                .all(|p| p.state == "unknown" && p.reading_taken_at.is_none())
+        );
+
+        // Existing DB with a reading: loads and assesses it.
+        let store = Store::open(&db_path).unwrap();
+        let now = Timestamp::now();
+        store
+            .save_reading(&Reading {
+                provider: "codex".to_string(),
+                taken_at: now,
+                status: ReadingStatus::Ok,
+                err: String::new(),
+                windows: vec![Window {
+                    quota: QUOTA_WEEKLY.to_string(),
+                    account: String::new(),
+                    used_pct: 53.0,
+                    resets_at: now + SignedDuration::from_hours(72),
+                    length: SignedDuration::from_hours(7 * 24),
+                    read_at: now,
+                    ok: true,
+                    active: true,
+                }],
+                credits: vec![],
+                available_credits: 0,
+                newer_err: String::new(),
+            })
+            .unwrap();
+        drop(store);
+
+        let loaded = load_status(Some(&cfg_path), Some(&db_path)).unwrap();
+        let codex = loaded
+            .providers
+            .iter()
+            .find(|p| p.provider == "codex")
+            .unwrap();
+        assert_eq!(codex.state, "fresh");
+        assert_eq!(codex.quotas.len(), 1);
+        assert_eq!(codex.quotas[0].accounts[0].used_pct, 53.0);
+
+        // CLI `status` and `status --json` include the quota's needed speed.
+        #[derive(Clone, Default)]
+        struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf_text = SharedBuf::default();
+        let mut env_text = CliEnv::with_io(
+            Box::new(std::io::empty()),
+            Box::new(buf_text.clone()),
+            Box::new(std::io::sink()),
+        );
+        env_text.config_path = cfg_path.clone();
+        env_text.db_path = db_path.clone();
+        assert_eq!(run(&mut env_text, &[]), 0);
+        let text = String::from_utf8(buf_text.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("1.1x speed"), "status text: {text}");
+
+        let buf_json = SharedBuf::default();
+        let mut env_json = CliEnv::with_io(
+            Box::new(std::io::empty()),
+            Box::new(buf_json.clone()),
+            Box::new(std::io::sink()),
+        );
+        env_json.config_path = cfg_path;
+        env_json.db_path = db_path;
+        assert_eq!(run(&mut env_json, &["--json".to_string()]), 0);
+        let json_bytes = buf_json.0.lock().unwrap().clone();
+        let json_val: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+        let codex_q = json_val["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "codex")
+            .unwrap()["quotas"][0]
+            .as_object()
+            .unwrap();
+        let sp = codex_q["speed"].as_f64().unwrap();
+        assert!((sp - 1.096_667).abs() < 0.01, "got speed {sp}");
     }
 }

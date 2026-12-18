@@ -12,6 +12,11 @@ use thiserror::Error;
 pub enum PaceError {
     #[error("step {step}: {source}")]
     Step { step: usize, source: ConfigError },
+    #[error(
+        "nothing can run {cell} without paid usage: {why}. Do not run this step on any of these \
+         models; tell the user, and plan the other steps without it"
+    )]
+    AtLimit { cell: String, why: String },
     #[error("{0}")]
     Invalid(String),
 }
@@ -62,6 +67,16 @@ pub struct ModelOption {
     pub effort: String,
     pub band: i32,
     pub ahead: f64,
+    pub speed: f64,
+}
+
+/// Models within this gap of the fastest needed speed count as tied.
+const SPEED_TIE: f64 = 0.10;
+const SPEED_TIE_EPS: f64 = 1e-9;
+
+/// Whether the planner counts a model as equal to the one that needs the most.
+pub(crate) fn in_speed_tie(speed: f64, max_speed: f64) -> bool {
+    max_speed - speed <= SPEED_TIE + SPEED_TIE_EPS
 }
 
 #[derive(Debug, Clone)]
@@ -77,15 +92,18 @@ pub struct Output {
 struct ModelState {
     state: ProviderState, // Fresh (measurable), Unknown, Unavailable
     ahead: f64,
+    speed: f64,
     depleted: bool,
     free_at: Option<Timestamp>,
+    /// At a provider limit: running it would need paid usage.
+    limit: bool,
     why: String,
     basis: String,
 }
 
 impl ModelState {
     fn eligible(&self) -> bool {
-        self.state == ProviderState::Fresh && !self.depleted
+        self.state == ProviderState::Fresh && !self.depleted && !self.limit
     }
 }
 
@@ -96,8 +114,10 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
             return ModelState {
                 state: ProviderState::Unavailable,
                 ahead: 0.0,
+                speed: 0.0,
                 depleted: false,
                 free_at: None,
+                limit: false,
                 why: as_state
                     .reasons
                     .get(&m.provider)
@@ -110,8 +130,10 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
             return ModelState {
                 state: ProviderState::Unknown,
                 ahead: 0.0,
+                speed: 0.0,
                 depleted: false,
                 free_at: None,
+                limit: false,
                 why: as_state
                     .reasons
                     .get(&m.provider)
@@ -126,8 +148,10 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
     let mut st = ModelState {
         state: ProviderState::Fresh,
         ahead: f64::NEG_INFINITY,
+        speed: f64::INFINITY,
         depleted: false,
         free_at: None,
+        limit: false,
         why: String::new(),
         basis: if as_state.providers.get(&m.provider) == Some(&ProviderState::Stale) {
             as_state
@@ -140,13 +164,26 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
         },
     };
 
+    if let Some((quota, until)) =
+        as_state.limit_reached(cfg, &m.provider, &m.quotas, &m.cli_model_id)
+    {
+        st.limit = true;
+        st.why = format!(
+            "{quota} limit, resets {}; more would be paid usage",
+            format_rfc3339_utc(Some(until))
+        );
+        return st;
+    }
+
     for quota in &m.quotas {
         let Some(q) = as_state.quota(&m.provider, quota) else {
             return ModelState {
                 state: ProviderState::Unknown,
                 ahead: 0.0,
+                speed: 0.0,
                 depleted: false,
                 free_at: None,
+                limit: false,
                 why: format!("no {quota} reading"),
                 basis: String::new(),
             };
@@ -155,13 +192,16 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
             return ModelState {
                 state: ProviderState::Unknown,
                 ahead: 0.0,
+                speed: 0.0,
                 depleted: false,
                 free_at: None,
+                limit: false,
                 why: format!("no {quota} reading"),
                 basis: String::new(),
             };
         }
         st.ahead = st.ahead.max(q.ahead);
+        st.speed = st.speed.min(q.speed);
         if q.depleted() {
             st.depleted = true;
             if let Some(t) = q.free_at(as_state.now)
@@ -170,6 +210,9 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
                 st.free_at = Some(t);
             }
         }
+    }
+    if !st.speed.is_finite() {
+        st.speed = 0.0;
     }
     st
 }
@@ -220,16 +263,22 @@ pub fn plan_cells(input: &Input<'_>, steps: &[Step], cells: &[Cell]) -> Result<O
         }
         out.options.push(step_opts);
 
-        let (entry, mut a) = pick(cfg, &as_state, cell, &cursors, &pref);
+        let (entry, mut a) = pick(cfg, &as_state, cell, &cursors, &pref)?;
         let m = &cfg.models[&entry.model];
         a.kind = s.kind.clone();
         a.difficulty = s.difficulty.clone();
         a.cell = cell.key.clone();
         a.model = entry.model.clone();
-        a.cli_model_id = m.cli_model_id.clone();
+        a.cli_model_id = m.resolved_cli_model_id(&entry.effort);
         a.effort = entry.effort.clone();
         a.wrapper = m.wrapper.clone();
         a.provider = m.provider.clone();
+        if cell.stand_in && a.warning.is_empty() {
+            a.warning = format!(
+                "the models chosen for {} are not installed on this Mac; {} stands in",
+                cell.key, entry.model
+            );
+        }
 
         if !a.fallback && a.warning.is_empty() {
             cursors.insert(cell.key.clone(), entry.model.clone());
@@ -266,10 +315,21 @@ fn options(cfg: &Config, as_state: &Assessment, cell: &Cell) -> Vec<ModelOption>
             band = e.weight;
         }
     }
-    let mut out = Vec::new();
+    let mut eligible = Vec::new();
+    let mut max_speed = f64::NEG_INFINITY;
     for e in &cell.entries {
         let st = eval_model(as_state, cfg, &e.model);
         if e.weight != band || !st.eligible() {
+            continue;
+        }
+        if st.speed > max_speed {
+            max_speed = st.speed;
+        }
+        eligible.push((e, st));
+    }
+    let mut out = Vec::new();
+    for (e, st) in eligible {
+        if !in_speed_tie(st.speed, max_speed) {
             continue;
         }
         let m = &cfg.models[&e.model];
@@ -277,13 +337,22 @@ fn options(cfg: &Config, as_state: &Assessment, cell: &Cell) -> Vec<ModelOption>
         if ahead == 0.0 {
             ahead = 0.0;
         }
+        let mut speed = (st.speed * 100.0).round() / 100.0;
+        if speed == 0.0 {
+            speed = 0.0;
+        }
         out.push(ModelOption {
             model: e.model.clone(),
             provider: m.provider.clone(),
-            tier: m.tier.clone(),
+            tier: if !e.level.is_empty() {
+                e.level.clone()
+            } else {
+                cfg.model_level(&e.model).unwrap_or_default().to_string()
+            },
             effort: e.effort.clone(),
             band: e.weight,
             ahead,
+            speed,
         });
     }
     out
@@ -312,11 +381,12 @@ fn pick(
     cell: &Cell,
     cursors: &HashMap<String, String>,
     pref: &Choice,
-) -> (Entry, Assignment) {
+) -> Result<(Entry, Assignment), PaceError> {
     let mut states: HashMap<String, ModelState> = HashMap::new();
     let mut avail: Vec<&Entry> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut noted: HashSet<String> = HashSet::new();
+    let mut stopped = false;
 
     let skip = |noted: &mut HashSet<String>,
                 notes: &mut Vec<String>,
@@ -337,6 +407,11 @@ fn pick(
             states.insert(e.model.clone(), st);
             continue;
         }
+        if st.limit {
+            skip(&mut noted, &mut notes, e, "at its limit", &st);
+            stopped = true;
+            continue;
+        }
         if !st.basis.is_empty() {
             let prov = &cfg.models[&e.model].provider;
             if noted.insert(prov.clone()) {
@@ -355,31 +430,39 @@ fn pick(
         }
     };
 
-    if !pref.model.is_empty() && !pref.rejected {
-        for &e in &avail {
-            if e.model == pref.model {
-                let mut a = empty_assignment();
-                a.reason = note(
-                    &notes,
-                    format!(
-                        "{}: picked by {} ({}); {}",
-                        e.model,
-                        pref.by,
-                        pref.reason,
-                        pace_note(states[&e.model].ahead)
-                    ),
-                );
-                return (e.clone(), a);
-            }
-        }
+    if !pref.model.is_empty()
+        && !pref.rejected
+        && let Some(&e) = avail
+            .iter()
+            .filter(|e| e.model == pref.model)
+            .max_by_key(|e| e.weight)
+    {
+        let mut a = empty_assignment();
+        a.reason = note(
+            &notes,
+            format!(
+                "{}: picked by {} ({}); {}",
+                e.model,
+                pref.by,
+                pref.reason,
+                pace_note(states[&e.model].speed, states[&e.model].ahead)
+            ),
+        );
+        return Ok((e.clone(), a));
     }
     if !pref.model.is_empty() {
         notes.push(format!(
-            "{}'s pick {} was not an option (under pace in the band in use)",
+            "{}'s pick {} was not an option (within 0.10 of the highest speed in the band in use)",
             pref.by, pref.model
         ));
     }
 
+    if avail.is_empty() && stopped {
+        return Err(PaceError::AtLimit {
+            cell: cell.key.clone(),
+            why: notes.join("; "),
+        });
+    }
     if avail.is_empty() {
         let mut a = empty_assignment();
         a.fallback = true;
@@ -389,7 +472,7 @@ fn pick(
             "no model in {} can run now; returned the first listed",
             cell.key
         );
-        return (cell.entries[0].clone(), a);
+        return Ok((cell.entries[0].clone(), a));
     }
 
     let top = avail.iter().map(|e| e.weight).max().unwrap_or(0);
@@ -411,7 +494,7 @@ fn pick(
             "pacing skipped: no model in the cell has a known usage; first-listed top-band model"
                 .to_string(),
         );
-        return (first_with_weight(&avail, top).clone(), a);
+        return Ok((first_with_weight(&avail, top).clone(), a));
     }
 
     let cursor = cursors.get(&cell.key).map(String::as_str).unwrap_or("");
@@ -421,20 +504,22 @@ fn pick(
             let mut reason = format!(
                 "{}: {} (band {w})",
                 chosen.model,
-                pace_note(states[&chosen.model].ahead)
+                pace_note(states[&chosen.model].speed, states[&chosen.model].ahead)
             );
             if w != top {
                 reason.push_str("; higher bands ahead of pace");
             }
             let mut a = empty_assignment();
             a.reason = note(&notes, reason);
-            return (chosen.clone(), a);
+            return Ok((chosen.clone(), a));
         }
     }
 
     let mut best = known[0];
     for &e in &known[1..] {
-        if states[&e.model].ahead < states[&best.model].ahead {
+        let es = &states[&e.model];
+        let bs = &states[&best.model];
+        if es.speed > bs.speed || (es.speed == bs.speed && es.ahead < bs.ahead) {
             best = e;
         }
     }
@@ -443,8 +528,8 @@ fn pick(
     a.reason = note(
         &notes,
         format!(
-            "every model in {} is ahead of pace; {} is least ahead ({:.1} points)",
-            cell.key, best.model, st.ahead
+            "every model in {} is ahead of pace; {} needs the highest speed ({:.1}x normal, {:.1} points ahead)",
+            cell.key, best.model, st.speed, st.ahead
         ),
     );
     a.warning = format!(
@@ -453,15 +538,16 @@ fn pick(
         st.ahead,
         format_rfc3339_utc(st.free_at)
     );
-    (best.clone(), a)
+    Ok((best.clone(), a))
 }
 
-fn pace_note(ahead: f64) -> String {
+fn pace_note(speed: f64, ahead: f64) -> String {
+    let speed_text = format!("{speed:.1}x normal speed needed to use it up by the reset");
     if ahead > 0.0 {
-        format!("{ahead:.1} points ahead of pace, within slack")
+        format!("{speed_text}; {ahead:.1} points ahead of pace, within slack")
     } else {
         let under = if ahead == 0.0 { 0.0 } else { -ahead };
-        format!("{under:.1} points under pace")
+        format!("{speed_text}; {under:.1} points under pace")
     }
 }
 
@@ -479,6 +565,11 @@ fn next_eligible<'a>(
     states: &HashMap<String, ModelState>,
     cursor: &str,
 ) -> Option<&'a Entry> {
+    let max_speed = band
+        .iter()
+        .filter(|e| states[&e.model].eligible())
+        .map(|e| states[&e.model].speed)
+        .reduce(f64::max)?;
     let mut start = 0;
     for (i, e) in band.iter().enumerate() {
         if e.model == cursor {
@@ -487,7 +578,8 @@ fn next_eligible<'a>(
     }
     for k in 0..band.len() {
         let e = band[(start + k) % band.len()];
-        if states[&e.model].eligible() {
+        let st = &states[&e.model];
+        if st.eligible() && in_speed_tie(st.speed, max_speed) {
             return Some(e);
         }
     }
@@ -625,6 +717,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
             pending: Vec::new(),
             cursors: HashMap::new(),
             prefer: Vec::new(),
+            exclude: std::collections::BTreeSet::new(),
         }
     }
 
@@ -689,10 +782,14 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
     #[test]
     fn ahead_of_straight_line_is_depleted_until_time_catches_up() {
         let cfg = load_cfg();
+        // Set gemini at 1.00x (50% used halfway) so at 0.65 elapsed codex (1.14x) beats it by speed.
         for (elapsed, want) in [(0.40, "neon"), (0.65, "sol")] {
             let input = world(
                 &cfg,
-                vec![ok_reading("codex", vec![win("weekly", "", 60.0, elapsed)])],
+                vec![
+                    ok_reading("codex", vec![win("weekly", "", 60.0, elapsed)]),
+                    ok_reading("gemini", vec![win("weekly", "", 50.0, 0.5)]),
+                ],
             );
             let out = plan(&input, &steps("implementation", "low", 1)).unwrap();
             assert_eq!(out.assignments[0].model, want);
@@ -805,16 +902,19 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
                         model: "sol".to_string(),
                         weight: 50,
                         effort: "high".to_string(),
+                        level: String::new(),
                     },
                     Entry {
                         model: "neon".to_string(),
                         weight: 50,
                         effort: "high".to_string(),
+                        level: String::new(),
                     },
                     Entry {
                         model: "sonnet".to_string(),
                         weight: 20,
                         effort: "high".to_string(),
+                        level: String::new(),
                     },
                 ],
             )]),
@@ -967,7 +1067,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
                 Window {
                     quota: "weekly".to_string(),
                     account: "1".to_string(),
-                    used_pct: 98.0,
+                    used_pct: 92.0,
                     resets_at: now().checked_add(SignedDuration::from_hours(29)).unwrap(),
                     length: week(),
                     read_at: now(),
@@ -977,7 +1077,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
                 Window {
                     quota: "weekly".to_string(),
                     account: "3".to_string(),
-                    used_pct: 100.0,
+                    used_pct: 94.0,
                     resets_at: now().checked_add(SignedDuration::from_hours(53)).unwrap(),
                     length: week(),
                     read_at: now(),
@@ -992,6 +1092,25 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
             .assignments[0];
         assert_eq!(a.model, "opus");
         assert!(a.warning.is_empty());
+    }
+
+    #[test]
+    fn a_full_account_stops_claude_unless_another_one_is_signed_in() {
+        let cfg = Config::from_yaml(CLAUDE_ONLY, "t").unwrap();
+        let mut full = win("weekly", "1", 100.0, 0.9);
+        let mut idle = win("weekly", "2", 0.0, 0.3);
+        let run = |a: &Window, b: &Window| {
+            plan(
+                &world(&cfg, vec![ok_reading("claude", vec![a.clone(), b.clone()])]),
+                &steps("review", "medium", 1),
+            )
+        };
+        // Nobody knows which account a step would use.
+        assert!(run(&full, &idle).is_err());
+        idle.active = true;
+        assert!(run(&full, &idle).is_ok());
+        (full.active, idle.active) = (true, false);
+        assert!(run(&full, &idle).is_err());
     }
 
     #[test]
@@ -1050,7 +1169,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
                 Window {
                     quota: "weekly".to_string(),
                     account: "1".to_string(),
-                    used_pct: 98.0,
+                    used_pct: 94.0,
                     resets_at: now().checked_add(SignedDuration::from_hours(29)).unwrap(),
                     length: week(),
                     read_at: now(),
@@ -1135,11 +1254,12 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
     #[test]
     fn chooser_pick_is_used_only_when_it_is_an_option() {
         let cfg = load_cfg();
+        // gemini at 12% (1.76x) is within 0.10 of codex at 10% (1.80x), so neon is in the tie.
         let mut input = world(
             &cfg,
             vec![
                 ok_reading("codex", vec![win("weekly", "", 10.0, 0.5)]),
-                ok_reading("gemini", vec![win("weekly", "", 30.0, 0.5)]),
+                ok_reading("gemini", vec![win("weekly", "", 12.0, 0.5)]),
             ],
         );
         input.prefer = vec![
@@ -1176,7 +1296,8 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
     fn options_are_the_under_pace_models_of_the_band_in_use() {
         let cfg = load_cfg();
         for (name, gemini, want) in [
-            ("both top-band models under pace", 30.0, "sol,neon"),
+            ("both top-band models in speed tie", 12.0, "sol,neon"),
+            ("neon outside 0.10 speed tie: only sol", 30.0, "sol"),
             ("neon ahead: only sol", 70.0, "sol"),
         ] {
             let input = world(
@@ -1202,6 +1323,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
         assert_eq!(o.provider, "codex");
         assert_eq!(o.band, 50);
         assert_eq!(o.ahead, -40.0);
+        assert_eq!(o.speed, 1.8);
         assert_eq!(o.effort, "medium");
     }
 
@@ -1256,5 +1378,274 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
             .clone();
         assert!(!q2.depleted());
         assert_eq!(q2.ahead, -35.0);
+    }
+
+    fn at_limit(quota: &str, used: f64) -> Reading {
+        let mut ws = vec![win("weekly", "1", 10.0, 0.5), win("fable", "1", 5.0, 0.5)];
+        ws.retain(|w| w.quota != quota);
+        ws.push(win(quota, "1", used, 0.99));
+        ok_reading("claude", ws)
+    }
+
+    const CLAUDE_ONLY: &str = "\
+providers: {claude: {}}
+models:
+  opus: {provider: claude, cli_model_id: opus, wrapper: claude-agent, tier: frontier}
+kinds: {review: frontier}
+";
+
+    #[test]
+    fn a_model_at_any_of_its_limits_is_never_returned() {
+        let cfg = Config::from_yaml(CLAUDE_ONLY, "t").unwrap();
+        for quota in ["weekly", "five_hour", "opus"] {
+            for used in [95.0, 100.0, 130.0] {
+                let err = plan(
+                    &world(&cfg, vec![at_limit(quota, used)]),
+                    &steps("review", "medium", 1),
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains("without paid usage"), "{quota} {used}: {err}");
+                assert!(err.contains(quota), "{err}");
+            }
+            assert!(
+                plan(
+                    &world(&cfg, vec![at_limit(quota, 90.0)]),
+                    &steps("review", "medium", 1)
+                )
+                .is_ok()
+            );
+        }
+        // Another model's limit does not matter.
+        let other = world(&cfg, vec![at_limit("fable", 100.0)]);
+        assert!(plan(&other, &steps("review", "medium", 1)).is_ok());
+    }
+
+    #[test]
+    fn paid_usage_needs_the_config_to_allow_it() {
+        let cfg = Config::from_yaml(
+            &CLAUDE_ONLY.replace("claude: {}", "claude: {allow_paid_usage: true}"),
+            "t",
+        )
+        .unwrap();
+        let out = plan(
+            &world(&cfg, vec![at_limit("five_hour", 100.0)]),
+            &steps("review", "medium", 1),
+        )
+        .unwrap();
+        assert_eq!(out.assignments[0].model, "opus");
+    }
+
+    #[test]
+    fn a_full_provider_loses_to_one_far_ahead_of_pace() {
+        let cfg = Config::from_yaml(
+            &CLAUDE_ONLY
+                .replace("claude: {}", "claude: {}, codex: {}")
+                .replace(
+                    "kinds:",
+                    "  astra: {provider: codex, cli_model_id: gpt-6.3-astra, wrapper: codex-wrapper, tier: frontier}\nkinds:",
+                ),
+            "t",
+        )
+        .unwrap();
+        // Claude is nearly on pace but full; Codex is 80 points ahead but has quota.
+        let out = plan(
+            &world(
+                &cfg,
+                vec![
+                    at_limit("weekly", 100.0),
+                    ok_reading("codex", vec![win("weekly", "", 85.0, 0.05)]),
+                ],
+            ),
+            &steps("review", "medium", 4),
+        )
+        .unwrap();
+        assert!(out.assignments.iter().all(|a| a.model == "astra"));
+        assert!(out.options.iter().flatten().all(|o| o.model != "opus"));
+    }
+
+    #[test]
+    fn higher_speed_wins_with_fewer_points_under_pace() {
+        let cfg = load_cfg();
+        // codex: 1 day left, 80% used -> 5.7 pts under pace, 1.40x speed.
+        // gemini: 5.5 days left, 10% used -> 11.4 pts under pace, 1.15x speed.
+        let codex_elapsed = 6.0 / 7.0;
+        let gemini_elapsed = 1.5 / 7.0;
+        let input = world(
+            &cfg,
+            vec![
+                ok_reading("codex", vec![win("weekly", "", 80.0, codex_elapsed)]),
+                ok_reading("gemini", vec![win("weekly", "", 10.0, gemini_elapsed)]),
+            ],
+        );
+        let out = plan(&input, &steps("implementation", "low", 1)).unwrap();
+        assert_eq!(out.assignments[0].model, "sol");
+        assert!(
+            out.assignments[0].reason.contains(
+                "sol: 1.4x normal speed needed to use it up by the reset; 5.7 points under pace"
+            ),
+            "reason: {}",
+            out.assignments[0].reason
+        );
+    }
+
+    #[test]
+    fn near_tie_still_takes_turns() {
+        let cfg = load_cfg();
+        // codex at 1.50x (25% used at half week) vs gemini at 1.40x (30% used at half week):
+        // difference is 0.10, so they count as tied and rotate via cursor.
+        let input = world(
+            &cfg,
+            vec![
+                ok_reading("codex", vec![win("weekly", "", 25.0, 0.5)]),
+                ok_reading("gemini", vec![win("weekly", "", 30.0, 0.5)]),
+            ],
+        );
+        let out = plan(&input, &steps("implementation", "low", 4)).unwrap();
+        let picked: Vec<&str> = out.assignments.iter().map(|a| a.model.as_str()).collect();
+        assert_eq!(picked, vec!["sol", "neon", "sol", "neon"]);
+    }
+
+    #[test]
+    fn batch_of_twelve_spreads_between_providers_as_pending_grows() {
+        let cfg = load_cfg();
+        // 12 hours left (elapsed 156/168). Each low step adds 0.2% pending = 0.028x speed drop.
+        // codex starts at 85% used (2.10x) vs gemini at 86% used (1.96x):
+        // first steps go to sol, then as pending drops codex into the tie / below gemini, neon joins.
+        let elapsed = 156.0 / 168.0;
+        let input = world(
+            &cfg,
+            vec![
+                ok_reading("codex", vec![win("weekly", "", 85.0, elapsed)]),
+                ok_reading("gemini", vec![win("weekly", "", 86.0, elapsed)]),
+            ],
+        );
+        let out = plan(&input, &steps("implementation", "low", 12)).unwrap();
+        let picked: Vec<&str> = out.assignments.iter().map(|a| a.model.as_str()).collect();
+        assert_eq!(picked[0], "sol");
+        assert_eq!(picked[1], "sol");
+        let got = counts(&out);
+        assert!(got["sol"] > 0 && got["neon"] > 0, "counts: {got:?}");
+        assert!(
+            got["sol"] > got["neon"],
+            "codex started faster so gets more overall: {got:?}"
+        );
+    }
+
+    #[test]
+    fn chooser_cannot_pick_model_outside_near_tie() {
+        let cfg = load_cfg();
+        // codex at 1.80x (10% used at 0.5) vs gemini at 1.40x (30% used at 0.5).
+        let mut input = world(
+            &cfg,
+            vec![
+                ok_reading("codex", vec![win("weekly", "", 10.0, 0.5)]),
+                ok_reading("gemini", vec![win("weekly", "", 30.0, 0.5)]),
+            ],
+        );
+        input.prefer = vec![Choice {
+            model: "neon".to_string(),
+            reason: "try outside tie".to_string(),
+            by: "ai".to_string(),
+            rejected: false,
+        }];
+        let out = plan(&input, &steps("implementation", "low", 1)).unwrap();
+        assert_eq!(out.assignments[0].model, "sol");
+        assert!(out.assignments[0].reason.contains("was not an option"));
+        assert_eq!(out.options[0].len(), 1);
+        assert_eq!(out.options[0][0].model, "sol");
+    }
+
+    #[test]
+    fn multiple_quotas_uses_lowest_speed_and_all_ahead_picks_highest_speed() {
+        let mut cfg = load_cfg();
+        cfg.cells.insert(
+            "pair".to_string(),
+            BTreeMap::from([(
+                "default".to_string(),
+                vec![
+                    Entry {
+                        model: "fable".to_string(),
+                        weight: 50,
+                        effort: "high".to_string(),
+                        level: String::new(),
+                    },
+                    Entry {
+                        model: "sol".to_string(),
+                        weight: 50,
+                        effort: "high".to_string(),
+                        level: String::new(),
+                    },
+                ],
+            )]),
+        );
+        // fable has weekly 1.78x (10% at 0.5) and fable 1.11x (40% at 0.5, target 90) -> 1.11x.
+        // sol has weekly 1.40x (30% at 0.5) -> beats fable (1.11x) even though fable's weekly is faster.
+        let out = plan(
+            &world(
+                &cfg,
+                vec![
+                    ok_reading(
+                        "claude",
+                        vec![win("weekly", "1", 10.0, 0.5), win("fable", "1", 40.0, 0.5)],
+                    ),
+                    ok_reading("codex", vec![win("weekly", "", 30.0, 0.5)]),
+                ],
+            ),
+            &steps("pair", "medium", 1),
+        )
+        .unwrap();
+        assert_eq!(out.assignments[0].model, "sol");
+
+        // All ahead of pace: codex is more points ahead (+10.0 against +4.3) and still
+        // needs the higher speed (0.80x against 0.70x), so sol wins.
+        let all_ahead = world(
+            &cfg,
+            vec![
+                ok_reading(
+                    "claude",
+                    vec![win("weekly", "1", 90.0, 0.5), win("fable", "1", 90.0, 0.5)],
+                ),
+                ok_reading("codex", vec![win("weekly", "", 60.0, 0.5)]),
+                ok_reading("gemini", vec![win("weekly", "", 90.0, 6.0 / 7.0)]),
+            ],
+        );
+        let out_ahead = plan(&all_ahead, &steps("implementation", "low", 1)).unwrap();
+        assert_eq!(out_ahead.assignments[0].model, "sol");
+        assert!(out_ahead.assignments[0].reason.contains("0.8x normal"));
+        assert!(
+            out_ahead.assignments[0]
+                .warning
+                .contains("10.0 points ahead of pace")
+        );
+    }
+
+    #[test]
+    fn exclude_removes_providers_from_selection() {
+        let cfg = Config::from_yaml(
+            &CLAUDE_ONLY
+                .replace("claude: {}", "claude: {}, codex: {}")
+                .replace(
+                    "kinds:",
+                    "  astra: {provider: codex, cli_model_id: gpt-6.3-astra, wrapper: codex-wrapper, tier: frontier}\nkinds:",
+                ),
+            "t",
+        )
+        .unwrap();
+        let mut inp = world(&cfg, vec![]);
+        inp.exclude.insert("codex".to_string());
+
+        let asmt = crate::pace::assess(&inp);
+        assert_eq!(asmt.providers["codex"], ProviderState::Unavailable);
+        assert!(asmt.reasons["codex"].contains("excluded"));
+
+        let out = plan(&inp, &steps("review", "medium", 3)).unwrap();
+        assert!(out.assignments.iter().all(|a| a.model == "opus"));
+        assert!(out.options.iter().flatten().all(|o| o.model != "astra"));
+
+        inp.exclude.insert("claude".to_string());
+        let all_excluded = plan(&inp, &steps("review", "medium", 1)).unwrap();
+        assert!(all_excluded.assignments[0].unavailable);
+        assert!(all_excluded.assignments[0].fallback);
     }
 }

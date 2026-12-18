@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src ipc: http://ipc.localhost">
+  <title>Swarmyard</title>
+  <link rel="stylesheet" href="shared.css">
+  <link rel="stylesheet" href="popup.css">
+  <script defer src="shared.js"></script>
+  <script defer src="swarm.js"></script>
+  <script defer src="models.js"></script>
+  <script defer src="popup.js"></script>
+</head>
+<body>
+  <div id="panel" class="panel">
+    <header>
+      <h1><span class="mark" aria-hidden="true"></span>Swarmyard</h1>
+      <nav aria-label="View">
+        <button id="pace" aria-pressed="true" aria-controls="content">Usage</button>
+        <button id="config" aria-pressed="false" aria-controls="content">Config</button>
+        <button id="swarm" aria-pressed="false" aria-controls="content">Swarm</button>
+      </nav>
+      <button id="refresh" aria-label="Refresh usage" title="Refresh usage">
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <path d="M16.5 9A6.6 6.6 0 1 0 15.4 14M16.5 4.5V9H12"/>
+        </svg>
+      </button>
+    </header>
+    <div id="error" role="alert" hidden></div>
+    <main tabindex="0" aria-label="Usage">
+      <div id="content"><p class="empty">Reading usage…</p></div>
+    </main>
+    <div id="feedback" hidden>
+      <span id="save-message" role="status"></span>
+      <button id="undo" hidden>Undo</button>
+      <button id="dismiss" aria-label="Dismiss error" hidden>×</button>
+    </div>
+    <footer>
+      <button id="login" role="switch" aria-checked="false" disabled>
+        <span class="switch" aria-hidden="true"></span>Open at login
+      </button>
+      <button id="quit">Quit</button>
+    </footer>
+  </div>
+</body>
+</html>
+<!--
+Provider SVGs from @lobehub/icons-static-svg 1.107.0
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->

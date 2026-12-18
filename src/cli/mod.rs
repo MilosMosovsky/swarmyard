@@ -7,13 +7,17 @@ pub mod exec;
 pub mod guard;
 pub mod hook;
 pub mod install;
+pub mod prompt;
 pub mod redeem;
 pub mod serve;
 pub mod status;
+pub mod swarm;
+pub mod uninstall;
+pub mod usage;
 
 use crate::advice::{DesktopNotifier, Notifier};
-use crate::chooser::{AgyChooser, Chooser};
-use crate::config::{Config, ConfigError};
+use crate::chooser;
+use crate::config::{Config, ConfigError, ConfigReloader};
 use crate::guard::OnlineCheck;
 use crate::provider::ProviderReader;
 use crate::provider::antigravity::AntigravityReader;
@@ -23,11 +27,10 @@ use crate::runner::Runner;
 use crate::server::{self, ToolMode};
 use crate::store::{Store, StoreError};
 use jiff::Timestamp;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -42,6 +45,10 @@ pub enum CliError {
     Message(String),
 }
 
+pub(crate) type ConfigSource = Arc<dyn Fn() -> Result<Arc<Config>, ConfigError> + Send + Sync>;
+
+pub type MissingSource = Arc<dyn Fn() -> BTreeSet<String> + Send + Sync>;
+
 /// Global options, streams, and external adapters (injectable in tests).
 pub struct CliEnv {
     pub config_path: PathBuf,
@@ -54,6 +61,8 @@ pub struct CliEnv {
     pub notifier: Arc<dyn Notifier>,
     pub now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
     pub guard_online: Arc<dyn Fn(&str) -> OnlineCheck + Send + Sync>,
+    /// The providers whose CLI is not on this Mac, looked up at every call.
+    pub missing: MissingSource,
 }
 
 impl CliEnv {
@@ -96,6 +105,7 @@ impl CliEnv {
             notifier: Arc::new(DesktopNotifier),
             now: Arc::new(Timestamp::now),
             guard_online: Arc::new(crate::guard::host_online),
+            missing: Arc::new(crate::installed::missing),
         }
     }
 
@@ -114,7 +124,40 @@ impl CliEnv {
         let adapters: Vec<&str> = self.readers.keys().map(String::as_str).collect();
         cfg.require_adapters(&adapters)
             .map_err(|e| CliError::Message(format!("config {}: {e}", path.display())))?;
-        Ok(cfg)
+        Ok(cfg.with_missing((self.missing)()))
+    }
+
+    /// The settings for a process that outlives an edit of the file, or a CLI being
+    /// installed or removed.
+    pub(crate) fn config_source(&self) -> ConfigSource {
+        let path = self.config_file();
+        let names: Vec<String> = self.readers.keys().cloned().collect();
+        let reloader = ConfigReloader::new(path.clone(), move || {
+            let cfg = Config::load_or_builtin(&path)?;
+            let adapters: Vec<&str> = names.iter().map(String::as_str).collect();
+            cfg.require_adapters(&adapters)
+                .map_err(|e| ConfigError::Invalid {
+                    path: path.display().to_string(),
+                    msg: e.to_string(),
+                })?;
+            Ok(cfg)
+        });
+        let missing = Arc::clone(&self.missing);
+        // The file's settings and the ones last made from them.
+        let last: Mutex<Option<(Arc<Config>, Arc<Config>)>> = Mutex::new(None);
+        Arc::new(move || {
+            let (file, missing) = (reloader.get()?, missing());
+            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((of, cfg)) = last.as_ref()
+                && Arc::ptr_eq(of, &file)
+                && *cfg.missing() == missing
+            {
+                return Ok(Arc::clone(cfg));
+            }
+            let cfg = Arc::new(Config::clone(&file).with_missing(missing));
+            *last = Some((file, Arc::clone(&cfg)));
+            Ok(cfg)
+        })
     }
 
     pub fn open(&self) -> Result<(Config, Store), CliError> {
@@ -128,11 +171,7 @@ impl CliEnv {
         Ok((cfg, st))
     }
 
-    pub fn server_deps(
-        &self,
-        cfg: Arc<dyn Fn() -> Result<Arc<Config>, ConfigError> + Send + Sync>,
-        store: Store,
-    ) -> server::Deps {
+    pub fn server_deps(&self, cfg: ConfigSource, store: Store) -> server::Deps {
         let mode = if std::env::var(crate::ADVISOR_ENV).as_deref() == Ok("1") {
             ToolMode::Empty
         } else if !std::env::var(crate::TOKEN_ENV)
@@ -165,15 +204,7 @@ impl CliEnv {
             config: cfg,
             store,
             now: Arc::clone(&self.now),
-            chooser: Some(Arc::new(|c: &Config| -> Option<Arc<dyn Chooser>> {
-                if !c.chooser.enabled {
-                    return None;
-                }
-                Some(Arc::new(AgyChooser::new(
-                    c.chooser.cli_model_id.clone(),
-                    Duration::from_secs(c.chooser.timeout_seconds),
-                )))
-            })),
+            chooser: Some(Arc::new(chooser::from_config)),
             start_advisor: Some(Arc::new(move |job_id: &str| {
                 advisor::start_advisor_process(&db_path, &config_path, job_id)
             })),
@@ -394,6 +425,7 @@ pub fn executable_path() -> Result<PathBuf, CliError> {
 
 struct CommandDef {
     name: &'static str,
+    /// Empty for a command that only Swarmyard itself uses.
     summary: &'static str,
     run: fn(&mut CliEnv, &[String]) -> i32,
 }
@@ -425,6 +457,16 @@ const COMMANDS: &[CommandDef] = &[
         run: advisor::run_advise_run,
     },
     CommandDef {
+        name: "swarm",
+        summary: "start, inspect, wait for, stop or resume a swarm",
+        run: swarm::run,
+    },
+    CommandDef {
+        name: "swarm-run",
+        summary: "",
+        run: swarm::run_swarm_run,
+    },
+    CommandDef {
         name: "hook",
         summary: "deliver unread messages at a tool boundary",
         run: hook::run,
@@ -440,9 +482,24 @@ const COMMANDS: &[CommandDef] = &[
         run: exec::run,
     },
     CommandDef {
+        name: "prompt",
+        summary: "prompt hook: a note when the user asks for a swarm",
+        run: prompt::run,
+    },
+    CommandDef {
         name: "install",
         summary: "install hub dispatch, skills and push hooks",
         run: install::run,
+    },
+    CommandDef {
+        name: "sync",
+        summary: "check or bring every CLI's Swarmyard setup up to date",
+        run: install::run_sync,
+    },
+    CommandDef {
+        name: "uninstall",
+        summary: "take Swarmyard out of the CLIs' files",
+        run: uninstall::run,
     },
     CommandDef {
         name: "install-codex-trust",
@@ -458,6 +515,11 @@ const COMMANDS: &[CommandDef] = &[
         name: "status",
         summary: "print pools, pace lines and reset advice",
         run: status::run,
+    },
+    CommandDef {
+        name: "usage",
+        summary: "show what the MCP tools were used for: usage [--days N] [--json] [--clear]",
+        run: usage::run,
     },
     CommandDef {
         name: "redeem",
@@ -489,11 +551,15 @@ fn run_version(env: &mut CliEnv, _args: &[String]) -> i32 {
 fn write_usage(w: &mut dyn Write) {
     let _ = writeln!(w, "usage: {} <command> [flags]", crate::APP_NAME);
     for cmd in COMMANDS {
-        let _ = writeln!(w, "  {:<8} {}", cmd.name, cmd.summary);
+        if !cmd.summary.is_empty() {
+            let _ = writeln!(w, "  {:<8} {}", cmd.name, cmd.summary);
+        }
     }
 }
 
 pub fn run_cli() -> i32 {
+    // SAFETY: the first thing this process does; no other thread exists yet.
+    unsafe { crate::installed::complete_path() };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut env = CliEnv::new_default();
     run_args(&args, &mut env)
@@ -558,6 +624,7 @@ pub(crate) mod test_support {
             notifier: Arc::new(DummyNotifier),
             now: Arc::new(Timestamp::now),
             guard_online: Arc::new(|_| Arc::new(|| Ok(true))),
+            missing: Arc::new(BTreeSet::new),
         };
         (env, out, err)
     }
@@ -572,22 +639,22 @@ mod tests {
     fn test_run_args_usage_and_unknown_command() {
         let (mut env, _out, err) = test_cli_env("");
         assert_eq!(run_args(&[], &mut env), 2);
-        assert!(err.to_string_lossy().contains("usage: paceyard"));
+        assert!(err.to_string_lossy().contains("usage: swarmyard"));
 
         let (mut env, _out, err) = test_cli_env("");
         assert_eq!(run_args(&["--help".into()], &mut env), 2);
         let msg = err.to_string_lossy();
-        assert!(!msg.contains("unknown command") && msg.contains("usage: paceyard"));
+        assert!(!msg.contains("unknown command") && msg.contains("usage: swarmyard"));
 
         let (mut env, _out, err) = test_cli_env("");
         assert_eq!(run_args(&["bogus".into()], &mut env), 2);
         let msg = err.to_string_lossy();
-        assert!(msg.contains("unknown command \"bogus\"") && msg.contains("usage: paceyard"));
+        assert!(msg.contains("unknown command \"bogus\"") && msg.contains("usage: swarmyard"));
     }
 
     #[test]
     fn test_run_args_version() {
-        let expected = format!("paceyard {}\n", crate::VERSION);
+        let expected = format!("swarmyard {}\n", crate::VERSION);
 
         for arg in ["--version", "version"] {
             let (mut env, out, err) = test_cli_env("");
@@ -600,6 +667,8 @@ mod tests {
         assert_eq!(run_args(&["--help".into()], &mut env), 2);
         let usage = err.to_string_lossy();
         assert!(usage.contains("version") && usage.contains("--version"));
+        assert!(usage.contains("swarm"));
+        assert!(!usage.contains("swarm-run"));
     }
 
     #[test]
@@ -668,5 +737,41 @@ mod tests {
             parse_common_flags(&mut env, &["--unknown".into()], false),
             Err(2)
         );
+    }
+
+    #[test]
+    fn settings_follow_the_clis_without_a_change_to_the_file() {
+        let (mut env, _out, _err) = test_cli_env("");
+        env.readers = CliEnv::new_default().readers;
+        let dir = tempfile::tempdir().unwrap();
+        env.config_path = dir.path().join("config.yaml");
+        let yaml = crate::config::DEFAULT_YAML;
+        std::fs::write(&env.config_path, yaml).unwrap();
+        let gone: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+        let now = Arc::clone(&gone);
+        env.missing = Arc::new(move || now.lock().unwrap().clone());
+
+        let source = env.config_source();
+        let before = source().unwrap();
+        assert!(before.enabled("codex"));
+        assert!(Arc::ptr_eq(&before, &source().unwrap()));
+
+        gone.lock().unwrap().insert("codex".to_string());
+        let without = source().unwrap();
+        assert!(!without.enabled("codex") && without.enabled("claude"));
+        assert!(!env.load_config().unwrap().enabled("codex"));
+        assert_eq!(without.levels, before.levels, "the lists stay as they are");
+        assert!(
+            crate::chooser::from_config(&{
+                let mut cfg = Config::clone(&without);
+                cfg.chooser.provider = "codex".to_string();
+                cfg
+            })
+            .is_none()
+        );
+
+        gone.lock().unwrap().clear();
+        assert!(source().unwrap().enabled("codex"));
+        assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), yaml);
     }
 }

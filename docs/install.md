@@ -1,0 +1,132 @@
+# Install and set up
+
+You need [Rust](https://rustup.rs) 1.89 or newer. There are no ready-made downloads yet.
+
+```sh
+cargo install --git https://github.com/MilosMosovsky/swarmyard swarmyard
+```
+
+The last word matters: the repository also holds the menu bar app.
+
+## Connect your CLIs
+
+In the app, open **Swarm** and choose **Set up**. It lists every change in plain words before it makes one. In a terminal:
+
+```sh
+swarmyard sync --check      # what is missing, changes nothing
+swarmyard sync --dry-run    # the exact differences
+swarmyard sync              # connect Claude Code, Codex and Antigravity
+```
+
+`swarmyard sync` sets up each CLI it finds: the MCP server, two skills (`swarmyard` and `swarm`), the hooks, and a block of run instructions in `~/.agents/INSTRUCTIONS.md`. `--only claude`, `--only codex` or `--only agy` limits it to one. Restart a session that was already open.
+
+For Claude Code, also register the MCP server:
+
+```sh
+claude mcp add -s user swarmyard -- swarmyard serve
+```
+
+The word "ultracode" then starts a swarm in Claude Code instead of its built-in workflow. `swarmyard sync --ultracode claude` gives it back.
+
+### What it protects
+
+- **One-time originals of global instructions:** Before changing anything for the first time, Swarmyard saves untouched copies of all six global instruction files — `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.codex/AGENTS.override.md`, `~/.gemini/GEMINI.md`, `~/AGENTS.md`, and `~/.agents/INSTRUCTIONS.md` — whether or not Swarmyard will edit them. For each path it records whether it was missing, a regular file (content and mode), or a symlink (its target, plus one copy of the file it leads to even if that file lives outside those paths). These are stored in `<state-dir>/originals/` (default `~/.local/state/swarmyard/originals/`, folder `0700`, files `0600`) with an `index.json`. Later syncs never overwrite them, uninstall never deletes them, and settings files are never saved there because they may hold secrets. If the copy cannot be made, nothing is installed.
+- **Per-change backups:** Every existing file that `swarmyard install` or `swarmyard sync` modifies is also backed up beside it as `<file>.<UTC-timestamp>.<random>.bak`, and earlier files and newly created links are rolled back if any step fails.
+
+### Your global instructions
+
+No CLI reads `~/.agents/INSTRUCTIONS.md` on its own, so `swarmyard install` also checks each detected CLI's global instructions file (`~/.claude/CLAUDE.md`, and when `~/.gemini` or `~/.codex` exist, `~/.gemini/GEMINI.md` and `~/.codex/AGENTS.md`):
+
+- **Missing:** creates a relative symlink (`../.agents/INSTRUCTIONS.md`) and prints `link <path> -> ~/.agents/INSTRUCTIONS.md`.
+- **Already linked to `~/.agents/INSTRUCTIONS.md`** (or a regular file that already contains `<!-- swarmyard dispatch -->`, or `@~/.agents/INSTRUCTIONS.md` for Claude Code / Gemini): left alone.
+- **Any other existing file or symlink:** never modified, replaced, or followed; `swarmyard install` succeeds and prints a notice with the manual step:
+  - **Claude Code** (`~/.claude/CLAUDE.md`) and **Antigravity / Gemini** (`~/.gemini/GEMINI.md`): add `@~/.agents/INSTRUCTIONS.md` on its own line.
+  - **Codex CLI** (`~/.codex/AGENTS.md`, which does not support file imports): replace it with a symlink (`ln -s ../.agents/INSTRUCTIONS.md ~/.codex/AGENTS.md`) or copy the `<!-- swarmyard dispatch -->` section from `~/.agents/INSTRUCTIONS.md` into it.
+
+## Keep usage fresh
+
+Take a first usage snapshot and check your pace lines:
+
+```sh
+swarmyard collect
+swarmyard status
+```
+
+Pacing is only as good as the last reading, so run `swarmyard collect` every 30 minutes. On macOS, save this as `~/Library/LaunchAgents/local.swarmyard.collect.plist` and run `launchctl load` on it:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.swarmyard.collect</string>
+  <key>ProgramArguments</key>
+  <array><string>/Users/you/.cargo/bin/swarmyard</string><string>collect</string></array>
+  <key>StartInterval</key><integer>1800</integer>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+```
+
+On Linux, a cron line does the same:
+
+```sh
+*/30 * * * * $HOME/.cargo/bin/swarmyard collect
+```
+
+### The app (macOS)
+
+`Swarmyard.app` puts one icon in the menu bar for each enabled provider: Claude, Codex and Antigravity, in that order. An icon takes the colour of the menu bar, black on a light bar and white on a dark one, until its provider needs your attention:
+
+- **Orange**: the provider is ahead of its pace, or is likely to run out before its usage resets.
+- **Red**: the provider has hit a limit that covers all its models, or is likely to run out within 24 hours, before its usage resets.
+- **Faded**: there is no reading yet, or the last reading failed and the numbers are old.
+
+A small bar under each icon fills to the share used, so you can tell how much is left without relying on colour. A limit that covers a single model, such as Fable, does not change the colour. Hover over the item for the same information in words, for example "Claude: 8% used, fine. Codex: 54% used, likely to run out Mon 10:58." If the usage cannot be read, or no provider is enabled, the Swarmyard mark appears instead, and its tooltip says why.
+
+Click the item to open a popup under it, with each provider's usage, pace, reset times, reset credits, reset advice, any read errors and when it was last read. Click it again, or anywhere else, to close it.
+
+In the popup, the refresh button takes one reading, **Open at login** starts the app when you log in, and **Quit** closes it. If the menu bar is full, macOS keeps the item behind the arrow for hidden items; opening the app again also shows the popup.
+
+The app rereads the swarmyard database every minute. It does not collect on a schedule, so keep the `swarmyard collect` job from above.
+
+The **Usage** page starts with one line for all providers together: whether they last at the rate you use them now, or when none would be left and when the first one is back. It assumes that the work of a provider that runs out moves to the others, and counts every plan as equally large.
+
+Build it with the [Tauri CLI](https://tauri.app/reference/cli/):
+
+```sh
+cargo install tauri-cli --locked
+cd desktop && cargo tauri build --bundles app
+```
+
+Move `target/release/bundle/macos/Swarmyard.app` to `/Applications` before you turn on **Open at login**. The app is not signed yet. If macOS blocks a copy you downloaded, choose **Open Anyway** in System Settings → Privacy & Security, or run:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Swarmyard.app
+```
+
+Apps opened from Finder do not see your shell settings. If you use `SWARMYARD_DB` or `SWARMYARD_CONFIG`, also set them with `launchctl setenv`. **Refresh now** looks for `codex` and `agy` in `~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`; for any other place, set `PATH` the same way.
+
+## Uninstall
+
+There are two ways to remove Swarmyard from your CLI files. Both support `--dry-run` to preview what will happen without changing anything, and neither deletes `<state-dir>/originals/` (both print where it is):
+
+1. **Normal uninstall (default):** removes Swarmyard's skills, hooks, config entries, links it created, and its `<!-- swarmyard dispatch -->` block while keeping any edits you made since. If a file is unchanged since Swarmyard wrote it, the `.bak` copy is put back; otherwise only Swarmyard's own entries are removed. If any global instruction file still differs from its saved original, normal uninstall ends by naming that file and telling you that `--reset-instructions` puts the original back.
+
+```sh
+swarmyard uninstall --dry-run
+swarmyard uninstall
+```
+
+2. **Reset global instructions to originals:** runs the normal removal and then puts those six global instruction files (and any symlink target they led to) back to the exact state saved in `<state-dir>/originals/` before the first install — restoring symlinks and removing files that did not exist then (and leaving out any Swarmyard dispatch block that was already present). Files that are already identical are left alone. Before replacing or removing any file, Swarmyard saves the present version in `<state-dir>/before-reset-<UTC-timestamp>/` (`0700`/`0600`) and prints per file what will happen and how many lines you added since. If no originals exist (from an installation before instruction backups were added), Swarmyard says so and runs normal removal only.
+
+```sh
+swarmyard uninstall --reset-instructions --dry-run
+swarmyard uninstall --reset-instructions
+```
+
+Then run `claude mcp remove -s user swarmyard`, unload and delete the `collect` schedule if you set one up, remove `~/.local/state/swarmyard/` (once you no longer need `originals/` or `before-reset-*`) and `~/.config/swarmyard/`, and remove the binary:
+
+```sh
+cargo uninstall swarmyard
+```

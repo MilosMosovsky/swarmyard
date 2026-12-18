@@ -1,16 +1,16 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
 version: 2
 
-project_name: paceyard
+project_name: swarmyard
 
 before:
   hooks:
     - cargo fetch --locked
 
 builds:
-  - id: paceyard
+  - id: swarmyard
     builder: rust
-    binary: paceyard
+    binary: swarmyard
     # Cross-compile static Linux musl binaries alongside macOS binaries so the
     # Linux tarballs do not depend on a specific host glibc version.
     targets:
@@ -25,7 +25,7 @@ builds:
 archives:
   - id: default
     formats: [tar.gz]
-    name_template: "paceyard_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    name_template: "swarmyard_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - LICENSE
       - README.md
@@ -56,7 +56,7 @@ changelog:
 release:
   github:
     owner: MilosMosovsky
-    name: paceyard
+    name: swarmyard
   prerelease: auto
 
 # Homebrew: casks are GoReleaser's current mechanism ('brews' is deprecated).
@@ -64,10 +64,10 @@ release:
 # prerelease (auto); otherwise the cask is written to dist/ and the release
 # carries on.
 homebrew_casks:
-  - name: paceyard
-    binaries: [paceyard]
-    homepage: https://github.com/MilosMosovsky/paceyard
-    description: "Paces AI coding subscription usage across Claude Code, OpenAI Codex CLI, and Google Antigravity"
+  - name: swarmyard
+    binaries: [swarmyard]
+    homepage: https://github.com/MilosMosovsky/swarmyard
+    description: "The harness for the AI subscriptions you already have: routes every task to the right model and runs swarms across Claude Code, Codex and Antigravity"
     license: MIT
     repository:
       owner: MilosMosovsky
@@ -76,7 +76,7 @@ homebrew_casks:
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
     skip_upload: '{{ if isEnvSet "HOMEBREW_TAP_GITHUB_TOKEN" }}auto{{ else }}true{{ end }}'
     commit_author:
-      name: paceyard-release
+      name: swarmyard-release
       email: noreply@github.com
     # The binary is unsigned and not notarized: drop the quarantine flag so
     # Gatekeeper does not block the first run.
@@ -84,21 +84,21 @@ homebrew_casks:
       post:
         install: |
           if OS.mac?
-            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/paceyard"]
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/swarmyard"]
           end
     zap:
       trash:
-        - ~/.config/paceyard
-        - ~/.local/state/paceyard
+        - ~/.config/swarmyard
+        - ~/.local/state/swarmyard
     caveats: |
       Preview the skills, hooks, and MCP config changes first:
 
-        paceyard install --dry-run
+        swarmyard install --dry-run
 
       Install skills, hooks, dispatch instructions, and Codex trust (creates .bak backups):
 
-        paceyard install
+        swarmyard install
 
       Check current quota pacing and reset advice:
 
-        paceyard status
+        swarmyard status

@@ -1,22 +1,27 @@
+[workspace]
+members = [".", "desktop"]
+# The CLI is the default build; the desktop app needs `-p swarmyard-desktop`.
+default-members = ["."]
+
 [package]
-name = "paceyard"
+name = "swarmyard"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "Pace AI coding subscriptions across Claude Code, Codex CLI, and Antigravity, route steps, and pass agent messages."
-repository = "https://github.com/MilosMosovsky/paceyard"
+description = "The harness for the AI subscriptions you already have: routes every task to the right model and runs swarms across Claude Code, Codex and Antigravity"
+repository = "https://github.com/MilosMosovsky/swarmyard"
 readme = "README.md"
 keywords = ["mcp", "cli", "ai", "agents", "quota"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["ref/", ".cargo/"]
+exclude = ["ref/", ".cargo/", "desktop/"]
 
 [lib]
-name = "paceyard"
+name = "swarmyard"
 path = "src/lib.rs"
 
 [[bin]]
-name = "paceyard"
+name = "swarmyard"
 path = "src/main.rs"
 
 [dependencies]
@@ -38,9 +43,6 @@ thiserror = "2.0"
 tokio = { version = "1.54", features = ["full"] }
 toml = "1.2"
 uuid = { version = "1.29", features = ["v4"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3.7"
 
 [dev-dependencies]
 rmcp = { version = "3", default-features = false, features = ["client", "transport-async-rw", "transport-child-process"] }

@@ -1,4 +1,4 @@
-//! Local audit queries for `paceyard runs` and `paceyard show`.
+//! Local audit queries for `swarmyard runs` and `swarmyard show`.
 
 use crate::hub::messages::{MESSAGE_SELECT, scan_message_row, unread_counts};
 use crate::hub::{HubError, Message};

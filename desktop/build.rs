@@ -1,0 +1,32 @@
+/// Every command a page may call. Listing them makes each one need a permission,
+/// which `capabilities/popup.json` gives to the popup and `live.json` to the card.
+const COMMANDS: &[&str] = &[
+    "snapshot",
+    "refresh",
+    "set_autostart",
+    "resize",
+    "hide",
+    "open_config",
+    "edit_config",
+    "undo_config",
+    "sync_clis",
+    "remove_from_clis",
+    "set_ultracode",
+    "control_swarm",
+    "open_result",
+    "clear_usage",
+    "live_snapshot",
+    "live_resize",
+    "live_hide",
+    "live_pointed",
+    "live_open",
+    "quit",
+];
+
+fn main() {
+    tauri_build::try_build(
+        tauri_build::Attributes::new()
+            .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),
+    )
+    .expect("run the Tauri build step");
+}

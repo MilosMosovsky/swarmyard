@@ -1,0 +1,14 @@
+{
+  "identifier": "live",
+  "description": "The live card: its own commands, and listening for the live event.",
+  "windows": ["live"],
+  "permissions": [
+    "allow-live-snapshot",
+    "allow-live-resize",
+    "allow-live-hide",
+    "allow-live-pointed",
+    "allow-live-open",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

@@ -1,0 +1,506 @@
+//! Projects when each quota reaches 100% of the subscription (not the pacer's target).
+
+use crate::pace::elapsed_fraction;
+use crate::provider::Reading;
+use crate::server::StatusResult;
+use crate::store::{Store, StoreError};
+use jiff::{SignedDuration, Timestamp};
+use serde::Serialize;
+
+/// Providers jitter `resets_at` by seconds; a larger move is a different window.
+pub(crate) const SAME_WINDOW: SignedDuration = SignedDuration::from_mins(5);
+const RECENT: SignedDuration = SignedDuration::from_hours(24);
+/// Nearly a full day: a shorter span can be one quiet night or one busy morning.
+const MIN_RECENT_SPAN: SignedDuration = SignedDuration::from_hours(20);
+/// Shortest elapsed time worth averaging: 2 h of a 168 h window, scaled to the window length.
+const MIN_ELAPSED_FRACTION: f64 = 2.0 / 168.0;
+/// Running out this close to the reset is lasting until it: no estimate is that
+/// exact. It is about 3 hours of a week.
+const CLOSE_TO_RESET: i32 = 50;
+const DAY_SECS: f64 = 86_400.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Basis {
+    #[serde(rename = "last_24h")]
+    Last24h,
+    #[serde(rename = "window_average")]
+    WindowAverage,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Forecast {
+    pub provider: String,
+    pub quota: String,
+    pub account: String,
+    pub basis: Basis,
+    pub pct_per_day: f64,
+    /// `None` when the window resets first.
+    pub hits_limit_at: Option<Timestamp>,
+    pub projected_pct_at_reset: f64,
+}
+
+/// Forecasts for the quotas in `status`, from the readings in `history` (any order).
+/// A quota without enough data has no entry.
+pub fn forecasts(status: &StatusResult, history: &[Reading]) -> Vec<Forecast> {
+    let mut out = Vec::new();
+    for p in &status.providers {
+        for q in &p.quotas {
+            for a in &q.accounts {
+                if let Some(f) = forecast_account(status.now, &p.provider, &q.quota, a, history) {
+                    out.push(f);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads the history `forecasts` needs from the store.
+pub fn load(store: &Store, status: &StatusResult) -> Result<Vec<Forecast>, StoreError> {
+    let oldest = status
+        .providers
+        .iter()
+        .filter_map(|p| p.reading_taken_at)
+        .min()
+        .unwrap_or(status.now);
+    let since = oldest.checked_sub(RECENT).unwrap_or(oldest);
+    let history = store.view(|tx| tx.readings_since(since))?;
+    Ok(forecasts(status, &history))
+}
+
+struct Point {
+    read_at: Timestamp,
+    used: f64,
+}
+
+fn forecast_account(
+    now: Timestamp,
+    provider: &str,
+    quota: &str,
+    a: &crate::server::AccountStatus,
+    history: &[Reading],
+) -> Option<Forecast> {
+    let mut length = SignedDuration::ZERO;
+    let mut points: Vec<Point> = Vec::new();
+    for r in history.iter().filter(|r| r.provider == provider) {
+        for w in &r.windows {
+            if w.ok
+                && w.quota == quota
+                && w.account == a.account
+                && w.resets_at.duration_since(a.resets_at).abs() <= SAME_WINDOW
+            {
+                points.push(Point {
+                    read_at: w.read_at,
+                    used: w.used_pct,
+                });
+                length = w.length;
+            }
+        }
+    }
+    points.sort_by_key(|p| p.read_at);
+    points.dedup_by_key(|p| p.read_at);
+    let last = points.last()?;
+    // Measure from when the provider measured, so an old reading is not stretched.
+    let (t0, used) = (last.read_at, last.used);
+    if length <= SignedDuration::ZERO || a.resets_at <= now || a.resets_at <= t0 {
+        return None;
+    }
+
+    let recent_from = t0.checked_sub(RECENT).unwrap_or(t0);
+    let first = points.iter().find(|p| p.read_at >= recent_from)?;
+    let span = t0.duration_since(first.read_at);
+    let (basis, rate) = if span >= MIN_RECENT_SPAN {
+        // Clamped: a drop inside one window is rounding, never negative usage.
+        let gained = (used - first.used).max(0.0);
+        (Basis::Last24h, gained / (span.as_secs_f64() / DAY_SECS))
+    } else {
+        let fraction = elapsed_fraction(a.resets_at, length, t0);
+        if fraction < MIN_ELAPSED_FRACTION {
+            return None;
+        }
+        let elapsed = fraction * length.as_secs_f64();
+        (Basis::WindowAverage, used.max(0.0) / (elapsed / DAY_SECS))
+    };
+    if !rate.is_finite() {
+        return None;
+    }
+
+    let to_reset_days = a.resets_at.duration_since(t0).as_secs_f64() / DAY_SECS;
+    let projected = used + rate * to_reset_days;
+    let hits_limit_at = if used >= 100.0 {
+        Some(now)
+    } else if rate > 0.0 {
+        let secs = (100.0 - used) / rate * DAY_SECS;
+        SignedDuration::try_from_secs_f64(secs)
+            .ok()
+            .and_then(|d| t0.checked_add(d).ok())
+            .filter(|&t| a.resets_at.duration_since(t) > length / CLOSE_TO_RESET)
+            .map(|t| t.max(now))
+    } else {
+        None
+    };
+    Some(Forecast {
+        provider: provider.to_string(),
+        quota: quota.to_string(),
+        account: a.account.clone(),
+        basis,
+        pct_per_day: rate,
+        hits_limit_at,
+        projected_pct_at_reset: if projected.is_finite() {
+            projected
+        } else {
+            used
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{ReadingStatus, Window};
+    use crate::server::{AccountStatus, ProviderStatus, QuotaStatus};
+
+    fn ts(s: &str) -> Timestamp {
+        s.parse().unwrap()
+    }
+
+    const NOW: &str = "2026-12-18T12:00:00Z";
+    const RESET: &str = "2026-12-21T12:00:00Z"; // 72 h away, 96 h into a 168 h window
+
+    fn win(account: &str, used: f64, read_at: &str, resets: &str) -> Window {
+        Window {
+            quota: "weekly".into(),
+            account: account.into(),
+            used_pct: used,
+            resets_at: ts(resets),
+            length: SignedDuration::from_hours(168),
+            read_at: ts(read_at),
+            ok: true,
+            active: true,
+        }
+    }
+
+    fn reading(at: &str, windows: Vec<Window>) -> Reading {
+        Reading {
+            provider: "claude".into(),
+            taken_at: ts(at),
+            status: ReadingStatus::Ok,
+            err: String::new(),
+            windows,
+            credits: Vec::new(),
+            available_credits: 0,
+            newer_err: String::new(),
+        }
+    }
+
+    fn status(now: &str, accounts: &[(&str, f64, &str)]) -> StatusResult {
+        StatusResult {
+            now: ts(now),
+            reset_advice: Vec::new(),
+            providers: vec![ProviderStatus {
+                provider: "claude".into(),
+                state: "fresh".into(),
+                reason: String::new(),
+                reading_taken_at: Some(ts(now)),
+                credits: Vec::new(),
+                available_credits: 0,
+                quotas: vec![QuotaStatus {
+                    quota: "weekly".into(),
+                    target_pct: 100.0,
+                    ahead: None,
+                    speed: None,
+                    pending_pct: 0.0,
+                    depleted: false,
+                    free_at: None,
+                    stopped_until: None,
+                    accounts: accounts
+                        .iter()
+                        .map(|&(account, used, resets)| AccountStatus {
+                            account: account.into(),
+                            used_pct: used,
+                            line_pct: 0.0,
+                            ahead: 0.0,
+                            resets_at: ts(resets),
+                            stale: false,
+                            inactive: false,
+                        })
+                        .collect(),
+                }],
+            }],
+        }
+    }
+
+    fn series(points: &[(&str, f64)]) -> Vec<Reading> {
+        points
+            .iter()
+            .map(|&(at, used)| reading(at, vec![win("", used, at, RESET)]))
+            .collect()
+    }
+
+    fn one(st: &StatusResult, h: &[Reading]) -> Forecast {
+        let f = forecasts(st, h);
+        assert_eq!(f.len(), 1, "{f:?}");
+        f.into_iter().next().unwrap()
+    }
+
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-6, "{a} != {b}");
+    }
+
+    #[test]
+    fn steady_use_over_the_last_day() {
+        // 24 h apart, +12 points; 40 used, 72 h to reset.
+        let h = series(&[
+            ("2026-12-17T12:00:00Z", 28.0),
+            ("2026-12-18T06:00:00Z", 37.0),
+            ("2026-12-18T12:00:00Z", 40.0),
+        ]);
+        let f = one(&status(NOW, &[("", 40.0, RESET)]), &h);
+        assert_eq!(f.basis, Basis::Last24h);
+        close(f.pct_per_day, 12.0);
+        close(f.projected_pct_at_reset, 76.0);
+        assert_eq!(f.hits_limit_at, None);
+    }
+
+    #[test]
+    fn hits_the_limit_before_the_reset() {
+        let h = series(&[
+            ("2026-12-17T12:00:00Z", 20.0),
+            ("2026-12-18T12:00:00Z", 60.0),
+        ]);
+        // 40 points a day from 60%: 100% after exactly one day.
+        let f = one(&status(NOW, &[("", 60.0, RESET)]), &h);
+        close(f.pct_per_day, 40.0);
+        assert_eq!(f.hits_limit_at, Some(ts("2026-12-19T12:00:00Z")));
+        close(f.projected_pct_at_reset, 180.0);
+    }
+
+    #[test]
+    fn idle_quota_never_hits() {
+        let h = series(&[("2026-12-17T12:00:00Z", 0.0), ("2026-12-18T12:00:00Z", 0.0)]);
+        let f = one(&status(NOW, &[("", 0.0, RESET)]), &h);
+        assert_eq!(f.pct_per_day, 0.0);
+        assert_eq!(f.hits_limit_at, None);
+        assert_eq!(f.projected_pct_at_reset, 0.0);
+    }
+
+    #[test]
+    fn a_reset_between_readings_is_not_negative_usage() {
+        let old = "2026-12-20T09:00:00Z";
+        let mut h = vec![
+            reading(
+                "2026-12-17T12:10:00Z",
+                vec![win("", 95.0, "2026-12-17T12:10:00Z", old)],
+            ),
+            reading(
+                "2026-12-17T14:00:00Z",
+                vec![win("", 96.0, "2026-12-17T14:00:00Z", old)],
+            ),
+        ];
+        // Window reset early: new resets_at, usage back to 5%.
+        h.extend(series(&[
+            ("2026-12-17T15:00:00Z", 5.0),
+            ("2026-12-18T12:00:00Z", 6.0),
+        ]));
+        let f = one(&status(NOW, &[("", 6.0, RESET)]), &h);
+        // Only the 21 h of the new window count: +1 point.
+        assert_eq!(f.basis, Basis::Last24h);
+        close(f.pct_per_day, 1.0 / (21.0 / 24.0));
+        assert!(f.pct_per_day >= 0.0);
+    }
+
+    #[test]
+    fn reset_with_too_few_new_readings_falls_back_to_the_average() {
+        let mut h = vec![reading(
+            "2026-12-17T20:00:00Z",
+            vec![win(
+                "",
+                95.0,
+                "2026-12-17T20:00:00Z",
+                "2026-12-20T09:00:00Z",
+            )],
+        )];
+        h.extend(series(&[("2026-12-18T12:00:00Z", 6.0)]));
+        let f = one(&status(NOW, &[("", 6.0, RESET)]), &h);
+        assert_eq!(f.basis, Basis::WindowAverage);
+        close(f.pct_per_day, 6.0 / 4.0); // 96 h elapsed
+    }
+
+    #[test]
+    fn jittered_resets_at_is_one_window() {
+        let h = vec![
+            reading(
+                "2026-12-17T12:00:00Z",
+                vec![win(
+                    "",
+                    24.0,
+                    "2026-12-17T12:00:00Z",
+                    "2026-12-21T12:00:01Z",
+                )],
+            ),
+            reading(
+                "2026-12-18T12:00:00Z",
+                vec![win(
+                    "",
+                    36.0,
+                    "2026-12-18T12:00:00Z",
+                    "2026-12-21T11:59:59Z",
+                )],
+            ),
+        ];
+        let f = one(&status(NOW, &[("", 36.0, RESET)]), &h);
+        assert_eq!(f.basis, Basis::Last24h);
+        close(f.pct_per_day, 12.0);
+    }
+
+    #[test]
+    fn a_quiet_night_does_not_hide_the_weekly_rate() {
+        let h = series(&[
+            ("2026-12-17T19:00:00Z", 40.0),
+            ("2026-12-18T12:00:00Z", 40.0),
+        ]);
+        let f = one(&status(NOW, &[("", 40.0, RESET)]), &h);
+        assert_eq!(f.basis, Basis::WindowAverage);
+        close(f.pct_per_day, 10.0);
+    }
+
+    #[test]
+    fn few_readings_use_the_window_average() {
+        let h = series(&[
+            ("2026-12-18T10:00:00Z", 38.0),
+            ("2026-12-18T12:00:00Z", 40.0),
+        ]);
+        let f = one(&status(NOW, &[("", 40.0, RESET)]), &h);
+        assert_eq!(f.basis, Basis::WindowAverage);
+        close(f.pct_per_day, 10.0); // 40 over 4 days
+        close(f.projected_pct_at_reset, 70.0);
+    }
+
+    #[test]
+    fn too_early_in_the_window_gives_nothing() {
+        // 1 h into a weekly window.
+        let resets = "2026-12-25T11:00:00Z";
+        let h = vec![reading(
+            "2026-12-18T12:00:00Z",
+            vec![win("", 3.0, "2026-12-18T12:00:00Z", resets)],
+        )];
+        assert!(forecasts(&status(NOW, &[("", 3.0, resets)]), &h).is_empty());
+    }
+
+    #[test]
+    fn short_windows_scale_the_minimum() {
+        let resets = "2026-12-18T15:00:00Z";
+        let mut w = win("", 10.0, "2026-12-18T12:00:00Z", resets);
+        w.length = SignedDuration::from_hours(5); // 2 h in; minimum is 5 h / 84
+        let st = status(NOW, &[("", 10.0, resets)]);
+        let f = one(&st, &[reading("2026-12-18T12:00:00Z", vec![w.clone()])]);
+        close(f.pct_per_day, 10.0 / (2.0 / 24.0));
+        assert_eq!(f.hits_limit_at, None); // 18 h to 100% at this rate, window ends in 3 h
+        // 2 minutes in is too short.
+        let mut early = w;
+        early.resets_at = ts("2026-12-18T16:58:00Z");
+        let st = status(NOW, &[("", 10.0, "2026-12-18T16:58:00Z")]);
+        assert!(forecasts(&st, &[reading("2026-12-18T12:00:00Z", vec![early])]).is_empty());
+    }
+
+    #[test]
+    fn exhausted_quota_hits_now() {
+        let h = series(&[
+            ("2026-12-18T00:00:00Z", 100.0),
+            ("2026-12-18T12:00:00Z", 100.0),
+        ]);
+        let f = one(&status(NOW, &[("", 100.0, RESET)]), &h);
+        assert_eq!(f.hits_limit_at, Some(ts(NOW)));
+        assert!(f.pct_per_day.is_finite());
+    }
+
+    #[test]
+    fn stale_reading_is_projected_from_when_it_was_taken() {
+        // Read 10 h ago at 50% with 12 points a day: hit is 4.17 days after, past the reset.
+        let h = series(&[
+            ("2026-12-17T02:00:00Z", 38.0),
+            ("2026-12-18T02:00:00Z", 50.0),
+        ]);
+        let f = one(&status(NOW, &[("", 50.0, RESET)]), &h);
+        close(f.pct_per_day, 12.0);
+        // 82 h from the reading to the reset: 50 + 12 * 82/24.
+        close(f.projected_pct_at_reset, 50.0 + 12.0 * 82.0 / 24.0);
+        // Hit time is never before now.
+        let h = series(&[
+            ("2026-12-16T14:00:00Z", 10.0),
+            ("2026-12-17T14:00:00Z", 90.0),
+        ]);
+        let f = one(&status(NOW, &[("", 90.0, RESET)]), &h);
+        assert_eq!(f.hits_limit_at, Some(ts(NOW)));
+    }
+
+    #[test]
+    fn several_accounts_are_separate() {
+        let mk = |acct: &str, a: f64, b: f64| {
+            reading(
+                "2026-12-18T12:00:00Z",
+                vec![win(acct, b, "2026-12-18T12:00:00Z", RESET)],
+            )
+            .tap(|r| {
+                r.windows.push(win(acct, a, "2026-12-17T12:00:00Z", RESET));
+            })
+        };
+        let mut h = vec![mk("work", 10.0, 34.0)];
+        h.push(mk("home", 0.0, 0.0));
+        let f = forecasts(
+            &status(NOW, &[("work", 34.0, RESET), ("home", 0.0, RESET)]),
+            &h,
+        );
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].account, "work");
+        close(f[0].pct_per_day, 24.0);
+        assert_eq!(f[1].account, "home");
+        assert_eq!(f[1].pct_per_day, 0.0);
+    }
+
+    #[test]
+    fn unknown_window_gives_nothing() {
+        let h = series(&[("2026-12-18T12:00:00Z", 40.0)]);
+        let st = status(NOW, &[("other", 40.0, RESET)]);
+        assert!(forecasts(&st, &h).is_empty());
+        assert!(forecasts(&status(NOW, &[("", 40.0, RESET)]), &[]).is_empty());
+    }
+
+    #[test]
+    fn serializes_to_the_popup_shape() {
+        let f = Forecast {
+            provider: "codex".into(),
+            quota: "weekly".into(),
+            account: String::new(),
+            basis: Basis::Last24h,
+            pct_per_day: 1.5,
+            hits_limit_at: None,
+            projected_pct_at_reset: 10.0,
+        };
+        let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(v["basis"], "last_24h");
+        assert!(v["hits_limit_at"].is_null());
+    }
+
+    #[test]
+    fn loads_history_from_the_store() {
+        let store = Store::open_memory().unwrap();
+        for r in series(&[
+            ("2026-12-17T12:00:00Z", 20.0),
+            ("2026-12-18T12:00:00Z", 60.0),
+        ]) {
+            store.save_reading(&r).unwrap();
+        }
+        let f = load(&store, &status(NOW, &[("", 60.0, RESET)])).unwrap();
+        assert_eq!(f.len(), 1);
+        close(f[0].pct_per_day, 40.0);
+    }
+
+    trait Tap: Sized {
+        fn tap(mut self, f: impl FnOnce(&mut Self)) -> Self {
+            f(&mut self);
+            self
+        }
+    }
+    impl Tap for Reading {}
+}

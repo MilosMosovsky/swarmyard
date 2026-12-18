@@ -7,9 +7,17 @@ json
 --no-session-persistence
 --effort
 high
---permission-mode
-acceptEdits
 --allowedTools
 Read,Edit
+--permission-mode
+acceptEdits
+--tools
+Read,Grep,Glob,Edit,Write,NotebookEdit
 --allowedTools
-mcp__paceyard
+mcp__swarmyard
+--restricted
+--strict-mcp-config
+--mcp-config
+{"mcpServers":{"swarmyard":{"args":["serve"],"command":"/opt/bin/swarmyard"}}}
+--settings
+{"hooks":{"PostToolUse":[{"hooks":[{"command":"/opt/bin/swarmyard hook claude","type":"command"}],"matcher":"*"}]}}

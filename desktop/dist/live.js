@@ -1,0 +1,368 @@
+'use strict';
+
+const dwell = 5000;
+const farewell = 8000;
+// Long enough to come back after slipping off the edge.
+const grace = 300;
+const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+let entries = new Map();
+let expandedUntil = 0;
+let hovering = false;
+let hoverTimer, deadline;
+let received = false;
+
+async function invoke(command, args) {
+  try {
+    await bridge.core.invoke(command, args);
+  } catch (error) {
+    console.error(command, error);
+  }
+}
+
+function accept(data) {
+  received = true;
+  syncClock(data.now);
+  const next = new Map();
+  const time = Date.now();
+  for (const sent of data.groups) {
+    // An agent gets its row when it joins, not when it is planned.
+    const agents = sent.agents.filter(agent => agent.state !== 'waiting');
+    const item = { ...sent, agents, waiting: sent.agents.length - agents.length };
+    // The same task of the same project keeps its place, however often it is started.
+    const key = JSON.stringify([item.kind, item.project, item.name]);
+    const old = entries.get(key);
+    // Closed means this start of it; the next one shows again.
+    const entry = { key, item, closed: old?.closed && old.item.id === item.id, expires: old?.expires };
+    next.set(key, entry);
+    if (entry.closed) continue;
+    if (isOpen(item)) {
+      entry.expires = null;
+      const joined = agents.some(agent => !old?.item.agents.some(a => a.id === agent.id));
+      if (old?.item.state !== item.state || joined) expandedUntil = time + dwell;
+    } else if (item.state === 'failed' || item.agents.some(a => a.state === 'failed')) {
+      // Opens once, then waits as a pill: a failure must not go unseen.
+      if (entry.expires !== Infinity) expandedUntil = time + farewell;
+      entry.expires = Infinity;
+    } else if (!entry.expires || entry.expires === Infinity) {
+      entry.expires = time + farewell;
+      expandedUntil = entry.expires;
+    }
+  }
+  entries = next;
+  refresh();
+}
+
+// Each outcome has its own lifetime. Retain dismissed IDs while the host
+// keeps sending them, even after the last group has hidden the window.
+function refresh() {
+  clearTimeout(deadline);
+  const time = Date.now();
+  const visible = [];
+  let until = Infinity;
+  for (const entry of entries.values()) {
+    if (!hovering && entry.expires && entry.expires <= time) entry.closed = true;
+    if (entry.closed) continue;
+    visible.push(entry);
+    if (entry.expires) until = Math.min(until, entry.expires);
+  }
+  const expanded = hovering || time < expandedUntil;
+  if (!hovering && expandedUntil > time) until = Math.min(until, expandedUntil);
+  if (!hovering && finite(until)) deadline = setTimeout(refresh, until - time);
+  if (!visible.length) {
+    hovering = false;
+    expandedUntil = 0;
+  }
+  tick();
+  present(!visible.length ? null : expanded ? sheet(visible) : pill(visible));
+}
+
+function expand() {
+  clearTimeout(hoverTimer);
+  expandedUntil = Date.now() + dwell;
+  refresh();
+}
+
+content.addEventListener('pointerenter', () => {
+  hovering = true;
+  if (content.querySelector('.pill')) hoverTimer = setTimeout(expand, 180);
+});
+function leave() {
+  clearTimeout(hoverTimer);
+  if (!hovering) return;
+  hovering = false;
+  expandedUntil = Date.now() + grace;
+  refresh();
+}
+content.addEventListener('pointerleave', leave);
+
+// A window without focus is not always told that the pointer left it.
+async function checkPointer() {
+  if (hovering && !await bridge.core.invoke('live_pointed')) leave();
+}
+
+function action(classes, click) {
+  const node = el('button', classes);
+  node.tabIndex = -1;
+  node.addEventListener('click', click);
+  return node;
+}
+
+function count(agents, state) {
+  return agents.filter(agent => agent.state === state).length;
+}
+
+function activity(items) {
+  const running = items.reduce((sum, item) => sum + count(item.agents, 'running'), 0);
+  if (items.every(item => item.state === 'paused')) return swarmStates.paused[2];
+  if (running) return running + ' running';
+  if (items.some(item => item.waiting && item.agents.length)) return stepStates.waiting[2];
+  const planned = items.length === 1 && !items[0].agents.length && items[0].planned;
+  if (planned) return planned + ' planned';
+  return items.some(item => item.agents.length) ? 'Finishing…' : 'Starting…';
+}
+
+function pill(entries) {
+  const items = entries.map(e => e.item);
+  const button = action('face pill', expand);
+  const paused = items.every(item => item.state === 'paused');
+  if (!items.some(isOpen)) {
+    button.append(summary(items), icon('down'));
+    return button;
+  }
+  button.append(paused ? icon('pause') : el('span', 'ring'), activity(items), icon('down'));
+  return button;
+}
+
+// One line for all tasks of a project.
+function summary(items) {
+  const agents = items.flatMap(item => item.agents);
+  const state = ['running', 'paused', 'failed', 'stopped', 'done'].find(s => items.some(item => item.state === s));
+  if (state === 'running') return el('span', 'status good', activity(items));
+  if (state === 'paused' || state === 'stopped') return status(swarmStates[state]);
+  const done = count(agents, 'done');
+  const failed = count(agents, 'failed');
+  if (state === 'failed' && !failed) return status(swarmStates.failed);
+  const text = [done && done + ' done', failed && failed + ' failed'].filter(Boolean).join(', ');
+  return status(failed ? swarmStates.failed : swarmStates.done, text && el('span', '', text));
+}
+
+function agentRow(item, agent, open) {
+  const row = action('agent', open);
+  const { provider, model, effort, state } = agent;
+  const [symbol, tone, name] = stepStates[state];
+  const badge = el('span', 'badge ' + state + ' ' + tone);
+  badge.title = name;
+  badge.append(state === 'running' ? el('span', 'ring') : icon(state === 'failed' ? 'you' : symbol));
+  const logo = providers.includes(provider) ? providerLogo(provider) : el('span', 'mark');
+  const task = agent.title?.trim() || 'Agent';
+  const detail = [model || label(provider), label(effort)].filter(Boolean).join(' · ');
+  const start = Date.parse(agent.started_at);
+  const end = Date.parse(agent.finished_at || item.finished_at);
+  const elapsed = timed(() => {
+    if (!finite(start) || (!finite(end) && state !== 'running')) return name;
+    return span(Math.max(0, (finite(end) ? end : now) - start));
+  });
+  elapsed.dataset.period = [start, end].join('/');
+  row.dataset.key = JSON.stringify([item.kind, item.id, agent.id]);
+  row.title = task;
+  row.setAttribute('aria-label', [task, label(provider), detail, name].join(', '));
+  row.append(group('provider', logo, badge),
+    group('copy', el('span', 'task', task), el('span', 'model', detail)), elapsed);
+  return row;
+}
+
+function taskFor({ key, item }, limit, named) {
+  const { id, kind, agents } = item;
+  const open = () => invoke('live_open', { id, kind });
+  const task = group('work');
+  task.dataset.key = key;
+  if (named && item.name) {
+    const name = action('name', open);
+    name.title = item.name;
+    name.append(el('span', '', item.name));
+    task.append(name);
+  }
+  const priority = { failed: 0, running: 1, done: 2 };
+  const shown = agents.length <= limit ? agents :
+    [...agents].sort((a, b) => priority[a.state] - priority[b.state]).slice(0, limit);
+  for (const agent of shown) task.append(agentRow(item, agent, open));
+  if (agents.length > limit) {
+    const more = action('more', open);
+    more.textContent = '+' + (agents.length - limit) + ' more';
+    task.append(more);
+  }
+  return task;
+}
+
+function sectionFor(tasks) {
+  const items = tasks.map(({ entry }) => entry.item);
+  const { id, kind, project, project_name: folder } = items[0];
+  const goal = action('goal', () => invoke('live_open', { id, kind }));
+  goal.title = folder || label(kind);
+  // The only task stands with its project; several each get a heading.
+  const [only, ...others] = items.map(item => item.name);
+  const names = group('copy', el('span', 'title', goal.title));
+  if (only && !others.length) names.append(el('span', 'task-name', only));
+  goal.append(el('span', 'mark'), names, summary(items));
+  const close = action('close', () => {
+    for (const { entry } of tasks) {
+      const current = entries.get(entry.key);
+      if (current) current.closed = true;
+    }
+    refresh();
+  });
+  close.setAttribute('aria-label', 'Close ' + goal.title);
+  close.append(icon('cross'));
+  const header = el('header');
+  header.dataset.key = project;
+  header.append(goal, close);
+  const section = el('section');
+  section.append(header);
+  const work = tasks.map(({ entry, limit }) => taskFor(entry, limit, others.length)).filter(task => task.childElementCount);
+  if (work.length) section.append(group('tasks', ...work));
+  return section;
+}
+
+function sheet(entries) {
+  // Share the six places round-robin so a large group can't hide a small one.
+  const limits = entries.map(() => 0);
+  let left = 6;
+  for (let round = 0; round < 6 && left; round++) {
+    entries.forEach(({ item }, i) => {
+      if (left && item.agents.length > round) {
+        limits[i]++;
+        left--;
+      }
+    });
+  }
+  const projects = new Map();
+  entries.forEach((entry, i) => {
+    const { project } = entry.item;
+    if (!projects.has(project)) projects.set(project, []);
+    projects.get(project).push({ entry, limit: limits[i] });
+  });
+  return group('face sheet', ...[...projects.values()].map(sectionFor));
+}
+
+// One resize in flight at a time. While the window or card is moving,
+// keep only the latest requested view. Never hide over a newer arrival.
+let pending;
+let drawing = false;
+let hidden = false;
+let size = { width: 0, height: 0 };
+
+async function resize(width, height) {
+  if (width === size.width && height === size.height) return;
+  size = { width, height };
+  await invoke('live_resize', size);
+}
+
+function motion(node, from, to, duration) {
+  if (reduce.matches) return;
+  const animation = node.animate([from, to], {
+    duration, easing: 'cubic-bezier(.2,.7,.25,1)', fill: to.opacity === 0 ? 'forwards' : 'none',
+  });
+  return animation.finished.catch(() => {});
+}
+
+async function change(face) {
+  const old = content.firstElementChild;
+  if (!face) {
+    if (old) {
+      old.classList.add('leaving');
+      await motion(old, { opacity: 1 }, { opacity: 0, transform: 'translate(8px,-5px)' }, 180);
+      old.remove();
+    }
+    if (!hidden && pending === undefined) {
+      hidden = true;
+      await invoke('live_hide');
+    }
+    return;
+  }
+  hidden = false;
+  if (old?.lastElementChild.isEqualNode(face)) return resize(old.offsetWidth, old.offsetHeight);
+  const oldHeight = old?.firstElementChild.offsetHeight;
+
+  const back = group('panel');
+  const next = group('frame measuring', back, face);
+  document.body.append(next);
+  const width = next.offsetWidth;
+  const height = next.offsetHeight;
+  const newHeight = back.offsetHeight;
+  await resize(Math.max(width, size.width), Math.max(height, size.height));
+  if (pending !== undefined) {
+    next.remove();
+    return;
+  }
+
+  const animations = [];
+  const previous = old?.lastElementChild;
+  const changedMode = previous && previous.className !== face.className;
+  const positions = new Map();
+  if (previous && !changedMode && !reduce.matches) {
+    for (const node of previous.querySelectorAll('[data-key]')) {
+      positions.set(node.dataset.key, node.getBoundingClientRect().top);
+    }
+  }
+  if (changedMode) {
+    old.classList.add('leaving');
+    old.setAttribute('aria-hidden', 'true');
+    document.body.append(old);
+  }
+  content.replaceChildren(next);
+  next.classList.remove('measuring');
+  if (!old) {
+    animations.push(motion(next, { opacity: 0, transform: 'translate(12px,-9px)' }, { opacity: 1 }, 260));
+  } else if (changedMode) {
+    animations.push(motion(old, { opacity: 1 }, { opacity: 0, transform: 'scale(.78)' }, 180),
+      motion(next, { opacity: 0, transform: 'scale(.92)' }, { opacity: 1 }, 230));
+  } else if (newHeight !== oldHeight) {
+    // Stretch only the background. Type and icons stay at their native size.
+    animations.push(motion(back, { transform: 'scaleY(' + oldHeight / newHeight + ')' },
+      { transform: 'none' }, 210));
+  }
+  if (previous && !changedMode && !reduce.matches) {
+    for (const node of face.querySelectorAll('[data-key]')) {
+      const top = positions.get(node.dataset.key);
+      if (top === undefined) {
+        animations.push(motion(node, { opacity: 0, transform: 'translateY(-5px)' }, { opacity: 1 }, 240));
+      } else {
+        const dy = top - node.getBoundingClientRect().top;
+        if (dy) animations.push(motion(node, { transform: 'translateY(' + dy + 'px)' }, { transform: 'none' }, 210));
+      }
+    }
+  }
+  await Promise.all(animations);
+  old?.remove();
+  if (pending === undefined) await resize(width, height);
+}
+
+async function present(face) {
+  pending = face;
+  if (drawing) return;
+  drawing = true;
+  try {
+    while (pending !== undefined) {
+      const current = pending;
+      pending = undefined;
+      await change(current);
+    }
+  } finally {
+    drawing = false;
+  }
+}
+
+async function start() {
+  if (!bridge) return;
+  setInterval(() => {
+    checkPointer().catch(console.error);
+    if (document.hidden || !content.querySelector('.timed')) return;
+    tick();
+    updateTimes();
+  }, 1000);
+  await bridge.event.listen('live', event => accept(event.payload));
+  const initial = await bridge.core.invoke('live_snapshot');
+  if (!received) accept(initial);
+}
+
+start().catch(console.error);

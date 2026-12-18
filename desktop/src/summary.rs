@@ -1,0 +1,826 @@
+//! What the menu bar item shows, as a pure function of the last status reading.
+//!
+//! Kept free of Tauri types so it is unit-testable without a GUI runtime. The
+//! popup owns every other detail of the status.
+//!
+//! One function, `assess`, decides how likely a provider is to run out. The icon
+//! colour, the level mark and the tooltip all come from its answer.
+
+// The drawing is for macOS; elsewhere only the words are used.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
+use swarmyard::forecast::Forecast;
+use swarmyard::provider::antigravity::QUOTA_GEMINI;
+use swarmyard::provider::claude::QUOTA_FIVE_HOUR;
+use swarmyard::provider::{QUOTA_WEEKLY, product_name};
+use swarmyard::server::{AccountStatus, ProviderStatus, QuotaStatus, StatusResult};
+
+/// The quotas that count against every model of a provider, the headline one
+/// first. A quota reserved for a single model is not among them.
+const PROVIDER_WIDE: [&str; 3] = [QUOTA_GEMINI, QUOTA_WEEKLY, QUOTA_FIVE_HOUR];
+
+/// A run-out this close, and before the reset, is the worst kind of warning.
+const SOON: SignedDuration = SignedDuration::from_hours(24);
+
+/// The providers with a place in the menu bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Brand {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl Brand {
+    /// In the order they stand in the menu bar.
+    pub const ALL: [Brand; 3] = [Brand::Claude, Brand::Codex, Brand::Antigravity];
+
+    fn key(self) -> &'static str {
+        match self {
+            Brand::Claude => "claude",
+            Brand::Codex => "codex",
+            Brand::Antigravity => "antigravity",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        product_name(self.key())
+    }
+}
+
+/// How an icon is coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heat {
+    /// The menu bar's own colour.
+    Fine,
+    /// Orange: ahead of pace, or likely to run out before the reset.
+    Warm,
+    /// Red: at the limit, or likely to run out within a day.
+    Hot,
+    /// The menu bar's own colour, dimmed: nothing to go by, or out of date.
+    Dim,
+}
+
+/// Why a provider has the heat it has.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Outlook {
+    /// No reading, or no pace yet.
+    Unknown,
+    /// The last reading failed; the numbers are old.
+    Stale,
+    /// A quota that applies to all models is full until `until`.
+    AtLimit {
+        quota: &'static str,
+        until: Timestamp,
+    },
+    /// The forecast says a quota runs out at `at`, before it resets.
+    RunsOut {
+        quota: &'static str,
+        at: Timestamp,
+        within_a_day: bool,
+    },
+    /// The headline quota is ahead of its pace line.
+    AheadOfPace,
+    Fine,
+}
+
+impl Outlook {
+    pub fn heat(self) -> Heat {
+        match self {
+            Outlook::Unknown | Outlook::Stale => Heat::Dim,
+            Outlook::AtLimit { .. } => Heat::Hot,
+            Outlook::RunsOut {
+                within_a_day: true, ..
+            } => Heat::Hot,
+            Outlook::RunsOut { .. } | Outlook::AheadOfPace => Heat::Warm,
+            Outlook::Fine => Heat::Fine,
+        }
+    }
+
+    /// How bad: the worst of several causes is the one shown.
+    fn severity(self) -> u8 {
+        match self {
+            Outlook::AtLimit { .. } => 3,
+            Outlook::RunsOut {
+                within_a_day: true, ..
+            } => 2,
+            Outlook::RunsOut { .. } => 1,
+            _ => 0,
+        }
+    }
+
+    /// The moment the cause is about; the earlier one is worse.
+    fn when(self) -> Option<Timestamp> {
+        match self {
+            Outlook::AtLimit { until, .. } => Some(until),
+            Outlook::RunsOut { at, .. } => Some(at),
+            _ => None,
+        }
+    }
+
+    fn quota(self) -> Option<&'static str> {
+        match self {
+            Outlook::AtLimit { quota, .. } | Outlook::RunsOut { quota, .. } => Some(quota),
+            _ => None,
+        }
+    }
+}
+
+/// What one provider's icon is drawn from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Assessment {
+    pub outlook: Outlook,
+    /// The share used of the quota the outlook is about, for the level mark.
+    pub used_pct: Option<f64>,
+    /// Whether that quota is the provider's headline one.
+    pub headline: bool,
+    /// The quota, for the words of the tooltip.
+    pub quota: &'static str,
+}
+
+/// How likely a provider is to run out, from its status and the forecasts. The
+/// only place that decides the heat.
+///
+/// In order: no reading or an old one is dimmed, whatever else is true. Then the
+/// worst warning among the provider-wide quotas decides: at its limit, or
+/// forecast to run out within 24 hours and before the reset (hot), or forecast to
+/// run out later but before the reset (warm). With none, the headline quota is
+/// warm when it is ahead of pace, the same test the popup colours its section by,
+/// and fine otherwise. Only accounts that are not inactive count.
+pub fn assess(p: &ProviderStatus, forecasts: &[Forecast], now: Timestamp) -> Assessment {
+    let quotas: Vec<&QuotaStatus> = PROVIDER_WIDE
+        .iter()
+        .filter_map(|name| p.quotas.iter().find(|q| q.quota == *name))
+        .collect();
+    let headline = quotas.first().copied();
+    let used = |q: Option<&QuotaStatus>| {
+        q.and_then(primary_account)
+            .map(|a| a.used_pct)
+            .filter(|pct| pct.is_finite())
+    };
+    let headline_name = headline
+        .and_then(|q| PROVIDER_WIDE.iter().find(|n| **n == q.quota).copied())
+        .unwrap_or("");
+    let plain = |outlook| Assessment {
+        outlook,
+        used_pct: used(headline),
+        headline: true,
+        quota: headline_name,
+    };
+
+    match p.state.as_str() {
+        "unknown" => return plain(Outlook::Unknown),
+        "stale" => return plain(Outlook::Stale),
+        _ => {}
+    }
+
+    let worst = quotas
+        .iter()
+        .filter_map(|q| quota_warning(&p.provider, q, forecasts, now).map(|w| (w, *q)))
+        .max_by(|(a, _), (b, _)| {
+            a.severity()
+                .cmp(&b.severity())
+                .then_with(|| b.when().cmp(&a.when()))
+        });
+    if let Some((outlook, q)) = worst {
+        return Assessment {
+            outlook,
+            used_pct: used(Some(q)),
+            headline: headline.is_some_and(|h| h.quota == q.quota),
+            quota: outlook.quota().unwrap_or(headline_name),
+        };
+    }
+
+    plain(match headline.map(|q| q.ahead) {
+        None | Some(None) => Outlook::Unknown,
+        Some(Some(ahead)) if ahead > 0.0 => Outlook::AheadOfPace,
+        Some(Some(_)) => Outlook::Fine,
+    })
+}
+
+/// The warning one quota gives, if any: the worst of its accounts' warnings.
+fn quota_warning(
+    provider: &str,
+    q: &QuotaStatus,
+    forecasts: &[Forecast],
+    now: Timestamp,
+) -> Option<Outlook> {
+    let name = PROVIDER_WIDE.iter().find(|n| **n == q.quota).copied()?;
+    let mut found: Vec<Outlook> = Vec::new();
+    if let Some(until) = q.stopped_until.filter(|t| *t > now) {
+        found.push(Outlook::AtLimit { quota: name, until });
+    }
+    let soon = now.checked_add(SOON).unwrap_or(Timestamp::MAX);
+    for a in counted_accounts(q) {
+        if a.resets_at <= now {
+            continue;
+        }
+        if a.used_pct >= 100.0 {
+            found.push(Outlook::AtLimit {
+                quota: name,
+                until: a.resets_at,
+            });
+        }
+        let at = forecasts
+            .iter()
+            .find(|f| f.provider == provider && f.quota == q.quota && f.account == a.account)
+            .and_then(|f| f.hits_limit_at)
+            .filter(|at| *at < a.resets_at);
+        if let Some(at) = at {
+            found.push(Outlook::RunsOut {
+                quota: name,
+                at,
+                within_a_day: at <= soon,
+            });
+        }
+    }
+    found.into_iter().max_by(|a, b| {
+        a.severity()
+            .cmp(&b.severity())
+            .then_with(|| b.when().cmp(&a.when()))
+    })
+}
+
+/// The accounts whose limits matter: the inactive ones are not being used.
+fn counted_accounts(q: &QuotaStatus) -> Vec<&AccountStatus> {
+    let active: Vec<&AccountStatus> = q.accounts.iter().filter(|a| !a.inactive).collect();
+    if active.is_empty() {
+        q.accounts.iter().collect()
+    } else {
+        active
+    }
+}
+
+/// The account the popup leads with: active before inactive, fresh before
+/// stale, then the one furthest under pace.
+fn primary_account(q: &QuotaStatus) -> Option<&AccountStatus> {
+    let active: Vec<&AccountStatus> = q.accounts.iter().filter(|a| !a.inactive).collect();
+    if !active.is_empty() {
+        let has_fresh = active.iter().any(|a| !a.stale);
+        return active
+            .into_iter()
+            .filter(|a| !has_fresh || !a.stale)
+            .min_by(|a, b| a.ahead.total_cmp(&b.ahead));
+    }
+    q.accounts.first()
+}
+
+/// One icon in the menu bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mark {
+    pub brand: Brand,
+    pub heat: Heat,
+    /// For the level mark under the icon; `None` draws an empty one.
+    pub used_pct: Option<f64>,
+}
+
+/// Everything the menu bar item shows and says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    /// One per provider that is switched on. None: show the Swarmyard mark.
+    pub marks: Vec<Mark>,
+    /// The tooltip, and what a screen reader says.
+    pub words: String,
+}
+
+/// The menu bar item for the last reading. `zone` is where the times in the
+/// words are told.
+pub fn view(
+    reading: &Result<StatusResult, String>,
+    forecasts: &[Forecast],
+    zone: &TimeZone,
+) -> View {
+    let res = match reading {
+        Ok(res) => res,
+        Err(err) => {
+            let why = err.lines().next().unwrap_or_default().trim();
+            return View {
+                marks: Vec::new(),
+                words: format!("Swarmyard: usage could not be read. {why}")
+                    .trim_end()
+                    .to_string(),
+            };
+        }
+    };
+
+    let mut marks = Vec::new();
+    let mut sentences = Vec::new();
+    for brand in Brand::ALL {
+        let Some(p) = res.providers.iter().find(|p| p.provider == brand.key()) else {
+            continue;
+        };
+        if p.state == "unavailable" {
+            continue;
+        }
+        let a = assess(p, forecasts, res.now);
+        marks.push(Mark {
+            brand,
+            heat: a.outlook.heat(),
+            used_pct: a.used_pct,
+        });
+        sentences.push(sentence(brand, &a, res.now, zone));
+    }
+    if marks.is_empty() {
+        return View {
+            marks,
+            words: "Swarmyard: no provider is switched on".to_string(),
+        };
+    }
+    View {
+        marks,
+        words: sentences.join(" "),
+    }
+}
+
+/// `Codex: 54% used, likely to run out Mon 10:58.`
+fn sentence(brand: Brand, a: &Assessment, now: Timestamp, zone: &TimeZone) -> String {
+    let window = match (a.headline, a.quota) {
+        (true, _) | (_, "") => String::new(),
+        (false, QUOTA_FIVE_HOUR) => "5-hour window ".to_string(),
+        (false, other) => format!("{other} quota "),
+    };
+    let used = match a.used_pct {
+        Some(pct) => format!("{window}{}% used", pct.round()),
+        None => String::new(),
+    };
+    let verdict = match a.outlook {
+        Outlook::Unknown => "usage unknown".to_string(),
+        Outlook::Stale => "reading out of date".to_string(),
+        Outlook::AtLimit { until, .. } => {
+            format!("at its limit until {}", day_time(until, now, zone))
+        }
+        Outlook::RunsOut { at, .. } => format!("likely to run out {}", day_time(at, now, zone)),
+        Outlook::AheadOfPace => "a bit too fast".to_string(),
+        Outlook::Fine => "fine".to_string(),
+    };
+    // Without a number, "usage unknown" says it all.
+    match (used.is_empty(), a.outlook) {
+        (true, _) => format!("{}: {verdict}.", brand.name()),
+        (false, Outlook::Unknown) => format!("{}: {used}.", brand.name()),
+        (false, _) => format!("{}: {used}, {verdict}.", brand.name()),
+    }
+}
+
+/// `today 10:58`, `Mon 10:58` within six days, `Dec 24 10:58` later; the same
+/// reading of the calendar as the popup.
+fn day_time(at: Timestamp, now: Timestamp, zone: &TimeZone) -> String {
+    let local = at.to_zoned(zone.clone());
+    let format = if local.date() == now.to_zoned(zone.clone()).date() {
+        return format!("today {}", local.strftime("%H:%M"));
+    } else if at.duration_since(now) < SignedDuration::from_hours(6 * 24) {
+        "%a %H:%M"
+    } else {
+        "%b %-d %H:%M"
+    };
+    local.strftime(format).to_string()
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    //! Statuses to test with, shared by the tests of the menu bar drawing.
+
+    use super::*;
+
+    pub fn ts(s: &str) -> Timestamp {
+        s.parse().expect("valid timestamp")
+    }
+
+    /// A Friday morning.
+    pub fn now() -> Timestamp {
+        ts("2026-12-18T08:30:00Z")
+    }
+
+    pub fn account(name: &str, used: f64, ahead: f64, resets: &str) -> AccountStatus {
+        AccountStatus {
+            account: name.to_string(),
+            used_pct: used,
+            line_pct: used - ahead,
+            ahead,
+            resets_at: ts(resets),
+            stale: false,
+            inactive: false,
+        }
+    }
+
+    pub fn quota(name: &str, used: f64, ahead: f64) -> QuotaStatus {
+        QuotaStatus {
+            quota: name.to_string(),
+            target_pct: 100.0,
+            ahead: Some(ahead),
+            speed: None,
+            pending_pct: 0.0,
+            depleted: false,
+            free_at: None,
+            stopped_until: None,
+            accounts: vec![account("", used, ahead, "2026-12-24T08:00:00Z")],
+        }
+    }
+
+    pub fn provider(name: &str, state: &str, quotas: Vec<QuotaStatus>) -> ProviderStatus {
+        ProviderStatus {
+            provider: name.to_string(),
+            state: state.to_string(),
+            reason: String::new(),
+            reading_taken_at: Some(now()),
+            quotas,
+            credits: vec![],
+            available_credits: 0,
+        }
+    }
+
+    pub fn status(providers: Vec<ProviderStatus>) -> StatusResult {
+        StatusResult {
+            now: now(),
+            providers,
+            reset_advice: vec![],
+        }
+    }
+
+    pub fn forecast(provider: &str, quota: &str, account: &str, hits: Option<&str>) -> Forecast {
+        Forecast {
+            provider: provider.to_string(),
+            quota: quota.to_string(),
+            account: account.to_string(),
+            basis: swarmyard::forecast::Basis::Last24h,
+            pct_per_day: 10.0,
+            hits_limit_at: hits.map(ts),
+            projected_pct_at_reset: 100.0,
+        }
+    }
+
+    /// What the machine showed on 2026-12-18: Claude 8% used and 24 under pace,
+    /// Codex 54% used and 4 ahead with a run-out forecast before the reset,
+    /// Antigravity 37% used and 18 under pace.
+    pub fn real_day() -> (StatusResult, Vec<Forecast>) {
+        let mut codex = quota("weekly", 54.0, 4.0);
+        codex.accounts[0].resets_at = ts("2026-12-22T14:00:00Z");
+        (
+            status(vec![
+                provider(
+                    "claude",
+                    "fresh",
+                    vec![quota("five_hour", 12.0, -9.0), quota("weekly", 8.0, -24.0)],
+                ),
+                provider("codex", "fresh", vec![codex]),
+                provider("antigravity", "fresh", vec![quota("gemini", 37.0, -18.0)]),
+            ]),
+            vec![forecast(
+                "codex",
+                "weekly",
+                "",
+                Some("2026-12-21T10:58:00Z"),
+            )],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+
+    fn heat_of(p: &ProviderStatus, forecasts: &[Forecast]) -> Heat {
+        assess(p, forecasts, now()).outlook.heat()
+    }
+
+    fn weekly(used: f64, ahead: f64) -> ProviderStatus {
+        provider("codex", "fresh", vec![quota("weekly", used, ahead)])
+    }
+
+    #[test]
+    fn under_pace_is_fine() {
+        assert_eq!(heat_of(&weekly(8.0, -24.0), &[]), Heat::Fine);
+    }
+
+    #[test]
+    fn exactly_on_pace_is_fine_and_a_hair_ahead_is_warm() {
+        // The popup says "On pace" at zero, and "<1 ahead of pace" in orange above it.
+        assert_eq!(heat_of(&weekly(50.0, 0.0), &[]), Heat::Fine);
+        assert_eq!(heat_of(&weekly(50.0, 0.2), &[]), Heat::Warm);
+        assert_eq!(heat_of(&weekly(54.0, 4.0), &[]), Heat::Warm);
+    }
+
+    #[test]
+    fn a_quota_at_its_limit_is_hot() {
+        let mut p = weekly(96.0, 20.0);
+        p.quotas[0].stopped_until = Some(ts("2026-12-22T14:00:00Z"));
+        let a = assess(&p, &[], now());
+        assert_eq!(
+            a.outlook,
+            Outlook::AtLimit {
+                quota: "weekly",
+                until: ts("2026-12-22T14:00:00Z")
+            }
+        );
+        assert_eq!(a.outlook.heat(), Heat::Hot);
+    }
+
+    #[test]
+    fn a_limit_that_has_passed_is_not_hot() {
+        let mut p = weekly(10.0, -30.0);
+        p.quotas[0].stopped_until = Some(ts("2026-12-18T08:00:00Z"));
+        assert_eq!(heat_of(&p, &[]), Heat::Fine);
+    }
+
+    #[test]
+    fn a_full_account_is_hot_even_when_nothing_says_it_is_stopped() {
+        let mut p = weekly(100.0, 30.0);
+        p.quotas[0].accounts[0].used_pct = 100.0;
+        assert_eq!(heat_of(&p, &[]), Heat::Hot);
+    }
+
+    #[test]
+    fn a_run_out_within_a_day_is_hot_and_one_later_is_warm() {
+        let p = weekly(60.0, -5.0);
+        let at = |t| vec![forecast("codex", "weekly", "", Some(t))];
+        assert_eq!(heat_of(&p, &at("2026-12-18T20:00:00Z")), Heat::Hot);
+        // The edge: exactly 24 hours is within a day, a second more is not.
+        assert_eq!(heat_of(&p, &at("2026-12-19T08:30:00Z")), Heat::Hot);
+        assert_eq!(heat_of(&p, &at("2026-12-19T08:30:01Z")), Heat::Warm);
+        assert_eq!(heat_of(&p, &at("2026-12-21T10:58:00Z")), Heat::Warm);
+    }
+
+    #[test]
+    fn a_run_out_after_the_reset_means_nothing() {
+        // The window resets on Dec 24 at 08:00.
+        let p = weekly(60.0, -5.0);
+        let late = [forecast(
+            "codex",
+            "weekly",
+            "",
+            Some("2026-12-24T09:00:00Z"),
+        )];
+        assert_eq!(heat_of(&p, &late), Heat::Fine);
+        let none = [forecast("codex", "weekly", "", None)];
+        assert_eq!(heat_of(&p, &none), Heat::Fine);
+    }
+
+    #[test]
+    fn a_forecast_for_something_else_is_not_used() {
+        let p = weekly(60.0, -5.0);
+        let other_provider = forecast("claude", "weekly", "", Some("2026-12-18T20:00:00Z"));
+        let other_quota = forecast("codex", "five_hour", "", Some("2026-12-18T20:00:00Z"));
+        let other_account = forecast("codex", "weekly", "work", Some("2026-12-18T20:00:00Z"));
+        assert_eq!(
+            heat_of(&p, &[other_provider, other_quota, other_account]),
+            Heat::Fine
+        );
+    }
+
+    #[test]
+    fn a_warning_beats_the_pace_and_the_worst_warning_wins() {
+        // Under pace, yet forecast to run out soon.
+        let p = weekly(60.0, -10.0);
+        let soon = forecast("codex", "weekly", "", Some("2026-12-18T20:00:00Z"));
+        assert_eq!(heat_of(&p, &[soon]), Heat::Hot);
+        // Ahead of pace and a later run-out: warm, and the words are about the run-out.
+        let later = forecast("codex", "weekly", "", Some("2026-12-21T10:58:00Z"));
+        let a = assess(&weekly(54.0, 4.0), &[later], now());
+        assert!(matches!(
+            a.outlook,
+            Outlook::RunsOut {
+                within_a_day: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_quota_for_one_model_never_heats_the_provider() {
+        let mut fable = quota("fable", 99.0, 60.0);
+        fable.stopped_until = Some(ts("2026-12-22T14:00:00Z"));
+        let p = provider("claude", "fresh", vec![quota("weekly", 8.0, -24.0), fable]);
+        let soon = forecast("claude", "fable", "", Some("2026-12-18T20:00:00Z"));
+        assert_eq!(heat_of(&p, &[soon]), Heat::Fine);
+        // Nor does it stand in for the headline quota.
+        let only = provider("claude", "fresh", vec![quota("fable", 99.0, 60.0)]);
+        assert_eq!(heat_of(&only, &[]), Heat::Dim);
+    }
+
+    #[test]
+    fn the_five_hour_quota_counts_but_the_weekly_one_leads() {
+        let mut five = quota("five_hour", 96.0, 40.0);
+        five.stopped_until = Some(ts("2026-12-18T11:00:00Z"));
+        let p = provider("claude", "fresh", vec![five, quota("weekly", 8.0, -24.0)]);
+        let a = assess(&p, &[], now());
+        assert_eq!(a.outlook.heat(), Heat::Hot);
+        assert_eq!(a.used_pct, Some(96.0));
+        assert!(!a.headline);
+        // Ahead of pace in the five-hour window alone does not colour the icon.
+        let calm = provider(
+            "claude",
+            "fresh",
+            vec![quota("five_hour", 50.0, 10.0), quota("weekly", 8.0, -24.0)],
+        );
+        assert_eq!(heat_of(&calm, &[]), Heat::Fine);
+    }
+
+    #[test]
+    fn antigravity_leads_with_gemini() {
+        let p = provider(
+            "antigravity",
+            "fresh",
+            vec![quota("weekly", 90.0, 30.0), quota("gemini", 37.0, -18.0)],
+        );
+        let a = assess(&p, &[], now());
+        assert_eq!(a.outlook.heat(), Heat::Fine);
+        assert_eq!(a.used_pct, Some(37.0));
+    }
+
+    #[test]
+    fn old_or_missing_readings_are_dimmed_whatever_else_is_true() {
+        let mut stale = weekly(99.0, 40.0);
+        stale.state = "stale".to_string();
+        stale.quotas[0].stopped_until = Some(ts("2026-12-22T14:00:00Z"));
+        let a = assess(&stale, &[], now());
+        assert_eq!(a.outlook, Outlook::Stale);
+        assert_eq!(a.outlook.heat(), Heat::Dim);
+        assert_eq!(a.used_pct, Some(99.0));
+
+        let unknown = provider("codex", "unknown", vec![]);
+        let a = assess(&unknown, &[], now());
+        assert_eq!(a.outlook, Outlook::Unknown);
+        assert_eq!(a.used_pct, None);
+
+        // A fresh provider that has no quota yet, or no pace yet.
+        assert_eq!(heat_of(&provider("codex", "fresh", vec![]), &[]), Heat::Dim);
+        let mut unpaced = weekly(5.0, 0.0);
+        unpaced.quotas[0].ahead = None;
+        assert_eq!(heat_of(&unpaced, &[]), Heat::Dim);
+    }
+
+    #[test]
+    fn an_inactive_account_does_not_count() {
+        let mut p = weekly(30.0, -10.0);
+        let quota = &mut p.quotas[0];
+        let mut idle = account("work", 99.0, 40.0, "2026-12-24T08:00:00Z");
+        idle.inactive = true;
+        let mut main = account("main", 30.0, -10.0, "2026-12-24T08:00:00Z");
+        main.inactive = false;
+        quota.accounts = vec![idle, main];
+        let idle_run_out = forecast("codex", "weekly", "work", Some("2026-12-18T12:00:00Z"));
+        assert_eq!(heat_of(&p, std::slice::from_ref(&idle_run_out)), Heat::Fine);
+        // The active one running out counts, and the level is the active one's.
+        let main_run_out = forecast("codex", "weekly", "main", Some("2026-12-18T12:00:00Z"));
+        let a = assess(&p, &[idle_run_out, main_run_out], now());
+        assert_eq!(a.outlook.heat(), Heat::Hot);
+        assert_eq!(a.used_pct, Some(30.0));
+    }
+
+    #[test]
+    fn with_two_active_accounts_the_one_that_runs_out_counts() {
+        let mut p = weekly(30.0, -10.0);
+        p.quotas[0].accounts = vec![
+            account("a", 30.0, -10.0, "2026-12-24T08:00:00Z"),
+            account("b", 80.0, 20.0, "2026-12-24T08:00:00Z"),
+        ];
+        let soon = forecast("codex", "weekly", "b", Some("2026-12-19T00:00:00Z"));
+        assert_eq!(heat_of(&p, &[soon]), Heat::Hot);
+    }
+
+    #[test]
+    fn the_level_is_the_used_share_of_the_account_the_popup_leads_with() {
+        let mut p = weekly(0.0, 0.0);
+        p.quotas[0].accounts = vec![
+            account("idle", 12.0, -38.0, "2026-12-24T08:00:00Z"),
+            account("main", 66.0, -5.0, "2026-12-24T08:00:00Z"),
+        ];
+        p.quotas[0].accounts[0].inactive = true;
+        assert_eq!(assess(&p, &[], now()).used_pct, Some(66.0));
+    }
+
+    #[test]
+    fn the_marks_follow_the_menu_bar_order_and_leave_out_what_is_off() {
+        let (mut res, forecasts) = real_day();
+        res.providers.reverse();
+        let v = view(&Ok(res), &forecasts, &TimeZone::UTC);
+        let brands: Vec<_> = v.marks.iter().map(|m| m.brand).collect();
+        assert_eq!(brands, [Brand::Claude, Brand::Codex, Brand::Antigravity]);
+
+        let (mut res, forecasts) = real_day();
+        res.providers[2].state = "unavailable".to_string();
+        res.providers.remove(0);
+        let v = view(&Ok(res), &forecasts, &TimeZone::UTC);
+        let brands: Vec<_> = v.marks.iter().map(|m| m.brand).collect();
+        assert_eq!(brands, [Brand::Codex]);
+    }
+
+    #[test]
+    fn the_real_day_in_words() {
+        let (res, forecasts) = real_day();
+        let v = view(&Ok(res), &forecasts, &TimeZone::UTC);
+        assert_eq!(
+            v.words,
+            "Claude: 8% used, fine. Codex: 54% used, likely to run out Mon 10:58. \
+             Antigravity: 37% used, fine."
+        );
+        let heats: Vec<_> = v.marks.iter().map(|m| m.heat).collect();
+        assert_eq!(heats, [Heat::Fine, Heat::Warm, Heat::Fine]);
+        let used: Vec<_> = v.marks.iter().map(|m| m.used_pct).collect();
+        assert_eq!(used, [Some(8.0), Some(54.0), Some(37.0)]);
+    }
+
+    #[test]
+    fn the_words_for_every_outlook() {
+        let zone = TimeZone::UTC;
+        let words =
+            |p: ProviderStatus, f: Vec<Forecast>| view(&Ok(status(vec![p])), &f, &zone).words;
+
+        let mut limit = weekly(96.0, 20.0);
+        limit.quotas[0].stopped_until = Some(ts("2026-12-22T14:00:00Z"));
+        assert_eq!(
+            words(limit, vec![]),
+            "Codex: 96% used, at its limit until Tue 14:00."
+        );
+
+        let soon = forecast("codex", "weekly", "", Some("2026-12-18T20:15:00Z"));
+        assert_eq!(
+            words(weekly(60.0, -5.0), vec![soon]),
+            "Codex: 60% used, likely to run out today 20:15."
+        );
+        let far = forecast("codex", "weekly", "", Some("2026-12-23T20:15:00Z"));
+        assert_eq!(
+            words(weekly(60.0, -5.0), vec![far]),
+            "Codex: 60% used, likely to run out Wed 20:15."
+        );
+
+        assert_eq!(
+            words(weekly(54.0, 4.0), vec![]),
+            "Codex: 54% used, a bit too fast."
+        );
+
+        let mut stale = weekly(37.0, -3.0);
+        stale.state = "stale".to_string();
+        assert_eq!(
+            words(stale, vec![]),
+            "Codex: 37% used, reading out of date."
+        );
+
+        let unknown = provider("codex", "unknown", vec![]);
+        assert_eq!(words(unknown, vec![]), "Codex: usage unknown.");
+
+        let mut five = quota("five_hour", 96.0, 40.0);
+        five.stopped_until = Some(ts("2026-12-18T11:00:00Z"));
+        let claude = provider("claude", "fresh", vec![five, quota("weekly", 8.0, -24.0)]);
+        assert_eq!(
+            words(claude, vec![]),
+            "Claude: 5-hour window 96% used, at its limit until today 11:00."
+        );
+    }
+
+    #[test]
+    fn times_are_told_where_the_user_is() {
+        let zone = TimeZone::get("Europe/Bratislava").expect("a zone");
+        let soon = forecast("codex", "weekly", "", Some("2026-12-18T20:15:00Z"));
+        let v = view(&Ok(status(vec![weekly(60.0, -5.0)])), &[soon], &zone);
+        assert_eq!(v.words, "Codex: 60% used, likely to run out today 21:15.");
+        // A week out, the date stands in for the weekday.
+        let mut far = weekly(60.0, -5.0);
+        far.quotas[0].accounts[0].resets_at = ts("2026-12-30T08:00:00Z");
+        let at = forecast("codex", "weekly", "", Some("2026-12-27T09:00:00Z"));
+        let v = view(&Ok(status(vec![far])), &[at], &zone);
+        assert_eq!(v.words, "Codex: 60% used, likely to run out Dec 27 10:00.");
+    }
+
+    #[test]
+    fn nothing_to_show_falls_back_to_the_mark_with_a_reason() {
+        let zone = TimeZone::UTC;
+        let v = view(
+            &Err("database is locked\nsecond line".to_string()),
+            &[],
+            &zone,
+        );
+        assert!(v.marks.is_empty());
+        assert_eq!(
+            v.words,
+            "Swarmyard: usage could not be read. database is locked"
+        );
+
+        let v = view(&Ok(status(vec![])), &[], &zone);
+        assert!(v.marks.is_empty());
+        assert_eq!(v.words, "Swarmyard: no provider is switched on");
+
+        let off = provider("claude", "unavailable", vec![]);
+        let v = view(&Ok(status(vec![off])), &[], &zone);
+        assert!(v.marks.is_empty());
+        assert_eq!(v.words, "Swarmyard: no provider is switched on");
+    }
+
+    #[test]
+    fn providers_not_read_yet_still_get_a_dim_icon() {
+        let none = |name| provider(name, "unknown", vec![]);
+        let res = status(vec![none("claude"), none("codex"), none("antigravity")]);
+        let v = view(&Ok(res), &[], &TimeZone::UTC);
+        assert_eq!(v.marks.len(), 3);
+        assert!(
+            v.marks
+                .iter()
+                .all(|m| m.heat == Heat::Dim && m.used_pct.is_none())
+        );
+        assert_eq!(
+            v.words,
+            "Claude: usage unknown. Codex: usage unknown. Antigravity: usage unknown."
+        );
+    }
+}

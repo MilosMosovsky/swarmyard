@@ -1,0 +1,135 @@
+/* Measure at intrinsic size, even in a window still sized for the pill. */
+#content, .frame {
+  position: fixed;
+  top: 0;
+  right: 0;
+}
+.frame {
+  width: max-content;
+  display: grid;
+  padding: 12px 14px 20px;
+  pointer-events: none;
+  transform-origin: top right;
+}
+.measuring { visibility: hidden; }
+.frame > * { grid-area: 1 / 1; }
+.panel {
+  transform-origin: top right;
+  filter: drop-shadow(0 4px 5px #0002) drop-shadow(0 1px 2px #0002);
+}
+.face { position: relative; pointer-events: auto; }
+.leaving .face { pointer-events: none; }
+/* Highlights fill the width, 5px inside the panel, with corners that follow its own. */
+.sheet { width: 360px; padding: 5px; }
+section + section {
+  border-top: 1px solid var(--hairline);
+  padding-top: 4px;
+  margin-top: 5px;
+}
+header { position: relative; }
+.goal, .name, .agent {
+  height: auto;
+  width: 100%;
+  padding: 6px 11px;
+  gap: 12px;
+  border-radius: 11px;
+  text-align: left;
+  justify-content: flex-start;
+}
+/* The close button lies on the row, so the room for it belongs to the row. */
+.goal { min-height: 38px; padding-right: 40px; }
+.goal .mark { width: 21px; height: 21px; }
+.title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  white-space: normal;
+  font-size: 14px;
+  letter-spacing: -.2px;
+  line-height: 18px;
+  font-weight: 620;
+}
+.close {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  margin-top: -13px;
+  padding: 0;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  color: var(--secondary);
+}
+.close:hover { color: var(--ink); }
+.tasks {
+  border-top: 1px solid var(--hairline);
+  padding-top: 5px;
+  margin-top: 5px;
+}
+.work + .work { margin-top: 6px; }
+/* Starts where the project's name and the agents' names start. */
+.name {
+  padding: 4px 11px 2px 43px;
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 550;
+}
+.task-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  white-space: normal;
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+.name span { overflow: hidden; text-overflow: ellipsis; }
+.provider { position: relative; flex: none; }
+.badge {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  right: -5px;
+  bottom: -4px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--tone);
+}
+.badge .glyph { width: 12px; height: 12px; stroke-width: 2.2; }
+.badge.done { background: var(--accent); color: var(--selected-ink); }
+.badge.failed { background: var(--danger); color: var(--surface); }
+.badge.done, .badge.failed { box-shadow: 0 0 0 1.5px var(--surface); }
+.ring {
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--track);
+  border-top-color: currentColor;
+  border-right-color: currentColor;
+  animation: spin 1.25s linear infinite;
+}
+.copy { min-width: 0; margin-right: auto; }
+.task, .model {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task { line-height: 17px; font-weight: 530; }
+.model { color: var(--secondary); font-size: 11px; line-height: 15px; }
+.timed, .more { font-size: 12px; color: var(--secondary); flex: none; }
+.more { margin-left: 33px; font-weight: 500; color: var(--accent); }
+.pill {
+  height: 32px;
+  border-radius: 16px;
+  gap: 8px;
+  padding: 0 12px 0 14px;
+  font-weight: 550;
+}
+.pill .ring { color: var(--accent); width: 13px; height: 13px; }
+.pill > .glyph:last-child { color: var(--secondary); width: 12px; }

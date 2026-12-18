@@ -1,4 +1,4 @@
-//! `paceyard collect` command: snapshot enabled providers, expire old hub messages, notify advice.
+//! `swarmyard collect` command: snapshot enabled providers, expire old hub messages, notify advice.
 
 use crate::advice::{self, Claimer, Notifier};
 use crate::cli::{CliEnv, parse_flags};
@@ -69,7 +69,7 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
         store: &store,
         now: Arc::clone(&env.now),
     };
-    if let Err(err) = collect_with(
+    let collected = collect_with(
         &cfg,
         &env.readers,
         &backend,
@@ -77,7 +77,15 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
         env.now.as_ref(),
         &mut env.stdout,
         &mut env.stderr,
-    ) {
+    );
+    // Records of tool calls older than 90 days. A failure is no reason to fail a collection.
+    let _ = crate::usage::prune(&store, (env.now)());
+    // After the readings: a paused swarm may go on with them.
+    if let Ok(deps) = crate::cli::swarm::deps(env, env.config_source(), store.clone()) {
+        crate::swarm::revive(&deps);
+        crate::swarm::cleanup(&deps);
+    }
+    if let Err(err) = collected {
         let _ = writeln!(env.stderr, "collect: {err}");
         return 1;
     }
@@ -126,7 +134,7 @@ fn collect_with(
     }
 }
 
-fn read_all_concurrent(
+pub(crate) fn read_all_concurrent(
     names: &[String],
     readers: &HashMap<String, Arc<dyn ProviderReader>>,
     errs: &mut Vec<String>,
@@ -428,6 +436,38 @@ mod tests {
             Some(&1)
         );
         assert_eq!(*store.expired_calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_collection_deletes_usage_records_older_than_ninety_days() {
+        use crate::usage::{Call, UsageLog};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.yaml"), crate::config::DEFAULT_YAML).unwrap();
+        let db = dir.path().join("swarmyard.db");
+        let now = fixed_now();
+        let log = UsageLog::inline(Store::open(&db).unwrap());
+        for (tool, days) in [("old", 91), ("recent", 89)] {
+            log.record(Call {
+                at: now - SignedDuration::from_hours(days * 24),
+                tool: tool.to_string(),
+                cli: "",
+                project: String::new(),
+                run_id: None,
+                error: None,
+                took: std::time::Duration::ZERO,
+                op: String::new(),
+                picks: Vec::new(),
+            });
+        }
+        let (mut env, ..) = crate::cli::test_support::test_cli_env("");
+        env.db_path = db.clone();
+        env.config_path = dir.path().join("config.yaml");
+        env.now = Arc::new(fixed_now);
+        // Whatever the providers say, the old records go.
+        let _ = run(&mut env, &[]);
+        let left = log.summary(true, 90, now);
+        let names: Vec<&str> = left.tools.iter().map(|t| t.tool.as_str()).collect();
+        assert_eq!(names, ["recent"], "{left:?}");
     }
 
     #[test]

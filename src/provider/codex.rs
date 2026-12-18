@@ -1,6 +1,7 @@
 //! Reads Codex usage and free reset credits via `codex app-server` JSON-RPC over stdio.
 
 use crate::BoxFuture;
+use crate::provider::claude::{FIVE_HOURS, QUOTA_FIVE_HOUR};
 use crate::provider::{Credit, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
@@ -18,7 +19,7 @@ pub const OUTCOME_ALREADY_REDEEMED: &str = "alreadyRedeemed";
 
 const READ_METHOD: &str = "account/rateLimits/read";
 const CONSUME_METHOD: &str = "account/rateLimitResetCredit/consume";
-const WEEKLY_WINDOW_MINS: i64 = 7 * 24 * 60;
+const WEEK: SignedDuration = SignedDuration::from_hours(7 * 24);
 
 #[derive(Debug, Error)]
 pub enum CodexError {
@@ -112,11 +113,7 @@ impl CodexClient {
             return out;
         }
 
-        out.windows = vec![weekly_window(
-            res.rate_limits.primary.as_ref(),
-            res.rate_limits.secondary.as_ref(),
-            now,
-        )];
+        out.windows = windows(&res, now);
 
         if let Some(rc) = res.rate_limit_reset_credits {
             out.available_credits = rc.available_count;
@@ -323,14 +320,18 @@ struct RateLimitWindow {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RateLimitsResult {
+    /// Whether the plan itself still allows use, without paid credits.
+    ordinary_usage_allowed: Option<bool>,
     rate_limits: RateLimits,
     rate_limit_reset_credits: Option<ResetCredits>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RateLimits {
     primary: Option<RateLimitWindow>,
     secondary: Option<RateLimitWindow>,
+    rate_limit_reached_type: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -400,38 +401,46 @@ async fn await_response(
     }
 }
 
-fn weekly_window(
-    primary: Option<&RateLimitWindow>,
-    secondary: Option<&RateLimitWindow>,
-    now: Timestamp,
-) -> Window {
-    for w in [primary, secondary].into_iter().flatten() {
-        if w.window_duration_mins != Some(WEEKLY_WINDOW_MINS) {
-            continue;
+/// The weekly window, and the short one when there is one: not every plan has it.
+fn windows(answer: &RateLimitsResult, now: Timestamp) -> Vec<Window> {
+    let limits = &answer.rate_limits;
+    let find = |quota: &str, length: SignedDuration| {
+        let w = [&limits.primary, &limits.secondary]
+            .into_iter()
+            .flatten()
+            .find(|w| w.window_duration_mins == Some(length.as_mins()))?;
+        let reset = w.resets_at.and_then(|at| Timestamp::from_second(at).ok());
+        Some(match reset {
+            Some(resets_at) => Window {
+                used_pct: w.used_percent,
+                resets_at,
+                ok: true,
+                ..unmeasured(quota, length, now)
+            },
+            None => unmeasured(quota, length, now),
+        })
+    };
+    let weekly = find(QUOTA_WEEKLY, WEEK);
+    let mut out = vec![weekly.unwrap_or_else(|| unmeasured(QUOTA_WEEKLY, WEEK, now))];
+    out.extend(find(QUOTA_FIVE_HOUR, FIVE_HOURS));
+    // Codex may refuse before the number is at 100, or go on with paid credits.
+    if limits.rate_limit_reached_type.is_some() || answer.ordinary_usage_allowed == Some(false) {
+        let fullest =
+            (out.iter_mut().filter(|w| w.ok)).max_by(|a, b| a.used_pct.total_cmp(&b.used_pct));
+        if let Some(w) = fullest {
+            w.used_pct = w.used_pct.max(100.0);
         }
-        let Some(resets_at_sec) = w.resets_at else {
-            continue;
-        };
-        let Ok(resets_at) = Timestamp::from_second(resets_at_sec) else {
-            continue;
-        };
-        return Window {
-            quota: QUOTA_WEEKLY.to_string(),
-            account: String::new(),
-            used_pct: w.used_percent,
-            resets_at,
-            length: SignedDuration::from_mins(WEEKLY_WINDOW_MINS),
-            read_at: now,
-            ok: true,
-            active: false,
-        };
     }
+    out
+}
+
+fn unmeasured(quota: &str, length: SignedDuration, now: Timestamp) -> Window {
     Window {
-        quota: QUOTA_WEEKLY.to_string(),
+        quota: quota.to_string(),
         account: String::new(),
         used_pct: 0.0,
         resets_at: Timestamp::UNIX_EPOCH,
-        length: SignedDuration::ZERO,
+        length,
         read_at: now,
         ok: false,
         active: false,
@@ -549,43 +558,59 @@ done
     }
 
     #[test]
-    fn weekly_window_picks_the_week_long_window_or_none() {
+    fn windows_are_known_by_their_length() {
         let now = fixed_now();
-        let reset = (now + SignedDuration::from_hours(62)).as_second();
-        let five_hour = RateLimitWindow {
-            used_percent: 12.0,
-            window_duration_mins: Some(300),
-            resets_at: Some((now + SignedDuration::from_hours(1)).as_second()),
+        let (soon, later) = (now.as_second() + 3600, now.as_second() + 62 * 3600);
+        let read = |answer: serde_json::Value| {
+            let windows = windows(&serde_json::from_value(answer).unwrap(), now);
+            let mut seen = Vec::new();
+            for w in windows {
+                seen.push((w.quota, w.ok, w.used_pct, w.resets_at.as_second()));
+            }
+            seen
         };
-        let weekly = RateLimitWindow {
-            used_percent: 100.0,
-            window_duration_mins: Some(10080),
-            resets_at: Some(reset),
-        };
+        let window = |used, minutes: Option<i64>, reset: Option<i64>| serde_json::json!({"usedPercent": used, "windowDurationMins": minutes, "resetsAt": reset});
+        let weekly = |used, reset| (QUOTA_WEEKLY.to_string(), true, used, reset);
+        let short = |used, reset| (QUOTA_FIVE_HOUR.to_string(), true, used, reset);
+        let unknown = |quota: &str| (quota.to_string(), false, 0.0, 0);
 
-        let w = weekly_window(Some(&five_hour), Some(&weekly), now);
-        assert!(w.ok);
-        assert_eq!(w.used_pct, 100.0);
-        assert_eq!(w.length, SignedDuration::from_hours(7 * 24));
-        assert_eq!(w.resets_at.as_second(), reset);
+        let (five, week) = (
+            window(12, Some(300), Some(soon)),
+            window(40, Some(10080), Some(later)),
+        );
+        let both = serde_json::json!({"rateLimits": {"primary": five, "secondary": week}});
+        assert_eq!(read(both), [weekly(40.0, later), short(12.0, soon)]);
+        // Not every plan has the short one, and its place says nothing.
+        let one = serde_json::json!({"rateLimits": {"primary": week, "secondary": null}});
+        assert_eq!(read(one), [weekly(40.0, later)]);
+        let alone = serde_json::json!({"rateLimits": {"primary": five}});
+        assert_eq!(read(alone), [unknown(QUOTA_WEEKLY), short(12.0, soon)]);
 
-        let null_dur = RateLimitWindow {
-            used_percent: 100.0,
-            window_duration_mins: None,
-            resets_at: Some(reset),
-        };
-        let null_reset = RateLimitWindow {
-            used_percent: 100.0,
-            window_duration_mins: Some(10080),
-            resets_at: None,
-        };
-        for (name, win) in [
-            ("null duration", &null_dur),
-            ("null reset", &null_reset),
-            ("lone 5-hour primary", &five_hour),
+        // One that is there but says too little is unknown, not free.
+        for (primary, quotas) in [
+            (window(100, None, Some(later)), vec![QUOTA_WEEKLY]),
+            (window(100, Some(10080), None), vec![QUOTA_WEEKLY]),
+            (
+                window(100, Some(300), None),
+                vec![QUOTA_WEEKLY, QUOTA_FIVE_HOUR],
+            ),
         ] {
-            let w = weekly_window(Some(win), None, now);
-            assert!(!w.ok, "{name}: should be unmeasured");
+            let got = read(serde_json::json!({"rateLimits": {"primary": primary}}));
+            let want: Vec<_> = quotas.into_iter().map(unknown).collect();
+            assert_eq!(got, want);
+        }
+
+        // Codex says that a limit is reached before the number says so.
+        for (reached, allowed) in [
+            (serde_json::json!("rate_limit_reached"), None),
+            (serde_json::Value::Null, Some(false)),
+        ] {
+            let full = window(98, Some(300), Some(soon));
+            let answer = serde_json::json!({
+                "ordinaryUsageAllowed": allowed,
+                "rateLimits": {"primary": full, "secondary": week, "rateLimitReachedType": reached},
+            });
+            assert_eq!(read(answer), [weekly(40.0, later), short(100.0, soon)]);
         }
     }
 

@@ -1,4 +1,4 @@
-//! `paceyard redeem codex [--credit ID]` command: spend a free quota reset credit.
+//! `swarmyard redeem codex [--credit ID]` command: spend a free quota reset credit.
 
 use crate::advice::{self, AdviceKind};
 use crate::cli::collect::describe_reading;
@@ -369,6 +369,7 @@ mod tests {
             notifier: std::sync::Arc::new(crate::advice::DesktopNotifier),
             now: std::sync::Arc::new(fixed_now),
             guard_online: std::sync::Arc::new(|_| unreachable!()),
+            missing: std::sync::Arc::new(Default::default),
         };
         assert_eq!(run(&mut env, &[]), 2);
         assert_eq!(run(&mut env, &["claude".to_string()]), 2);

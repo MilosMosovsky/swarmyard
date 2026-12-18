@@ -13,13 +13,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+const CREDENTIALS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 pub const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 pub const ANTHROPIC_BETA: &str = "oauth-2025-04-20";
 pub const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 pub const QUOTA_FIVE_HOUR: &str = "five_hour";
 
 const WEEK: SignedDuration = SignedDuration::from_hours(7 * 24);
-const FIVE_HOURS: SignedDuration = SignedDuration::from_hours(5);
+pub(crate) const FIVE_HOURS: SignedDuration = SignedDuration::from_hours(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthCredentials {
@@ -188,6 +189,29 @@ impl ClaudeReader {
         }
     }
 
+    /// Loads credentials on their own thread. macOS can hold a Keychain read
+    /// open for as long as a permission prompt is unanswered; that must not
+    /// stall the other providers or hang the collector.
+    async fn load_creds(
+        &self,
+        dir: &Path,
+        is_default: bool,
+    ) -> Result<Option<OAuthCredentials>, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (creds, dir) = (Arc::clone(&self.creds), dir.to_path_buf());
+        std::thread::spawn(move || {
+            let _ = tx.send(creds.load(&dir, is_default));
+        });
+        match tokio::time::timeout(CREDENTIALS_TIMEOUT, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("reading the Claude credentials failed".to_string()),
+            Err(_) => Err(format!(
+                "no Claude credentials within {}s; a Keychain prompt may be waiting",
+                CREDENTIALS_TIMEOUT.as_secs()
+            )),
+        }
+    }
+
     pub async fn read_usage(&self) -> Reading {
         let now = (self.now)();
         let resolved = self.resolve_accounts();
@@ -195,7 +219,7 @@ impl ClaudeReader {
 
         let mut loaded_creds = Vec::with_capacity(resolved.len());
         for acct in &resolved {
-            loaded_creds.push(self.creds.load(&acct.dir, acct.is_default));
+            loaded_creds.push(self.load_creds(&acct.dir, acct.is_default).await);
         }
 
         // If none of the configured accounts directly points to `default_dir`,
@@ -204,7 +228,10 @@ impl ClaudeReader {
         let default_creds = if any_dir_is_default {
             None
         } else {
-            self.creds.load(&self.default_dir, true).ok().flatten()
+            self.load_creds(&self.default_dir, true)
+                .await
+                .ok()
+                .flatten()
         };
 
         let mut windows = Vec::new();
@@ -469,53 +496,67 @@ fn load_keychain_credentials(
     config_dir: &Path,
     is_default: bool,
 ) -> Result<Option<OAuthCredentials>, String> {
-    use security_framework::item::{ItemClass, ItemSearchOptions, Limit, SearchResult};
-
-    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
-
     let service = keychain_service_name(config_dir, is_default);
-    match query_keychain_service(&service) {
-        Ok(Some(bytes)) => return parse_credentials_bytes(&bytes),
-        Ok(None) => {}
-        Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => {
-            if !is_default
-                && let Ok(canon) = std::fs::canonicalize(config_dir)
-                && canon != config_dir
-            {
-                let canon_service = keychain_service_name(&canon, false);
-                if canon_service != service {
-                    match query_keychain_service(&canon_service) {
-                        Ok(Some(bytes)) => return parse_credentials_bytes(&bytes),
-                        Ok(None) => {}
-                        Err(e2) if e2.code() == ERR_SEC_ITEM_NOT_FOUND => {}
-                        Err(e2) => return Err(format!("read keychain {canon_service:?}: {e2}")),
-                    }
-                }
-            }
-            return Ok(None);
+    if let Some(bytes) = query_keychain_service(&service)? {
+        return parse_credentials_bytes(&bytes);
+    }
+    if !is_default
+        && let Ok(canon) = std::fs::canonicalize(config_dir)
+        && canon != config_dir
+    {
+        let canon_service = keychain_service_name(&canon, false);
+        if canon_service != service
+            && let Some(bytes) = query_keychain_service(&canon_service)?
+        {
+            return parse_credentials_bytes(&bytes);
         }
-        Err(e) => return Err(format!("read keychain {service:?}: {e}")),
     }
+    Ok(None)
+}
 
-    return Ok(None);
+/// Reads one item with Apple's `security` tool, which already has access to the
+/// items Claude Code saves. With a direct read macOS asks the user to allow
+/// `swarmyard`, and asks again whenever Claude Code renews its sign-in, because
+/// saving the item resets who may read it.
+#[cfg(target_os = "macos")]
+fn query_keychain_service(service: &str) -> Result<Option<Vec<u8>>, String> {
+    /// `errSecItemNotFound`, as the tool's exit code.
+    const NOT_FOUND: i32 = 44;
 
-    fn query_keychain_service(service: &str) -> security_framework::base::Result<Option<Vec<u8>>> {
-        // Claude Code keys its item on the user name as well as the service, and
-        // a stale item under another account name can share the service; match
-        // both, as Claude Code does.
-        let account = keychain_account_name();
-        let mut opts = ItemSearchOptions::new();
-        opts.class(ItemClass::generic_password())
-            .service(service)
-            .account(&account)
-            .load_data(true)
-            .limit(Limit::Max(1));
-        let results = opts.search()?;
-        Ok(results.into_iter().find_map(|res| match res {
-            SearchResult::Data(bytes) => Some(bytes),
-            _ => None,
-        }))
+    // Claude Code keys its item on the user name as well as the service, and
+    // a stale item under another account name can share the service; match
+    // both, as Claude Code does.
+    let out = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-w", "-s", service, "-a"])
+        .arg(keychain_account_name())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("read keychain {service:?}: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(Some(keychain_tool_secret(&out.stdout))),
+        Some(NOT_FOUND) => Ok(None),
+        _ => Err(format!(
+            "read keychain {service:?}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
     }
+}
+
+/// The secret in the tool's output: the text and a newline, or the bytes as hex
+/// when the secret is not plain ASCII. The secret is JSON, so it is never valid hex.
+#[cfg(target_os = "macos")]
+fn keychain_tool_secret(out: &[u8]) -> Vec<u8> {
+    let text = out.trim_ascii();
+    let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
+    if let (pairs, []) = text.as_chunks::<2>()
+        && let Some(bytes) = pairs
+            .iter()
+            .map(|&[hi, lo]| Some(digit(hi)? << 4 | digit(lo)?))
+            .collect()
+    {
+        return bytes;
+    }
+    text.to_vec()
 }
 
 pub fn read_credentials_file(config_dir: &Path) -> Result<Option<OAuthCredentials>, String> {
@@ -1080,6 +1121,23 @@ mod tests {
         assert_eq!(r.status, ReadingStatus::Failed);
         assert!(r.err.contains("500"));
         assert!(r.windows.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_tool_output_is_text_or_hex() {
+        assert_eq!(keychain_tool_secret(b"{\"a\":1}\n"), b"{\"a\":1}");
+        assert_eq!(
+            keychain_tool_secret(b"7b2261223a22c3a9227d\n"),
+            "{\"a\":\"\u{e9}\"}".as_bytes()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_missing_keychain_item_is_not_an_error() {
+        let found = query_keychain_service("swarmyard test: no such item");
+        assert_eq!(found, Ok(None));
     }
 
     #[test]

@@ -5,21 +5,71 @@ use crate::chooser::ChooserStep;
 use crate::config::{self, Cell, Config};
 use crate::hub::{Participant, create_run_tx};
 use crate::pace::{self, Assignment, Choice, Input, Output, Step, Use};
+use crate::provider::claude::QUOTA_FIVE_HOUR;
 use crate::provider::{Credit, Reading};
 use crate::server::{Deps, ServerError};
 use crate::store::{Pending, StoreError, Tx};
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(extend("required" = ["project", "name", "steps"]))]
 pub struct PlanInput {
+    #[serde(default)]
+    #[schemars(description = "absolute path of the project folder the work is for")]
+    pub project: String,
+    #[serde(default)]
+    #[schemars(
+        description = "what the work is for, in a few words, such as \"Fix the login redirect\"; keep it the same when you plan the same task again"
+    )]
+    pub name: String,
     #[schemars(description = "every step of the dispatch, in order")]
-    pub steps: Vec<Step>,
+    pub steps: Vec<PlannedStep>,
     #[serde(default)]
     #[schemars(description = "create a run with a mailbox and token for each step")]
     pub run: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(extend("required" = ["title", "kind", "difficulty"]))]
+pub struct PlannedStep {
+    #[serde(default)]
+    #[schemars(
+        description = "what this agent does, in a few words, such as \"Review the token check\"; keep it the same when the step runs again"
+    )]
+    pub title: String,
+    #[serde(flatten)]
+    pub step: Step,
+}
+
+/// What a run is for, as its coordinator said it. The user sees it while the agents work.
+pub(crate) struct RunNames {
+    project: PathBuf,
+    name: String,
+    titles: Vec<String>,
+}
+
+impl RunNames {
+    pub(crate) fn of(input: &PlanInput) -> Result<Self, String> {
+        let project = PathBuf::from(&input.project);
+        if !project.is_absolute() || !project.is_dir() {
+            return Err(format!(
+                "with run=true, project must be the absolute path of the project folder, not {:?}",
+                input.project
+            ));
+        }
+        let titles = input.steps.iter().enumerate().map(|(i, s)| {
+            crate::live::checked_name(&format!("the title of step {}", i + 1), &s.title)
+        });
+        Ok(Self {
+            project: std::fs::canonicalize(&project).unwrap_or(project),
+            name: crate::live::checked_name("name", &input.name)?,
+            titles: titles.collect::<Result<_, _>>()?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -73,10 +123,16 @@ pub struct QuotaStatus {
     pub target_pct: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ahead: Option<f64>,
+    /// How fast the rest must be used to be gone at the reset; 1 is normal speed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
     pub pending_pct: f64,
     pub depleted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_at: Option<Timestamp>,
+    /// Set while the quota is at its limit and the provider gets no steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_until: Option<Timestamp>,
     pub accounts: Vec<AccountStatus>,
 }
 
@@ -99,6 +155,7 @@ pub struct ProviderStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct StatusResult {
     pub now: Timestamp,
+    /// The provider that gets work first comes first.
     pub providers: Vec<ProviderStatus>,
     pub reset_advice: Vec<Advice>,
 }
@@ -110,7 +167,10 @@ pub async fn plan(deps: &Deps, input: PlanInput) -> Result<PlanResult, ServerErr
         ));
     }
     let cfg = (deps.config)()?;
-    let cells = pace::cells(&cfg, &input.steps)?;
+    let names =
+        (input.run.then(|| RunNames::of(&input)).transpose()).map_err(ServerError::Message)?;
+    let steps: Vec<Step> = input.steps.into_iter().map(|s| s.step).collect();
+    let cells = pace::cells(&cfg, &steps)?;
     let mut res = PlanResult {
         steps: Vec::new(),
         reset_advice: Vec::new(),
@@ -120,37 +180,29 @@ pub async fn plan(deps: &Deps, input: PlanInput) -> Result<PlanResult, ServerErr
         chosen_by: String::new(),
     };
 
-    assign(
-        deps,
-        &cfg,
-        &input.steps,
-        &cells,
-        |tx, in_p, out, chosen_by| {
-            res.steps = out
-                .assignments
-                .into_iter()
-                .map(|assignment| PlanStep {
-                    assignment,
-                    token: String::new(),
-                })
-                .collect();
-            res.chosen_by = chosen_by;
-            res.stale_providers = out.stale;
-            res.reset_advice = advice_for(&cfg, &in_p.readings, in_p.now);
-            if input.run {
-                create_plan_run(tx, in_p.now, &mut res, config::provider_origin)?;
-            }
-            Ok(())
-        },
-    )
+    assign(deps, &cfg, &steps, &cells, |tx, in_p, out, chosen_by| {
+        res.steps = out
+            .assignments
+            .into_iter()
+            .map(|assignment| PlanStep {
+                assignment,
+                token: String::new(),
+            })
+            .collect();
+        res.chosen_by = chosen_by;
+        res.stale_providers = out.stale;
+        res.reset_advice = advice_for(&cfg, &in_p.readings, in_p.now);
+        if let Some(names) = &names {
+            create_plan_run(tx, in_p.now, &mut res, names, config::provider_origin)?;
+        }
+        Ok(())
+    })
     .await
     .map_err(|e| ServerError::Message(format!("record plan: {e}")))?;
 
     Ok(res)
 }
 
-/// Revalidates the chooser's preferences and commits pacing and consumer records together.
-/// Neither the chooser nor a CLI holds the write lock.
 pub(crate) async fn assign<F>(
     deps: &Deps,
     cfg: &Config,
@@ -161,11 +213,28 @@ pub(crate) async fn assign<F>(
 where
     F: FnOnce(&Tx<'_>, &Input<'_>, Output, String) -> Result<(), ServerError>,
 {
-    let (prefer, chosen_by) = choose(deps, cfg, cells, steps, (deps.now)()).await;
+    assign_with_exclude(deps, cfg, steps, cells, &BTreeSet::new(), record).await
+}
+
+/// Revalidates the chooser's preferences and commits pacing and consumer records together.
+/// Neither the chooser nor a CLI holds the write lock.
+pub(crate) async fn assign_with_exclude<F>(
+    deps: &Deps,
+    cfg: &Config,
+    steps: &[Step],
+    cells: &[Cell],
+    exclude: &BTreeSet<String>,
+    record: F,
+) -> Result<(), ServerError>
+where
+    F: FnOnce(&Tx<'_>, &Input<'_>, Output, String) -> Result<(), ServerError>,
+{
+    let (prefer, chosen_by) = choose(deps, cfg, cells, steps, exclude, (deps.now)()).await;
     deps.store.write_tx(|tx| {
         let now = (deps.now)();
         let mut in_p = plan_input(tx, cfg, cells, now)?;
         in_p.prefer = prefer;
+        in_p.exclude = exclude.clone();
         let out = pace::plan_cells(&in_p, steps, cells)?;
         for p in &out.new_pending {
             tx.add_pending(&Pending {
@@ -188,6 +257,7 @@ pub(crate) fn create_plan_run(
     tx: &Tx<'_>,
     now: Timestamp,
     res: &mut PlanResult,
+    names: &RunNames,
     origin_fn: fn(&str) -> Option<&'static str>,
 ) -> Result<(), ServerError> {
     let mut participants = Vec::with_capacity(res.steps.len());
@@ -210,8 +280,12 @@ pub(crate) fn create_plan_run(
         .map_err(|e| ServerError::Message(format!("create plan run: {e}")))?;
     res.run_id = run.run_id;
     res.coordinator_token = run.coordinator_token;
-    for (step, token) in res.steps.iter_mut().zip(run.step_tokens) {
+    crate::live::name_run(tx, run.run_id, &names.project, &names.name)?;
+    let steps = res.steps.iter_mut().zip(run.step_tokens);
+    for (i, ((step, token), title)) in steps.zip(&names.titles).enumerate() {
         step.token = token;
+        let (number, effort) = ((i + 1).to_string(), &step.assignment.effort);
+        crate::live::describe_step(tx, run.run_id, &number, title, effort)?;
     }
     Ok(())
 }
@@ -235,10 +309,11 @@ fn load_input<'a>(tx: &Tx<'_>, cfg: &'a Config, now: Timestamp) -> Result<Input<
         pending,
         cursors: HashMap::new(),
         prefer: Vec::new(),
+        exclude: BTreeSet::new(),
     })
 }
 
-fn plan_input<'a>(
+pub(crate) fn plan_input<'a>(
     tx: &Tx<'_>,
     cfg: &'a Config,
     cells: &[Cell],
@@ -258,6 +333,7 @@ async fn choose(
     cfg: &Config,
     cells: &[Cell],
     steps: &[Step],
+    exclude: &BTreeSet<String>,
     now: Timestamp,
 ) -> (Vec<Choice>, String) {
     let Some(build_chooser) = deps.chooser.as_ref() else {
@@ -266,13 +342,29 @@ async fn choose(
     let Some(chooser) = build_chooser(cfg) else {
         return (Vec::new(), "rules: chooser disabled in config".to_string());
     };
-    let dry = match deps.store.view(|tx| {
-        let in_p = plan_input(tx, cfg, cells, now)?;
-        Ok::<Output, ServerError>(pace::plan_cells(&in_p, steps, cells)?)
+    let (dry, chooser_stopped) = match deps.store.view(|tx| {
+        let mut in_p = plan_input(tx, cfg, cells, now)?;
+        let c = &cfg.chooser;
+        let quotas = cfg
+            .models
+            .values()
+            .find(|m| m.provider == c.provider && m.model_use == config::ModelUse::Tasks)
+            .map_or(&[][..], |m| &m.quotas);
+        let stopped = pace::assess(&in_p)
+            .limit_reached(cfg, &c.provider, quotas, &c.cli_model_id)
+            .is_some();
+        in_p.exclude = exclude.clone();
+        Ok::<_, ServerError>((pace::plan_cells(&in_p, steps, cells)?, stopped))
     }) {
         Ok(out) => out,
         Err(err) => return (Vec::new(), format!("rules: {err}")),
     };
+    if chooser_stopped {
+        return (
+            Vec::new(),
+            format!("rules: chooser {} is at its limit", chooser.name()),
+        );
+    }
     let mut ask = Vec::new();
     for (i, s) in steps.iter().enumerate() {
         if let Some(opts) = dry.options.get(i)
@@ -281,6 +373,7 @@ async fn choose(
             ask.push(ChooserStep {
                 step: i + 1,
                 kind: s.kind.clone(),
+                description: cfg.descriptions.get(&s.kind).cloned().unwrap_or_default(),
                 difficulty: s.difficulty.clone(),
                 rule_pick: dry.assignments[i].model.clone(),
                 options: opts.clone(),
@@ -290,7 +383,7 @@ async fn choose(
     if ask.is_empty() {
         return (
             Vec::new(),
-            "rules: no step had more than one model under pace".to_string(),
+            "rules: no step had more than one tied model under pace".to_string(),
         );
     }
     match chooser.choose(&ask).await {
@@ -319,6 +412,72 @@ fn advice_for(cfg: &Config, readings: &BTreeMap<String, Reading>, now: Timestamp
         }
     }
     out
+}
+
+/// Sorts providers the way the planner prefers them: the highest needed speed first,
+/// and the least used first among those the planner counts as equal. Providers that
+/// get no work now follow, the ones without a usable reading last.
+fn sort_by_priority(cfg: &Config, providers: &mut [ProviderStatus]) {
+    struct Rank {
+        class: u8,
+        speed: f64,
+        used: f64,
+    }
+    let rank = |p: &ProviderStatus| {
+        // An on-request model's own quota says nothing about the provider's other models.
+        let counts = |quota: &str| {
+            cfg.models.values().any(|m| {
+                m.provider == p.provider
+                    && m.model_use == config::ModelUse::Tasks
+                    && m.quotas.iter().any(|q| q == quota)
+            })
+        };
+        let tightest = p
+            .quotas
+            .iter()
+            .filter(|q| counts(&q.quota))
+            .filter_map(|q| Some((q, q.speed?)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let stopped = p
+            .quotas
+            .iter()
+            .any(|q| q.stopped_until.is_some() && (q.quota == QUOTA_FIVE_HOUR || counts(&q.quota)));
+        let class = match (p.state.as_str(), tightest) {
+            ("fresh", Some((q, _))) if !stopped && !q.depleted => 0,
+            ("fresh", Some(_)) if !stopped => 1,
+            ("fresh", _) if stopped => 2,
+            ("unavailable", _) => 4,
+            _ => 3,
+        };
+        Rank {
+            class,
+            speed: tightest.map_or(0.0, |(_, speed)| speed),
+            used: tightest
+                .into_iter()
+                .flat_map(|(q, _)| &q.accounts)
+                .filter(|a| !a.inactive)
+                .map(|a| a.used_pct)
+                .reduce(f64::min)
+                .unwrap_or(100.0),
+        }
+    };
+    providers.sort_by(|a, b| {
+        let (a, b) = (rank(a), rank(b));
+        a.class.cmp(&b.class).then(b.speed.total_cmp(&a.speed))
+    });
+    let mut start = 0;
+    while start < providers.len() {
+        let first = rank(&providers[start]);
+        let equal = providers[start..]
+            .iter()
+            .map(&rank)
+            .take_while(|r| {
+                r.class == first.class && pace::select::in_speed_tie(r.speed, first.speed)
+            })
+            .count();
+        providers[start..start + equal].sort_by(|a, b| rank(a).used.total_cmp(&rank(b).used));
+        start += equal;
+    }
 }
 
 pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
@@ -363,13 +522,16 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                     quota: q.quota.clone(),
                     target_pct: q.target,
                     ahead: None,
+                    speed: None,
                     pending_pct: q.pending,
                     depleted: false,
                     free_at: None,
+                    stopped_until: q.stopped_until().filter(|_| !cfg.allows_paid_usage(name)),
                     accounts: Vec::with_capacity(q.accounts.len()),
                 };
                 if q.known {
                     qs.ahead = Some(q.ahead);
+                    qs.speed = Some(q.speed);
                     qs.depleted = q.depleted();
                     if qs.depleted {
                         qs.free_at = q.free_at(now);
@@ -391,10 +553,296 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
             providers.push(ps);
         }
 
+        sort_by_priority(&cfg, &mut providers);
         Ok(StatusResult {
             now,
             providers,
             reset_advice,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BoxFuture;
+    use crate::chooser::{Chooser, ChooserError, ChooserStep};
+    use crate::provider::{QUOTA_WEEKLY, ReadingStatus, Window};
+    use crate::server::{ToolMode, fixed_config};
+    use crate::store::Store;
+    use jiff::SignedDuration;
+    use std::sync::{Arc, Mutex};
+
+    fn plan_only(steps: Vec<Step>) -> PlanInput {
+        let steps = steps.into_iter().map(|step| PlannedStep {
+            title: String::new(),
+            step,
+        });
+        PlanInput {
+            project: String::new(),
+            name: String::new(),
+            steps: steps.collect(),
+            run: false,
+        }
+    }
+
+    struct SpyChooser {
+        asked: Arc<Mutex<Vec<ChooserStep>>>,
+        pick_model: Option<String>,
+    }
+
+    impl Chooser for SpyChooser {
+        fn name(&self) -> &str {
+            "spy-ai"
+        }
+
+        fn choose<'a>(
+            &'a self,
+            steps: &'a [ChooserStep],
+        ) -> BoxFuture<'a, Result<HashMap<usize, Choice>, ChooserError>> {
+            let asked = Arc::clone(&self.asked);
+            let pick_model = self.pick_model.clone();
+            Box::pin(async move {
+                asked.lock().unwrap().extend(steps.iter().cloned());
+                let mut out = HashMap::new();
+                for s in steps {
+                    let model = pick_model
+                        .clone()
+                        .unwrap_or_else(|| s.options.last().unwrap().model.clone());
+                    out.insert(
+                        s.step,
+                        Choice {
+                            model,
+                            reason: "spy".to_string(),
+                            by: String::new(),
+                            rejected: false,
+                        },
+                    );
+                }
+                Ok(out)
+            })
+        }
+    }
+
+    fn test_deps(
+        cfg: Config,
+        now: Timestamp,
+        readings: Vec<Reading>,
+        chooser: Option<Arc<dyn Chooser>>,
+    ) -> Deps {
+        let store = Store::open_memory().unwrap();
+        for r in &readings {
+            store.save_reading(r).unwrap();
+        }
+        Deps {
+            codex_advisor_available: None,
+            config: fixed_config(cfg),
+            store,
+            now: Arc::new(move || now),
+            chooser: chooser.map(|c| {
+                Arc::new(move |_: &Config| Some(Arc::clone(&c)))
+                    as Arc<dyn Fn(&Config) -> Option<Arc<dyn Chooser>> + Send + Sync>
+            }),
+            start_advisor: None,
+            mode: ToolMode::Full,
+        }
+    }
+
+    fn week_reading(
+        provider: &str,
+        quota: &str,
+        used_pct: f64,
+        days_left: f64,
+        now: Timestamp,
+    ) -> Reading {
+        let left = SignedDuration::try_from_secs_f64(days_left * 86_400.0).unwrap();
+        Reading {
+            provider: provider.to_string(),
+            taken_at: now,
+            status: ReadingStatus::Ok,
+            err: String::new(),
+            windows: vec![Window {
+                quota: quota.to_string(),
+                account: String::new(),
+                used_pct,
+                resets_at: now + left,
+                length: SignedDuration::from_hours(7 * 24),
+                read_at: now,
+                ok: true,
+                active: true,
+            }],
+            credits: vec![],
+            available_credits: 0,
+            newer_err: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn chooser_skips_single_candidate_and_only_sees_speed_tie_in_batch() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let mut cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        cfg.pending_estimates.insert("medium".to_string(), 1.5);
+
+        // Step 1 starts with codex (1.435x: 79.5% used, 1d left) >0.10 faster than antigravity
+        // (1.26x: 82% used, 1d left). Pending (1.5% per step = 0.105x) drops codex to 1.330x,
+        // inside the 0.10 tie from step 2 onward!
+        let readings = vec![
+            week_reading("codex", QUOTA_WEEKLY, 79.5, 1.0, now),
+            week_reading("antigravity", "gemini", 82.0, 1.0, now),
+            week_reading("claude", QUOTA_WEEKLY, 90.0, 3.5, now),
+        ];
+
+        // 1. Single-step call where only codex is in the tie -> chooser is NOT called.
+        let asked_one = Arc::new(Mutex::new(Vec::new()));
+        let spy_one = Arc::new(SpyChooser {
+            asked: Arc::clone(&asked_one),
+            pick_model: None,
+        });
+        let deps_one = test_deps(cfg.clone(), now, readings.clone(), Some(spy_one));
+        let res_one = plan(
+            &deps_one,
+            plan_only(vec![Step {
+                kind: "implementation".to_string(),
+                difficulty: "medium".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        assert!(asked_one.lock().unwrap().is_empty());
+        assert_eq!(res_one.steps[0].assignment.model, "sol");
+        assert!(res_one.chosen_by.starts_with("rules:"));
+
+        // 2. Batch of 3 steps: step 1 has only `sol` (not sent to chooser), while steps 2..=3
+        // drop `sol` into the tie and offer both `sol` and antigravity models with `speed`.
+        let asked_batch = Arc::new(Mutex::new(Vec::new()));
+        let spy_batch = Arc::new(SpyChooser {
+            asked: Arc::clone(&asked_batch),
+            pick_model: Some("hydrogen".to_string()),
+        });
+        let deps_batch = test_deps(cfg.clone(), now, readings.clone(), Some(spy_batch));
+        let res_batch = plan(
+            &deps_batch,
+            plan_only(vec![
+                Step {
+                    kind: "implementation".to_string(),
+                    difficulty: "medium".to_string(),
+                };
+                3
+            ]),
+        )
+        .await
+        .unwrap();
+        let asked = asked_batch.lock().unwrap().clone();
+        assert!(
+            asked.iter().all(|s| s.step >= 2),
+            "step 1 was single-candidate: {asked:?}"
+        );
+        assert!(!asked.is_empty());
+        for s in asked.iter() {
+            let max_sp = s.options.iter().map(|o| o.speed).fold(0.0_f64, f64::max);
+            assert!(
+                s.options.iter().all(|o| max_sp - o.speed <= 0.101),
+                "all chooser options must be within 0.10 of max speed: {:?}",
+                s.options
+            );
+        }
+        assert_eq!(res_batch.steps[0].assignment.model, "sol");
+
+        // 3. Even if chooser returns an out-of-tie model ("sonnet" on step 2), plan rejects it.
+        let spy_wrong = Arc::new(SpyChooser {
+            asked: Arc::new(Mutex::new(Vec::new())),
+            pick_model: Some("sonnet".to_string()),
+        });
+        let deps_wrong = test_deps(cfg, now, readings, Some(spy_wrong));
+        let res_wrong = plan(
+            &deps_wrong,
+            plan_only(vec![
+                Step {
+                    kind: "implementation".to_string(),
+                    difficulty: "medium".to_string(),
+                };
+                2
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_ne!(res_wrong.steps[1].assignment.model, "sonnet");
+        assert!(
+            res_wrong.steps[1]
+                .assignment
+                .reason
+                .contains("was not an option")
+        );
+    }
+
+    #[test]
+    fn status_includes_speed_and_preserves_fields() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let readings = vec![week_reading("codex", QUOTA_WEEKLY, 20.0, 3.0, now)];
+        let deps = test_deps(cfg, now, readings, None);
+
+        let st = status(&deps).unwrap();
+        let codex = st.providers.iter().find(|p| p.provider == "codex").unwrap();
+        assert_eq!(codex.quotas.len(), 1);
+        let q = &codex.quotas[0];
+        assert!((q.speed.unwrap() - 1.866_667).abs() < 1e-4);
+        assert!(q.ahead.is_some());
+
+        // Also check JSON shape contains `speed` alongside all existing QuotaStatus fields.
+        let val = serde_json::to_value(&st).unwrap();
+        let q_json = val["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "codex")
+            .unwrap()["quotas"][0]
+            .as_object()
+            .unwrap();
+        for key in [
+            "quota",
+            "target_pct",
+            "ahead",
+            "speed",
+            "pending_pct",
+            "depleted",
+            "accounts",
+        ] {
+            assert!(q_json.contains_key(key), "missing {key}");
+        }
+
+        // Unknown provider omits speed cleanly.
+        let claude = st
+            .providers
+            .iter()
+            .find(|p| p.provider == "claude")
+            .unwrap();
+        assert!(claude.quotas.is_empty());
+    }
+
+    #[test]
+    fn providers_stand_in_the_order_they_get_work() {
+        let now: Timestamp = "2026-12-18T13:06:00Z".parse().unwrap();
+        let order = |readings: Vec<Reading>| {
+            let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+            let st = status(&test_deps(cfg, now, readings, None)).unwrap();
+            let names: Vec<_> = st.providers.into_iter().map(|p| p.provider).collect();
+            names.join(" ")
+        };
+        let claude = |used, days| week_reading("claude", QUOTA_WEEKLY, used, days, now);
+        let codex = |used, days| week_reading("codex", QUOTA_WEEKLY, used, days, now);
+        let agy = |used, days| week_reading("antigravity", "gemini", used, days, now);
+
+        // The real numbers of that day: 1.41x and 1.43x are equal, so the least used leads.
+        let day = vec![codex(54.0, 3.37), agy(38.2, 3.02), claude(11.0, 4.37)];
+        assert_eq!(order(day), "claude antigravity codex");
+        // Clearly more urgent beats less used.
+        let urgent = vec![claude(11.0, 4.37), agy(38.2, 1.5), codex(54.0, 3.37)];
+        assert_eq!(order(urgent), "antigravity claude codex");
+        // At its limit: after every provider that can work, before one with no reading.
+        assert_eq!(
+            order(vec![claude(99.0, 0.5), codex(54.0, 3.37)]),
+            "codex claude antigravity"
+        );
+    }
 }

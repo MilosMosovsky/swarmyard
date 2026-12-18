@@ -5,6 +5,7 @@ pub mod notify;
 pub use notify::{DesktopNotifier, Notifier};
 
 use crate::config::ResetAdviceConfig;
+use crate::provider::claude::QUOTA_FIVE_HOUR;
 use crate::provider::{CREDIT_AVAILABLE, Credit, Reading, ReadingStatus};
 use crate::store::{Store, StoreError};
 use jiff::tz::TimeZone;
@@ -203,8 +204,8 @@ pub fn dispatch(
             }
         }
         let title = match a.kind {
-            AdviceKind::Redeem => format!("Paceyard: free {} reset", a.provider),
-            AdviceKind::Expiry => format!("Paceyard: {} reset credit expiring", a.provider),
+            AdviceKind::Redeem => format!("Swarmyard: free {} reset", a.provider),
+            AdviceKind::Expiry => format!("Swarmyard: {} reset credit expiring", a.provider),
         };
         if let Err(err) = notifier.notify(&title, &a.message) {
             errs.push(AdviceError::Notify {
@@ -231,10 +232,12 @@ fn available_credits(r: &Reading, now: Timestamp) -> (Vec<Credit>, bool) {
     (avail, has_credit)
 }
 
+/// The fullest window a reset is worth spending on. The short one is free again
+/// within hours.
 fn usage(r: &Reading, now: Timestamp) -> Option<(f64, Timestamp)> {
     let mut best: Option<(f64, Timestamp)> = None;
     for w in &r.windows {
-        if !w.ok {
+        if !w.ok || w.quota == QUOTA_FIVE_HOUR {
             continue;
         }
         let u = w.used_at(now);
@@ -349,9 +352,25 @@ mod tests {
         let map = by_kind(advs);
         let r = &map["redeem"];
         assert_eq!(r.credit_id, "credit-dec12");
-        assert_eq!(r.command, "paceyard redeem codex");
+        assert_eq!(r.command, "swarmyard redeem codex");
         assert!(r.message.contains("100%"));
         assert!(r.message.contains(&r.command));
+    }
+
+    #[test]
+    fn a_full_short_window_neither_hides_nor_causes_the_advice() {
+        for (week, advised) in [(97.0, true), (40.0, false)] {
+            let mut reading = codex_reading(week, SignedDuration::from_hours(62), vec![dec12()]);
+            reading.windows.push(Window {
+                quota: QUOTA_FIVE_HOUR.to_string(),
+                used_pct: 100.0,
+                resets_at: fixed_now() + SignedDuration::from_hours(2),
+                length: SignedDuration::from_hours(5),
+                ..reading.windows[0].clone()
+            });
+            let advs = by_kind(evaluate(&thresholds(), &reading, fixed_now()));
+            assert_eq!(advs.contains_key("redeem"), advised, "{week}");
+        }
     }
 
     #[test]
@@ -410,7 +429,7 @@ mod tests {
         assert_eq!(advs.len(), 1);
         assert_eq!(advs[0].kind, AdviceKind::Redeem);
         assert_eq!(advs[0].credit_id, "");
-        assert_eq!(advs[0].command, "paceyard redeem codex");
+        assert_eq!(advs[0].command, "swarmyard redeem codex");
     }
 
     #[derive(Default)]

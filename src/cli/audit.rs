@@ -1,4 +1,4 @@
-//! `paceyard runs` and `paceyard show <run>` JSON audit commands.
+//! `swarmyard runs` and `swarmyard show <run>` JSON audit commands.
 
 use crate::advisor::{JobAudit, Jobs};
 use crate::cli::{CliEnv, parse_common_flags};

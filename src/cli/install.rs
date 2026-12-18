@@ -1,7 +1,11 @@
-//! `paceyard install [--home DIR] [--db PATH] [--dry-run]` command.
+//! `swarmyard install [--home DIR] [--db PATH] [--dry-run]` command.
 
 use crate::cli::{CliEnv, CliError};
-use crate::install::{self, InstallAdapters, InstallError, InstallReport};
+use crate::install::sync::{CliSync, SyncEnv};
+use crate::install::{
+    self, InstallAdapters, InstallError, InstallReport, SyncOptions, UltracodeChoice,
+};
+use crate::trigger::Host;
 use jiff::Timestamp;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -133,7 +137,7 @@ fn parse_install_args(args: &[String]) -> ParseResult {
     }
 
     if !positional.is_empty() {
-        return ParseResult::Err("usage: paceyard install [--home DIR] [--dry-run]".to_string());
+        return ParseResult::Err("usage: swarmyard install [--home DIR] [--dry-run]".to_string());
     }
     ParseResult::Ok { home, db, dry_run }
 }
@@ -144,7 +148,7 @@ pub(crate) fn run_with(env: &mut CliEnv, args: &[String], deps: &CliInstallDeps<
         ParseResult::Help => {
             let _ = writeln!(
                 env.stderr,
-                "usage: paceyard install [--home DIR] [--db PATH] [--dry-run]"
+                "usage: swarmyard install [--home DIR] [--db PATH] [--dry-run]"
             );
             return 0;
         }
@@ -217,8 +221,8 @@ pub(crate) fn run_with_adapters(
         };
     let binary_owned = binary.to_path_buf();
     let executable_path = move || Ok(binary_owned.clone());
-    let home_db_path = |home: &Path| home.join(".local/state/paceyard/paceyard.db");
-    let default_db_path = || PathBuf::from("/unused/paceyard.db");
+    let home_db_path = |home: &Path| home.join(".local/state/swarmyard/swarmyard.db");
+    let default_db_path = || PathBuf::from("/unused/swarmyard.db");
     let user_home_dir = || None;
     let deps = CliInstallDeps {
         executable_path: &executable_path,
@@ -228,6 +232,178 @@ pub(crate) fn run_with_adapters(
         run_install: &run_install,
     };
     run_with(env, args, &deps)
+}
+
+const SYNC_USAGE: &str = "usage: swarmyard sync [--check] [--json] [--only claude|codex|agy] [--dry-run] [--ultracode swarmyard|claude] [--home DIR] [--db PATH]";
+
+type SyncApplyFn<'a> = &'a dyn Fn(
+    &Path,
+    &Path,
+    &Path,
+    Timestamp,
+    Option<&mut dyn Write>,
+    SyncOptions,
+) -> Result<InstallReport, InstallError>;
+
+pub(crate) struct SyncDeps<'a> {
+    pub(crate) executable_path: &'a dyn Fn() -> Result<PathBuf, CliError>,
+    pub(crate) default_db_path: &'a dyn Fn() -> PathBuf,
+    pub(crate) home_db_path: &'a dyn Fn(&Path) -> PathBuf,
+    pub(crate) user_home_dir: &'a dyn Fn() -> Option<PathBuf>,
+    pub(crate) path_dirs: &'a dyn Fn() -> Vec<PathBuf>,
+    pub(crate) apply: SyncApplyFn<'a>,
+    pub(crate) check: &'a dyn Fn(&SyncEnv) -> Vec<CliSync>,
+}
+
+/// `swarmyard sync`: the same engine as `install`, with a read-only `--check`.
+pub fn run_sync(env: &mut CliEnv, args: &[String]) -> i32 {
+    let user_home = || {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+    };
+    let apply =
+        |home: &Path,
+         bin: &Path,
+         db: &Path,
+         now: Timestamp,
+         diff: Option<&mut dyn Write>,
+         opts: SyncOptions| { install::sync(home, bin, db, now, diff, opts) };
+    let deps = SyncDeps {
+        executable_path: &crate::cli::executable_path,
+        default_db_path: &crate::store::default_db_path,
+        home_db_path: &crate::store::home_db_path,
+        user_home_dir: &user_home,
+        path_dirs: &crate::installed::path_dirs,
+        apply: &apply,
+        check: &install::sync::check,
+    };
+    run_sync_with(env, args, &deps)
+}
+
+pub(crate) fn run_sync_with(env: &mut CliEnv, args: &[String], deps: &SyncDeps<'_>) -> i32 {
+    let mut home = None;
+    let mut db = None;
+    let (mut check, mut json, mut dry_run) = (false, false, false);
+    let mut opts = SyncOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => {
+                let _ = writeln!(env.stderr, "{SYNC_USAGE}");
+                return 0;
+            }
+            "--check" => check = true,
+            "--json" => json = true,
+            "--dry-run" => dry_run = true,
+            "--home" | "--db" | "--only" | "--ultracode" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    let _ = writeln!(env.stderr, "flag needs an argument: {arg}");
+                    return 2;
+                };
+                match arg {
+                    "--home" => home = Some(PathBuf::from(value)),
+                    "--db" => db = Some(PathBuf::from(value)),
+                    "--only" => match Host::parse(value) {
+                        Some(h) => opts.only = Some(h),
+                        None => {
+                            let _ = writeln!(env.stderr, "--only takes claude, codex or agy");
+                            return 2;
+                        }
+                    },
+                    _ => match value.as_str() {
+                        "swarmyard" => opts.ultracode = UltracodeChoice::Swarmyard,
+                        "claude" => opts.ultracode = UltracodeChoice::Claude,
+                        _ => {
+                            let _ = writeln!(env.stderr, "--ultracode takes swarmyard or claude");
+                            return 2;
+                        }
+                    },
+                }
+            }
+            _ => {
+                let _ = writeln!(env.stderr, "{SYNC_USAGE}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    if json && !check {
+        let _ = writeln!(env.stderr, "--json goes with --check");
+        return 2;
+    }
+    let custom_home = home.is_some();
+    let binary = match (deps.executable_path)() {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = writeln!(env.stderr, "sync: {e}");
+            return 1;
+        }
+    };
+    let Some(home) = home.or_else(|| (deps.user_home_dir)()) else {
+        let _ = writeln!(env.stderr, "sync: resolve user home: HOME is not set");
+        return 1;
+    };
+    let db = match db {
+        Some(d) => d,
+        None if custom_home => (deps.home_db_path)(&home),
+        None => (deps.default_db_path)(),
+    };
+    let db = match install::abs_path(&db) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(env.stderr, "sync: {e}");
+            return 1;
+        }
+    };
+
+    if check {
+        let results = (deps.check)(&SyncEnv {
+            home,
+            binary,
+            db,
+            path_dirs: (deps.path_dirs)(),
+            opts,
+        });
+        if json {
+            match serde_json::to_string_pretty(&results) {
+                Ok(text) => {
+                    let _ = writeln!(env.stdout, "{text}");
+                }
+                Err(e) => {
+                    let _ = writeln!(env.stderr, "sync: {e}");
+                    return 1;
+                }
+            }
+        } else {
+            let _ = install::sync::write_report(&results, &mut env.stdout);
+        }
+        return i32::from(install::sync::attention_needed(&results));
+    }
+
+    let now = (env.now)();
+    let diff = if dry_run {
+        Some(&mut *env.stdout as &mut dyn Write)
+    } else {
+        None
+    };
+    match (deps.apply)(&home, &binary, &db, now, diff, opts) {
+        Ok(report) => {
+            if !dry_run {
+                for line in &report.changes {
+                    let _ = writeln!(env.stdout, "{line}");
+                }
+                let _ = report.write_to(&mut env.stdout);
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(env.stderr, "sync: {e}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]
@@ -249,11 +425,11 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     const CLAUDE_SETTINGS: &str = ".claude/settings.json";
-    const CLAUDE_SKILL: &str = ".claude/skills/paceyard/SKILL.md";
-    const CODEX_SKILL: &str = ".codex/skills/paceyard/SKILL.md";
+    const CLAUDE_SKILL: &str = ".claude/skills/swarmyard/SKILL.md";
+    const CODEX_SKILL: &str = ".codex/skills/swarmyard/SKILL.md";
     const CODEX_HOOKS: &str = ".codex/hooks.json";
     const CODEX_CONFIG: &str = ".codex/config.toml";
-    const AGY_SKILL: &str = ".gemini/skills/paceyard/SKILL.md";
+    const AGY_SKILL: &str = ".gemini/skills/swarmyard/SKILL.md";
     const AGY_HOOKS: &str = ".gemini/config/hooks.json";
     const AGY_SERVER: &str = ".gemini/config/mcp_config.json";
     const AGY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
@@ -308,6 +484,10 @@ mod tests {
             && override_cfg.contains(" guard codex\",timeout=5")
         {
             Ok("sha256:guard".to_string())
+        } else if override_cfg.starts_with("hooks.UserPromptSubmit=")
+            && override_cfg.contains(" prompt codex\",timeout=2")
+        {
+            Ok("sha256:prompt".to_string())
         } else if override_cfg.starts_with("hooks.PostToolUse=") {
             Ok("fixture-hash".to_string())
         } else {
@@ -334,18 +514,34 @@ mod tests {
         Ok(out)
     }
 
+    /// Stands in for `claude mcp add`: writes the entry into the home's `.claude.json`.
+    fn fake_mcp_add(home: &Path, binary: &Path) -> Result<install::McpAdd, InstallError> {
+        let path = home.join(".claude.json");
+        let mut value: serde_json::Value = std::fs::read(&path)
+            .ok()
+            .and_then(|d| serde_json::from_slice(&d).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        value["mcpServers"]["swarmyard"] = serde_json::json!({
+            "type": "stdio", "command": binary.to_string_lossy(), "args": ["serve"], "env": {}
+        });
+        std::fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        Ok(install::McpAdd::Added)
+    }
+
     fn test_adapters() -> InstallAdapters<'static> {
         InstallAdapters {
+            claude_mcp_add: &fake_mcp_add,
             shell_command: &fake_shell_cmd,
             hook_command: &fake_hook_cmd,
             codex_hook_hash: &fake_hash,
             trust_path: &fake_trust_path,
             codex_trust: &fake_codex_trust,
+            path_dirs: None,
         }
     }
 
     fn test_binary() -> PathBuf {
-        PathBuf::from("/usr/local/bin/paceyard")
+        PathBuf::from("/usr/local/bin/swarmyard")
     }
 
     fn run_cli_install(args: &[&str], now: Timestamp) -> (i32, String, String) {
@@ -362,6 +558,7 @@ mod tests {
             notifier: Arc::new(NoopNotifier),
             now: Arc::new(move || now),
             guard_online: Arc::new(|_| Arc::new(|| Ok(true))),
+            missing: Arc::new(Default::default),
         };
         let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
         let code = run_with_adapters(&mut env, &owned, &test_binary(), &test_adapters());
@@ -465,7 +662,7 @@ mod tests {
         for path in [CLAUDE_SKILL, CODEX_SKILL] {
             assert_eq!(
                 std::fs::read_to_string(home.path().join(path)).unwrap(),
-                skills::paceyard_skill()
+                skills::swarmyard_skill()
             );
         }
         let first = std::fs::read_to_string(home.path().join(CLAUDE_SETTINGS)).unwrap();
@@ -520,7 +717,7 @@ mod tests {
             (AGY_HOOKS, ""),
             (AGY_SETTINGS, ""),
             (".agents/INSTRUCTIONS.md", "Keep this dispatch rule.\n"),
-            (".local/state/paceyard/codex-hook-trust.json", "old trust"),
+            (".local/state/swarmyard/codex-hook-trust.json", "old trust"),
         ];
         for (path, content) in before {
             install_fixture(home.path(), path, content);
@@ -575,7 +772,7 @@ mod tests {
                 CLAUDE_SKILL,
                 CLAUDE_SETTINGS,
                 ".agents/INSTRUCTIONS.md",
-                ".local/state/paceyard/codex-hook-trust.json",
+                ".local/state/swarmyard/codex-hook-trust.json",
             ];
             if existing {
                 files.extend([
@@ -596,7 +793,7 @@ mod tests {
                 );
             }
             assert!(diff.contains("--- /dev/null\n"));
-            assert!(diff.contains("+name: paceyard\n"));
+            assert!(diff.contains("+name: swarmyard\n"));
             assert!(diff.contains("+        \"matcher\": \"*\",\n"));
             if existing {
                 assert!(
@@ -649,8 +846,8 @@ mod tests {
         let instructions =
             std::fs::read_to_string(home.path().join(".agents/INSTRUCTIONS.md")).unwrap();
         assert!(instructions.starts_with("Existing worker instructions.\n"));
-        assert!(instructions.contains("[paceyard run=... step=... token=...] First call"));
-        assert!(instructions.contains("paceyard exec -- codex exec"));
+        assert!(instructions.contains("[swarmyard run=... step=... token=...] First call"));
+        assert!(instructions.contains("swarmyard exec -- codex exec"));
         let trust = std::fs::read_to_string(state.path().join("codex-hook-trust.json")).unwrap();
         assert!(trust.contains("fixture-hash"));
     }
@@ -664,8 +861,11 @@ mod tests {
         let after = std::fs::read_to_string(home.path().join(CLAUDE_SETTINGS)).unwrap();
         let prefix = &before[..before.find("\n    ]\n  },").unwrap()];
         assert!(after.starts_with(prefix), "after:\n{after}");
+        // Claude's own "ultracode" keyword is handed over, visibly, as a new last key.
         assert!(
-            after.ends_with("  },\n  \"alpha\": true\n}\n"),
+            after.ends_with(
+                "  },\n  \"alpha\": true,\n  \"workflowKeywordTriggerEnabled\": false\n}\n"
+            ),
             "after:\n{after}"
         );
         assert!(
@@ -701,9 +901,9 @@ mod tests {
             }
             let (config, groups, other_hooks, other_server, permissions, allow, index) = if existing
             {
-                let config = "# [mcp_servers.paceyard]\nmodel = 'my-model' # keep this\n\n[hooks.state.\"other\"]\ntrusted_hash = 'unchanged'";
+                let config = "# [mcp_servers.swarmyard]\nmodel = 'my-model' # keep this\n\n[hooks.state.\"other\"]\ntrusted_hash = 'unchanged'";
                 let groups = r#"{"matcher":"a","hooks":[{"type":"command","command":"a > b && c"}]},{"matcher":"b","hooks":[{"type":"command","command":"b","timeout":8}]},"#;
-                let other_hooks = r#""paceyard":{"PostToolUse":[]},"custom":{"Stop":[]},"#;
+                let other_hooks = r#""swarmyard":{"PostToolUse":[]},"custom":{"Stop":[]},"#;
                 let other_server = r#""other":{"args":["--test"],"command":"my-server"},"#;
                 let permissions = r#""deny":["shell(rm)"],"#;
                 let allow = r#""mcp(existing/*)","#;
@@ -756,8 +956,13 @@ mod tests {
             for name in [CODEX_SKILL, AGY_SKILL] {
                 assert_eq!(
                     read(name),
-                    skills::paceyard_skill(),
+                    skills::swarmyard_skill(),
                     "wrong skill in {name}"
+                );
+                assert_eq!(
+                    read(&name.replace("/swarmyard/", "/swarm/")),
+                    skills::swarm_skill(),
+                    "wrong swarm skill beside {name}"
                 );
             }
             let group = |matcher: &str, cli: &str| -> String {
@@ -767,23 +972,37 @@ mod tests {
                     r#"{{"matcher":"{matcher}","hooks":[{{"type":"command","command":{cmd},"timeout":5}}]}}"#
                 )
             };
+            let prompt = |cli: &str| -> String {
+                let cmd =
+                    serde_json::to_string(&fake_shell_cmd(&bin_str, &format!("prompt {cli}")))
+                        .unwrap();
+                format!(r#"{{"type":"command","command":{cmd},"timeout":2}}"#)
+            };
             let want_codex_hooks = format!(
-                r#"{{"hooks":{{"PreToolUse":[{}{}]}}}}"#,
+                r#"{{"hooks":{{"PreToolUse":[{}{}],"UserPromptSubmit":[{{"hooks":[{}]}}]}}}}"#,
                 groups,
-                group(guard::CODEX_MATCHER, "codex")
+                group(guard::CODEX_MATCHER, "codex"),
+                prompt("codex")
             );
             let want_agy_hooks = format!(
-                r#"{{{}"paceyard-guard":{{"PreToolUse":[{}]}}}}"#,
+                r#"{{{}"swarmyard-guard":{{"PreToolUse":[{}]}},"swarmyard-prompt":{{"PreInvocation":[{}]}}}}"#,
                 other_hooks,
-                group(guard::AGY_MATCHER, "agy")
+                group(guard::AGY_MATCHER, "agy"),
+                prompt("agy")
             );
             let want_agy_server = format!(
-                r#"{{"mcpServers":{{{}"paceyard":{{"command":"{bin_str}","args":["serve"]}}}}}}"#,
+                r#"{{"mcpServers":{{{}"swarmyard":{{"command":"{bin_str}","args":["serve"]}}}}}}"#,
                 other_server
             );
             let want_agy_settings = format!(
-                r#"{{"permissions":{{{}"allow":[{}"mcp(paceyard/*)"]}}}}"#,
-                permissions, allow
+                r#"{{"permissions":{{{}"allow":[{}{}]}}}}"#,
+                permissions,
+                allow,
+                crate::server::preapproved_tools()
+                    .iter()
+                    .map(|t| format!("\"mcp(swarmyard/{t})\""))
+                    .collect::<Vec<_>>()
+                    .join(",")
             );
 
             for (name, want) in [
@@ -802,9 +1021,15 @@ mod tests {
             );
             assert!(toml.starts_with(config));
             assert!(toml.contains(&format!(
-                "[mcp_servers.paceyard]\ncommand = \"{bin_str}\"\nargs = [\"serve\"]\ndefault_tools_approval_mode = \"approve\"\n"
+                "[mcp_servers.swarmyard]\ncommand = \"{bin_str}\"\nargs = [\"serve\"]\ndefault_tools_approval_mode = \"approve\"\n"
             )));
+            assert!(toml.contains(ASK_FIRST));
+            assert!(!read(AGY_SETTINGS).contains("config_change"));
             assert!(toml.contains(&format!("{state}\ntrusted_hash = \"sha256:guard\"")));
+            assert!(toml.contains(&format!(
+                "[hooks.state.\"{}:user_prompt_submit:0:0\"]\ntrusted_hash = \"sha256:prompt\"",
+                home.join(CODEX_HOOKS).display()
+            )));
 
             let before = install_tree(&home);
             apply_install(&home);
@@ -812,13 +1037,17 @@ mod tests {
         }
     }
 
+    /// Codex asks the user before each of these, whatever the server's default is.
+    const ASK_FIRST: &str = "[mcp_servers.swarmyard.tools.config_change]\napproval_mode = \"prompt\"\n\n\
+                             [mcp_servers.swarmyard.tools.config_undo]\napproval_mode = \"prompt\"\n";
+
     #[test]
     fn install_refreshes_only_guard_hash() {
         let home = tempfile::tempdir().unwrap();
         let server =
-            r#"{ "mcpServers" : { "paceyard": {"command":"/old/paceyard", "args":["serve"]} } }"#;
+            r#"{ "mcpServers" : { "swarmyard": {"command":"/old/swarmyard", "args":["serve"]} } }"#;
         let config = format!(
-            "# user settings\r\n [mcp_servers.paceyard] # my copy\r\ncommand = '/old/paceyard'\r\nargs = ['serve']\r\n\
+            "# user settings\r\n [mcp_servers.swarmyard] # my copy\r\ncommand = '/old/swarmyard'\r\nargs = ['serve']\r\n\
              [hooks.state.\"{}:pre_tool_use:0:0\"] # guard\r\n\
              enabled = true\r\n  trusted_hash  =  \"sha256:old\"  # keep\r\n[other]\r\ntrusted_hash = 'sha256:old'",
             home.path().join(CODEX_HOOKS).display()
@@ -832,7 +1061,11 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(home.path().join(CODEX_CONFIG)).unwrap(),
-            config.replacen("sha256:old", "sha256:guard", 1)
+            format!(
+                "{}\n\n{ASK_FIRST}\n[hooks.state.\"{}:user_prompt_submit:0:0\"]\ntrusted_hash = \"sha256:prompt\"\n",
+                config.replacen("sha256:old", "sha256:guard", 1),
+                home.path().join(CODEX_HOOKS).display()
+            )
         );
     }
 
@@ -842,16 +1075,16 @@ mod tests {
             (CODEX_HOOKS, r#"{"hooks":"#),
             (CODEX_HOOKS, r#"{"hooks":{"PreToolUse":null}}"#),
             (AGY_HOOKS, r#"{}]"#),
-            (AGY_HOOKS, r#"{"paceyard-guard":{"PreToolUse":{}}}"#),
+            (AGY_HOOKS, r#"{"swarmyard-guard":{"PreToolUse":{}}}"#),
             (AGY_SERVER, r#"{"mcpServers":"#),
             (AGY_SERVER, r#"{"mcpServers":[]}"#),
             (AGY_SETTINGS, r#"{"permissions":{"allow":false}}"#),
-            (CODEX_CONFIG, "[mcp_servers.paceyard"),
+            (CODEX_CONFIG, "[mcp_servers.swarmyard"),
             (CODEX_CONFIG, "instructions = \"\"\"unfinished"),
             (CODEX_CONFIG, "symlink"),
             (
                 AGY_SERVER,
-                r#"{"mcpServers":{"paceyard":{"command":"/opt/other","args":[]}}}"#,
+                r#"{"mcpServers":{"swarmyard":{"command":"/opt/other","args":[]}}}"#,
             ),
             (
                 CODEX_CONFIG,
@@ -860,15 +1093,15 @@ mod tests {
             (CODEX_CONFIG, "hooks.state = {}\n"),
             (
                 CODEX_CONFIG,
-                "mcp_servers.paceyard.command = \"/opt/other\"\n",
+                "mcp_servers.swarmyard.command = \"/opt/other\"\n",
             ),
             (
                 CODEX_CONFIG,
-                "[mcp_servers.paceyard]\ncommand = \"/a/paceyard\"\nargs = [\"serve\"]\nenabled_tools = [\"status\"]\n",
+                "[mcp_servers.swarmyard]\ncommand = \"/a/swarmyard\"\nargs = [\"serve\"]\nenabled_tools = [\"status\"]\n",
             ),
             (
                 CODEX_CONFIG,
-                "[mcp_servers.paceyard]\ncommand = \"/a/paceyard\"\nargs = [\"serve\"]\ndisabled_tools = [\"plan\"]\n",
+                "[mcp_servers.swarmyard]\ncommand = \"/a/swarmyard\"\nargs = [\"serve\"]\ndisabled_tools = [\"plan\"]\n",
             ),
         ];
 
@@ -920,13 +1153,169 @@ mod tests {
     #[test]
     fn install_accepts_quoted_toml_forms() {
         let home = tempfile::tempdir().unwrap();
-        let config = "developer_instructions = \"\"\"say \"go\"\"\"\"\"\n[\"mcp_servers\".paceyard]\ncommand = \"/a/paceyard\"\nargs = [\"serve\"]\n";
+        let config = "developer_instructions = \"\"\"say \"go\"\"\"\"\"\n[\"mcp_servers\".swarmyard]\ncommand = \"/a/swarmyard\"\nargs = [\"serve\"]\n";
         install_fixture(home.path(), CODEX_CONFIG, config);
         apply_install(home.path());
         let got = std::fs::read_to_string(home.path().join(CODEX_CONFIG)).unwrap();
         assert!(got.starts_with(config), "config.toml:\n{got}");
-        assert_eq!(got.matches("paceyard]").count(), 1);
+        assert_eq!(got.matches("swarmyard]").count(), 1);
         assert!(got.contains("trusted_hash"));
+    }
+
+    /// A folder for PATH holding only the `codex` command.
+    fn only_codex() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let file = bin.path().join("codex");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    fn run_cli_sync(args: &[&str]) -> (i32, String, String) {
+        let out_buf = Arc::new(Mutex::new(Vec::new()));
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        let mut env = CliEnv {
+            config_path: PathBuf::new(),
+            db_path: PathBuf::new(),
+            stdin: Box::new(Cursor::new(Vec::new())),
+            stdout: Box::new(SharedBuf(out_buf.clone())),
+            stderr: Box::new(SharedBuf(err_buf.clone())),
+            readers: BTreeMap::new().into_iter().collect(),
+            codex: Arc::new(NoopCodex),
+            notifier: Arc::new(NoopNotifier),
+            now: Arc::new(|| Timestamp::UNIX_EPOCH),
+            guard_online: Arc::new(|_| Arc::new(|| Ok(true))),
+            missing: Arc::new(Default::default),
+        };
+        let adapters = test_adapters();
+        let apply = |home: &Path,
+                     bin: &Path,
+                     db: &Path,
+                     now: Timestamp,
+                     diff: Option<&mut dyn Write>,
+                     opts: SyncOptions| {
+            install::apply_with(home, bin, db, now, diff, &adapters, opts)
+        };
+        let check = |e: &SyncEnv| {
+            let cache = install::sync::HashCache::load(e.db.parent().unwrap(), "t".to_string());
+            install::sync::check_with(e, &adapters, &cache)
+        };
+        let binary = test_binary();
+        let executable_path = move || Ok(binary.clone());
+        let home_db_path = |home: &Path| home.join(".local/state/swarmyard/swarmyard.db");
+        let default_db_path = || PathBuf::from("/unused/swarmyard.db");
+        let user_home_dir = || None;
+        let bin = only_codex();
+        let path_dirs = || vec![bin.path().to_path_buf()];
+        let deps = SyncDeps {
+            executable_path: &executable_path,
+            default_db_path: &default_db_path,
+            home_db_path: &home_db_path,
+            user_home_dir: &user_home_dir,
+            path_dirs: &path_dirs,
+            apply: &apply,
+            check: &check,
+        };
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let code = run_sync_with(&mut env, &owned, &deps);
+        let out = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        let err = String::from_utf8(err_buf.lock().unwrap().clone()).unwrap();
+        (code, out, err)
+    }
+
+    #[test]
+    fn sync_check_reports_states_and_exits_nonzero_until_everything_is_in_place() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".codex")).unwrap();
+        let home_str = home.path().to_string_lossy().into_owned();
+
+        // Only Codex is installed.
+        let (code, out, _) = run_cli_sync(&["--check", "--json", "--home", &home_str]);
+        assert_eq!(code, 1);
+        let states: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let by_cli = |cli: &str| {
+            states
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["cli"] == cli)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(by_cli("claude")["state"], "not_installed");
+        assert_eq!(by_cli("codex")["state"], "out_of_date");
+        assert!(
+            by_cli("codex")["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str().unwrap().contains("prompt check"))
+        );
+        assert_eq!(by_cli("agy")["state"], "not_installed");
+
+        let before = install_tree(home.path());
+        let (code, _, _) = run_cli_sync(&["--check", "--home", &home_str]);
+        assert_eq!(code, 1);
+        assert_eq!(install_tree(home.path()), before, "--check never writes");
+
+        // Syncing only Codex, then checking only Codex.
+        let (code, out, err) = run_cli_sync(&["--only", "codex", "--home", &home_str]);
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("Add Swarmyard's prompt check to Codex"),
+            "{out}"
+        );
+        assert!(!home.path().join(".claude/settings.json").exists());
+        let (code, out, _) = run_cli_sync(&["--check", "--only", "codex", "--home", &home_str]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Codex: ready"));
+    }
+
+    #[test]
+    fn sync_flag_errors() {
+        for args in [
+            vec!["--bogus"],
+            vec!["--only", "nobody"],
+            vec!["--ultracode", "maybe"],
+            vec!["--json"],
+            vec!["--only"],
+        ] {
+            let (code, _, err) = run_cli_sync(&args);
+            assert_eq!(code, 2, "{args:?}: {err}");
+        }
+        let (code, _, err) = run_cli_sync(&["--help"]);
+        assert_eq!(code, 0);
+        assert!(err.contains("usage: swarmyard sync"));
+    }
+
+    #[test]
+    fn the_real_check_starts_no_cli_and_says_codex_needs_confirming() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".codex")).unwrap();
+        let db = home.path().join(".local/state/swarmyard/swarmyard.db");
+        let bin = only_codex();
+        let results = install::sync::check(&SyncEnv {
+            home: home.path().to_path_buf(),
+            binary: test_binary(),
+            db,
+            path_dirs: vec![bin.path().to_path_buf()],
+            opts: SyncOptions::default(),
+        });
+        let codex = results.iter().find(|r| r.cli == Host::Codex).unwrap();
+        assert_eq!(codex.state, install::sync::SyncState::OutOfDate);
+        assert!(
+            codex
+                .changes
+                .iter()
+                .any(|c| c.contains("sync will confirm")),
+            "{:?}",
+            codex.changes
+        );
+        assert!(
+            !home.path().join(".local").exists(),
+            "check wrote something"
+        );
     }
 
     #[test]
@@ -956,7 +1345,7 @@ mod tests {
 
         let shared_path = home.path().join(".agents/INSTRUCTIONS.md");
         let shared_text = std::fs::read_to_string(&shared_path).unwrap();
-        assert!(shared_text.contains("<!-- paceyard dispatch -->"));
+        assert!(shared_text.contains("<!-- swarmyard dispatch -->"));
 
         for rel in [".claude/CLAUDE.md", ".gemini/GEMINI.md", ".codex/AGENTS.md"] {
             let link_path = home.path().join(rel);
@@ -1096,9 +1485,9 @@ mod tests {
     #[test]
     fn install_emits_no_notice_when_regular_file_already_has_marker_or_import() {
         let home = tempfile::tempdir().unwrap();
-        let claude_content = "# Rules\n<!-- paceyard dispatch -->\ncustom\n";
+        let claude_content = "# Rules\n<!-- swarmyard dispatch -->\ncustom\n";
         let gemini_content = "# Rules\n@~/.agents/INSTRUCTIONS.md\n";
-        let codex_content = "# Rules\n<!-- paceyard dispatch -->\n";
+        let codex_content = "# Rules\n<!-- swarmyard dispatch -->\n";
         install_fixture(home.path(), ".claude/CLAUDE.md", claude_content);
         install_fixture(home.path(), ".gemini/GEMINI.md", gemini_content);
         install_fixture(home.path(), ".codex/AGENTS.md", codex_content);
@@ -1128,7 +1517,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let outside_file = outside.path().join("other.md");
         // Even if the target contains the marker, install must never follow a symlink elsewhere.
-        std::fs::write(&outside_file, "<!-- paceyard dispatch -->\n").unwrap();
+        std::fs::write(&outside_file, "<!-- swarmyard dispatch -->\n").unwrap();
 
         std::fs::create_dir_all(home.path().join(".claude")).unwrap();
         std::fs::create_dir_all(home.path().join(".codex")).unwrap();

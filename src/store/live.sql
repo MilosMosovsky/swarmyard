@@ -1,0 +1,19 @@
+-- What each agent of a run does and when it was at work, for the app's live
+-- card. Applied to every database without raising user_version, so an older
+-- Swarmyard can still open it. Times are unix ms.
+
+CREATE TABLE IF NOT EXISTS agent_work (
+  agent_id   INTEGER PRIMARY KEY REFERENCES agents(id),
+  title      TEXT    NOT NULL DEFAULT '', -- what it does, in a few words
+  effort     TEXT    NOT NULL DEFAULT '',
+  began_at   INTEGER,                     -- NULL until it joins
+  ended_at   INTEGER,                     -- NULL while it works, and when nobody can tell
+  ok         INTEGER
+);
+
+-- What a run or swarm is called and which project it is for, as its starter said.
+CREATE TABLE IF NOT EXISTS run_task (
+  run_id     INTEGER PRIMARY KEY REFERENCES runs(id),
+  project    TEXT    NOT NULL,            -- absolute path of the project folder
+  name       TEXT    NOT NULL
+);

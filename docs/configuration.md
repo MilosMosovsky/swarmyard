@@ -1,0 +1,82 @@
+# Configuration
+
+Most settings are in the app under **Config**, and you can also ask for a change in a chat. This page is about the file behind both.
+
+`swarmyard` reads `~/.config/swarmyard/config.yaml` (override with `SWARMYARD_CONFIG` or `--config`) and stores state in `~/.local/state/swarmyard/swarmyard.db` (override with `SWARMYARD_DB` or `--db`). If there is no file at the default path, it uses the built-in config ([config/default.yaml](../config/default.yaml)). Any other path set with `SWARMYARD_CONFIG` or `--config` must exist.
+
+To customize routing, start from the built-in config:
+
+```sh
+mkdir -p ~/.config/swarmyard
+swarmyard config > ~/.config/swarmyard/config.yaml
+```
+
+## Routing table
+
+- **`models`**: each model once, with its `name`, `provider`, `cli_model_id`, the `efforts` it supports, the `quotas` it counts against (default `[weekly]`) and its `use`: `tasks` (the default) or `on_request`, which `plan` never proposes for a step.
+- **`levels`**: three lists, `light`, `standard` and `frontier`, of `{model, effort}`. `auto` follows the difficulty of the step. A model can be in several levels with different efforts.
+- **`kinds`**: the lowest level for each kind of task. Every level from there up can be used, and lower ones are preferred while they are under pace. An `ultrahard` step always uses `frontier`.
+- **`cells`**: your own list of models for one kind, or for one kind at one difficulty.
+- **`descriptions`**: what each kind is for, up to 500 characters. Agents and the chooser read them.
+- **`advisor`**: who gives second opinions: `enabled`, `who` (`other_company` or `any_other_model`), and the lists `normal` and `last_resort`. Without lists, all frontier models are asked, and `on_request` models only as a last resort.
+- **`swarm`**: `weekly_share`, the part of each provider's week one swarm may use (default `10`), and `keywords`, your own words that start a swarm (`add`) and built-in ones you do not want (`off`).
+- **`app`**: `live_card`, whether the card appears when agents start (default `true`).
+- **`usage`** — Optional `enabled` switch (default true) for the usage records described under [Usage records](#usage-records).
+- **`chooser`** — Optional AI tie-breaker (`provider` defaults to `antigravity`, `cli_model_id` `gemini-4-neon-low`) that picks among models within `0.10` of the highest needed speed (skipped when only one model qualifies). Supports `antigravity` (`gemini-*` models only), `claude`, and `codex`, never uses premium advisor models, and falls back to rule order if disabled or on failure.
+- **Pacing and reset thresholds** — `pace_slack` (default `2`), `pending_estimates` (`low: 0.2`, `medium: 0.5`, `ultrahard: 1.5`), `providers.claude.reserve` (default `10`), `stale_minutes` (default `75`), and `reset_advice` (`usage_threshold`, `min_hours_to_reset`, `expiry_warning_hours`).
+
+## How pacing works
+
+For each quota, `swarmyard` checks two numbers:
+
+- **Straight-line pace (`ahead`)** — How many percentage points above (`+`) or below (`-`) the straight line from `0%` at window start to `target` at reset (`100 - reserve`). A quota is eligible while `ahead <= pace_slack`, and its weight band is used before higher bands.
+- **Needed speed (`speed`)** — How fast what is left (`target - used - pending`) must be spent over the time left until reset, compared to normal steady pace (`target / window length`). `1.0x` means steady use from now on finishes right at the reset; `1.87x` means `80%` is left with `3` of `7` days to go. Anything below `1.0x` is ahead of pace.
+
+Inside the winning weight band, the eligible model with the highest needed speed wins. Models within `0.10` of that top speed count as tied and rotate by cursor (or go to the optional AI `chooser`, which sees only those tied models). Because each assigned step adds its `pending_estimates` right away, a multi-step batch lowers the picked provider's needed speed as steps are planned and spreads across providers on its own. When every model in a cell is ahead of pace, `swarmyard` still picks the one with the highest needed speed and attaches a `warning` with when its quota frees up.
+
+## Multiple Claude Code logins
+
+Configure `providers.claude.accounts` with `CLAUDE_CONFIG_DIR`-style paths when you use more than one Claude Code login:
+
+```yaml
+providers:
+  claude:
+    reserve: 10
+    accounts:
+      - name: primary
+        config_dir: ~/.claude
+      - name: work
+        config_dir: ~/.claude-work
+```
+
+When omitted or empty, `swarmyard` reads `~/.claude`. Whichever entry matches `~/.claude` (by directory or stored OAuth credential) is the active account; inactive accounts still appear in `swarmyard status`, marked as not pooled.
+
+## How provider usage is read
+
+- **Claude Code** — Read-only credential lookup: on macOS, reads the Keychain generic password `"Claude Code-credentials"` (or `"Claude Code-credentials-<sha256_8>"` for non-default `config_dir` paths) and falls back to `<config_dir>/.credentials.json` (the only path on Linux). Calls `GET https://api.anthropic.com/api/oauth/usage` with the bearer token. `swarmyard` never refreshes tokens; an expired token yields an unmeasured window. It reads the Keychain through macOS's own `security` tool, which already has access to this item, so macOS does not ask you for permission.
+- **Codex CLI** — Runs `codex app-server` over stdio JSON-RPC (`account/rateLimits/read`), including available free reset credits.
+- **Antigravity** — Runs `agy usage --json` and reads the `gemini-weekly` bucket.
+
+## Paid usage
+
+Swarmyard does not spend extra usage or credits by default. Once a weekly, 5-hour or model limit is 95% used, that provider gets no more steps until the limit resets, and it is not used as chooser or advisor either. If no other model can run a step, `plan` returns an error that names the limit instead of a model. CLIs started by Swarmyard do not receive API keys such as `ANTHROPIC_API_KEY` from the environment.
+
+To keep using a provider past its limit, set `allow_paid_usage: true` under it in `providers`. The check relies on the last reading, so keep `swarmyard collect` running.
+
+## Change settings by talking
+
+Your own Claude Code, Codex or Antigravity session can read and change the routing settings for you, so you can say "use Gemini for documentation", "keep 20% of Claude for me" or "never use Codex this week". It does this with four tools that only your own session can call: `config_show` lists the settings in plain words with the values that are allowed, `config_change` makes one change, `config_undo` takes back the last change, and `usage` shows what was called. Every change goes through the same editor as the menu bar app, keeps your comments, reports what it was and what it is now, and can be undone.
+
+Two things cannot be done this way, on purpose: turning on paid usage, and putting a premium model such as `fable` into a task. Edit the config file yourself for those. Workers, advisors and swarm tasks never see these tools.
+
+## Usage records
+
+Swarmyard keeps a short record of every MCP tool call: the tool, which CLI called it, the project folder, whether it worked, how long it took, and for `plan` the kind, difficulty, model and provider of each step. It never keeps what you asked, prompts, messages, tokens or error texts, and it stays in the local database. Records older than 90 days are deleted when `swarmyard collect` runs. A record that cannot be written never makes a tool call fail or wait.
+
+```sh
+swarmyard usage                 # the last 7 days, in words
+swarmyard usage --days 30 --json
+swarmyard usage --clear         # delete every record
+```
+
+Turn it off with `usage: {enabled: false}` in the config. The menu bar app shows the same counts and has a button to delete them.

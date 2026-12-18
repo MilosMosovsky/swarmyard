@@ -1,0 +1,566 @@
+//! The tray icon and the state it and the popup show.
+//!
+//! `Tray` is the only owner of that state. It changes on the main thread only.
+//!
+//! The item shows one icon per provider, coloured by how likely the provider is
+//! to run out (`summary` decides, `menubar` draws), or the Swarmyard mark when
+//! there is nothing to show.
+//!
+//! The icon has no menu. macOS opens an attached menu by itself, on any button,
+//! when the item sits among the hidden menu bar items, and the app never hears
+//! of the click. Everything a menu would offer is in the popup.
+
+use crate::config_view::{self, ConfigView};
+use crate::live::{self, LiveState};
+#[cfg(target_os = "macos")]
+use crate::menubar;
+use crate::popup::{self, PopupState};
+use crate::refresh;
+use crate::summary::{self, View};
+use crate::swarm_view::{self, CliCheck, SwarmSnapshot};
+use crate::usage_view;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+use swarmyard::cli::status;
+use swarmyard::forecast::Forecast;
+use swarmyard::outlook::{Together, together};
+use swarmyard::server::StatusResult;
+use swarmyard::swarm::{SwarmState, SwarmView};
+use swarmyard::trigger::KeywordsView;
+use swarmyard::usage::Summary;
+use tauri::image::Image;
+use tauri::tray::{MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_autostart::ManagerExt;
+
+const POLL_INTERVAL: Duration = Duration::from_secs(60);
+/// How soon a config change made elsewhere, in a chat or an editor, shows.
+const CONFIG_INTERVAL: Duration = Duration::from_secs(1);
+/// How closely the snapshot follows a running or paused swarm.
+const SWARM_INTERVAL: Duration = Duration::from_secs(2);
+/// The Swarmyard mark, for when there is nothing to show.
+const MARK_PNG: &[u8] = include_bytes!("../icons/tray.png");
+/// The event the popup listens to.
+const SNAPSHOT_EVENT: &str = "snapshot";
+
+/// Everything the popup shows, as one value: sent whole, never in parts.
+#[derive(Debug, Clone, Serialize)]
+pub struct Snapshot {
+    pub status: Option<StatusResult>,
+    /// Why the status could not be read.
+    pub error: Option<String>,
+    pub refreshing: bool,
+    /// Why the last refresh failed, until one succeeds.
+    pub refresh_error: Option<String>,
+    pub autostart: bool,
+    /// When each quota is likely to run out; a quota may have no entry.
+    pub forecasts: Vec<Forecast>,
+    /// Whether all providers together last; `None` when that cannot be told.
+    pub together: Option<Together>,
+    pub config: ConfigView,
+    pub swarm: SwarmSnapshot,
+    /// Counts of the tool calls of the last week.
+    pub usage: Summary,
+}
+
+/// Tells one state of the config file from another without reading it. A save
+/// replaces the file, so the inode changes even when time and size do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    inode: u64,
+}
+
+impl FileStamp {
+    /// `None` when there is no file. Follows links, as reading the config does.
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+        #[cfg(not(unix))]
+        let inode = 0;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            inode,
+        })
+    }
+}
+
+/// What one look at the disk gives: the database and the config.
+struct Reading {
+    /// The config file this reading shows.
+    config_file: Option<FileStamp>,
+    status: Result<StatusResult, String>,
+    forecasts: Vec<Forecast>,
+    config: ConfigView,
+    swarm_weekly_share: Option<f64>,
+    swarm_keywords: KeywordsView,
+    usage: Summary,
+}
+
+impl Reading {
+    fn take() -> Self {
+        let path = swarmyard::config::default_path();
+        // Before the content: a save in between is then noticed as a change.
+        let config_file = FileStamp::of(&path);
+        let (status, forecasts) = match status::load_status_and_forecasts() {
+            Ok((status, forecasts)) => (Ok(status), forecasts),
+            Err(err) => (Err(err.to_string()), Vec::new()),
+        };
+        let loaded = config_view::load_all(&path);
+        Self {
+            config_file,
+            status,
+            forecasts,
+            config: loaded.view,
+            swarm_weekly_share: loaded.swarm_weekly_share,
+            swarm_keywords: loaded.swarm_keywords,
+            usage: usage_view::load(loaded.usage_enabled),
+        }
+    }
+}
+
+pub struct Tray {
+    icon: TrayIcon,
+    /// What the item shows now; `None` before the first time.
+    shown: Option<View>,
+    reading: Reading,
+    cli_check: CliCheck,
+    cli_checked_at: Option<Instant>,
+    swarms: Result<Vec<SwarmView>, String>,
+    syncing: bool,
+    refreshing: bool,
+    refresh_error: Option<String>,
+    autostart: bool,
+    /// Counts refreshes started and finished, so that a poll that read the
+    /// database before one of them is dropped instead of shown after it.
+    epoch: u64,
+    pub popup: PopupState,
+    pub live: LiveState,
+}
+
+impl Tray {
+    pub fn snapshot(&self) -> Snapshot {
+        let (status, error) = match &self.reading.status {
+            Ok(res) => (Some(res.clone()), None),
+            Err(err) => (None, Some(err.clone())),
+        };
+        let (swarms, swarm_error) = match &self.swarms {
+            Ok(list) => (list.clone(), None),
+            Err(err) => (Vec::new(), Some(err.clone())),
+        };
+        let together = status
+            .as_ref()
+            .and_then(|s| together(s, &self.reading.forecasts));
+        Snapshot {
+            status,
+            together,
+            error,
+            refreshing: self.refreshing,
+            refresh_error: self.refresh_error.clone(),
+            autostart: self.autostart,
+            forecasts: self.reading.forecasts.clone(),
+            config: self.reading.config.clone(),
+            swarm: SwarmSnapshot {
+                clis: self.cli_check.clis.clone(),
+                ultracode: self.cli_check.ultracode.clone(),
+                weekly_share: self.reading.swarm_weekly_share,
+                keywords: self.reading.swarm_keywords.clone(),
+                swarms,
+                error: swarm_error,
+                syncing: self.syncing,
+            },
+            usage: self.reading.usage.clone(),
+        }
+    }
+
+    fn has_open_swarm(&self) -> bool {
+        self.swarms.as_ref().is_ok_and(|list| {
+            list.iter()
+                .any(|s| matches!(s.state, SwarmState::Running | SwarmState::Paused))
+        })
+    }
+
+    /// What the user calls the models, by the name a plan uses.
+    fn model_names(&self) -> BTreeMap<String, String> {
+        let models = &self.reading.config.models;
+        (models.iter().map(|m| (m.id.clone(), m.name.clone()))).collect()
+    }
+
+    fn set_cli_check(&mut self, check: CliCheck) {
+        self.cli_check = check;
+        self.cli_checked_at = Some(Instant::now());
+    }
+
+    /// Brings the icon and the popup in line with the state.
+    fn show(&mut self, app: &AppHandle) -> tauri::Result<()> {
+        self.autostart = app.autolaunch().is_enabled().unwrap_or(false);
+        let view = summary::view(
+            &self.reading.status,
+            &self.reading.forecasts,
+            &jiff::tz::TimeZone::system(),
+        );
+        if self.shown.as_ref() != Some(&view) {
+            paint(&self.icon, &view)?;
+            self.shown = Some(view);
+        }
+        send(app, self.snapshot());
+        Ok(())
+    }
+}
+
+/// Puts the icons and the words of `view` on the tray item.
+#[cfg(target_os = "macos")]
+fn paint(icon: &TrayIcon, view: &View) -> tauri::Result<()> {
+    let words = view.words.clone();
+    if view.marks.is_empty() {
+        // The template mark takes the menu bar's colour by itself.
+        icon.set_icon_with_as_template(Some(Image::from_bytes(MARK_PNG)?), true)?;
+        icon.with_inner_tray_icon(move |inner| menubar::label(inner.ns_status_item(), &words))?;
+    } else {
+        let marks = view.marks.clone();
+        icon.with_inner_tray_icon(move |inner| {
+            menubar::paint(inner.ns_status_item(), &marks, &words);
+        })?;
+    }
+    // After the image, so that the click area grows or shrinks with the item.
+    icon.set_tooltip(Some(&view.words))
+}
+
+/// Without the drawing there is the mark and the words.
+#[cfg(not(target_os = "macos"))]
+fn paint(icon: &TrayIcon, view: &View) -> tauri::Result<()> {
+    icon.set_tooltip(Some(&view.words))
+}
+
+pub fn lock(app: &AppHandle) -> MutexGuard<'_, Tray> {
+    app.state::<Mutex<Tray>>()
+        .inner()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the popup shows now, for the `snapshot` command.
+pub fn current(app: &AppHandle) -> Snapshot {
+    lock(app).snapshot()
+}
+
+/// Sends the popup a snapshot. The only place that emits one.
+fn send(app: &AppHandle, snapshot: Snapshot) {
+    if let Err(err) = app.emit_to(popup::LABEL, SNAPSHOT_EVENT, snapshot) {
+        eprintln!("swarmyard-desktop: send the snapshot: {err}");
+    }
+}
+
+/// Sends the popup the current snapshot, as it is shown.
+pub fn emit_snapshot(app: &AppHandle) {
+    send(app, current(app));
+}
+
+/// Runs `work` on the main thread. Tray and window calls wait for that thread,
+/// so the `Tray` lock may be held only there.
+pub fn on_main(app: &AppHandle, work: impl FnOnce(&AppHandle) + Send + 'static) {
+    let handle = app.clone();
+    if let Err(err) = app.run_on_main_thread(move || work(&handle)) {
+        eprintln!("swarmyard-desktop: reach the main thread: {err}");
+    }
+}
+
+/// Changes the tray on the main thread and shows the result.
+fn update(app: &AppHandle, change: impl FnOnce(&mut Tray) + Send + 'static) {
+    on_main(app, move |app| {
+        let mut tray = lock(app);
+        change(&mut tray);
+        if let Err(err) = tray.show(app) {
+            eprintln!("swarmyard-desktop: update the tray: {err}");
+        }
+    });
+}
+
+/// Starts one collection unless one is running; progress arrives as snapshots.
+pub fn start_refresh(app: &AppHandle) {
+    on_main(app, |app| {
+        {
+            let mut tray = lock(app);
+            if tray.refreshing {
+                return;
+            }
+            tray.refreshing = true;
+            tray.epoch += 1;
+            if let Err(err) = tray.show(app) {
+                eprintln!("swarmyard-desktop: update the tray: {err}");
+            }
+        }
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let outcome = refresh::collect_once();
+            let reading = Reading::take();
+            update(&app, move |tray| {
+                tray.refreshing = false;
+                tray.epoch += 1;
+                tray.refresh_error = outcome.err();
+                tray.reading = reading;
+            });
+        });
+    });
+}
+
+/// Shows what is on disk now. Call it off the main thread.
+pub fn reread(app: &AppHandle) {
+    let reading = Reading::take();
+    let swarms = swarm_view::load_swarms();
+    update(app, move |tray| {
+        tray.epoch += 1;
+        tray.reading = reading;
+        tray.swarms = swarms;
+    });
+}
+
+/// Marks a CLI sync/remove in progress on the main thread. Call off the main thread.
+pub fn begin_sync(app: &AppHandle) -> Result<(), String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    on_main(app, move |app| {
+        let mut tray = lock(app);
+        if tray.syncing {
+            let _ = tx.send(Err("A setup change is already running.".to_string()));
+            return;
+        }
+        tray.syncing = true;
+        let _ = tray.show(app);
+        let _ = tx.send(Ok(()));
+    });
+    rx.recv()
+        .map_err(|_| "Could not reach the main thread.".to_string())?
+}
+
+/// Clears `syncing` and updates the cached CLI setup check on the main thread.
+pub fn finish_sync(app: &AppHandle, check: CliCheck) {
+    update(app, move |tray| {
+        tray.syncing = false;
+        tray.set_cli_check(check);
+    });
+}
+
+/// Updates the cached CLI setup check on the main thread (used by `set_ultracode`).
+pub fn apply_cli_check(app: &AppHandle, check: CliCheck) {
+    update(app, move |tray| {
+        tray.set_cli_check(check);
+    });
+}
+
+/// Reloads the swarm list off the main thread and updates `Tray` on the main thread.
+pub fn refresh_swarms(app: &AppHandle) {
+    let swarms = swarm_view::load_swarms();
+    update(app, move |tray| {
+        tray.swarms = swarms;
+    });
+}
+
+/// Spawns a non-blocking swarm list refresh so opening the popup never blocks the main thread.
+pub fn refresh_swarms_async(app: &AppHandle) {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let swarms = swarm_view::load_swarms();
+        on_main(&handle, move |app| {
+            let mut tray = lock(app);
+            if tray.swarms != swarms {
+                tray.swarms = swarms;
+                let _ = tray.show(app);
+            }
+        });
+    });
+}
+
+/// Turns Open at login on or off, then shows what the system says it is.
+pub fn set_autostart(app: &AppHandle, enabled: bool) {
+    let auto = app.autolaunch();
+    let res = if enabled {
+        auto.enable()
+    } else {
+        auto.disable()
+    };
+    if let Err(err) = res {
+        eprintln!("swarmyard-desktop: change Open at login: {err}");
+    }
+    update(app, |_| {});
+}
+
+/// Rereads the database every minute, follows a running or paused swarm every
+/// two seconds, and rereads when the config file changes. It never collects:
+/// the scheduled `swarmyard collect` owns that.
+fn poll(app: AppHandle) {
+    std::thread::spawn(move || {
+        // Initial CLI check and swarm load happen off the main thread right away.
+        let initial_clis = swarm_view::check_clis();
+        let initial_swarms = swarm_view::revive_and_load_swarms();
+        update(&app, move |tray| {
+            tray.set_cli_check(initial_clis);
+            tray.swarms = initial_swarms;
+        });
+
+        let mut last_poll = Instant::now();
+        let mut last_swarm = Instant::now();
+        let mut live_seen = None;
+        loop {
+            std::thread::sleep(CONFIG_INTERVAL);
+            follow_live(&app, &mut live_seen);
+            let (epoch, shown, open_swarm, cli_due) = {
+                let tray = lock(&app);
+                let cli_due = tray
+                    .cli_checked_at
+                    .is_none_or(|at| at.elapsed() >= POLL_INTERVAL);
+                (
+                    tray.epoch,
+                    tray.reading.config_file,
+                    tray.has_open_swarm(),
+                    cli_due,
+                )
+            };
+            if FileStamp::of(&swarmyard::config::default_path()) != shown {
+                reread(&app);
+                last_poll = Instant::now();
+                last_swarm = Instant::now();
+            } else if last_poll.elapsed() >= POLL_INTERVAL {
+                let reading = Reading::take();
+                let swarms = swarm_view::revive_and_load_swarms();
+                let clis = cli_due.then(swarm_view::check_clis);
+                update(&app, move |tray| {
+                    if tray.epoch == epoch {
+                        tray.reading = reading;
+                    }
+                    tray.swarms = swarms;
+                    if let Some(check) = clis {
+                        tray.set_cli_check(check);
+                    }
+                });
+                last_poll = Instant::now();
+                last_swarm = Instant::now();
+            } else if open_swarm && last_swarm.elapsed() >= SWARM_INTERVAL {
+                let swarms = swarm_view::load_swarms();
+                on_main(&app, move |app| {
+                    let mut tray = lock(app);
+                    if tray.swarms != swarms {
+                        tray.swarms = swarms;
+                        if let Err(err) = tray.show(app) {
+                            eprintln!("swarmyard-desktop: update the tray: {err}");
+                        }
+                    }
+                });
+                last_swarm = Instant::now();
+            }
+        }
+    });
+}
+
+/// What the live card was last read from: the database files and the switch.
+type LiveSource = ([Option<FileStamp>; 2], bool);
+
+/// Rereads who is at work when the database changed, and while the card has
+/// something to show, because a run also ends by the clock.
+fn follow_live(app: &AppHandle, seen: &mut Option<LiveSource>) {
+    let (names, enabled, busy) = {
+        let mut tray = lock(app);
+        let enabled = tray.reading.config.live_card.unwrap_or(false);
+        live::sign(&mut tray.live, enabled);
+        (
+            tray.model_names(),
+            enabled,
+            !tray.live.now.groups.is_empty(),
+        )
+    };
+    // Before reading: a write in between is then noticed as a change.
+    let source = (live::database_files().map(|f| FileStamp::of(&f)), enabled);
+    if seen.as_ref() == Some(&source) && !busy {
+        return;
+    }
+    *seen = Some(source);
+    let now = live::load(&names);
+    on_main(app, move |app| live::update(app, now, enabled));
+}
+
+/// Opens the popup under the tray item without a click on it.
+pub fn open_popup(app: &AppHandle) {
+    let rect = lock(app).icon.rect().ok().flatten().unwrap_or_default();
+    popup::show(app, popup::click_from(app, rect));
+}
+
+/// A click with any button toggles the popup.
+fn on_icon_event(tray: &TrayIcon, event: TrayIconEvent) {
+    let TrayIconEvent::Click {
+        button_state, rect, ..
+    } = event
+    else {
+        return;
+    };
+    let app = tray.app_handle();
+    match button_state {
+        MouseButtonState::Down => popup::pressed(app),
+        MouseButtonState::Up => popup::released(app, popup::click_from(app, rect)),
+    }
+}
+
+pub fn start(app: &AppHandle) -> tauri::Result<()> {
+    let icon = TrayIconBuilder::with_id("swarmyard-tray")
+        .icon(Image::from_bytes(MARK_PNG)?)
+        .icon_as_template(cfg!(target_os = "macos"))
+        .on_tray_icon_event(on_icon_event)
+        .build(app)?;
+
+    let mut tray = Tray {
+        icon,
+        shown: None,
+        reading: Reading::take(),
+        cli_check: CliCheck::default(),
+        cli_checked_at: None,
+        swarms: Ok(Vec::new()),
+        syncing: false,
+        refreshing: false,
+        refresh_error: None,
+        autostart: false,
+        epoch: 0,
+        popup: PopupState::new(),
+        live: LiveState::new(),
+    };
+    tray.show(app)?;
+    app.manage(Mutex::new(tray));
+    popup::create(app)?;
+    live::create(app)?;
+    poll(app.clone());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileStamp;
+
+    #[test]
+    fn a_config_saved_by_anyone_gets_another_stamp() {
+        let dir = std::env::temp_dir().join(format!("swarmyard-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, new) = (dir.join("config.yaml"), dir.join("new.yaml"));
+        assert_eq!(FileStamp::of(&path), None);
+
+        std::fs::write(&path, "a: 1").unwrap();
+        let first = FileStamp::of(&path);
+        assert!(first.is_some());
+        assert_eq!(FileStamp::of(&path), first);
+
+        // Replaced by a file of the same size and time, as a careful editor may do.
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&new, "a: 2").unwrap();
+        let file = std::fs::File::options().write(true).open(&new).unwrap();
+        file.set_modified(time).unwrap();
+        std::fs::rename(&new, &path).unwrap();
+        #[cfg(unix)]
+        assert_ne!(FileStamp::of(&path), first);
+
+        std::fs::write(&path, "a: 10").unwrap();
+        assert_ne!(FileStamp::of(&path), first);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
