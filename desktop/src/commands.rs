@@ -5,6 +5,7 @@ use crate::live;
 use crate::popup;
 use crate::swarm_view;
 use crate::tray::{self, Snapshot};
+use crate::update;
 use crate::usage_view;
 use swarmyard::config_edit::{self, ConfigEdit};
 use swarmyard::live::{GroupKind, Live};
@@ -152,6 +153,18 @@ pub fn live_hide(app: AppHandle) {
 #[tauri::command]
 pub fn live_open(app: AppHandle, id: i64, kind: GroupKind) {
     tray::on_main(&app, move |app| live::open(app, id, kind));
+}
+
+/// The version of a newer app, if there is one. Also brings the command up to date.
+#[tauri::command]
+pub async fn check_updates(app: AppHandle) -> Result<Option<String>, String> {
+    update::check_now(&app).await
+}
+
+/// Installs the newer app and starts it, so it answers only when that failed.
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> Result<(), String> {
+    update::install_now(&app).await
 }
 
 #[tauri::command]

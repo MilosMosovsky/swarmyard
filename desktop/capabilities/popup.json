@@ -17,6 +17,8 @@
     "allow-control-swarm",
     "allow-open-result",
     "allow-clear-usage",
+    "allow-check-updates",
+    "allow-install-update",
     "allow-quit",
     "core:event:allow-listen",
     "core:event:allow-unlisten"

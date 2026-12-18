@@ -20,6 +20,8 @@ const COMMANDS: &[&str] = &[
     "live_hide",
     "live_pointed",
     "live_open",
+    "check_updates",
+    "install_update",
     "quit",
 ];
 

@@ -1482,6 +1482,30 @@ login.addEventListener('click', async () => {
   changingLogin = false;
   controls();
 });
+const update = $('#update');
+let updating = false;
+update.addEventListener('click', async () => {
+  if (updating) return;
+  updating = true;
+  const say = text => { update.textContent = text; };
+  update.setAttribute('aria-busy', 'true');
+  say('Checking…');
+  if (!$('#error').hidden) report(null);
+  try {
+    const version = await bridge.core.invoke('check_updates');
+    if (version) {
+      say('Updating to ' + version + '…');
+      await bridge.core.invoke('install_update'); // ends with a restart
+    }
+    say('Up to date: ' + snapshot.version);
+    setTimeout(() => { if (!updating) say('Check for updates'); }, 6000);
+  } catch (error) {
+    say('Check for updates');
+    report(error);
+  }
+  update.removeAttribute('aria-busy');
+  updating = false;
+});
 $('#quit').addEventListener('click', () => action('quit'));
 document.addEventListener('keydown', event => {
   // Holding Enter must not also press what takes the place of a button.

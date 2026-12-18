@@ -24,7 +24,7 @@ cargo install --git https://github.com/MilosMosovsky/swarmyard swarmyard
 
 Swarmyard updates itself from the releases on GitHub. Every release is signed, and nothing is replaced unless the signature is right.
 
-- **The app** looks for a new version every six hours, installs it, and restarts when its window and the live card are closed.
+- **The app** looks for a new version every six hours, installs it, and restarts when its window and the live card are closed. **Check for updates** at the bottom of its window does it now, for the command too.
 - **The command** looks once a day, as part of `swarmyard collect`, and never while a swarm is running. `swarmyard update` does it now, and `swarmyard update --check` only looks. Sessions that are open use the new version after a restart.
 
 Turn it off in the app under **Settings**, **Automatic updates**, or with `app: {auto_update: false}` in the config. A copy from Homebrew or from a source folder is never replaced.

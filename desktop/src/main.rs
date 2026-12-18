@@ -50,6 +50,8 @@ fn main() {
             commands::live_hide,
             commands::live_pointed,
             commands::live_open,
+            commands::check_updates,
+            commands::install_update,
             commands::quit,
         ])
         .setup(|app| {

@@ -82,6 +82,23 @@ pub fn resolve_swarmyard_binary(state_dir: &Path, dirs: &[PathBuf]) -> Option<Pa
     None
 }
 
+/// Lets the command look for its own update, if there is a command.
+pub fn update_command() -> Result<(), String> {
+    let state_dir = state_dir_for(&default_db_path())?;
+    let Some(binary) = resolve_swarmyard_binary(&state_dir, &installed::path_dirs()) else {
+        return Ok(());
+    };
+    let out = std::process::Command::new(binary)
+        .arg("update")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(plain_error)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+}
+
 /// Checks Claude Code, Codex and Antigravity setup without starting any CLI.
 pub fn check_clis() -> CliCheck {
     let Ok(home) = home_dir() else {

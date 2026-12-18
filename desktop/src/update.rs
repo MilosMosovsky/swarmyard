@@ -1,15 +1,19 @@
 //! Keeps the app current. The command updates itself with the same key and the
 //! same list of releases (`swarmyard::update`).
 
-use crate::{config_view, live, popup};
+use crate::{config_view, live, popup, swarm_view};
 use std::time::Duration;
+use tauri::async_runtime::Mutex;
 use tauri::{AppHandle, Manager};
-use tauri_plugin_updater::UpdaterExt;
+use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// Not at once: the Mac may just have started and have no network yet.
 const FIRST: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const QUIET: Duration = Duration::from_secs(30);
+
+/// One download at a time, whoever asked for it.
+static INSTALLING: Mutex<()> = Mutex::const_new(());
 
 /// Looks for a release now and then, installs it, and starts it when nobody is
 /// looking at the app.
@@ -44,19 +48,47 @@ fn allowed() -> bool {
     view.auto_update.unwrap_or(false)
 }
 
-/// Whether a newer release was installed. Its signature was checked before.
-async fn install(app: &AppHandle) -> tauri_plugin_updater::Result<bool> {
+async fn newer(app: &AppHandle) -> tauri_plugin_updater::Result<Option<Update>> {
     let latest = swarmyard::update::LATEST.parse().expect("a valid address");
-    let updater = app
-        .updater_builder()
+    app.updater_builder()
         .pubkey(swarmyard::update::PUBLIC_KEY)
         .endpoints(vec![latest])?
-        .build()?;
-    let Some(update) = updater.check().await? else {
+        .build()?
+        .check()
+        .await
+}
+
+/// Whether a newer release was installed. Its signature was checked before.
+async fn install(app: &AppHandle) -> tauri_plugin_updater::Result<bool> {
+    let _one = INSTALLING.lock().await;
+    let Some(update) = newer(app).await? else {
         return Ok(false);
     };
     update.download_and_install(|_, _| {}, || {}).await?;
     Ok(true)
+}
+
+/// Somebody asked: the version of a newer app, if there is one.
+pub async fn check_now(app: &AppHandle) -> Result<Option<String>, String> {
+    let found = newer(app)
+        .await
+        .map_err(|err| format!("Could not check for updates: {err}"))?;
+    // The command is a program of its own. It may belong to Homebrew or to a
+    // source folder and then says no, which is not a problem of the app.
+    let command = tauri::async_runtime::spawn_blocking(swarm_view::update_command).await;
+    if let Ok(Err(err)) = command {
+        eprintln!("swarmyard-desktop: update the command: {err}");
+    }
+    Ok(found.map(|update| update.version))
+}
+
+/// Somebody asked, so it starts the new app at once.
+pub async fn install_now(app: &AppHandle) -> Result<(), String> {
+    match install(app).await {
+        Ok(true) => app.restart(),
+        Ok(false) => Ok(()),
+        Err(err) => Err(format!("The update could not be installed: {err}")),
+    }
 }
 
 fn in_use(app: &AppHandle) -> bool {

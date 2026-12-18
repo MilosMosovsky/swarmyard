@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.2.2
+
+### Added
+
+- **Check for updates** at the bottom of the app's window, for the app and the command.
+
 ## 0.2.1
 
 ### Fixed
