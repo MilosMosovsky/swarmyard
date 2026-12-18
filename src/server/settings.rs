@@ -143,15 +143,7 @@ pub(crate) fn change(
             path.display()
         )));
     }
-    if let ConfigEdit::SetSwarmWeeklyShare { weekly_share } = &edit
-        && *weekly_share > before.swarm.weekly_share
-    {
-        return Err(ServerError::Message(format!(
-            "Raising what a swarm may use cannot be done with chat tools; change it in the app's Swarm tab or in {}.",
-            path.display()
-        )));
-    }
-    config_edit::apply(path, &edit).map_err(ServerError::Message)?;
+    config_edit::apply_from_chat(path, &edit).map_err(ServerError::Message)?;
     let after = load(path)?;
     let changes = settings::differences(&before, &after);
     let can_undo = config_edit::can_undo(path);

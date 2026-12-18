@@ -127,12 +127,13 @@ impl<'a> Engine<'a> {
         let deps = held.deps;
         let (swarm, _) = held.load()?;
         let plan = plan_of(&swarm)?;
+        let limits = swarm.limits(plan.request.max_workers);
         let mut engine = Self {
             held,
             deps,
             snapshot: (swarm.snapshot)
                 .ok_or_else(|| SwarmError::Invalid("the swarm was not set up".into()))?,
-            limits: SwarmLimits::new(swarm.weekly_share, plan.request.max_workers),
+            limits,
             plan,
             cfg: (deps.config)()?,
             runtime: tokio::runtime::Builder::new_current_thread()
@@ -332,7 +333,8 @@ impl<'a> Engine<'a> {
 
         let mut cut: Vec<(&Task, String)> = Vec::new();
         if self.awake_ms >= self.limits.max_awake_ms {
-            cut.extend(waiting().map(|t| (t, "the 2-hour limit was reached".into())));
+            let hours = self.limits.max_awake_ms as f64 / 3_600_000.0;
+            cut.extend(waiting().map(|t| (t, format!("the {hours}-hour limit was reached"))));
         } else if extra == 0 {
             let rest = waiting().filter(|t| !planned(t) || left == 0);
             cut.extend(rest.map(|t| (t, format!("all {most} workers are used"))));

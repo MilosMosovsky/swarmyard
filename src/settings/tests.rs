@@ -34,6 +34,9 @@ fn settings_are_said_in_plain_words() {
     );
     assert!(value_of(&settings, "Level frontier: models").contains("opus"));
     assert_eq!(value_of(&settings, "Task docs: lowest level"), "standard");
+    assert_eq!(value_of(&settings, "Swarm: agents at once"), "4");
+    assert_eq!(value_of(&settings, "Swarm: agents in total"), "20");
+    assert_eq!(value_of(&settings, "Swarm: hours awake"), "2");
     assert_eq!(
         value_of(&settings, "Swarm: share of each weekly quota"),
         "10%"

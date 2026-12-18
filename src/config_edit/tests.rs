@@ -1629,3 +1629,85 @@ fn the_old_default_chooser_becomes_automatic_once() {
     adopt_automatic_chooser(&path, &other, week);
     assert_eq!(chooser().cli_model_id, "gemini-4-carbon-low");
 }
+
+#[test]
+fn swarm_limits_can_be_edited_independently() {
+    let source =
+        format!("{DEFAULT_YAML}\nswarm:\n  limits: {{at_once: 4, agents: 20, hours: 2}} # cap\n");
+    let f = fixture(&source);
+    let after = f.edit(r#"{"op":"set_swarm_limits","hours":0.5}"#).unwrap();
+    assert!(after.contains("# cap"));
+    assert_eq!(
+        f.cfg().swarm.limits,
+        crate::config::SwarmLimitConfig {
+            hours: 0.5,
+            ..Default::default()
+        }
+    );
+    let bad = f.edit(r#"{"op":"set_swarm_limits","at_once":9,"hours":1}"#);
+    assert!(bad.is_err());
+    assert_eq!(f.text(), after);
+    undo(&f.path).unwrap();
+    assert_eq!(f.text(), source);
+}
+
+#[test]
+fn a_profile_preserves_custom_settings_and_has_one_undo() {
+    let source = BLOCK.replace(
+        "  docs: standard",
+        "  docs: standard # docs\n  custom: frontier",
+    );
+    let f = fixture(&source);
+    let before = f.cfg();
+    let after = f.edit(r#"{"op":"apply_profile","profile":"occasional","limits":{"at_once":3,"agents":7,"hours":1.5,"weekly_share":6},"kinds":{"docs":"standard","architecture":"frontier","custom":"light"}}"#).unwrap();
+    let cfg = f.cfg();
+    assert_eq!(
+        cfg.swarm.limits,
+        crate::config::SwarmLimitConfig {
+            at_once: 3,
+            agents: 7,
+            hours: 1.5,
+        }
+    );
+    assert_eq!(cfg.swarm.weekly_share, 6.0);
+    assert_eq!(cfg.kinds["review"], "standard");
+    assert_eq!(cfg.kinds["docs"], "standard");
+    assert_eq!(cfg.kinds["custom"], "frontier");
+    assert!(!cfg.kinds.contains_key("architecture"));
+    assert!(cfg.chooser.enabled);
+    assert_eq!(cfg.chooser.provider, AUTO_CHOOSER);
+    assert_eq!(cfg.models, before.models);
+    assert_eq!(cfg.providers, before.providers);
+    assert_eq!(cfg.cells, before.cells);
+    assert!(after.contains("# docs") && after.contains("# careful"));
+    let bad = f.edit(r#"{"op":"apply_profile","profile":"power","kinds":{"docs":"invalid"}}"#);
+    assert!(bad.is_err());
+    assert_eq!(f.text(), after);
+    undo(&f.path).unwrap();
+    assert_eq!(f.text(), source);
+    assert!(!can_undo(&f.path));
+}
+
+#[test]
+fn chat_tools_cannot_raise_swarm_limits_through_a_profile() {
+    let f = fixture(DEFAULT_YAML);
+    for edit in [
+        r#"{"op":"set_swarm_limits","at_once":5}"#,
+        r#"{"op":"set_swarm_limits","agents":21}"#,
+        r#"{"op":"set_swarm_limits","hours":3}"#,
+        r#"{"op":"apply_profile","profile":"ultra"}"#,
+    ] {
+        assert!(
+            apply_from_chat(&f.path, &json(edit))
+                .unwrap_err()
+                .contains("cannot be done with chat tools")
+        );
+        assert_eq!(f.text(), DEFAULT_YAML);
+    }
+    apply_from_chat(
+        &f.path,
+        &json(r#"{"op":"apply_profile","profile":"occasional"}"#),
+    )
+    .unwrap();
+    assert_eq!(f.cfg().swarm.limits.agents, 6);
+}

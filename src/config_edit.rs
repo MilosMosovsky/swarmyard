@@ -21,7 +21,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -137,6 +137,17 @@ pub enum ConfigEdit {
     },
     SetSwarmWeeklyShare {
         weekly_share: f64,
+    },
+    /// Apply a built-in setup choice, with optional changes made by the user.
+    ApplyProfile {
+        profile: String,
+        limits: Option<crate::profiles::Limits>,
+        kinds: Option<BTreeMap<String, String>>,
+    },
+    SetSwarmLimits {
+        at_once: Option<usize>,
+        agents: Option<usize>,
+        hours: Option<f64>,
     },
     /// Ends automatic advisor selection and saves explicit lists.
     SetAdvisors {
@@ -436,6 +447,81 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
                 path: vec![s("swarm"), s("weekly_share")],
                 leaf: Leaf::Scalar(weekly_share.to_string()),
             }])
+        }
+        ConfigEdit::SetSwarmLimits {
+            at_once,
+            agents,
+            hours,
+        } => {
+            let fields = [
+                ("at_once", at_once.map(|v| v.to_string())),
+                ("agents", agents.map(|v| v.to_string())),
+                ("hours", hours.map(|v| v.to_string())),
+            ];
+            Ok(fields
+                .into_iter()
+                .filter_map(|(name, value)| {
+                    value.map(|value| Plan {
+                        path: vec![s("swarm"), s("limits"), s(name)],
+                        leaf: Leaf::Scalar(value),
+                    })
+                })
+                .collect())
+        }
+        ConfigEdit::ApplyProfile {
+            profile,
+            limits,
+            kinds,
+        } => {
+            let profile = crate::profiles::all()
+                .iter()
+                .find(|p| p.id == *profile)
+                .ok_or_else(|| format!("Unknown profile {profile:?}."))?;
+            let limits = limits.as_ref().unwrap_or(&profile.limits);
+            let mut plans = plan(
+                &ConfigEdit::SetSwarmLimits {
+                    at_once: Some(limits.at_once),
+                    agents: Some(limits.agents),
+                    hours: Some(limits.hours),
+                },
+                cfg,
+                raw,
+            )?;
+            plans.extend(plan(
+                &ConfigEdit::SetSwarmWeeklyShare {
+                    weekly_share: limits.weekly_share,
+                },
+                cfg,
+                raw,
+            )?);
+            plans.extend(plan(
+                &ConfigEdit::SetChooserEnabled { enabled: true },
+                cfg,
+                raw,
+            )?);
+            plans.extend(plan(
+                &ConfigEdit::SetChooserModel {
+                    provider: AUTO_CHOOSER.to_string(),
+                    cli_model_id: String::new(),
+                },
+                cfg,
+                raw,
+            )?);
+            let names = cfg.kind_names();
+            for (kind, tier) in &profile.kinds {
+                if names.contains(kind) {
+                    let tier = kinds.as_ref().and_then(|k| k.get(kind)).unwrap_or(tier);
+                    plans.extend(plan(
+                        &ConfigEdit::SetKindTier {
+                            kind: kind.clone(),
+                            tier: tier.clone(),
+                        },
+                        cfg,
+                        raw,
+                    )?);
+                }
+            }
+            Ok(plans)
         }
         ConfigEdit::SetAdvisors {
             normal,
@@ -3083,6 +3169,16 @@ pub fn apply(path: &Path, edit: &ConfigEdit) -> Result<(), String> {
 }
 
 fn apply_with(path: &Path, edit: &ConfigEdit, before_commit: &dyn Fn()) -> R<()> {
+    apply_inner(path, edit, before_commit, false)
+}
+
+/// Chat changes may keep or reduce the swarm limits. Check under the same lock
+/// as the write, including the limits that a profile would set.
+pub(crate) fn apply_from_chat(path: &Path, edit: &ConfigEdit) -> R<()> {
+    apply_inner(path, edit, &|| {}, true)
+}
+
+fn apply_inner(path: &Path, edit: &ConfigEdit, before_commit: &dyn Fn(), from_chat: bool) -> R<()> {
     let target = resolve(path);
     let _lock = Lock::take(&target)?;
     let current = read_current(&target)?;
@@ -3095,6 +3191,24 @@ fn apply_with(path: &Path, edit: &ConfigEdit, before_commit: &dyn Fn()) -> R<()>
     let Some(new_text) = edit_text(text, edit)? else {
         return Ok(());
     };
+    if from_chat {
+        let before = Config::from_yaml(text, "config")
+            .map_err(|e| sentence(&e))?
+            .swarm;
+        let after = Config::from_yaml(&new_text, "config")
+            .map_err(|e| sentence(&e))?
+            .swarm;
+        if after.weekly_share > before.weekly_share
+            || after.limits.at_once > before.limits.at_once
+            || after.limits.agents > before.limits.agents
+            || after.limits.hours > before.limits.hours
+        {
+            return Err(format!(
+                "Raising what a swarm may use cannot be done with chat tools; change it in the app or in {}.",
+                path.display()
+            ));
+        }
+    }
     let perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
     before_commit();
     if read_current(&target)? != current {

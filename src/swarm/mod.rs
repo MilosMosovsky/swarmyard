@@ -143,7 +143,7 @@ impl SwarmDeps {
 /// Checks the plan and, unless it is a dry run, starts it.
 pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Started, SwarmError> {
     let cfg = (deps.config)()?;
-    let limits = SwarmLimits::new(cfg.swarm.weekly_share, request.max_workers);
+    let limits = SwarmLimits::new(&cfg.swarm, request.max_workers);
     let plan = Plan::check(request, &cfg, limits.max_total_workers).map_err(SwarmError::Invalid)?;
     let request = &plan.request;
     let now = (deps.now)();
@@ -202,7 +202,7 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
             goal: &request.goal,
             project: &request.workspace.to_string_lossy(),
             plan_json: &plan_json,
-            weekly_share: limits.weekly_share,
+            limits,
             search_path: &std::env::var("PATH").unwrap_or_default(),
             lead_cli: &by.cli,
             lead_session: &by.session,

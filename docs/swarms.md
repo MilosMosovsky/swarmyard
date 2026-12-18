@@ -79,12 +79,14 @@ Antigravity only gets steps that read.
 | Limit | Value |
 |---|---|
 | Swarms at a time | 1 |
-| Workers at a time | 4 |
-| Workers in total, retries included | 20, or fewer if you say so |
-| Time, not counting sleep | 2 hours |
+| Workers at a time | 4 by default, configurable from 1 to 8 |
+| Workers in total, retries included | 20 by default, configurable from 1 to 40, or fewer if you say so |
+| Time, not counting sleep | 2 hours by default, configurable from 0.5 to 6 |
 | Time per worker | 30 minutes |
 | Share of each provider's week | 10%, which you can change |
 | 5-hour window | No new worker on a provider that has used 70% of it |
+
+The usage profiles in setup set these configurable limits. Edit them in `swarm.limits` and `swarm.weekly_share` in your config. Each swarm keeps the limits it started with, including when resumed.
 
 When no provider has room, the swarm pauses, says why and when it goes on, and then continues by itself. It never spends paid credits unless you allowed that for a provider.
 

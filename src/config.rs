@@ -278,11 +278,32 @@ pub struct SwarmKeywordsConfig {
     pub off: Vec<String>,
 }
 
+/// Limits the user sets for newly started swarms.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwarmLimitConfig {
+    pub at_once: usize,
+    pub agents: usize,
+    pub hours: f64,
+}
+
+impl Default for SwarmLimitConfig {
+    fn default() -> Self {
+        Self {
+            at_once: 4,
+            agents: 20,
+            hours: 2.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SwarmConfig {
     #[serde(default = "default_swarm_weekly_share")]
     pub weekly_share: f64,
+    #[serde(default)]
+    pub limits: SwarmLimitConfig,
     #[serde(default)]
     pub keywords: SwarmKeywordsConfig,
 }
@@ -295,6 +316,7 @@ impl Default for SwarmConfig {
     fn default() -> Self {
         Self {
             weekly_share: DEFAULT_SWARM_WEEKLY_SHARE,
+            limits: SwarmLimitConfig::default(),
             keywords: SwarmKeywordsConfig::default(),
         }
     }
@@ -478,6 +500,8 @@ struct RawCellEntry {
 struct RawSwarmConfig {
     #[serde(default)]
     weekly_share: Option<f64>,
+    #[serde(default)]
+    limits: Option<SwarmLimitConfig>,
     #[serde(default)]
     keywords: Option<SwarmKeywordsConfig>,
 }
@@ -870,16 +894,13 @@ impl Config {
             })
             .collect();
 
-        let (swarm_share, swarm_keywords) = match raw.swarm {
-            Some(s) => (
-                s.weekly_share.unwrap_or(DEFAULT_SWARM_WEEKLY_SHARE),
-                s.keywords.unwrap_or_default(),
-            ),
-            None => (DEFAULT_SWARM_WEEKLY_SHARE, SwarmKeywordsConfig::default()),
-        };
-        let swarm = SwarmConfig {
-            weekly_share: swarm_share,
-            keywords: swarm_keywords,
+        let swarm = match raw.swarm {
+            Some(s) => SwarmConfig {
+                weekly_share: s.weekly_share.unwrap_or(DEFAULT_SWARM_WEEKLY_SHARE),
+                limits: s.limits.unwrap_or_default(),
+                keywords: s.keywords.unwrap_or_default(),
+            },
+            None => SwarmConfig::default(),
         };
 
         let mut advisor_legacy_off = BTreeSet::new();
@@ -1409,6 +1430,16 @@ impl Config {
             if v.is_nan() || v < 0.0 {
                 errs.push(format!("pending_estimates.{d} must not be negative"));
             }
+        }
+        let limits = self.swarm.limits;
+        if !(1..=8).contains(&limits.at_once) {
+            errs.push("swarm.limits.at_once must be from 1 to 8".to_string());
+        }
+        if !(1..=40).contains(&limits.agents) {
+            errs.push("swarm.limits.agents must be from 1 to 40".to_string());
+        }
+        if !(0.5..=6.0).contains(&limits.hours) {
+            errs.push("swarm.limits.hours must be from 0.5 to 6".to_string());
         }
         if !self.swarm.weekly_share.is_finite()
             || self.swarm.weekly_share <= 0.0
@@ -2679,6 +2710,42 @@ chooser:
             let y = format!("{TIERED_YAML}swarm:\n  weekly_share: {bad}\n");
             assert!(Config::from_yaml(&y, "bad_share").is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn swarm_limits_default_partial_and_validate() {
+        let parse = |limits: &str| {
+            Config::from_yaml(
+                &format!("{TIERED_YAML}swarm:\n  limits: {limits}\n"),
+                "limits",
+            )
+        };
+        assert_eq!(
+            parse("{}").unwrap().swarm.limits,
+            SwarmLimitConfig::default()
+        );
+        let custom = parse("{at_once: 8, hours: 0.5}").unwrap().swarm.limits;
+        assert_eq!(
+            custom,
+            SwarmLimitConfig {
+                at_once: 8,
+                agents: 20,
+                hours: 0.5
+            }
+        );
+        for invalid in [
+            "{at_once: 0}",
+            "{at_once: 9}",
+            "{agents: 0}",
+            "{agents: 41}",
+            "{hours: 0.49}",
+            "{hours: 6.1}",
+            "{hours: .nan}",
+            "{hours: .inf}",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        assert!(parse("{at_once: 1, agents: 40, hours: 6}").is_ok());
     }
 
     #[test]

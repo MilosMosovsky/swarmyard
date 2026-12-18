@@ -55,3 +55,9 @@ CREATE TABLE IF NOT EXISTS swarm_tasks (
 CREATE TABLE IF NOT EXISTS swarm_pauses (
   run_id INTEGER PRIMARY KEY REFERENCES swarms(run_id)
 );
+
+-- Effective limits at start, absent for swarms created by older versions.
+CREATE TABLE IF NOT EXISTS swarm_limits (
+  run_id           INTEGER PRIMARY KEY REFERENCES swarms(run_id) ON DELETE CASCADE,
+  limits_json      TEXT NOT NULL
+);

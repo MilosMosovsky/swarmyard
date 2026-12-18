@@ -3,7 +3,6 @@
 use crate::foreign;
 use crate::swarm::answer::{self, Judgement};
 use crate::swarm::autorun;
-use crate::swarm::budget::SwarmLimits;
 use crate::swarm::checks::Checked;
 use crate::swarm::flow::{Flow, NO_INPUT, Outcome};
 use crate::swarm::git::Published;
@@ -117,7 +116,7 @@ pub(crate) fn render(
     if !swarm.branch.is_empty() {
         line(format!("- Branch: {}", swarm.branch));
     }
-    let limits = SwarmLimits::new(swarm.weekly_share, plan.and_then(|p| p.request.max_workers));
+    let limits = swarm.limits(plan.and_then(|p| p.request.max_workers));
     let workers: u32 = tasks.iter().map(|t| t.attempt).sum();
     line(format!(
         "- Workers: {workers} of at most {}",

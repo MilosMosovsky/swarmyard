@@ -1,10 +1,11 @@
 //! The tables `swarms` and `swarm_tasks`, and what others see of them.
 
+use crate::config::SwarmConfig;
 use crate::hub::{self, HubError, Participant};
 use crate::pace::Assignment;
 use crate::runner::worker::ProcessId;
 use crate::store::{StoreError, Tx};
-use crate::swarm::budget::Usage;
+use crate::swarm::budget::{SwarmLimits, Usage};
 use crate::swarm::flow::NewTask;
 use crate::swarm::git::Snapshot;
 use jiff::{SignedDuration, Timestamp};
@@ -143,6 +144,7 @@ pub(crate) struct Swarm {
     pub project: String,
     pub plan_json: String,
     pub weekly_share: f64,
+    limits: Option<SwarmLimits>,
     pub search_path: String,
     pub snapshot: Option<Snapshot>,
     pub branch: String,
@@ -163,6 +165,19 @@ pub(crate) struct Swarm {
     pub started_at: Timestamp,
     pub finished_at: Option<Timestamp>,
     pub opened: bool,
+}
+
+impl Swarm {
+    /// Older swarms used fixed defaults, with only their share and plan saved.
+    pub fn limits(&self, max_workers: Option<usize>) -> SwarmLimits {
+        self.limits.unwrap_or_else(|| {
+            let config = SwarmConfig {
+                weekly_share: self.weekly_share,
+                ..SwarmConfig::default()
+            };
+            SwarmLimits::new(&config, max_workers)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -194,7 +209,7 @@ pub(crate) struct NewSwarm<'a> {
     pub goal: &'a str,
     pub project: &'a str,
     pub plan_json: &'a str,
-    pub weekly_share: f64,
+    pub limits: SwarmLimits,
     pub search_path: &'a str,
     pub lead_cli: &'a str,
     pub lead_session: &'a str,
@@ -245,9 +260,20 @@ pub(crate) fn swarms(
     if !has_tables(tx)? {
         return Ok(Vec::new());
     }
-    let mut stmt = tx
-        .conn()
-        .prepare(&format!("SELECT * FROM swarms WHERE {condition}"))?;
+    // A read-only connection can still see a database from before this table.
+    let has_limits: bool = tx.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'swarm_limits')",
+        [],
+        |row| row.get(0),
+    )?;
+    let limits = if has_limits {
+        "(SELECT limits_json FROM swarm_limits WHERE run_id = swarms.run_id)"
+    } else {
+        "NULL"
+    };
+    let mut stmt = tx.conn().prepare(&format!(
+        "SELECT *, {limits} AS limits_json FROM swarms WHERE {condition}"
+    ))?;
     let rows = stmt.query_map(params, |row| {
         let started_at = time(row, "started_at")?.unwrap_or_default();
         Ok(Swarm {
@@ -256,6 +282,7 @@ pub(crate) fn swarms(
             project: row.get("project")?,
             plan_json: row.get("plan_json")?,
             weekly_share: row.get("weekly_share")?,
+            limits: json(row, "limits_json")?,
             search_path: row.get("search_path")?,
             snapshot: json(row, "snapshot_json")?,
             branch: row.get("branch")?,
@@ -375,13 +402,17 @@ pub(crate) fn insert(
             new.goal,
             new.project,
             new.plan_json,
-            new.weekly_share,
+            new.limits.weekly_share,
             new.search_path,
             new.lead_cli,
             new.lead_session,
             to_json(new.usage)?,
             now.as_millisecond(),
         ],
+    )?;
+    tx.conn().execute(
+        "INSERT INTO swarm_limits(run_id, limits_json) VALUES (?1, ?2)",
+        params![id, to_json(new.limits)?],
     )?;
     Ok(())
 }

@@ -18,6 +18,7 @@ pub mod instructions_check;
 pub mod live;
 pub mod outlook;
 pub mod pace;
+pub mod profiles;
 pub mod provider;
 pub mod push;
 pub mod runner;
