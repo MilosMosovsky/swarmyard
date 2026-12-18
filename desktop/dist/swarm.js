@@ -4,11 +4,6 @@
 // shared parts. This file loads before popup.js.
 
 // What each coding agent is called, and the provider whose icon it has.
-const hosts = {
-  claude: { name: 'Claude Code', provider: 'claude' },
-  codex: { name: 'Codex', provider: 'codex' },
-  agy: { name: 'Antigravity', provider: 'antigravity' },
-};
 const shares = [5, 10, 20, 30];
 // icon, colour and words. The icon and the words each tell the state alone.
 const setupStates = {

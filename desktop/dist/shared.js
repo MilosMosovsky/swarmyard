@@ -4,6 +4,12 @@ const $ = selector => document.querySelector(selector);
 const bridge = window.__TAURI__;
 const content = $('#content');
 const providers = ['claude', 'codex', 'antigravity'];
+// The coding agents, by the name Swarmyard's setup gives them.
+const hosts = {
+  claude: { name: 'Claude Code', provider: 'claude' },
+  codex: { name: 'Codex', provider: 'codex' },
+  agy: { name: 'Antigravity', provider: 'antigravity' },
+};
 const finite = Number.isFinite;
 let now;
 

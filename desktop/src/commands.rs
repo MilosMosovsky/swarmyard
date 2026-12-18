@@ -141,8 +141,9 @@ pub fn setup_snapshot(app: AppHandle) -> Option<SetupCard> {
 /// Puts the setup card aside: the same problem is not told again.
 #[tauri::command(async)]
 pub fn setup_close(app: AppHandle, key: String) {
+    // First, so that the page may hide the window when this has answered.
+    tray::lock(&app).live.setup = None;
     swarm_view::close_setup(&key);
-    tray::on_main(&app, |app| tray::lock(app).live.setup = None);
 }
 
 #[tauri::command]

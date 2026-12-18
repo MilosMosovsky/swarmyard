@@ -10,9 +10,7 @@ use std::path::{Path, PathBuf};
 use swarmyard::APP_NAME;
 use swarmyard::cli::CliEnv;
 use swarmyard::cli::swarm::deps_for_binary;
-use swarmyard::install::{
-    self, CliSync, SyncEnv, SyncOptions, SyncState, UltracodeChoice, UninstallOptions,
-};
+use swarmyard::install::{self, CliSync, SyncEnv, SyncOptions, UltracodeChoice, UninstallOptions};
 use swarmyard::installed::{self, runnable};
 use swarmyard::store::{Store, default_db_path};
 use swarmyard::swarm::{self, Action, SwarmState, SwarmView};
@@ -219,8 +217,10 @@ pub fn setup_card(check: &CliCheck) -> Option<SetupCard> {
 }
 
 fn setup_card_in(store: &Store, check: &CliCheck, fresh: bool) -> Option<SetupCard> {
-    let open = |c: &&CliSync| matches!(c.state, SyncState::OutOfDate | SyncState::NeedsYou);
-    let clis: Vec<CliSync> = check.clis.iter().filter(open).cloned().collect();
+    let clis: Vec<CliSync> = (check.clis.iter())
+        .filter(|c| c.state.needs_attention())
+        .cloned()
+        .collect();
     if clis.is_empty() {
         return None;
     }
@@ -443,6 +443,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use swarmyard::advice::{AdviceError, Notifier};
     use swarmyard::config::{Config, DEFAULT_YAML};
+    use swarmyard::install::sync::SyncState;
     use swarmyard::runner::worker::{RunningWorker, WorkerSpec, Workers};
     use swarmyard::swarm::{PlanStepSpec, StartRequest, Starter, SwarmDeps};
 

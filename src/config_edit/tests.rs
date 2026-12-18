@@ -1585,3 +1585,37 @@ fn an_advisor_of_an_older_file_can_be_allowed_for_tasks() {
         "{new}"
     );
 }
+
+#[test]
+fn the_old_default_chooser_becomes_automatic_once() {
+    let store = crate::store::Store::open_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    // As files were before there was a `provider`.
+    let old = DEFAULT_YAML.replace(
+        "  provider: auto\n",
+        "  cli_model_id: gemini-4-neon-low\n  timeout_seconds: 45\n",
+    );
+    let old = old.replacen(
+        "  timeout_seconds: 45\n  timeout_seconds: 45\n",
+        "  timeout_seconds: 45\n",
+        1,
+    );
+    std::fs::write(&path, &old).unwrap();
+    let chooser = || Config::load(&path).unwrap().chooser;
+    assert_eq!(chooser().provider, "antigravity");
+    adopt_automatic_chooser(&path, &store);
+    assert_eq!(chooser().provider, AUTO_CHOOSER);
+    assert!(chooser().cli_model_id.is_empty() && chooser().enabled);
+
+    // Chosen again, it stays.
+    std::fs::write(&path, &old).unwrap();
+    adopt_automatic_chooser(&path, &store);
+    assert_eq!(chooser().cli_model_id, "gemini-4-neon-low");
+
+    // Another choice is never touched.
+    let other = crate::store::Store::open_memory().unwrap();
+    std::fs::write(&path, old.replace("neon-low", "carbon-low")).unwrap();
+    adopt_automatic_chooser(&path, &other);
+    assert_eq!(chooser().cli_model_id, "gemini-4-carbon-low");
+}

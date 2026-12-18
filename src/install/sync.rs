@@ -34,6 +34,11 @@ pub enum SyncState {
 }
 
 impl SyncState {
+    /// Not set up, or not any more.
+    pub fn needs_attention(self) -> bool {
+        matches!(self, SyncState::OutOfDate | SyncState::NeedsYou)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             SyncState::NotInstalled => "not_installed",
@@ -552,9 +557,7 @@ fn judge(
 
 /// How many CLIs need attention; the exit status of `sync --check`.
 pub fn attention_needed(results: &[CliSync]) -> bool {
-    results
-        .iter()
-        .any(|r| matches!(r.state, SyncState::OutOfDate | SyncState::NeedsYou))
+    results.iter().any(|r| r.state.needs_attention())
 }
 
 /// Plain text for `swarmyard sync --check`.

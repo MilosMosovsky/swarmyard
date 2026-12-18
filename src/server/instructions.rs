@@ -1,7 +1,7 @@
 //! MCP `instructions`: what the files and skills would have told a session, for
 //! one where setting them up failed or never happened.
 
-use crate::install::{self, SyncEnv, SyncOptions, SyncState};
+use crate::install::{self, SyncEnv, SyncOptions};
 use crate::{installed, skills, store};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -70,7 +70,7 @@ pub(crate) fn setup_problems() -> Vec<SetupProblem> {
     };
     install::check(&env)
         .into_iter()
-        .filter(|c| matches!(c.state, SyncState::OutOfDate | SyncState::NeedsYou))
+        .filter(|c| c.state.needs_attention())
         .map(|c| SetupProblem {
             cli: c.cli.display().to_string(),
             reason: c.reason,

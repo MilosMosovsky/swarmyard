@@ -404,6 +404,10 @@ pub fn set_autostart(app: &AppHandle, enabled: bool) {
 /// the scheduled `swarmyard collect` owns that.
 fn poll(app: AppHandle) {
     std::thread::spawn(move || {
+        if let Ok(store) = swarmyard::store::Store::open(swarmyard::store::default_db_path()) {
+            let config = swarmyard::config::default_path();
+            swarmyard::config_edit::adopt_automatic_chooser(&config, &store);
+        }
         // Initial CLI check and swarm load happen off the main thread right away.
         let initial_clis = swarm_view::check_clis();
         let initial_swarms = swarm_view::revive_and_load_swarms();

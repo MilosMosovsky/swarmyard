@@ -114,6 +114,7 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     deps.mode = mode;
     let mut server = build_server(deps, VERSION).with_usage(UsageLog::background(store.clone()));
     if mode == ToolMode::Full {
+        crate::config_edit::adopt_automatic_chooser(&env.config_file(), &store);
         // The settings tools change the file this server itself reads.
         server = server.with_config_file(env.config_file());
         if let Ok(swarm_deps) = crate::cli::swarm::deps(env, env.config_source(), store) {

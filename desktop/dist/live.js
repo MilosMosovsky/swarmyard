@@ -81,18 +81,16 @@ async function runSetup() {
   refresh();
 }
 
-function closeSetup() {
-  if (setup) invoke('setup_close', { key: setup.key });
+async function closeSetup() {
+  if (setup) await invoke('setup_close', { key: setup.key });
   setup = null;
   setupStep = 'asked';
   refresh();
 }
 
-const cliNames = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
-
 function setupSection() {
   const { fresh, clis } = setup;
-  const names = list => list.map(c => cliNames[c.cli]).join(', ').replace(/, ([^,]*)$/, ' and $1');
+  const names = list => list.map(c => hosts[c.cli].name).join(', ').replace(/, ([^,]*)$/, ' and $1');
   const open = clis.filter(c => c.state === 'out_of_date' || c.changes.length);
   const yours = clis.filter(c => c.state === 'needs_you');
   const done = setupStep === 'done';
@@ -111,7 +109,7 @@ function setupSection() {
   if (done) body.append(el('p', '', 'Close your open sessions and start them again. Then end a request with “just swarm it”.'));
   else if (fresh) body.append(el('p', '', names(clis) + (clis.length > 1 ? ' don’t' : ' doesn’t') + ' know Swarmyard yet, so swarms can’t start.'));
   else if (open.length) body.append(el('p', '', names(open) + (open.length > 1 ? ' need' : ' needs') + ' an update to work with this version.'));
-  for (const cli of yours) if (cli.reason) body.append(el('p', '', cliNames[cli.cli] + ': ' + cli.reason));
+  for (const cli of yours) if (cli.reason) body.append(el('p', '', hosts[cli.cli].name + ': ' + cli.reason));
   if (setupError) body.append(el('p', 'danger', setupError));
   const buttons = group('buttons');
   if (!done && open.length) {
@@ -152,8 +150,8 @@ function refresh() {
     expandedUntil = 0;
   }
   tick();
-  // The setup stays until it is done or closed; work shows with it when it opens.
-  present(setup ? sheet(expanded ? visible : [], setupSection())
+  // The setup stays until it is done or closed; folded work is one line below it.
+  present(setup ? sheet(visible, !expanded, setupSection())
     : !visible.length ? null : expanded ? sheet(visible) : pill(visible));
 }
 
@@ -175,7 +173,7 @@ async function arrive() {
   asking = false;
   if (!here) return;
   hovering = true;
-  if (content.querySelector('.pill')) hoverTimer = setTimeout(expand, 180);
+  if (setup || content.querySelector('.pill')) hoverTimer = setTimeout(expand, 180);
 }
 content.addEventListener('pointerenter', arrive);
 // The pointer can really come after a false report, without entering again.
@@ -288,7 +286,7 @@ function taskFor({ key, item }, limit, named) {
   return task;
 }
 
-function sectionFor(tasks) {
+function sectionFor(tasks, folded) {
   const items = tasks.map(({ entry }) => entry.item);
   const { id, kind, project, project_name: folder } = items[0];
   const goal = action('goal', () => invoke('live_open', { id, kind }));
@@ -313,11 +311,11 @@ function sectionFor(tasks) {
   const section = el('section');
   section.append(header);
   const work = tasks.map(({ entry, limit }) => taskFor(entry, limit, others.length)).filter(task => task.childElementCount);
-  if (work.length) section.append(group('tasks', ...work));
+  if (work.length && !folded) section.append(group('tasks', ...work));
   return section;
 }
 
-function sheet(entries, ...before) {
+function sheet(entries, folded, ...before) {
   // Share the six places round-robin so a large group can't hide a small one.
   const limits = entries.map(() => 0);
   let left = 6;
@@ -335,7 +333,7 @@ function sheet(entries, ...before) {
     if (!projects.has(project)) projects.set(project, []);
     projects.get(project).push({ entry, limit: limits[i] });
   });
-  return group('face sheet', ...before, ...[...projects.values()].map(sectionFor));
+  return group('face sheet', ...before, ...[...projects.values()].map(tasks => sectionFor(tasks, folded)));
 }
 
 // One resize in flight at a time. While the window or card is moving,

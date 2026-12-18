@@ -546,7 +546,11 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                 if q.known {
                     qs.ahead = Some(q.ahead);
                     qs.speed = Some(q.speed);
-                    qs.depleted = q.depleted();
+                    // A quota that no model is paced by, as the 5-hour one, sends no
+                    // work away before its limit.
+                    let paces = (cfg.models.values())
+                        .any(|m| m.provider == *name && m.quotas.contains(&q.quota));
+                    qs.depleted = paces && q.depleted();
                     if qs.depleted {
                         qs.free_at = q.free_at(now);
                     }
@@ -833,6 +837,37 @@ mod tests {
             .find(|p| p.provider == "claude")
             .unwrap();
         assert!(claude.quotas.is_empty());
+    }
+
+    #[test]
+    fn a_five_hour_window_used_fast_is_not_shown_as_sending_work_away() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let show = |weekly: f64, five: f64| {
+            let mut reading = week_reading("claude", QUOTA_WEEKLY, weekly, 3.0, now);
+            let mut short = reading.windows[0].clone();
+            short.quota = "five_hour".to_string();
+            short.length = SignedDuration::from_hours(5);
+            short.resets_at = now + SignedDuration::from_mins(288);
+            short.used_pct = five;
+            reading.windows.push(short);
+            let st = status(&test_deps(cfg.clone(), now, vec![reading], None)).unwrap();
+            let claude = st.providers.into_iter().find(|p| p.provider == "claude");
+            let quotas = claude.unwrap().quotas.into_iter();
+            quotas
+                .map(|q| (q.quota, q.depleted, q.stopped_until.is_some()))
+                .collect::<Vec<_>>()
+        };
+        let is = |five: (bool, bool), weekly: bool| {
+            vec![
+                ("five_hour".to_string(), five.0, five.1),
+                (QUOTA_WEEKLY.to_string(), weekly, false),
+            ]
+        };
+        // 4% of the five hours have passed.
+        assert_eq!(show(20.0, 6.0), is((false, false), false));
+        assert_eq!(show(20.0, 100.0), is((false, true), false));
+        assert_eq!(show(80.0, 6.0), is((false, false), true));
     }
 
     #[test]

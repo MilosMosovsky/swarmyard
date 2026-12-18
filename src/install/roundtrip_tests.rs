@@ -1643,6 +1643,15 @@ fn removal_takes_only_our_lines_out_of_the_users_own_files() {
     );
     assert!(rig.read(".codex/AGENTS.md").contains(DISPATCH_START));
 
+    for (dir, text) in [(".claude", "# Claude\n"), (".codex", "# Codex\n")] {
+        let kept = std::fs::read_dir(rig.home.join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "bak"))
+            .any(|p| std::fs::read_to_string(p).unwrap() == text);
+        assert!(kept, "no backup in {dir}");
+    }
+
     // An older block of ours is brought up to date where it stands.
     let old = format!("# Codex\n\n{DISPATCH_START}\nold\n{DISPATCH_END}\n\nMine, later\n");
     rig.put(".codex/AGENTS.md", &old);

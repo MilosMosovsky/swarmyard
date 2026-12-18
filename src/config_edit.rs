@@ -10,11 +10,13 @@
 //! alone. Writes are atomic (temp file, fsync, rename) under a lock file.
 
 use crate::config::{
-    AUTO_CHOOSER, AdvisorWho, CHOOSER_PROVIDERS, Config, DEFAULT_DIFFICULTY, DEFAULT_YAML,
-    DIFFICULTIES, EFFORT_AUTO, KNOWN_EFFORTS, MAX_DESCRIPTION_CHARS, MAX_SWARM_WEEKLY_SHARE,
-    ModelConfig, ModelEntry, ModelUse, TIERS, default_quotas_for_provider, is_agy_model_id,
-    split_agy_effort_suffix,
+    AUTO_CHOOSER, AdvisorWho, CHOOSER_PROVIDERS, ChooserConfig, Config, DEFAULT_CHOOSER_PROVIDER,
+    DEFAULT_DIFFICULTY, DEFAULT_YAML, DIFFICULTIES, EFFORT_AUTO, KNOWN_EFFORTS,
+    MAX_DESCRIPTION_CHARS, MAX_SWARM_WEEKLY_SHARE, ModelConfig, ModelEntry, ModelUse, TIERS,
+    default_quotas_for_provider, is_agy_model_id, split_agy_effort_suffix,
 };
+use crate::store::Store;
+use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_yaml_ng::{Mapping, Value};
@@ -3024,6 +3026,34 @@ fn write_atomic(dest: &Path, bytes: &[u8], perms: Option<&std::fs::Permissions>)
 }
 
 const CHANGED_MSG: &str = "The config file was changed by something else while saving, so nothing was written; try again.";
+
+/// The model that picked in every config file before `auto`.
+const FORMER_CHOOSER_MODEL: &str = include_str!("../config/former-chooser-model.txt");
+
+/// Once per computer: a file that still names the picking AI every file started
+/// with gets the automatic choice. Who wants that one can choose it again.
+pub fn adopt_automatic_chooser(path: &Path, store: &Store) {
+    let old = |c: &ChooserConfig| {
+        c.enabled
+            && c.provider == DEFAULT_CHOOSER_PROVIDER
+            && c.cli_model_id == FORMER_CHOOSER_MODEL.trim()
+    };
+    if !matches!(
+        store.claim_notification("automatic-chooser", Timestamp::now()),
+        Ok(true)
+    ) || !path.exists()
+        || !Config::load(path).is_ok_and(|cfg| old(&cfg.chooser))
+    {
+        return;
+    }
+    let edit = ConfigEdit::SetChooserModel {
+        provider: AUTO_CHOOSER.to_string(),
+        cli_model_id: String::new(),
+    };
+    if let Err(err) = apply(path, &edit) {
+        eprintln!("swarmyard: could not set the automatic choice of Pacer AI: {err}");
+    }
+}
 
 /// Edit the config at `path`, keeping comments and formatting, or explain in one
 /// sentence why not (the file is then untouched). A missing file starts from the

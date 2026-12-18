@@ -15,12 +15,12 @@
 ### Changed
 
 - **Nothing to edit by hand:** Set up now adds its line to an existing `CLAUDE.md` or `GEMINI.md`, and its section to an existing `AGENTS.md`, instead of asking you to. The rest of the file stays, a backup is kept, and removing Swarmyard takes it out again.
-- **Pacer AI picks its own model:** by default it is the cheapest one of the installed provider where you have the biggest plan, such as Haiku with Claude Max. Before, it was always Gemini, and off without Antigravity. A choice you made stays.
-- Swarms name cheaper kinds of work: the skill now says what each kind costs, and steps that only find or list things go to light models. Before, they followed an example that sent them to Opus.
-- A 5-hour window may run 20 points ahead before new work goes elsewhere. Before, 6% used in the first minutes was enough.
+- **Pacer AI picks its own model:** by default it is the cheapest one of the installed provider where you have the biggest plan, such as Haiku with Claude Max. Before, it was always Gemini, and off without Antigravity. A config file that still has the old default changes to this once; any other choice stays.
+- Swarms name cheaper kinds of work: the skill now says what each kind costs, and steps that only find or list things go to light models. The example plan for an audit sent them to the strongest ones.
 
 ### Fixed
 
+- The app no longer says that new work goes elsewhere because the 5-hour window is used a little fast. That was never so: only a 5-hour window at its limit stops new work.
 - Codex plans with a monthly limit, and limits that nobody has used yet, are read. Before, they showed "no account was measured". If a limit is still unknown, the message now says what Codex sent.
 - Workers of a swarm no longer fail their first `join`: Swarmyard knows who they are without it.
 

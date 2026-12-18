@@ -696,6 +696,20 @@ mod tests {
         assert_eq!(tool("", "lead"), "{}");
         assert_eq!(tool("", "somebody"), "{}");
 
+        // A worker that Swarmyard started is known by its token, without a join. An
+        // agent of its own is not.
+        let other = make(1);
+        let token = &other.step_tokens[0];
+        hub.post_from_session(other.run_id, "1", "hi there")
+            .unwrap();
+        let event = json!({"hook_event_name": "PostToolUse", "session_id": "new",
+            "agent_id": "sub", "tool_name": "Read"});
+        assert_eq!(call_hook("claude", token, &db, event), "{}");
+        assert!(tool(token, "new").contains("hi there"));
+        let known = hub.lookup("claude", "new", "main").unwrap();
+        assert_eq!(known.run_id(), other.run_id);
+        assert_eq!(tool("not a token", "stranger"), "{}");
+
         // In a run of somebody else it never speaks for the coordinator.
         let run = make(1);
         hub.post_from_session(run.run_id, "1", "hello").unwrap();
