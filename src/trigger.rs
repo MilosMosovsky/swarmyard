@@ -72,7 +72,7 @@ pub enum Strength {
     /// swarm, ultracode, "run subagents", "parallel agents", "zerg it": a note,
     /// and the guard when the request is clear.
     Strong,
-    /// parallelize, "in parallel", "autonomous coding", "agentic coding", "agentic way":
+    /// "nuke it", parallelize, "in parallel", "autonomous coding", "agentic coding", "agentic way":
     /// a note only, because the words may be about the code and not about agents.
     Weak,
 }
@@ -104,6 +104,11 @@ pub const BUILT_IN_KEYWORDS: &[BuiltInKeyword] = &[
     BuiltInKeyword {
         word: "zerg it",
         strength: Strength::Strong,
+    },
+    // "Nuke it" also means "delete it", so it is never a go-ahead by itself.
+    BuiltInKeyword {
+        word: "nuke it",
+        strength: Strength::Weak,
     },
     BuiltInKeyword {
         word: "parallelize",
@@ -923,6 +928,9 @@ fn hits_in(tokens: &[Token], options: &Options) -> (Vec<Hit>, bool) {
             "zerg" if !kw.is_off("zerg it") && next == Some("it") => {
                 Some((Strength::Strong, "zerg it".to_string(), 2))
             }
+            "nuke" if !kw.is_off("nuke it") && next == Some("it") => {
+                Some((Strength::Weak, "nuke it".to_string(), 2))
+            }
             "ultracode" | "ultra-code" if options.ultracode && !kw.is_off("ultracode") => {
                 Some((Strength::Strong, "ultracode".to_string(), 1))
             }
@@ -991,6 +999,9 @@ mod tests {
     #[test]
     fn prompts_that_should_and_should_not_match() {
         let cases: &[(&str, Option<Strength>)] = &[
+            ("refactor the parser, nuke it", Some(Weak)),
+            ("nuke the build folder", None),
+            ("don't nuke it", None),
             // Plain requests.
             ("Use a swarm to review the auth code", Some(Strong)),
             ("swarm: find every race condition in src/", Some(Strong)),
@@ -1346,6 +1357,7 @@ mod tests {
             "can you research the hype behind \"just swarm it\" and add it as a motto",
             "put the just swarm it motto into the readme",
             "the zerg it clip is funny",
+            "the build folder is broken, nuke it",
         ] {
             assert!(!clear(no), "{no}");
         }

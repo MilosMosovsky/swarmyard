@@ -27,7 +27,7 @@
 
 - **Ready-made downloads and automatic updates.** One line installs the command and the app. Both update themselves from signed GitHub releases; `swarmyard update` does it at once, and `app: {auto_update: false}` turns it off.
 - **Swarms.** Ask for one in Claude Code, Codex or Antigravity, and an engine works through the plan in the background with agents from all three: several angles, checks by another provider, repeats until nothing new turns up, and code changes on a local branch. See [docs/swarms.md](docs/swarms.md).
-- "Just swarm it" at the end of a request starts a swarm, and so does "zerg it". Talking about the phrase does not.
+- "Just swarm it" at the end of a request starts a swarm, and so does "zerg it". "Nuke it" counts as a hint, because it can also mean "delete it". Talking about the phrase does not.
 - **A menu bar app for macOS** with usage, settings and swarms, and a live card that shows the agents as they join.
 - One line for all providers together: whether they last at today's rate, or when none would be left.
 - `swarmyard sync` checks and updates the setup of every CLI it finds.
