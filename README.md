@@ -88,7 +88,7 @@ You do not need all three providers. Swarmyard finds what is installed and uses 
 
 ## See who is working
 
-A card opens when agents join, folds into a small pill after a few seconds, and opens again when something happens. Click an agent to see its step.
+A card opens when agents join, folds into a small pill after a few seconds, and opens again when one joins or finishes. Click an agent to see its step.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/card-dark.webp">

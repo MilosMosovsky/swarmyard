@@ -37,8 +37,13 @@ function accept(data) {
     if (entry.closed) continue;
     if (isOpen(item)) {
       entry.expires = null;
-      const joined = agents.some(agent => !old?.item.agents.some(a => a.id === agent.id));
-      if (old?.item.state !== item.state || joined) expandedUntil = time + dwell;
+      // Opens by itself when work starts, and when an agent joins or ends.
+      const started = item.state === 'running' && old?.item.state !== 'running';
+      const moved = agents.some(agent => {
+        const before = old?.item.agents.find(a => a.id === agent.id);
+        return !before || (before.state === 'running' && agent.state !== 'running');
+      });
+      if (started || moved) expandedUntil = time + dwell;
     } else if (item.state === 'failed' || item.agents.some(a => a.state === 'failed')) {
       // Opens once, then waits as a pill: a failure must not go unseen.
       if (entry.expires !== Infinity) expandedUntil = time + farewell;
@@ -82,10 +87,23 @@ function expand() {
   refresh();
 }
 
-content.addEventListener('pointerenter', () => {
+const pointed = () => bridge.core.invoke('live_pointed').catch(() => false);
+
+// After each resize the web view says again that the pointer is here, where it
+// last saw it. Only the system knows, or the card would open and close forever.
+let asking = false;
+async function arrive() {
+  if (hovering || asking) return;
+  asking = true;
+  const here = await pointed();
+  asking = false;
+  if (!here) return;
   hovering = true;
   if (content.querySelector('.pill')) hoverTimer = setTimeout(expand, 180);
-});
+}
+content.addEventListener('pointerenter', arrive);
+// The pointer can really come after a false report, without entering again.
+content.addEventListener('pointermove', arrive);
 function leave() {
   clearTimeout(hoverTimer);
   if (!hovering) return;
@@ -97,7 +115,7 @@ content.addEventListener('pointerleave', leave);
 
 // A window without focus is not always told that the pointer left it.
 async function checkPointer() {
-  if (hovering && !await bridge.core.invoke('live_pointed')) leave();
+  if (hovering && !await pointed()) leave();
 }
 
 function action(classes, click) {

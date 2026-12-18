@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+## 0.2.1
+
 ### Fixed
 
 - After a restart of the computer, the live card no longer shows agents from before it as running.
+- The live card no longer opens and closes every second while the pointer is somewhere else.
+- The live card opens by itself when work starts, when an agent joins or ends, and when everything is done. It no longer opens for a pause.
 
 ## 0.2.0
 
