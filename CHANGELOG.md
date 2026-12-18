@@ -23,7 +23,7 @@
 - Claude Code could start no subagents for the rest of a turn in which it had compacted the conversation: the hook did not see that `plan` had been called.
 - The app no longer says that new work goes elsewhere because the 5-hour window is used a little fast. That was never so: only a 5-hour window at its limit stops new work.
 - Codex plans with a monthly limit, and limits that nobody has used yet, are read. Before, they showed "no account was measured". If a limit is still unknown, the message now says what Codex sent.
-- Workers of a swarm no longer fail their first `join`: Swarmyard knows who they are without it.
+- Workers of a swarm no longer depend on `join`: Swarmyard knows who they are without it.
 
 ## 0.2.3
 

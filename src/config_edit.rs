@@ -3034,6 +3034,9 @@ const FORMER_CHOOSER_MODEL: &str = include_str!("../config/former-chooser-model.
 /// version refuses the whole file once it says `auto`.
 const OLD_SESSIONS_END: SignedDuration = SignedDuration::from_hours(7 * 24);
 
+/// Only the server does this: the app can be newer than the installed command,
+/// which then could not read the file.
+///
 /// Once per computer: a file that still names the picking AI every file started
 /// with gets the automatic choice, a week after this version first ran. Who
 /// wants that one can choose it again.

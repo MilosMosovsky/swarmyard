@@ -870,6 +870,39 @@ mod tests {
         assert_eq!(show(80.0, 6.0), is((false, false), true));
     }
 
+    #[tokio::test]
+    async fn a_five_hour_window_used_fast_keeps_its_provider_until_the_limit() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        // 4% of the five hours have passed. Claude is the furthest behind its week.
+        for (five, goes_to_claude) in [(6.0, true), (50.0, true), (100.0, false)] {
+            let mut claude = week_reading("claude", QUOTA_WEEKLY, 5.0, 1.0, now);
+            let mut short = claude.windows[0].clone();
+            short.quota = "five_hour".to_string();
+            short.length = SignedDuration::from_hours(5);
+            short.resets_at = now + SignedDuration::from_mins(288);
+            short.used_pct = five;
+            claude.windows.push(short);
+            let codex = week_reading("codex", QUOTA_WEEKLY, 60.0, 1.0, now);
+            let gemini = week_reading("antigravity", "gemini", 60.0, 1.0, now);
+            let deps = test_deps(cfg.clone(), now, vec![claude, codex, gemini], None);
+            let out = plan(
+                &deps,
+                plan_only(vec![Step {
+                    kind: "implementation".to_string(),
+                    difficulty: "medium".to_string(),
+                }]),
+            )
+            .await;
+            let step = &out.unwrap().steps[0];
+            assert_eq!(
+                step.assignment.provider == "claude",
+                goes_to_claude,
+                "{five}%: {step:?}"
+            );
+        }
+    }
+
     #[test]
     fn providers_stand_in_the_order_they_get_work() {
         let now: Timestamp = "2026-12-18T13:06:00Z".parse().unwrap();

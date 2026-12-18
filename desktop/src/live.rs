@@ -247,11 +247,11 @@ pub fn pointed(app: &AppHandle) -> bool {
 pub fn hide(app: &AppHandle) {
     {
         let state = &mut tray::lock(app).live;
-        state.shown = false;
         // Asked by a page that has not heard of the setup card yet.
         if state.setup.is_some() {
             return;
         }
+        state.shown = false;
     }
     if let Some(window) = window(app) {
         let _ = window.hide();
