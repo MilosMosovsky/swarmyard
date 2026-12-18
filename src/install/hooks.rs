@@ -97,6 +97,14 @@ pub(crate) fn mailbox_group(binary: &str, hook_cmd: &dyn Fn(&str, &str) -> Strin
     }
 }
 
+/// Tells the live card that an agent is done. These events have no matcher.
+fn done_group(binary: &str, hook_cmd: &dyn Fn(&str, &str) -> String) -> HookGroup {
+    HookGroup {
+        matcher: String::new(),
+        ..mailbox_group(binary, hook_cmd)
+    }
+}
+
 /// What a shell command line runs, when it runs Swarmyard: its arguments, such
 /// as `guard codex`. Quoted paths are understood the way `shell_command` writes
 /// them. Anything that is not a plain call of a file named `swarmyard` is not ours.
@@ -411,6 +419,12 @@ pub(crate) fn merge_claude_settings(
             "UserPromptSubmit",
             prompt_group(binary, "claude", shell_cmd),
             "prompt check",
+        ),
+        ("Stop", done_group(binary, hook_cmd), "end of an agent"),
+        (
+            "SubagentStop",
+            done_group(binary, hook_cmd),
+            "end of a subagent",
         ),
     ];
     let mut says = Vec::new();

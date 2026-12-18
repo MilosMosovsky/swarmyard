@@ -2,11 +2,16 @@
 
 ## Unreleased
 
-## 0.2.2
+## 0.2.3
 
 ### Added
 
 - **Check for updates** at the bottom of the app's window, for the app and the command.
+
+### Fixed
+
+- The live card knows when an agent of Claude Code is done: its turn ended and it waits for no work of its own. Before, such an agent showed as running until its run was closed. This needs two more hooks: choose **Update** on the app's **Swarm** page, or run `swarmyard sync`.
+- A run where nobody has worked for ten minutes leaves the card.
 
 ## 0.2.1
 

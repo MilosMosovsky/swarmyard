@@ -17,6 +17,8 @@ use std::path::Path;
 const TELL_END_MS: i64 = 60_000;
 /// A run nobody closed and nothing moved in for this long is forgotten.
 const FORGET_MS: i64 = 3 * 3_600_000;
+/// The same when none of its agents is at work.
+const IDLE_MS: i64 = 10 * 60_000;
 const LIMIT: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -172,6 +174,22 @@ pub(crate) fn ended(tx: &Tx<'_>, agent_id: i64, ok: bool) -> Result<(), StoreErr
         params![agent_id, now_ms(), ok],
     )?;
     Ok(())
+}
+
+/// The agent goes on after its end was noted, as in a session that gets another
+/// message. Called often, so it writes only when there is something to change.
+pub(crate) fn resumed(store: &Store, agent_id: i64) -> Result<(), StoreError> {
+    let has_ended = store.view(|tx| Ok::<_, StoreError>(work_of(tx, agent_id)?.ended.is_some()))?;
+    if !has_ended {
+        return Ok(());
+    }
+    store.write_tx(|tx| {
+        tx.conn().execute(
+            "UPDATE agent_work SET ended_at = NULL, ok = NULL WHERE agent_id = ?1",
+            [agent_id],
+        )?;
+        Ok(())
+    })
 }
 
 /// Only shown, never compared with a stored plan, so it needs no injected clock.
@@ -384,6 +402,10 @@ fn run_groups(
             continue;
         }
         let agents = run_agents(tx, id, closed)?;
+        let working = agents.iter().any(|a| a.state == AgentState::Running);
+        if closed.is_none() && !working && now_ms - moved > IDLE_MS {
+            continue;
+        }
         // A run is over when it is closed, or when every step had its agent and all ended.
         let over = closed.or_else(|| {
             agents
@@ -532,6 +554,22 @@ mod tests {
 
     fn later(secs: i64) -> Timestamp {
         Timestamp::from_second(Timestamp::now().as_second() + secs).unwrap()
+    }
+
+    #[test]
+    fn an_agent_that_goes_on_is_at_work_again_and_an_idle_run_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_memory().unwrap();
+        let run = run(&store, Timestamp::now(), dir.path(), 2);
+        let one = agent(&store, run.run_id, "1");
+        write(&store, |tx| joined(tx, one));
+        write(&store, |tx| ended(tx, one, true));
+        let groups = |at| load_since(&store, None, at, None).unwrap().groups;
+        assert_eq!(groups(later(60))[0].agents[0].state, AgentState::Done);
+        assert!(groups(later(11 * 60)).is_empty(), "the second never came");
+        resumed(&store, one).unwrap();
+        let again = groups(later(11 * 60));
+        assert_eq!(again[0].agents[0].state, AgentState::Running);
     }
 
     #[test]

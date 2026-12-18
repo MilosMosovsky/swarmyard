@@ -38,7 +38,7 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard serve` | Run the MCP server over stdio |
 | `swarmyard advise-worker` | Execute a supervised advisor job (reads job ID from stdin) |
 | `swarmyard advise-run` | Supervise a queued advisor job (reads job ID from stdin) |
-| `swarmyard hook <claude\|codex\|agy\|deny>` | Deliver unread messages at a `PostToolUse` boundary |
+| `swarmyard hook <claude\|codex\|agy\|deny>` | Deliver unread messages at a `PostToolUse` boundary, and note the end of a Claude Code agent (`Stop`, `SubagentStop`) |
 | `swarmyard prompt <claude\|codex\|agy>` | Prompt hook that notices when you ask for a swarm |
 | `swarmyard guard [claude\|codex\|agy]` | `PreToolUse` hook blocking subagent spawns before `plan` |
 | `swarmyard exec -- <claude\|codex\|agy> [options]` | Run a worker with mailbox env and stdin token + prompt |

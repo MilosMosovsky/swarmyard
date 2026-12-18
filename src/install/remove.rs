@@ -286,7 +286,13 @@ pub(crate) fn uninstall_with(
             let removed = hooks::remove_groups(
                 cur,
                 "hooks",
-                &["PreToolUse", "PostToolUse", "UserPromptSubmit"],
+                &[
+                    "PreToolUse",
+                    "PostToolUse",
+                    "UserPromptSubmit",
+                    "Stop",
+                    "SubagentStop",
+                ],
                 &["guard", "hook claude", "prompt claude"],
                 true,
             )?;

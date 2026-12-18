@@ -1,6 +1,7 @@
 //! Adapts native PostToolUse hook events to hub mailbox deliveries.
 
 use crate::hub::{Agent, Hub, HubError, JOIN_TOOL, JoinInput, Message};
+use crate::live;
 use crate::server::SWARM_RESULT_NOTICE;
 use crate::store::Store;
 use crate::swarm::{self, FinishedNotice, name_of};
@@ -22,6 +23,35 @@ struct PostToolUse<'a> {
     tool: String,
     #[serde(rename = "tool_input", borrow)]
     input: Option<&'a RawValue>,
+}
+
+/// Claude Code says this when a turn of the session or of a subagent is over.
+#[derive(Deserialize)]
+struct ClaudeStop {
+    #[serde(rename = "hook_event_name", default)]
+    event: String,
+    #[serde(rename = "session_id", default)]
+    session: String,
+    #[serde(rename = "agent_id", default)]
+    agent: String,
+    /// What will wake the session up again. They always belong to the session,
+    /// also in the event of a subagent.
+    #[serde(default)]
+    background_tasks: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    session_crons: Vec<serde::de::IgnoredAny>,
+}
+
+impl ClaudeStop {
+    /// Who is done: the session and the agent in it.
+    fn done(&self) -> Option<(&str, &str)> {
+        let waits = !self.background_tasks.is_empty() || !self.session_crons.is_empty();
+        match self.event.as_str() {
+            "Stop" if !waits => Some((&self.session, "main")),
+            "SubagentStop" if !self.agent.is_empty() => Some((&self.session, &self.agent)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -59,6 +89,10 @@ pub(crate) trait PushHub {
         send: &mut dyn FnMut(&[Message]) -> Result<(), String>,
     ) -> Result<(), HubError>;
     fn envelope(&self, messages: &[Message]) -> String;
+    /// The agent used a tool, so it is at work.
+    fn at_work(&self, _agent: &Agent) {}
+    /// The agent's turn is over.
+    fn done(&self, _agent: &Agent) {}
     fn take_finished_notes(&self, _cli: &str, _session: &str) -> Vec<FinishedNotice> {
         Vec::new()
     }
@@ -103,6 +137,15 @@ impl PushHub for RealPushHub {
 
     fn envelope(&self, messages: &[Message]) -> String {
         crate::hub::envelope(messages)
+    }
+
+    // Only for the live card: a failure must not cost the agent its messages.
+    fn at_work(&self, agent: &Agent) {
+        let _ = live::resumed(&self.store, agent.id);
+    }
+
+    fn done(&self, agent: &Agent) {
+        let _ = self.hub.mark_ended(agent, true);
     }
 
     fn take_finished_notes(&self, cli: &str, session: &str) -> Vec<FinishedNotice> {
@@ -187,6 +230,19 @@ fn deliver<H, F>(
     let Ok(raw_str) = std::str::from_utf8(&raw) else {
         return;
     };
+
+    if cli == "claude"
+        && let Ok(stop) = serde_json::from_str::<ClaudeStop>(raw_str)
+        && matches!(stop.event.as_str(), "Stop" | "SubagentStop")
+    {
+        if let Some((session, agent)) = stop.done()
+            && let Ok(hub) = open_hub()
+            && let Ok(agent) = hub.lookup(cli, session, agent)
+        {
+            hub.done(&agent);
+        }
+        return;
+    }
 
     let parsed = match cli {
         "claude" | "codex" => {
@@ -325,6 +381,9 @@ fn deliver<H, F>(
 
     let mut sent_with_mailbox = false;
     if let Ok(agent) = agent_res {
+        if cli == "claude" {
+            hub.at_work(&agent);
+        }
         let _ = hub.deliver(&agent, &mut |messages| {
             sent_with_mailbox = true;
             let envelope = hub.envelope(messages);
@@ -551,6 +610,56 @@ mod tests {
         let mut output = Vec::new();
         hook(cli, token, db_path, &mut input, &mut output);
         String::from_utf8(output).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn a_claude_agent_is_done_when_its_turn_ends_and_goes_on_with_the_next_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("swarmyard.db");
+        let store = Store::open(&db).unwrap();
+        let steps = vec![crate::hub::Participant::default(); 2];
+        let run = store
+            .write_tx(|tx| {
+                crate::hub::create_run_for_workspace_tx(
+                    tx,
+                    Timestamp::now(),
+                    tmp.path(),
+                    &crate::hub::Participant::default(),
+                    &steps,
+                )
+            })
+            .unwrap();
+        let hub = Hub::with_system_clock(store.clone());
+        for (step, native) in ["main", "sub-1"].iter().enumerate() {
+            let agent = hub.resolve(&run.step_tokens[step]).unwrap();
+            hub.bind(&agent, "claude", "c-1", native).unwrap();
+        }
+        let states = || {
+            let live = live::load(&store, None, Timestamp::now()).unwrap();
+            let agents = live.groups[0].agents.iter();
+            agents.map(|a| a.state).collect::<Vec<_>>()
+        };
+        use live::AgentState::{Done, Running};
+        let call = |payload: Value| assert_eq!(call_hook("claude", "", &db, payload), "{}");
+
+        assert_eq!(states(), [Running, Running]);
+        let task = json!([{"id": "1", "type": "shell", "status": "running"}]);
+        call(json!({"hook_event_name": "Stop", "session_id": "c-1", "background_tasks": task}));
+        assert_eq!(states(), [Running, Running], "it waits for its own work");
+        call(json!({"hook_event_name": "Stop", "session_id": "c-2"}));
+        assert_eq!(states(), [Running, Running], "another session");
+        call(
+            json!({"hook_event_name": "SubagentStop", "session_id": "c-1", "agent_id": "sub-1",
+            "background_tasks": task}),
+        );
+        assert_eq!(states(), [Running, Done]);
+        call(
+            json!({"hook_event_name": "PostToolUse", "session_id": "c-1", "agent_id": "sub-1",
+            "tool_name": "Read"}),
+        );
+        assert_eq!(states(), [Running, Running]);
+        call(json!({"hook_event_name": "Stop", "session_id": "c-1", "background_tasks": []}));
+        assert_eq!(states(), [Done, Running]);
     }
 
     #[test]
