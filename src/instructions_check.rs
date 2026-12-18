@@ -365,19 +365,26 @@ fn label_of(cfg: &Config, who: &ChooserConfig) -> String {
         .map_or_else(|| who.cli_model_id.clone(), |m| m.name.clone())
 }
 
+/// The model that reads the files, with the name the user gave it: the one that
+/// picks for swarms. `None` when none is free.
+pub fn picker(
+    cfg: &Config,
+    readings: &BTreeMap<String, Reading>,
+) -> Option<(ChooserConfig, String)> {
+    let who = chooser::resolved(cfg, readings, |_| true);
+    let unusable = !who.enabled
+        || who.cli_model_id.trim().is_empty()
+        || cfg.is_on_request_cli_model(&who.provider, &who.cli_model_id);
+    (!unusable).then(|| {
+        let label = label_of(cfg, &who);
+        (who, label)
+    })
+}
+
 /// Looks at the global instruction files and proposes edits where they contradict
 /// Swarmyard. Slow when a model is asked (up to a minute): call it off the main thread.
 pub fn find(home: &Path, cfg: &Config, readings: &BTreeMap<String, Reading>) -> Check {
-    let resolve = || {
-        let who = chooser::resolved(cfg, readings, |_| true);
-        let unusable = !who.enabled
-            || who.cli_model_id.trim().is_empty()
-            || cfg.is_on_request_cli_model(&who.provider, &who.cli_model_id);
-        (!unusable).then(|| {
-            let label = label_of(cfg, &who);
-            (who, label)
-        })
-    };
+    let resolve = || picker(cfg, readings);
     // Its own thread and runtime, so that it also works from inside another runtime.
     let done = std::thread::scope(|scope| {
         scope

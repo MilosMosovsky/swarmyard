@@ -2,13 +2,17 @@
 //! and allowed in `capabilities/`, for the popup or for the live card.
 
 use crate::live;
+use crate::onboarding;
 use crate::popup;
 use crate::swarm_view::{self, SetupCard};
 use crate::tray::{self, Snapshot};
 use crate::update;
 use crate::usage_view;
+use std::collections::BTreeMap;
 use swarmyard::config_edit::{self, ConfigEdit};
+use swarmyard::instructions_check::Check;
 use swarmyard::live::{GroupKind, Live};
+use swarmyard::profiles::Limits;
 use tauri::AppHandle;
 
 #[tauri::command]
@@ -149,6 +153,43 @@ pub fn setup_close(app: AppHandle, key: String) {
 #[tauri::command]
 pub fn setup_open(app: AppHandle) {
     tray::on_main(&app, live::open_setup);
+}
+
+/// What the welcome window shows.
+#[tauri::command(async)]
+pub fn onboarding_snapshot() -> Result<onboarding::Snapshot, String> {
+    onboarding::snapshot()
+}
+
+/// Reads the user's global instructions for what gets in Swarmyard's way. Slow.
+#[tauri::command(async)]
+pub fn onboarding_check() -> Result<Check, String> {
+    onboarding::check()
+}
+
+/// Makes the accepted changes, saves the profile, sets up the coding agents.
+/// The error is a sentence for the user; running it again is safe.
+#[tauri::command(async)]
+pub fn onboarding_finish(
+    app: AppHandle,
+    profile: String,
+    limits: Option<Limits>,
+    kinds: Option<BTreeMap<String, String>>,
+    edits: Vec<usize>,
+) -> Result<(), String> {
+    onboarding::finish(&app, &profile, limits, kinds, &edits)
+}
+
+/// Hides the welcome window and remembers that it was shown.
+#[tauri::command]
+pub fn onboarding_close(app: AppHandle) {
+    tray::on_main(&app, onboarding::dismiss);
+}
+
+/// Opens the welcome window from the popup's settings.
+#[tauri::command]
+pub fn onboarding_open(app: AppHandle) {
+    tray::on_main(&app, onboarding::open);
 }
 
 /// The size the live card needs, in CSS px, its shadow included.

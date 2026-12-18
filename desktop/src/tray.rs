@@ -14,6 +14,7 @@ use crate::config_view::{self, ConfigView};
 use crate::live::{self, LiveState};
 #[cfg(target_os = "macos")]
 use crate::menubar;
+use crate::onboarding::{self, OnboardingState};
 use crate::popup::{self, PopupState};
 use crate::refresh;
 use crate::summary::{self, View};
@@ -143,6 +144,7 @@ pub struct Tray {
     epoch: u64,
     pub popup: PopupState,
     pub live: LiveState,
+    pub onboarding: OnboardingState,
 }
 
 impl Tray {
@@ -408,11 +410,17 @@ fn poll(app: AppHandle) {
         let initial_clis = swarm_view::check_clis();
         let initial_swarms = swarm_view::revive_and_load_swarms();
         let setup = swarm_view::setup_card(&initial_clis);
+        // Not on the main thread: the store waits for the disk.
+        let due = onboarding::due_at_start();
         update(&app, move |tray| {
             tray.set_cli_check(initial_clis);
             tray.swarms = initial_swarms;
         });
-        on_main(&app, move |app| live::setup(app, setup, true));
+        // The window first: while it is due or open, the setup card stays away.
+        on_main(&app, move |app| {
+            onboarding::begin(app, due);
+            live::setup(app, setup, true);
+        });
 
         let mut last_poll = Instant::now();
         let mut last_swarm = Instant::now();
@@ -539,6 +547,7 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
         epoch: 0,
         popup: PopupState::new(),
         live: LiveState::new(),
+        onboarding: OnboardingState::new(),
     };
     tray.show(app)?;
     app.manage(Mutex::new(tray));
