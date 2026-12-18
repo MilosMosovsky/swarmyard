@@ -14,6 +14,7 @@ pub mod guard;
 pub mod hub;
 pub mod install;
 pub mod installed;
+pub mod instructions_check;
 pub mod live;
 pub mod outlook;
 pub mod pace;
