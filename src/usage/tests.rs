@@ -249,18 +249,16 @@ fn a_locked_database_costs_the_call_nothing() {
         "recording waited for the database: {:?}",
         started.elapsed()
     );
-    std::thread::sleep(WRITE_PATIENCE + Duration::from_millis(150));
+    // Until the writer gave up on all three, however slow this computer is.
+    log.flush();
     holder.execute_batch("ROLLBACK").unwrap();
-    // The writer gave up on what it could not write and goes on.
+    // And it goes on with the next one.
     log.record(call("status", 0, None));
     log.flush();
     let seen = Store::open_read_only(&path).unwrap();
     let after = summary(&seen, true, 7, now());
-    assert!(after.tools.iter().any(|t| t.tool == "status"), "{after:?}");
-    assert!(
-        after.calls < 4,
-        "a write that timed out was kept: {after:?}"
-    );
+    let tools: Vec<&str> = after.tools.iter().map(|t| t.tool.as_str()).collect();
+    assert_eq!(tools, ["status"], "{after:?}");
 }
 
 #[test]
