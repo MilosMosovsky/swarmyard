@@ -69,7 +69,7 @@ pub const CLAUDE_KEYWORD_KEY: &str = "workflowKeywordTriggerEnabled";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Strength {
-    /// swarm, ultracode, "run subagents", "parallel agents": a note,
+    /// swarm, ultracode, "run subagents", "parallel agents", "zerg it": a note,
     /// and the guard when the request is clear.
     Strong,
     /// parallelize, "in parallel", "autonomous coding", "agentic coding", "agentic way":
@@ -99,6 +99,10 @@ pub const BUILT_IN_KEYWORDS: &[BuiltInKeyword] = &[
     },
     BuiltInKeyword {
         word: "parallel agents",
+        strength: Strength::Strong,
+    },
+    BuiltInKeyword {
+        word: "zerg it",
         strength: Strength::Strong,
     },
     BuiltInKeyword {
@@ -725,9 +729,28 @@ const LINKS: [&str; 23] = [
     "parallel",
 ];
 /// What follows a bare word that is used as a verb: "swarm this".
-const OBJECTS: [&str; 14] = [
-    "this", "that", "these", "those", "it", "the", "all", "every", "each", "my", "on", "over",
-    "across", "please",
+const OBJECTS: [&str; 16] = [
+    "this",
+    "that",
+    "these",
+    "those",
+    "it",
+    "them",
+    "everything",
+    "the",
+    "all",
+    "every",
+    "each",
+    "my",
+    "on",
+    "over",
+    "across",
+    "please",
+];
+/// What an order ends with: "swarm it hard".
+const THINGS: [&str; 7] = ["it", "this", "that", "these", "those", "them", "everything"];
+const HOW: [&str; 9] = [
+    "hard", "harder", "now", "please", "pls", "again", "all", "bro", "chat",
 ];
 /// What may stand before a request that opens the sentence: "ok, please swarm this".
 const OPENERS: [&str; 14] = [
@@ -737,6 +760,27 @@ const OPENERS: [&str; 14] = [
 
 fn refuses(word: &str) -> bool {
     NEGATIONS.contains(&word) || word.ends_with("n't") || word == "cannot"
+}
+
+/// "Fix the login bug, just swarm it": an order of its own at the end of a
+/// sentence or between pauses. "The just swarm it trend" is none.
+fn orders(tokens: &[Token], at: usize) -> bool {
+    let word = |i: usize| tokens.get(i).map_or("", |t| t.text.as_str());
+    if !matches!(word(at), "swarm" | "zerg") || !THINGS.contains(&word(at + 1)) {
+        return false;
+    }
+    let mut end = at + 1;
+    while !tokens[end].pause && HOW.contains(&word(end + 1)) {
+        end += 1;
+    }
+    let mut from = at;
+    while from > 0 && !tokens[from - 1].pause && OPENERS.contains(&word(from - 1)) {
+        from -= 1;
+    }
+    let asked = from >= 2 && word(from - 1) == "you" && matches!(word(from - 2), "can" | "could");
+    let joined = matches!(word(from), "and" | "then" | "so");
+    (tokens[end].pause || end + 1 == tokens.len())
+        && (from == 0 || tokens[from - 1].pause || asked || joined)
 }
 
 /// Whether the words around a hit at `start..end` plainly ask for it.
@@ -750,6 +794,9 @@ fn plainly_asked(tokens: &[Token], start: usize, at: usize, end: usize) -> bool 
     });
     if unsure || at > 0 && POSSESSIVES.contains(&tokens[at - 1].text.as_str()) {
         return false;
+    }
+    if orders(tokens, at) {
+        return true;
     }
     let part = |t: &Token| PARTS.contains(&word(t).as_str());
     if !tokens[end - 1].pause && tokens.get(end).is_some_and(part) {
@@ -771,6 +818,10 @@ fn plainly_asked(tokens: &[Token], start: usize, at: usize, end: usize) -> bool 
     let verb = tokens[..at].iter().rev().find(|t| !linked(t));
     let asked = start < at || verb.is_some_and(|t| REQUESTS.contains(&t.text.as_str()));
     let last = end == tokens.len();
+    // "Zerg it" is an order or nothing.
+    if tokens[at].text == "zerg" {
+        return false;
+    }
     opens || asked || (last && tokens[start..end].iter().any(|t| t.text.contains("ultra")))
 }
 
@@ -869,6 +920,9 @@ fn hits_in(tokens: &[Token], options: &Options) -> (Vec<Hit>, bool) {
                 },
                 1,
             )),
+            "zerg" if !kw.is_off("zerg it") && next == Some("it") => {
+                Some((Strength::Strong, "zerg it".to_string(), 2))
+            }
             "ultracode" | "ultra-code" if options.ultracode && !kw.is_off("ultracode") => {
                 Some((Strength::Strong, "ultracode".to_string(), 1))
             }
@@ -1244,6 +1298,16 @@ mod tests {
             "spawn agents for each file",
             "launch 5 agents on the tests",
             "I want a swarm for this",
+            "just swarm it",
+            "Just swarm it!",
+            "fix the login bug, just swarm it",
+            "Review the parser. Just swarm it.",
+            "just swarm it: review the parser",
+            "fix the parser and swarm it hard",
+            "can you just swarm it?",
+            "swarm everything",
+            "port the old tests, then zerg it",
+            "zerg it",
         ] {
             assert!(clear(yes), "{yes}");
         }
@@ -1274,6 +1338,14 @@ mod tests {
             "open swarmyard",
             "run swarmyard install",
             "start Swarmyard again",
+            "don't just swarm it",
+            "do not zerg it",
+            "should I just swarm it?",
+            "everybody says just swarm it these days",
+            "I would like to join this just swarm it hype train",
+            "can you research the hype behind \"just swarm it\" and add it as a motto",
+            "put the just swarm it motto into the readme",
+            "the zerg it clip is funny",
         ] {
             assert!(!clear(no), "{no}");
         }

@@ -1,6 +1,6 @@
 ---
 name: swarm
-description: Start a swarm, a checked plan that many models across Claude, Codex and Antigravity work through in the background. Use when the user asks for a swarm, "ultracode", "run subagents" or to parallelize work, or for a review, audit, research or large change that splits into independent parts.
+description: Start a swarm, a checked plan that many models across Claude, Codex and Antigravity work through in the background. Use when the user asks for a swarm, "just swarm it", "zerg it", "ultracode", "run subagents" or to parallelize work, or for a review, audit, research or large change that splits into independent parts.
 ---
 
 # Swarm
@@ -9,7 +9,7 @@ A swarm is a plan you write once and Swarmyard carries out: it picks a model for
 
 ## When to use it
 
-Use a swarm when the user asks for one ("swarm", "ultracode", "run subagents", "autonomous coding"), when "parallelize" or "in parallel" is about the work and not about code that should run in parallel, or when the work is clearly many independent pieces and several models would help: a review or audit from several angles, research over many items, a bug hunt with checking, a design comparison, or a change that splits into parts that do not touch the same files.
+Use a swarm when the user asks for one ("swarm", "just swarm it", "zerg it", "ultracode", "run subagents", "autonomous coding"), when "parallelize" or "in parallel" is about the work and not about code that should run in parallel, or when the work is clearly many independent pieces and several models would help: a review or audit from several angles, research over many items, a bug hunt with checking, a design comparison, or a change that splits into parts that do not touch the same files.
 
 When the user wants it cheap, keep the plan to kinds that start at the lowest level (`exploration`, `triage`, `mechanical`) at `low`, with few steps and a `max_workers`.
 

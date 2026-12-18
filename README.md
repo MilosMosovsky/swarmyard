@@ -7,7 +7,9 @@
   <img alt="A MacBook with Swarmyard: a terminal that started a swarm, the menu bar popup with the usage of three providers, and a card with three running agents" src="assets/readme/hero-light.webp" width="900">
 </picture>
 
-<h3>The harness for the AI subscriptions you already have.</h3>
+<h3>Just swarm it.</h3>
+
+**The harness for the AI subscriptions you already have.**
 
 Swarmyard turns Claude Code, Codex and Antigravity into one team. It routes every task to the<br>right model, runs swarms across all three, and keeps you clear of the limits.
 
@@ -20,7 +22,7 @@ Swarmyard turns Claude Code, Codex and Antigravity into one team. It routes ever
 
 ## Say it, and it runs
 
-> Use a swarm to audit the login code
+> Audit the login code, just swarm it
 
 Your agent writes a plan and hands it over. From there Swarmyard runs it in the background:
 

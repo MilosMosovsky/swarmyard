@@ -10,7 +10,7 @@ Say it in Claude Code, Codex or Antigravity:
 
 > Use a swarm to audit the login code
 
-"Ultracode", "run subagents" and "spawn agents for each file" work too, and you can add your own words under **Config**. Your agent starts one only when you ask. Say "max 6 agents" to keep it small.
+End any request with "just swarm it" and it becomes a swarm. "Ultracode", "zerg it", "run subagents" and "spawn agents for each file" work too, and you can add your own words under **Config**. Your agent starts one only when you ask. Say "max 6 agents" to keep it small.
 
 ## The plan
 
