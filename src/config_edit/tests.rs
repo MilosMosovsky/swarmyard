@@ -1604,18 +1604,28 @@ fn the_old_default_chooser_becomes_automatic_once() {
     std::fs::write(&path, &old).unwrap();
     let chooser = || Config::load(&path).unwrap().chooser;
     assert_eq!(chooser().provider, "antigravity");
-    adopt_automatic_chooser(&path, &store);
+    let start = Timestamp::UNIX_EPOCH;
+    let week = start + OLD_SESSIONS_END;
+    adopt_automatic_chooser(&path, &store, start);
+    adopt_automatic_chooser(&path, &store, week - SignedDuration::from_secs(1));
+    assert_eq!(
+        chooser().provider,
+        "antigravity",
+        "old sessions still read it"
+    );
+    adopt_automatic_chooser(&path, &store, week);
     assert_eq!(chooser().provider, AUTO_CHOOSER);
     assert!(chooser().cli_model_id.is_empty() && chooser().enabled);
 
     // Chosen again, it stays.
     std::fs::write(&path, &old).unwrap();
-    adopt_automatic_chooser(&path, &store);
+    adopt_automatic_chooser(&path, &store, week);
     assert_eq!(chooser().cli_model_id, "gemini-4-neon-low");
 
     // Another choice is never touched.
     let other = crate::store::Store::open_memory().unwrap();
     std::fs::write(&path, old.replace("neon-low", "carbon-low")).unwrap();
-    adopt_automatic_chooser(&path, &other);
+    adopt_automatic_chooser(&path, &other, start);
+    adopt_automatic_chooser(&path, &other, week);
     assert_eq!(chooser().cli_model_id, "gemini-4-carbon-low");
 }

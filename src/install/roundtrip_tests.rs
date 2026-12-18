@@ -1628,6 +1628,20 @@ fn setup_follows_what_is_installed_now() {
 }
 
 #[test]
+fn a_file_that_is_not_utf8_is_left_alone() {
+    let rig = Rig::empty();
+    for (dir, name) in [(".claude", "CLAUDE.md"), (".codex", "AGENTS.md")] {
+        std::fs::create_dir_all(rig.home.join(dir)).unwrap();
+        std::fs::write(rig.home.join(dir).join(name), b"caf\xe9\n").unwrap();
+    }
+    let report = rig.install(SyncOptions::default());
+    for file in [".claude/CLAUDE.md", ".codex/AGENTS.md"] {
+        assert_eq!(std::fs::read(rig.home.join(file)).unwrap(), b"caf\xe9\n");
+        assert!(report.notices.iter().any(|n| n.contains(file)), "{file}");
+    }
+}
+
+#[test]
 fn removal_takes_only_our_lines_out_of_the_users_own_files() {
     let rig = Rig::empty();
     rig.put(".claude/CLAUDE.md", "# Claude\n");

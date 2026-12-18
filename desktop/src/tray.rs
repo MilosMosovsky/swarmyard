@@ -406,7 +406,11 @@ fn poll(app: AppHandle) {
     std::thread::spawn(move || {
         if let Ok(store) = swarmyard::store::Store::open(swarmyard::store::default_db_path()) {
             let config = swarmyard::config::default_path();
-            swarmyard::config_edit::adopt_automatic_chooser(&config, &store);
+            swarmyard::config_edit::adopt_automatic_chooser(
+                &config,
+                &store,
+                jiff::Timestamp::now(),
+            );
         }
         // Initial CLI check and swarm load happen off the main thread right away.
         let initial_clis = swarm_view::check_clis();

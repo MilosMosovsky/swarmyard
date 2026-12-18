@@ -312,8 +312,17 @@ impl Store {
 
     /// Whether `claim_notification` had this key before.
     pub fn is_claimed(&self, key: &str) -> Result<bool, StoreError> {
-        let found = "SELECT EXISTS(SELECT 1 FROM notifications WHERE key = ?1)";
-        self.view(|tx| Ok(tx.conn().query_row(found, params![key], |row| row.get(0))?))
+        Ok(self.claimed_at(key)?.is_some())
+    }
+
+    /// When `claim_notification` first had this key.
+    pub fn claimed_at(&self, key: &str) -> Result<Option<Timestamp>, StoreError> {
+        let found = "SELECT sent_at FROM notifications WHERE key = ?1";
+        let at = self.view(|tx| {
+            let row = tx.conn().query_row(found, params![key], |row| row.get(0));
+            Ok::<_, StoreError>(row.optional()?)
+        })?;
+        at.map(from_ms).transpose()
     }
 
     pub fn release_notification(&self, key: &str) -> Result<(), StoreError> {

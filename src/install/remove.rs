@@ -279,8 +279,10 @@ pub(crate) fn uninstall_with(
                 target.path,
                 &format!("Take Swarmyard's lines out of ~/{}", target.path),
                 |cur, _| {
-                    let text = String::from_utf8_lossy(cur);
-                    let rest = crate::install::without_dispatch(&text);
+                    let Ok(text) = std::str::from_utf8(cur) else {
+                        return Ok(Outcome::Keep);
+                    };
+                    let rest = crate::install::without_dispatch(text);
                     Ok(match rest == text {
                         true => Outcome::Keep,
                         false => Outcome::Write(rest.into_bytes()),

@@ -16,7 +16,7 @@ use crate::config::{
     default_quotas_for_provider, is_agy_model_id, split_agy_effort_suffix,
 };
 use crate::store::Store;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_yaml_ng::{Mapping, Value};
@@ -3030,29 +3030,46 @@ const CHANGED_MSG: &str = "The config file was changed by something else while s
 /// The model that picked in every config file before `auto`.
 const FORMER_CHOOSER_MODEL: &str = include_str!("../config/former-chooser-model.txt");
 
+/// How long sessions that run a version without `auto` are given to end. Such a
+/// version refuses the whole file once it says `auto`.
+const OLD_SESSIONS_END: SignedDuration = SignedDuration::from_hours(7 * 24);
+
 /// Once per computer: a file that still names the picking AI every file started
-/// with gets the automatic choice. Who wants that one can choose it again.
-pub fn adopt_automatic_chooser(path: &Path, store: &Store) {
+/// with gets the automatic choice, a week after this version first ran. Who
+/// wants that one can choose it again.
+pub fn adopt_automatic_chooser(path: &Path, store: &Store, now: Timestamp) {
+    if let Err(err) = try_adopt(path, store, now) {
+        eprintln!("swarmyard: could not set the automatic choice of Pacer AI: {err}");
+    }
+}
+
+fn try_adopt(path: &Path, store: &Store, now: Timestamp) -> R<()> {
+    let text = |e: crate::store::StoreError| e.to_string();
+    let first = "automatic-chooser-seen";
+    store.claim_notification(first, now).map_err(text)?;
+    let seen = store.claimed_at(first).map_err(text)?;
+    if seen.is_none_or(|at| now.duration_since(at) < OLD_SESSIONS_END)
+        || !store
+            .claim_notification("automatic-chooser", now)
+            .map_err(text)?
+    {
+        return Ok(());
+    }
     let old = |c: &ChooserConfig| {
         c.enabled
             && c.provider == DEFAULT_CHOOSER_PROVIDER
             && c.cli_model_id == FORMER_CHOOSER_MODEL.trim()
     };
-    if !matches!(
-        store.claim_notification("automatic-chooser", Timestamp::now()),
-        Ok(true)
-    ) || !path.exists()
-        || !Config::load(path).is_ok_and(|cfg| old(&cfg.chooser))
-    {
-        return;
+    if !path.exists() || !Config::load(path).is_ok_and(|cfg| old(&cfg.chooser)) {
+        return Ok(());
     }
-    let edit = ConfigEdit::SetChooserModel {
-        provider: AUTO_CHOOSER.to_string(),
-        cli_model_id: String::new(),
-    };
-    if let Err(err) = apply(path, &edit) {
-        eprintln!("swarmyard: could not set the automatic choice of Pacer AI: {err}");
-    }
+    apply(
+        path,
+        &ConfigEdit::SetChooserModel {
+            provider: AUTO_CHOOSER.to_string(),
+            cli_model_id: String::new(),
+        },
+    )
 }
 
 /// Edit the config at `path`, keeping comments and formatting, or explain in one

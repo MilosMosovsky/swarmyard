@@ -1303,7 +1303,12 @@ fn plan_instructions_links(
                         let data = r.read(target.path).map_err(|e| {
                             InstallError::Message(format!("read {}: {e}", target.path))
                         })?;
-                        if let Some((after, says)) = with_dispatch(&data, target) {
+                        if std::str::from_utf8(&data).is_err() {
+                            // Writing it back as text would change its bytes.
+                            if !file_already_loads_dispatch(&data, target.style) {
+                                notices.push(instructions_notice(home, target));
+                            }
+                        } else if let Some((after, says)) = with_dispatch(&data, target) {
                             #[cfg(unix)]
                             let mode = {
                                 use cap_std::fs::PermissionsExt;
