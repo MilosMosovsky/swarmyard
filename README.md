@@ -1,8 +1,10 @@
 <div align="center">
 
+# Swarmyard
+
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
-  <img alt="Swarmyard" src="assets/wordmark.svg" width="340">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.webp">
+  <img alt="A MacBook with Swarmyard: a terminal that started a swarm, the menu bar popup with the usage of three providers, and a card with three running agents" src="assets/readme/hero-light.webp" width="900">
 </picture>
 
 <h3>The harness for the AI subscriptions you already have.</h3>
@@ -13,13 +15,6 @@ Swarmyard turns Claude Code, Codex and Antigravity into one team. It routes ever
 [![License: MIT](https://img.shields.io/badge/license-MIT-2F55B7)](LICENSE)
 
 [Install](#install) · [Router](#the-right-model-for-every-task) · [Swarms](docs/swarms.md) · [Configuration](docs/configuration.md) · [Reference](docs/reference.md) · [Security](SECURITY.md)
-
-<br>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.webp">
-  <img alt="A MacBook with Swarmyard: a terminal that started a swarm, the menu bar popup with the usage of three providers, and a card with three running agents" src="assets/readme/hero-light.webp" width="900">
-</picture>
 
 </div>
 

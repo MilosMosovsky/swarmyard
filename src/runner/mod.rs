@@ -499,6 +499,21 @@ pub(crate) mod test_support {
             self.set_env("PATH", joined);
         }
 
+        /// All three CLIs are installed, whatever this computer has. They do
+        /// nothing. Keep the folder as long as the guard.
+        pub(crate) fn install_clis(&mut self) -> tempfile::TempDir {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().expect("folder for the CLIs");
+            for name in ["claude", "codex", "agy"] {
+                let file = dir.path().join(name);
+                std::fs::write(&file, "#!/bin/sh\nexit 1\n").expect("write a CLI");
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                    .expect("make it runnable");
+            }
+            self.prepend_path(dir.path());
+            dir
+        }
+
         pub(crate) fn remove_env(&mut self, key: &str) {
             self.remember_env(key);
             // SAFETY: serialized under `ENV_LOCK` for the lifetime of this guard.

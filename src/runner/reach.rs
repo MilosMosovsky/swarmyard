@@ -32,6 +32,11 @@ const SYSTEM: &[&str] = &[
     "/private/var/db/xcode_select_link",
     "/private/var/select",
     "/dev",
+    // Linux. On a Mac these are links or do not exist.
+    "/lib",
+    "/lib64",
+    "/usr/lib64",
+    "/etc",
 ];
 const HOMEBREW: &[&str] = &["/opt/homebrew", "/usr/local"];
 /// Not all of it: in `var` and `etc`, services keep data and passwords.
@@ -404,7 +409,7 @@ mod tests {
         for shut in ["/Users", "/private", "/Library"] {
             assert!(has("denyRead", Path::new(shut)) || !Path::new(shut).is_dir());
         }
-        assert!(!has("denyRead", Path::new("/etc")));
+        assert!(!has("denyRead", Path::new("/etc")) || has("allowRead", Path::new("/etc")));
         assert!(has("allowRead", &top) && has("allowRead", &dir));
         assert!(!has("allowRead", Path::new("/Users")));
         assert!(has("denyWrite", &keep));

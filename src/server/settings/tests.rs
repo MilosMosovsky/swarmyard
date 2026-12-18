@@ -213,6 +213,8 @@ async fn an_agent_may_lower_a_swarms_limit_but_not_raise_it() {
 
 #[tokio::test]
 async fn show_change_and_undo_work_through_the_one_editor() {
+    let mut guard = crate::runner::test_support::ProcessGuard::acquire();
+    let _clis = guard.install_clis();
     let rig = rig();
     let client = connect(rig.server(ToolMode::Full)).await;
 

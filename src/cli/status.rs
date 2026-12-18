@@ -287,6 +287,8 @@ mod tests {
         use jiff::SignedDuration;
         use tempfile::TempDir;
 
+        let mut guard = crate::runner::test_support::ProcessGuard::acquire();
+        let _clis = guard.install_clis();
         let dir = TempDir::new().unwrap();
         let cfg_path = dir.path().join("config.yaml");
         std::fs::write(&cfg_path, crate::config::DEFAULT_YAML).unwrap();

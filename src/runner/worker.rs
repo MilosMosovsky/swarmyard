@@ -270,9 +270,9 @@ impl CliWorkers {
         };
 
         let group = Group::new(GRACE)?;
-        let mut child = group
-            .spawn(&mut cmd)
-            .map_err(|e| RunnerError::Invalid(format!("start {}: {e}", spec.cli.product())))?;
+        let mut child = group.spawn(&mut cmd).map_err(|e| {
+            RunnerError::Invalid(format!("{} could not be started: {e}", spec.cli.product()))
+        })?;
         if let Some(mut stdin) = child.stdin.take() {
             thread::spawn(move || {
                 let _ = stdin.write_all(&input);
