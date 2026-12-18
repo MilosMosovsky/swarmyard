@@ -460,6 +460,11 @@ struct ClaudeEntry {
     origin: Option<ClaudeOrigin>,
     #[serde(default)]
     message: Option<ClaudeMessage>,
+    /// Of a `call-started` entry: the tool and the id of its call.
+    #[serde(default)]
+    name: String,
+    #[serde(rename = "toolUseId", default)]
+    tool_use_id: String,
 }
 
 #[derive(Deserialize)]
@@ -537,6 +542,20 @@ fn claude_scan(file: &mut File) -> std::io::Result<Scan> {
             });
             return false;
         }
+        let mut called = |name: &str, id: &str| {
+            if is_claude_plan_tool(name) && answered.contains(id) {
+                scan.planned = true;
+            }
+            if name.ends_with(SWARM_START_SUFFIX) {
+                scan.swarm_started = true;
+            }
+        };
+        // After it has compacted a conversation within a turn, Claude Code writes
+        // the messages only when the turn ends, but each call as it starts.
+        if entry.entry_type == "call-started" {
+            called(&entry.name, &entry.tool_use_id);
+            return true;
+        }
         if entry.entry_type != "assistant" {
             return true;
         }
@@ -546,16 +565,8 @@ fn claude_scan(file: &mut File) -> std::io::Result<Scan> {
         let Ok(blocks) = serde_json::from_str::<Vec<ClaudeBlock>>(content.get()) else {
             return true;
         };
-        for block in blocks {
-            if block.block_type != "tool_use" {
-                continue;
-            }
-            if is_claude_plan_tool(&block.name) && answered.contains(&block.id) {
-                scan.planned = true;
-            }
-            if block.name.ends_with(SWARM_START_SUFFIX) {
-                scan.swarm_started = true;
-            }
+        for block in blocks.iter().filter(|b| b.block_type == "tool_use") {
+            called(&block.name, &block.id);
         }
         true
     })?;
@@ -1000,6 +1011,10 @@ mod tests {
     const HUMAN: &str =
         r#"{"type":"user","origin":{"kind":"human"},"message":{"content":"do it"}}"#;
     const TASK: &str = r#"{"type":"user","origin":{"kind":"task-notification"},"message":{"content":"a \"human\" wrote mcp__swarmyard__plan"}}"#;
+    // What Claude Code writes in place of the messages until the turn ends.
+    const STARTED: &str = r#"{"type":"call-started","toolUseId":"t1","name":"mcp__swarmyard__plan","input":{"steps":[]}}"#;
+    const BLOB_CALL: &str = r#"{"type":"api-request-blob","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"mcp__swarmyard__plan"}]}}"#;
+    const BLOB_ANSWER: &str = r#"{"type":"api-request-blob","message":{"role":"user","content":[{"tool_use_id":"t1","type":"tool_result","content":"{}"}]}}"#;
     const CALL: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__swarmyard__plan"}]}}"#;
     const ANSWER: &str = r#"{"type":"user","message":{"content":[{"tool_use_id":"t1","type":"tool_result","content":"{}"}]}}"#;
     const STATUS: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__swarmyard__status"}]}}"#;
@@ -1123,6 +1138,22 @@ mod tests {
                 true,
             ),
             ("plan not answered yet", &[HUMAN, CALL], true),
+            (
+                "planned after a compaction within the turn",
+                &[HUMAN, STARTED, BLOB_ANSWER],
+                false,
+            ),
+            ("started, not answered yet", &[HUMAN, STARTED], true),
+            (
+                "started for an older message",
+                &[STARTED, BLOB_ANSWER, HUMAN],
+                true,
+            ),
+            (
+                "old messages written again are no new plan",
+                &[HUMAN, BLOB_CALL, BLOB_ANSWER],
+                true,
+            ),
             ("only status", &[HUMAN, STATUS, ANSWER], true),
             ("unattended and never planned", &[TASK], true),
         ];
