@@ -56,6 +56,7 @@ pub struct Snapshot {
     /// Why the last refresh failed, until one succeeds.
     pub refresh_error: Option<String>,
     pub autostart: bool,
+    pub version: &'static str,
     /// When each quota is likely to run out; a quota may have no entry.
     pub forecasts: Vec<Forecast>,
     /// Whether all providers together last; `None` when that cannot be told.
@@ -164,6 +165,7 @@ impl Tray {
             refreshing: self.refreshing,
             refresh_error: self.refresh_error.clone(),
             autostart: self.autostart,
+            version: swarmyard::VERSION,
             forecasts: self.reading.forecasts.clone(),
             config: self.reading.config.clone(),
             swarm: SwarmSnapshot {

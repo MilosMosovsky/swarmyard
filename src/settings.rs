@@ -213,6 +213,7 @@ pub fn describe(cfg: &Config) -> Vec<Setting> {
     ));
     out.push(setting("Usage records", on_off(cfg.usage.enabled)));
     out.push(setting("Live card", on_off(cfg.app.live_card)));
+    out.push(setting("Automatic updates", on_off(cfg.app.auto_update)));
     out
 }
 
@@ -386,6 +387,11 @@ pub const CHANGES: &[ChangeKind] = &[
         op: "set_live_card",
         does: "Show a small card in the app while agents are at work, or not.",
         example: r#"{"op":"set_live_card","enabled":false}"#,
+    },
+    ChangeKind {
+        op: "set_auto_update",
+        does: "Install new releases of Swarmyard by themselves, or only when asked.",
+        example: r#"{"op":"set_auto_update","enabled":false}"#,
     },
 ];
 

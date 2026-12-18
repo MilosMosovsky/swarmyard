@@ -32,6 +32,7 @@ pub struct ConfigView {
     pub can_undo: bool,
     /// Whether the live card shows; `None` while the file cannot be read.
     pub live_card: Option<bool>,
+    pub auto_update: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -338,6 +339,7 @@ fn from_config(path: String, cfg: &Config) -> ConfigView {
         pace_slack: cfg.pace_slack,
         can_undo: false,
         live_card: Some(cfg.app.live_card),
+        auto_update: Some(cfg.app.auto_update),
     }
 }
 
@@ -876,6 +878,7 @@ advisor:
             "pace_slack",
             "can_undo",
             "live_card",
+            "auto_update",
         ] {
             assert!(obj.contains_key(key), "{key}");
         }

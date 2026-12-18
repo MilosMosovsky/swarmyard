@@ -13,6 +13,7 @@ pub mod serve;
 pub mod status;
 pub mod swarm;
 pub mod uninstall;
+pub mod update;
 pub mod usage;
 
 use crate::advice::{DesktopNotifier, Notifier};
@@ -509,7 +510,12 @@ const COMMANDS: &[CommandDef] = &[
     CommandDef {
         name: "collect",
         summary: "take one usage snapshot per provider",
-        run: collect::run,
+        run: update::collect_then_update,
+    },
+    CommandDef {
+        name: "update",
+        summary: "install the latest release: update [--check]",
+        run: update::run,
     },
     CommandDef {
         name: "status",

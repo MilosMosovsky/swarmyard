@@ -51,6 +51,7 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard redeem codex [--credit ID]` | Redeem a free Codex quota reset credit |
 | `swarmyard usage [--days N] [--json] [--clear]` | Show the usage records of the last days, or delete them |
 | `swarmyard config` | Print the built-in default `config.yaml` |
+| `swarmyard update [--check]` | Install the latest release, or only look for it |
 | `swarmyard version` | Print the version (also `--version`) |
 
 ## Planning your own subagents

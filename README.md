@@ -112,10 +112,11 @@ Every subscription has its own weekly limit and its own reset. The app puts them
 
 ## Install
 
-You need macOS or Linux, [Rust](https://rustup.rs) 1.89 or newer, and at least one of Claude Code, Codex CLI and Antigravity CLI, signed in. The menu bar app is for macOS.
+You need macOS or Linux and at least one of Claude Code, Codex CLI and Antigravity CLI, signed in. The menu bar app is for macOS.
 
 ```sh
-cargo install --git https://github.com/MilosMosovsky/swarmyard swarmyard
+# the command and the menu bar app; on Linux leave out "-s -- --app"
+curl -fsSL https://raw.githubusercontent.com/MilosMosovsky/swarmyard/main/scripts/install.sh | sh -s -- --app
 
 swarmyard sync --dry-run   # shows every change it would make
 swarmyard sync             # connects the CLIs it finds
@@ -125,7 +126,9 @@ swarmyard collect          # first look at your usage
 
 Restart the sessions you have open, then ask for a swarm. Your settings files are backed up before they are changed, and `swarmyard uninstall` takes everything out again.
 
-[Build the app, keep usage fresh, uninstall →](docs/install.md)
+Swarmyard then keeps itself up to date from signed releases. You can turn that off.
+
+[Downloads, updates, building it yourself, uninstall →](docs/install.md)
 
 ## Good to know
 

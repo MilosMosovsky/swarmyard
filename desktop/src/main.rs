@@ -13,6 +13,7 @@ mod refresh;
 mod summary;
 mod swarm_view;
 mod tray;
+mod update;
 mod usage_view;
 
 use tauri_plugin_autostart::MacosLauncher;
@@ -28,6 +29,7 @@ fn main() {
             MacosLauncher::LaunchAgent,
             None,
         ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             commands::snapshot,
             commands::refresh,
@@ -54,6 +56,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             tray::start(app.handle())?;
+            update::start(app.handle());
             Ok(())
         })
         .build(tauri::generate_context!())

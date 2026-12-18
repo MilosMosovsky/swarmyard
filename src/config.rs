@@ -372,11 +372,17 @@ pub struct AppConfig {
     /// Show a small card while agents are at work.
     #[serde(default = "yes")]
     pub live_card: bool,
+    /// Install new releases of the app and of the command by themselves.
+    #[serde(default = "yes")]
+    pub auto_update: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { live_card: true }
+        Self {
+            live_card: true,
+            auto_update: true,
+        }
     }
 }
 

@@ -28,6 +28,7 @@ pub mod store;
 pub mod supervise;
 pub mod swarm;
 pub mod trigger;
+pub mod update;
 pub mod usage;
 
 use std::future::Future;

@@ -159,6 +159,10 @@ pub enum ConfigEdit {
     SetUsageEnabled {
         enabled: bool,
     },
+    /// Whether new releases are installed without asking.
+    SetAutoUpdate {
+        enabled: bool,
+    },
     /// Whether the app shows a card while agents are at work.
     SetLiveCard {
         enabled: bool,
@@ -457,6 +461,7 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
         }
         ConfigEdit::SetKeyword { word, on } => plan_set_keyword(cfg, word, *on),
         ConfigEdit::SetUsageEnabled { enabled } => Ok(vec![flag(&["usage", "enabled"], *enabled)]),
+        ConfigEdit::SetAutoUpdate { enabled } => Ok(vec![flag(&["app", "auto_update"], *enabled)]),
         ConfigEdit::SetLiveCard { enabled } => Ok(vec![flag(&["app", "live_card"], *enabled)]),
     }
 }

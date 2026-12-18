@@ -615,6 +615,14 @@ function renderHome(config) {
     live.prepend(el('span', 'identity', 'Live card'));
     settings.append(live);
   }
+  if (typeof config.auto_update === 'boolean') {
+    const updates = toggle('auto-update', 'Automatic updates', config.auto_update,
+      () => save([{ op: 'set_auto_update', enabled: !config.auto_update }]));
+    updates.className = 'line';
+    updates.prepend(el('span', 'identity', 'Automatic updates'));
+    updates.title = 'Swarmyard ' + snapshot.version;
+    settings.append(updates);
+  }
   const here = (config.providers || []).filter(p => isHere(config, p.name));
   const count = here.length;
   const on = here.filter(p => p.enabled).length || 0;

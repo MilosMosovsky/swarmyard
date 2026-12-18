@@ -21,6 +21,7 @@ pub use answer::{Item, Judgement, Verdict};
 pub use budget::SwarmLimits;
 pub use engine::run_engine;
 pub use plan::{PlanStepSpec, RepeatSpec, RepeatUntil, ReturnType, StartRequest};
+pub(crate) use store::running;
 pub use store::{FinishedNotice, SwarmState, SwarmView, TaskState, TaskView, name_of};
 
 use crate::advice::Notifier;

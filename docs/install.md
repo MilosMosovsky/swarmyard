@@ -1,12 +1,33 @@
 # Install and set up
 
-You need [Rust](https://rustup.rs) 1.89 or newer. There are no ready-made downloads yet.
+On a Mac, with the menu bar app:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/MilosMosovsky/swarmyard/main/scripts/install.sh | sh -s -- --app
+```
+
+On Linux, or without the app:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/MilosMosovsky/swarmyard/main/scripts/install.sh | sh
+```
+
+The script downloads the [latest release](https://github.com/MilosMosovsky/swarmyard/releases/latest), compares it with the list of checksums, and puts the command in `~/.local/bin` and the app in `/Applications`. `SWARMYARD_BIN_DIR`, `SWARMYARD_APP_DIR` and `SWARMYARD_VERSION` change that.
+
+With [Rust](https://rustup.rs) 1.89 or newer you can build the command yourself. The last word matters: the repository also holds the app.
 
 ```sh
 cargo install --git https://github.com/MilosMosovsky/swarmyard swarmyard
 ```
 
-The last word matters: the repository also holds the menu bar app.
+## Updates
+
+Swarmyard updates itself from the releases on GitHub. Every release is signed, and nothing is replaced unless the signature is right.
+
+- **The app** looks for a new version every six hours, installs it, and restarts when its window and the live card are closed.
+- **The command** looks once a day, as part of `swarmyard collect`, and never while a swarm is running. `swarmyard update` does it now, and `swarmyard update --check` only looks. Sessions that are open use the new version after a restart.
+
+Turn it off in the app under **Settings**, **Automatic updates**, or with `app: {auto_update: false}` in the config. A copy from Homebrew or from a source folder is never replaced.
 
 ## Connect your CLIs
 
@@ -61,7 +82,7 @@ Pacing is only as good as the last reading, so run `swarmyard collect` every 30 
 <dict>
   <key>Label</key><string>local.swarmyard.collect</string>
   <key>ProgramArguments</key>
-  <array><string>/Users/you/.cargo/bin/swarmyard</string><string>collect</string></array>
+  <array><string>/Users/you/.local/bin/swarmyard</string><string>collect</string></array>
   <key>StartInterval</key><integer>1800</integer>
   <key>RunAtLoad</key><true/>
 </dict>
@@ -71,7 +92,7 @@ Pacing is only as good as the last reading, so run `swarmyard collect` every 30 
 On Linux, a cron line does the same:
 
 ```sh
-*/30 * * * * $HOME/.cargo/bin/swarmyard collect
+*/30 * * * * $HOME/.local/bin/swarmyard collect
 ```
 
 ### The app (macOS)
@@ -92,14 +113,9 @@ The app rereads the swarmyard database every minute. It does not collect on a sc
 
 The **Usage** page starts with one line for all providers together: whether they last at the rate you use them now, or when none would be left and when the first one is back. It assumes that the work of a provider that runs out moves to the others, and counts every plan as equally large.
 
-Build it with the [Tauri CLI](https://tauri.app/reference/cli/):
+To build it yourself, run `cargo install tauri-cli --locked` and `cd desktop && cargo tauri build --bundles app`, and move `target/release/bundle/macos/Swarmyard.app` to `/Applications`.
 
-```sh
-cargo install tauri-cli --locked
-cd desktop && cargo tauri build --bundles app
-```
-
-Move `target/release/bundle/macos/Swarmyard.app` to `/Applications` before you turn on **Open at login**. The app is not signed yet. If macOS blocks a copy you downloaded, choose **Open Anyway** in System Settings → Privacy & Security, or run:
+The app is not notarized by Apple yet. The install script is not affected. If macOS blocks a copy you downloaded in the browser, choose **Open Anyway** in System Settings → Privacy & Security, or run:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Swarmyard.app
@@ -128,5 +144,6 @@ swarmyard uninstall --reset-instructions
 Then run `claude mcp remove -s user swarmyard`, unload and delete the `collect` schedule if you set one up, remove `~/.local/state/swarmyard/` (once you no longer need `originals/` or `before-reset-*`) and `~/.config/swarmyard/`, and remove the binary:
 
 ```sh
-cargo uninstall swarmyard
+rm ~/.local/bin/swarmyard    # or: cargo uninstall swarmyard
+rm -r /Applications/Swarmyard.app
 ```

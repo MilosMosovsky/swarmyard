@@ -69,6 +69,10 @@ Your own Claude Code, Codex or Antigravity session can read and change the routi
 
 Two things cannot be done this way, on purpose: turning on paid usage, and putting a premium model such as `fable` into a task. Edit the config file yourself for those. Workers, advisors and swarm tasks never see these tools.
 
+## Updates
+
+New releases are installed by themselves. `app: {auto_update: false}` in the config turns that off; see [Updates](install.md#updates).
+
 ## Usage records
 
 Swarmyard keeps a short record of every MCP tool call: the tool, which CLI called it, the project folder, whether it worked, how long it took, and for `plan` the kind, difficulty, model and provider of each step. It never keeps what you asked, prompts, messages, tokens or error texts, and it stays in the local database. Records older than 90 days are deleted when `swarmyard collect` runs. A record that cannot be written never makes a tool call fail or wait.

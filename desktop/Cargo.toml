@@ -1,6 +1,6 @@
 [package]
 name = "swarmyard-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -19,11 +19,10 @@ tauri-build = { version = "2.6.3", features = [] }
 jiff = "0.2"
 swarmyard = { path = ".." }
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 tauri = { version = "2.11.6", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-autostart = "2.5.1"
-
-[dev-dependencies]
-serde_json = "1.0"
+tauri-plugin-updater = "2"
 
 # The menu bar item draws itself with AppKit. These are the crates, and a subset
 # of the features, that tauri's tray already uses, so the lock file only gains

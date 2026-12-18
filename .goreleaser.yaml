@@ -33,31 +33,26 @@ archives:
 checksum:
   name_template: checksums.txt
   algorithm: sha256
+  extra_files:
+    - glob: ./target/release-app/Swarmyard_*
 
-changelog:
-  sort: asc
-  use: git
-  groups:
-    - title: Features
-      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
-      order: 0
-    - title: Fixes
-      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
-      order: 1
-    - title: Other
-      order: 999
-  filters:
-    exclude:
-      - '^docs?:'
-      - '^test:'
-      - '^chore:'
-      - "Merge pull request"
+# With the key of the app's updates, so `swarmyard update` checks one signature
+# for everything.
+signs:
+  - artifacts: checksum
+    cmd: bunx
+    args: ["@tauri-apps/cli@2.13.1", signer, sign, "${artifact}"]
+    signature: "${artifact}.sig"
+    output: true
 
 release:
   github:
     owner: MilosMosovsky
     name: swarmyard
   prerelease: auto
+  extra_files:
+    - glob: ./target/release-app/Swarmyard_*
+    - glob: ./target/release-app/latest.json
 
 # Homebrew: casks are GoReleaser's current mechanism ('brews' is deprecated).
 # Published only when HOMEBREW_TAP_GITHUB_TOKEN is set and the tag is not a
