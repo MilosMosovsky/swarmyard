@@ -4,13 +4,14 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use swarmyard::config::{
-    Config, ConfigError, DEFAULT_CHOOSER_PROVIDER, KNOWN_EFFORTS, ModelConfig, ModelEntry,
-    ModelUse, TIERS, by_preference, default_model_name, default_quotas_for_provider,
+    AUTO_CHOOSER, Config, ConfigError, DEFAULT_CHOOSER_PROVIDER, KNOWN_EFFORTS, ModelConfig,
+    ModelEntry, ModelUse, TIERS, by_preference, default_model_name, default_quotas_for_provider,
     is_agy_model_id, provider_rank, quota_choices_for_provider, split_agy_effort_suffix,
 };
 use swarmyard::config_edit;
 use swarmyard::installed;
 use swarmyard::settings::{self, AdvisorView};
+use swarmyard::store::{Store, default_db_path};
 use swarmyard::trigger::{self, KeywordsView};
 
 const DEFAULT_DIFFICULTY: &str = "default";
@@ -102,6 +103,8 @@ pub struct ChooserView {
     pub enabled: bool,
     pub provider: String,
     pub cli_model_id: String,
+    /// Who picks now when the choice is automatic.
+    pub found: Option<ChooserOptionView>,
     pub options: Vec<ChooserOptionView>,
 }
 
@@ -130,7 +133,9 @@ pub fn load_all(path: &Path) -> Loaded {
         Ok(cfg) => suggested_models_for(cfg, &discovered),
         Err(_) => Vec::new(),
     };
+    let found = loaded.as_ref().ok().and_then(found_chooser);
     let mut view = describe(path, home.as_deref().map(Path::new), loaded);
+    view.chooser.found = found;
     view.suggested_models = suggested;
     view.can_undo = config_edit::can_undo(path);
     // Offer only what would work, but always show the current choice.
@@ -138,6 +143,7 @@ pub fn load_all(path: &Path) -> Loaded {
     let current = (chooser.provider.clone(), chooser.cli_model_id.clone());
     chooser.options.retain(|o| {
         (&o.provider, &o.cli_model_id) == (&current.0, &current.1)
+            || o.provider == AUTO_CHOOSER
             || swarmyard::chooser::can_run_on(&o.provider)
     });
     Loaded {
@@ -146,6 +152,18 @@ pub fn load_all(path: &Path) -> Loaded {
         swarm_keywords,
         usage_enabled,
     }
+}
+
+/// Who picks when that is left to Swarmyard.
+fn found_chooser(cfg: &Config) -> Option<ChooserOptionView> {
+    let store = Store::open_read_only_or_empty(default_db_path()).ok()?;
+    let readings = store.view(|tx| tx.latest_readings()).ok()?;
+    let found = swarmyard::chooser::resolved(cfg, &readings, |_| true);
+    (found.enabled && found != cfg.chooser).then(|| ChooserOptionView {
+        label: label_for_cli_model(cfg, &found.provider, &found.cli_model_id),
+        provider: found.provider,
+        cli_model_id: found.cli_model_id,
+    })
 }
 
 /// A failed load keeps the path and the error and leaves every list empty.
@@ -332,6 +350,7 @@ fn from_config(path: String, cfg: &Config) -> ConfigView {
             enabled: cfg.chooser.enabled,
             provider: cfg.chooser.provider.clone(),
             cli_model_id: cfg.chooser.cli_model_id.clone(),
+            found: None,
             options: chooser_options(cfg),
         },
         advisor: settings::advisor_view(cfg),
@@ -449,6 +468,14 @@ fn chooser_options(cfg: &Config) -> Vec<ChooserOptionView> {
             o.cli_model_id.clone(),
         )
     });
+    out.insert(
+        0,
+        ChooserOptionView {
+            provider: AUTO_CHOOSER.to_string(),
+            cli_model_id: String::new(),
+            label: "Automatic".to_string(),
+        },
+    );
     out
 }
 
@@ -923,8 +950,9 @@ chooser:
   cli_model_id: alpha-1
 ";
         let cv = view(custom);
+        assert_eq!(cv.chooser.options[0].provider, AUTO_CHOOSER);
         assert_eq!(
-            cv.chooser.options,
+            cv.chooser.options[1..],
             vec![ChooserOptionView {
                 provider: "claude".into(),
                 cli_model_id: "alpha-1".into(),
@@ -1095,6 +1123,7 @@ advisor:
                         credits: Vec::new(),
                         available_credits: 0,
                         newer_err: String::new(),
+                        plan: String::new(),
                     },
                 )]),
                 pending: Vec::new(),

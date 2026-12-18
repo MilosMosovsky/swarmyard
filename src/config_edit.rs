@@ -10,9 +10,9 @@
 //! alone. Writes are atomic (temp file, fsync, rename) under a lock file.
 
 use crate::config::{
-    AdvisorWho, CHOOSER_PROVIDERS, Config, DEFAULT_DIFFICULTY, DEFAULT_YAML, DIFFICULTIES,
-    EFFORT_AUTO, KNOWN_EFFORTS, MAX_DESCRIPTION_CHARS, MAX_SWARM_WEEKLY_SHARE, ModelConfig,
-    ModelEntry, ModelUse, TIERS, default_quotas_for_provider, is_agy_model_id,
+    AUTO_CHOOSER, AdvisorWho, CHOOSER_PROVIDERS, Config, DEFAULT_DIFFICULTY, DEFAULT_YAML,
+    DIFFICULTIES, EFFORT_AUTO, KNOWN_EFFORTS, MAX_DESCRIPTION_CHARS, MAX_SWARM_WEEKLY_SHARE,
+    ModelConfig, ModelEntry, ModelUse, TIERS, default_quotas_for_provider, is_agy_model_id,
     split_agy_effort_suffix,
 };
 use schemars::JsonSchema;
@@ -385,6 +385,18 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
             provider,
             cli_model_id,
         } => {
+            if provider == AUTO_CHOOSER {
+                return Ok(vec![
+                    Plan {
+                        path: vec![s("chooser"), s("provider")],
+                        leaf: Leaf::Scalar(scalar(provider)),
+                    },
+                    Plan {
+                        path: vec![s("chooser"), s("cli_model_id")],
+                        leaf: Leaf::Remove,
+                    },
+                ]);
+            }
             if !CHOOSER_PROVIDERS.contains(&provider.as_str())
                 && !cfg.providers.contains_key(provider)
             {

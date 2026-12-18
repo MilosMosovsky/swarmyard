@@ -1,6 +1,6 @@
 {
   "identifier": "live",
-  "description": "The live card: its own commands, and listening for the live event.",
+  "description": "The live card: its own commands, setting up the coding agents, and listening for the live event.",
   "windows": ["live"],
   "permissions": [
     "allow-live-snapshot",
@@ -8,6 +8,10 @@
     "allow-live-hide",
     "allow-live-pointed",
     "allow-live-open",
+    "allow-setup-snapshot",
+    "allow-setup-close",
+    "allow-setup-open",
+    "allow-sync-clis",
     "core:event:allow-listen",
     "core:event:allow-unlisten"
   ]

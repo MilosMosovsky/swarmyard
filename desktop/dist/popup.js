@@ -120,11 +120,13 @@ function bar(used, target) {
   return node;
 }
 
-function numbers(account, quotaName) {
+const quotaName = quota => quota.monthly ? 'Monthly' : label(quota.quota);
+
+function numbers(account, name) {
   const { used_pct: used, line_pct: target, resets_at } = account;
   const reset = Date.parse(resets_at);
   const row = group('row numbers');
-  if (quotaName) row.append(el('span', '', label(quotaName)));
+  if (name) row.append(el('span', '', name));
   row.append(el('strong', '', finite(used) ? percent.format(used) + '% used' : 'Usage unknown'));
   if (finite(target)) {
     const even = el('span', 'legend', 'On track: ' + percent.format(target) + '%');
@@ -154,7 +156,7 @@ function showAccount(section, provider, quota, account, first, primary) {
   const ahead = primary ? gap(quota) : account?.ahead;
   const box = first ? section : group('extra ' + pace(ahead));
   const parts = [];
-  if (!first && primary) parts.push(label(quota.quota));
+  if (!first && primary) parts.push(quotaName(quota));
   if (key) parts.push(key);
   if (account?.inactive) parts.push('Inactive');
   else if (key) parts.push('Active');
@@ -178,7 +180,7 @@ function showAccount(section, provider, quota, account, first, primary) {
     section.append(box);
   }
   if (account) {
-    box.append(bar(account.used_pct, account.line_pct), numbers(account, first ? quota.quota : ''));
+    box.append(bar(account.used_pct, account.line_pct), numbers(account, first ? quotaName(quota) : ''));
   }
   const stopped = Date.parse(quota.stopped_until);
   if (first && stopped > now) {
@@ -604,9 +606,10 @@ function renderHome(config) {
   const settings = group('list settings');
   if (chooser) {
     const current = chooser.options?.find(option => isChosen(chooser, option));
-    const picks = chooser.enabled && isHere(config, chooser.provider);
-    settings.append(setting('chooser', 'Pacer AI',
-      picks ? current?.label || chooser.cli_model_id : 'Off', picks && chooser.provider));
+    const { found } = chooser;
+    const picks = chooser.enabled && (found || isHere(config, chooser.provider));
+    settings.append(setting('chooser', 'Pacer AI', !picks ? 'Off'
+      : found ? 'Automatic, ' + found.label : current?.label || chooser.cli_model_id, picks && (found || chooser).provider));
   }
   if (advisor) settings.append(setting('advisor', 'Advisor', advisor.enabled ? 'On' : 'Off'));
   if (typeof config.live_card === 'boolean') {
@@ -960,10 +963,11 @@ function renderChooser(chooser) {
     const { provider, cli_model_id } = option;
     const row = choice('choice-' + provider + '-' + cli_model_id, null, '', '', isChosen(chooser, option), () =>
       save([{ op: 'set_chooser_model', provider, cli_model_id }]));
-    row.lastChild.replaceWith(modelIdentity(option));
+    row.lastChild.replaceWith(provider === 'auto' ? el('span', 'identity', option.label) : modelIdentity(option));
     return row;
   }));
-  content.append(hint('Each pick uses a little of that provider’s quota.'));
+  content.append(hint('Automatic uses the cheapest model where you have the biggest plan' +
+    (chooser.found ? ', now ' + chooser.found.label : '') + '. Each pick uses a little of that provider’s quota.'));
 }
 
 function renderProviders(config) {
@@ -1537,6 +1541,7 @@ async function start() {
   try {
     await bridge.event.listen('snapshot', event => accept(event.payload));
     await bridge.event.listen('open-swarm', event => showSwarm(event.payload));
+    await bridge.event.listen('open-setup', () => showSwarm(null));
   } catch (error) {
     report(error);
   }

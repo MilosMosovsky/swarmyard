@@ -2,7 +2,7 @@
 
 use crate::BoxFuture;
 use crate::config::ClaudeAccount;
-use crate::provider::{ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window};
+use crate::provider::{ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, plan_size};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -27,6 +27,8 @@ pub struct OAuthCredentials {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: Option<Timestamp>,
+    /// The subscription, such as `default_claude_max_20x`.
+    pub plan: String,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -237,6 +239,7 @@ impl ClaudeReader {
         let mut windows = Vec::new();
         let mut hard_errors = Vec::new();
         let mut any_success = false;
+        let mut plan = String::new();
 
         for (acct, creds_res) in resolved.iter().zip(loaded_creds) {
             let active = acct.is_default
@@ -284,6 +287,12 @@ impl ClaudeReader {
             match self.client.fetch_usage(&creds.access_token).await {
                 Ok(resp) => {
                     any_success = true;
+                    // Of several accounts the biggest plan counts.
+                    if plan.is_empty()
+                        || plan_size("claude", &creds.plan) > plan_size("claude", &plan)
+                    {
+                        plan.clone_from(&creds.plan);
+                    }
                     windows.extend(parse_usage_windows(&resp, &acct.label, now, active));
                 }
                 Err(err) => {
@@ -313,6 +322,7 @@ impl ClaudeReader {
                 credits: Vec::new(),
                 available_credits: 0,
                 newer_err: String::new(),
+                plan: String::new(),
             };
         }
 
@@ -325,6 +335,7 @@ impl ClaudeReader {
             credits: Vec::new(),
             available_credits: 0,
             newer_err: String::new(),
+            plan,
         }
     }
 
@@ -581,8 +592,8 @@ pub fn parse_credentials_bytes(bytes: &[u8]) -> Result<Option<OAuthCredentials>,
         access_token: Option<String>,
         refresh_token: Option<String>,
         expires_at: Option<serde_json::Value>,
-        #[allow(dead_code)]
         subscription_type: Option<String>,
+        rate_limit_tier: Option<String>,
     }
 
     let parsed: CredentialsFile =
@@ -598,7 +609,9 @@ pub fn parse_credentials_bytes(bytes: &[u8]) -> Result<Option<OAuthCredentials>,
         None | Some(serde_json::Value::Null) => None,
         Some(v) => Some(parse_expires_at(&v)?),
     };
+    let plan = oauth.rate_limit_tier.or(oauth.subscription_type);
     Ok(Some(OAuthCredentials {
+        plan: plan.unwrap_or_default(),
         access_token,
         refresh_token,
         expires_at,
@@ -839,6 +852,7 @@ mod tests {
         creds.insert(
             dir1.clone(),
             Ok(Some(OAuthCredentials {
+                plan: String::new(),
                 access_token: "tok-1".into(),
                 refresh_token: Some("ref-1".into()),
                 expires_at: Some("2026-12-20T00:00:00Z".parse().unwrap()),
@@ -1015,6 +1029,7 @@ mod tests {
         creds.insert(
             acct1_dir.clone(),
             Ok(Some(OAuthCredentials {
+                plan: String::new(),
                 access_token: "other-tok".into(),
                 refresh_token: Some("other-ref".into()),
                 expires_at: None,
@@ -1185,6 +1200,7 @@ mod tests {
 
     fn valid_creds(token: &str) -> Result<Option<OAuthCredentials>, String> {
         Ok(Some(OAuthCredentials {
+            plan: String::new(),
             access_token: token.into(),
             refresh_token: None,
             expires_at: Some("2026-12-20T00:00:00Z".parse().unwrap()),

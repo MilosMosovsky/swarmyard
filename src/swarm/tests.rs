@@ -179,6 +179,7 @@ fn fresh(provider: &str, at: Timestamp, five_hour: f64, weekly: f64) -> Reading 
         credits: Vec::new(),
         available_credits: 0,
         newer_err: String::new(),
+        plan: String::new(),
     }
 }
 
@@ -1021,6 +1022,97 @@ fn a_paused_swarm_can_be_stopped_and_a_resume_never_undoes_a_stop() {
     assert_eq!(env.stored(id).state, SwarmState::Stopped);
     let resumed = control(&deps, id, Action::Resume).unwrap();
     assert_eq!(resumed.state, SwarmState::Running);
+}
+
+#[test]
+fn a_pause_lets_workers_finish_starts_nothing_new_and_waits_for_a_resume() {
+    let done = Arc::new(AtomicBool::new(false));
+    let runs = Arc::clone(&done);
+    let env = TestEnv::new(move |_, _| Fake::Runs(Arc::clone(&runs)));
+    let deps = env.deps();
+    let mut after = step("b");
+    after.after = vec!["a".into()];
+    let id = env.begin(vec![step("a"), after]);
+    let engine = {
+        let deps = deps.clone();
+        std::thread::spawn(move || run_engine(&deps, id).unwrap())
+    };
+    let wait_for = |what: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !what() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for(&|| env.workers.active.load(SeqCst) == 1);
+    let asked = control(&deps, id, Action::Pause).unwrap();
+    assert_eq!(
+        (asked.state, asked.why.as_str()),
+        (SwarmState::Running, "pausing")
+    );
+    // Taken back, and asked again.
+    assert_eq!(control(&deps, id, Action::Resume).unwrap().why, "");
+    control(&deps, id, Action::Pause).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(env.workers.active.load(SeqCst), 1, "its worker goes on");
+    done.store(true, SeqCst);
+    let paused = engine.join().unwrap();
+    assert_eq!(
+        (paused.state, paused.done, paused.resume_at),
+        (SwarmState::Paused, 1, None)
+    );
+    assert_eq!(env.workers.started.lock().unwrap().len(), 1);
+    revive(&deps);
+    assert_eq!(env.stored(id).state, SwarmState::Paused);
+
+    control(&deps, id, Action::Resume).unwrap();
+    let ended = finish(&env, id);
+    assert_eq!((ended.state, ended.done), (SwarmState::Done, 2));
+    assert!(control(&deps, id, Action::Pause).is_err());
+}
+
+#[test]
+fn a_swarm_that_waits_for_usage_no_longer_goes_on_by_itself_once_it_is_paused() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    for provider in ["claude", "codex"] {
+        env.read(fresh(provider, t0(), 90.0, 10.0));
+    }
+    let id = env.begin(vec![step("a")]);
+    assert!(finish(&env, id).resume_at.is_some());
+    let paused = control(&env.deps(), id, Action::Pause).unwrap();
+    assert_eq!(
+        (paused.state, paused.resume_at, paused.why.as_str()),
+        (SwarmState::Paused, None, PAUSED)
+    );
+}
+
+#[test]
+fn a_saved_swarm_starts_again_in_another_project_without_what_was_for_one_start() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    let deps = env.deps();
+    let mut request = env.request(vec![step("a")]);
+    request.include_untracked = true;
+    let id = start(&deps, request, Starter::default()).unwrap();
+    let id = id.swarm_id.unwrap();
+    finish(&env, id);
+    let folder = saved::folder(&env.repo.with_file_name("config.yaml"));
+    assert!(saved::list(&folder).is_empty());
+
+    let kept = save(&deps, &folder, id, " Weekly  Audit ", false).unwrap();
+    assert!(kept.path.ends_with("/swarms/weekly-audit.json"), "{kept:?}");
+    assert_eq!(saved::list(&folder), [kept]);
+    assert!(save(&deps, &folder, id, "weekly audit", false).is_err());
+    save(&deps, &folder, id, "weekly audit", true).unwrap();
+    for bad in ["", "../config", "a/b", "a.b"] {
+        assert!(save(&deps, &folder, id, bad, false).is_err(), "{bad}");
+    }
+
+    let other = env.repo.with_file_name("other");
+    let plan = saved::load(&folder, "Weekly audit", &other).unwrap();
+    assert_eq!((plan.workspace, plan.include_untracked), (other, false));
+    assert_eq!(plan.steps, vec![step("a")]);
+    saved::remove(&folder, "weekly audit").unwrap();
+    assert!(saved::load(&folder, "weekly audit", &env.repo).is_err());
 }
 
 /// Reasons are for people: product names, and nothing only a programmer knows.

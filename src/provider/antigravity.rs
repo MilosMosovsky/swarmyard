@@ -58,6 +58,7 @@ impl AntigravityReader {
             credits: Vec::new(),
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         };
 
         let raw = match (self.run)().await {

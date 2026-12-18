@@ -227,6 +227,13 @@ impl Store {
                     params![id, c.id, c.status, to_ms(c.expires_at)],
                 )?;
             }
+            if !reading.plan.is_empty() {
+                conn.execute(
+                    "INSERT INTO provider_plans(provider, plan) VALUES (?1, ?2) \
+                     ON CONFLICT(provider) DO UPDATE SET plan = excluded.plan",
+                    params![reading.provider, reading.plan],
+                )?;
+            }
             if reading.status == ReadingStatus::Ok {
                 conn.execute(
                     "DELETE FROM pending WHERE provider = ?1 AND created_at <= ?2",
@@ -303,6 +310,12 @@ impl Store {
         })
     }
 
+    /// Whether `claim_notification` had this key before.
+    pub fn is_claimed(&self, key: &str) -> Result<bool, StoreError> {
+        let found = "SELECT EXISTS(SELECT 1 FROM notifications WHERE key = ?1)";
+        self.view(|tx| Ok(tx.conn().query_row(found, params![key], |row| row.get(0))?))
+    }
+
     pub fn release_notification(&self, key: &str) -> Result<(), StoreError> {
         self.write_tx(|tx| {
             tx.conn()
@@ -368,6 +381,7 @@ impl<'a> Tx<'a> {
                     credits: Vec::new(),
                     available_credits,
                     newer_err: String::new(),
+                    plan: String::new(),
                 },
             ));
         }
@@ -397,11 +411,17 @@ impl<'a> Tx<'a> {
                         credits: Vec::new(),
                         available_credits: avail_credits,
                         newer_err: r.err,
+                        plan: String::new(),
                     };
                 }
             }
             r.windows = windows_of(self.conn, id)?;
             r.credits = credits_of(self.conn, id)?;
+            let plan = "SELECT plan FROM provider_plans WHERE provider = ?1";
+            r.plan = (self.conn)
+                .query_row(plan, params![r.provider], |row| row.get(0))
+                .optional()?
+                .unwrap_or_default();
             out.insert(r.provider.clone(), r);
         }
         Ok(out)
@@ -429,6 +449,7 @@ impl<'a> Tx<'a> {
                 credits: Vec::new(),
                 available_credits,
                 newer_err: String::new(),
+                plan: String::new(),
             });
         }
         Ok(out)
@@ -788,6 +809,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         };
         let resets = [
             t0().checked_add(SignedDuration::from_hours(29)).unwrap(),
@@ -803,6 +825,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         };
         for (i, &r) in resets.iter().enumerate() {
             latest.windows.push(Window {
@@ -829,6 +852,7 @@ mod tests {
             }],
             available_credits: 2,
             newer_err: String::new(),
+            plan: String::new(),
         };
         for r in [&old, &latest, &codex] {
             s.save_reading(r).unwrap();
@@ -878,6 +902,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         })
         .unwrap();
         let after = t0().checked_add(SignedDuration::from_mins(10)).unwrap();
@@ -892,6 +917,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         })
         .unwrap();
         let got: Vec<Pending> = s.view::<_, _, StoreError>(|tx| tx.pending()).unwrap();
@@ -993,6 +1019,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         })
         .unwrap();
         s.write_tx::<_, _, StoreError>(|tx| {
@@ -1156,6 +1183,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 1,
                 newer_err: String::new(),
+                plan: String::new(),
             },
             Reading {
                 provider: "codex".to_string(),
@@ -1166,6 +1194,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                plan: String::new(),
             },
             Reading {
                 provider: "codex".to_string(),
@@ -1176,6 +1205,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                plan: String::new(),
             },
             Reading {
                 provider: "claude".to_string(),
@@ -1186,6 +1216,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                plan: String::new(),
             },
             Reading {
                 provider: "antigravity".to_string(),
@@ -1196,6 +1227,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                plan: String::new(),
             },
             Reading {
                 provider: "antigravity".to_string(),
@@ -1206,6 +1238,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                plan: String::new(),
             },
         ];
         for r in &readings {

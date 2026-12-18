@@ -332,6 +332,7 @@ mod tests {
             available_credits: credits.len() as i64,
             credits,
             newer_err: String::new(),
+            plan: String::new(),
         }
     }
 
@@ -376,6 +377,7 @@ mod tests {
                     credits: Vec::new(),
                     available_credits: 0,
                     newer_err: String::new(),
+                    plan: String::new(),
                 }),
             }),
         );
@@ -399,6 +401,7 @@ mod tests {
                     credits: Vec::new(),
                     available_credits: 0,
                     newer_err: String::new(),
+                    plan: String::new(),
                 }),
             }),
         );
@@ -542,6 +545,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         };
         let desc = describe_reading(&ok_reading, now);
         assert!(desc.contains("claude ok:"));
@@ -557,6 +561,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         };
         let desc_fail = describe_reading(&failed, now);
         assert!(desc_fail.contains("codex failed: timed out"));

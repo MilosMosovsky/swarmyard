@@ -322,6 +322,7 @@ mod tests {
             available_credits: credits.len() as i64,
             credits,
             newer_err: String::new(),
+            plan: String::new(),
         }
     }
 

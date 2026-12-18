@@ -272,6 +272,24 @@ pub(crate) fn uninstall_with(
         |cur, made| Ok(remove_dispatch_block(&String::from_utf8_lossy(cur), made)),
     );
 
+    // The user's own instructions, where sync added to them.
+    for target in crate::install::INSTRUCTIONS_TARGETS {
+        if ctx.record(target.path).is_some() {
+            ctx.handle(
+                target.path,
+                &format!("Take Swarmyard's lines out of ~/{}", target.path),
+                |cur, _| {
+                    let text = String::from_utf8_lossy(cur);
+                    let rest = crate::install::without_dispatch(&text);
+                    Ok(match rest == text {
+                        true => Outcome::Keep,
+                        false => Outcome::Write(rest.into_bytes()),
+                    })
+                },
+            );
+        }
+    }
+
     // An untouched config created at first install is removed; any user edit is kept.
     ctx.handle(USER_CONFIG, "Remove Swarmyard's initial config", |_, _| {
         Ok(Outcome::Keep)

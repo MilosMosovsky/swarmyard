@@ -20,6 +20,7 @@ pub const OUTCOME_ALREADY_REDEEMED: &str = "alreadyRedeemed";
 const READ_METHOD: &str = "account/rateLimits/read";
 const CONSUME_METHOD: &str = "account/rateLimitResetCredit/consume";
 const WEEK: SignedDuration = SignedDuration::from_hours(7 * 24);
+const LONG: SignedDuration = SignedDuration::from_hours(6 * 24);
 
 #[derive(Debug, Error)]
 pub enum CodexError {
@@ -90,6 +91,7 @@ impl CodexClient {
             credits: Vec::new(),
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         };
 
         let raw = match self.call(READ_METHOD, None).await {
@@ -114,6 +116,21 @@ impl CodexClient {
         }
 
         out.windows = windows(&res, now);
+        out.plan = res.rate_limits.plan_type.clone().unwrap_or_default();
+        if !out.windows.iter().any(|w| w.ok) {
+            let sent = [&res.rate_limits.primary, &res.rate_limits.secondary];
+            let sent: Vec<String> = (sent.into_iter().flatten())
+                .map(|w| match w.window_duration_mins {
+                    Some(mins) => format!("{}% of {mins} minutes", w.used_percent),
+                    None => format!("{}% of an unnamed time", w.used_percent),
+                })
+                .collect();
+            out.err = format!(
+                "Codex names no limit that Swarmyard knows ({})",
+                sent.join(", ")
+            );
+            return out;
+        }
 
         if let Some(rc) = res.rate_limit_reset_credits {
             out.available_credits = rc.available_count;
@@ -332,6 +349,7 @@ struct RateLimits {
     primary: Option<RateLimitWindow>,
     secondary: Option<RateLimitWindow>,
     rate_limit_reached_type: Option<serde_json::Value>,
+    plan_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -401,16 +419,15 @@ async fn await_response(
     }
 }
 
-/// The weekly window, and the short one when there is one: not every plan has it.
+/// The long window, a week on most plans and a month on others, and the short one
+/// when there is one.
 fn windows(answer: &RateLimitsResult, now: Timestamp) -> Vec<Window> {
     let limits = &answer.rate_limits;
-    let find = |quota: &str, length: SignedDuration| {
-        let w = [&limits.primary, &limits.secondary]
-            .into_iter()
-            .flatten()
-            .find(|w| w.window_duration_mins == Some(length.as_mins()))?;
+    let window = |quota: &str, w: &RateLimitWindow, length: SignedDuration| {
         let reset = w.resets_at.and_then(|at| Timestamp::from_second(at).ok());
-        Some(match reset {
+        // A window that nobody has used yet has no end: it starts with the first use.
+        let unused = || (w.used_percent <= 0.0).then(|| now.checked_add(length).ok());
+        match reset.or_else(|| unused().flatten()) {
             Some(resets_at) => Window {
                 used_pct: w.used_percent,
                 resets_at,
@@ -418,11 +435,22 @@ fn windows(answer: &RateLimitsResult, now: Timestamp) -> Vec<Window> {
                 ..unmeasured(quota, length, now)
             },
             None => unmeasured(quota, length, now),
-        })
+        }
     };
-    let weekly = find(QUOTA_WEEKLY, WEEK);
-    let mut out = vec![weekly.unwrap_or_else(|| unmeasured(QUOTA_WEEKLY, WEEK, now))];
-    out.extend(find(QUOTA_FIVE_HOUR, FIVE_HOURS));
+    let sent: Vec<_> = [&limits.primary, &limits.secondary]
+        .into_iter()
+        .flatten()
+        .filter_map(|w| Some((w, SignedDuration::from_mins(w.window_duration_mins?))))
+        .collect();
+    let long = (sent.iter())
+        .filter(|(_, length)| *length >= LONG)
+        .max_by_key(|(_, length)| *length);
+    let short = sent.iter().find(|(_, length)| *length == FIVE_HOURS);
+    let mut out = vec![match long {
+        Some((w, length)) => window(QUOTA_WEEKLY, w, *length),
+        None => unmeasured(QUOTA_WEEKLY, WEEK, now),
+    }];
+    out.extend(short.map(|(w, length)| window(QUOTA_FIVE_HOUR, w, *length)));
     // Codex may refuse before the number is at 100, or go on with paid credits.
     if limits.rate_limit_reached_type.is_some() || answer.ordinary_usage_allowed == Some(false) {
         let fullest =
@@ -531,6 +559,32 @@ done
         assert_eq!(c0.id, "RateLimitResetCredit_fixture1");
         assert_eq!(c0.status, "available");
         assert_eq!(c0.expires_at, Timestamp::from_second(1797115897).unwrap());
+    }
+
+    #[test]
+    fn a_plan_may_have_a_month_and_a_window_that_has_not_started() {
+        let read = |limits: &str| {
+            let answer = format!(r#"{{"rateLimits":{limits}}}"#);
+            windows(&serde_json::from_str(&answer).unwrap(), fixed_now())
+        };
+        let month = read(
+            r#"{"primary":{"usedPercent":12,"windowDurationMins":43200,"resetsAt":1797890536}}"#,
+        );
+        assert_eq!((month.len(), month[0].ok), (1, true));
+        assert_eq!(month[0].quota, QUOTA_WEEKLY);
+        assert_eq!(month[0].length, SignedDuration::from_hours(30 * 24));
+
+        let unused = read(r#"{"primary":{"usedPercent":0,"windowDurationMins":10080}}"#);
+        assert!(unused[0].ok);
+        assert_eq!(unused[0].resets_at, fixed_now() + WEEK);
+
+        let used = read(r#"{"primary":{"usedPercent":5,"windowDurationMins":10080}}"#);
+        assert!(!used[0].ok, "used, but nobody knows until when");
+        assert!(
+            !read(r#"{"primary":{"usedPercent":5,"windowDurationMins":60,"resetsAt":1797890536}}"#)
+                [0]
+            .ok
+        );
     }
 
     #[tokio::test]

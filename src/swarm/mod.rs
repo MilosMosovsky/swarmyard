@@ -15,6 +15,7 @@ mod hold;
 mod plan;
 mod prompt;
 mod report;
+pub mod saved;
 mod store;
 
 pub use answer::{Item, Judgement, Verdict};
@@ -71,10 +72,16 @@ pub struct Starter {
     pub session: String,
 }
 
+/// Why a swarm waits that was asked to.
+const PAUSED: &str = "paused on request";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    /// At once: running workers are cut off.
     Stop,
+    /// Running workers may finish, and nothing new starts.
+    Pause,
     Resume,
 }
 
@@ -252,6 +259,17 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
     Ok(started)
 }
 
+/// Keeps the plan of swarm `id` under a name.
+pub fn save(
+    deps: &SwarmDeps,
+    folder: &Path,
+    id: i64,
+    name: &str,
+    replace: bool,
+) -> Result<saved::SavedSwarm, SwarmError> {
+    saved::save(folder, name, &stored(deps, id)?.plan_json, replace)
+}
+
 /// Returns when the swarm has changed since `after_change`, does not run, or
 /// `at_most` is over.
 pub fn wait(
@@ -285,9 +303,32 @@ pub fn control(deps: &SwarmDeps, id: i64, action: Action) -> Result<SwarmView, S
                 held.may_go_on()?;
             }
         }
+        Action::Pause => pause(deps, id)?,
         Action::Resume => resume(deps, id)?,
     }
     show_stored(deps, id)
+}
+
+fn pause(deps: &SwarmDeps, id: i64) -> Result<(), SwarmError> {
+    let swarm = stored(deps, id)?;
+    if swarm.state.has_ended() || swarm.stop_requested {
+        let state = match swarm.stop_requested {
+            true if !swarm.state.has_ended() => "stopping".to_string(),
+            _ => name_of(swarm.state),
+        };
+        return Err(SwarmError::Invalid(format!(
+            "swarm {id} is {state}, so there is nothing to pause"
+        )));
+    }
+    deps.store.write_tx(|tx| store::ask_to_pause(tx, id))?;
+    // Without an engine nobody else would do it.
+    if let Some(held) = Held::claim(deps, id, Duration::from_millis(100))? {
+        let (swarm, _) = held.load()?;
+        if !swarm.state.has_ended() {
+            held.pause(PAUSED, None)?;
+        }
+    }
+    Ok(())
 }
 
 /// Lets a paused or stopped swarm go on. Finished tasks stay finished, and what
@@ -307,7 +348,9 @@ fn resume(deps: &SwarmDeps, id: i64) -> Result<(), SwarmError> {
         (SwarmState::Stopped, _) if swarm.snapshot.is_none() => {
             no("has no copy of the project any more; start a new one")
         }
-        (SwarmState::Running, _) if !swarm.stop_requested => Ok(()),
+        (SwarmState::Running, _) if !swarm.stop_requested => {
+            Ok(deps.store.write_tx(|tx| store::go_on(tx, id))?)
+        }
         (SwarmState::Paused | SwarmState::Stopped, Some(held)) => {
             let now = (deps.now)();
             let resumed = deps.store.write_tx(|tx| match store::running(tx)? {

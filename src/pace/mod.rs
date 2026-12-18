@@ -82,6 +82,7 @@ pub struct AccountPace {
 /// A quota this full gets no more steps: past 100% a provider with extra usage or
 /// credits bills money, and a step started just below it would cross the line.
 const STOP_AT_PCT: f64 = 95.0;
+const SHORT_WINDOW_SLACK: f64 = 20.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaPace {
@@ -338,7 +339,7 @@ pub fn assess(input: &Input<'_>) -> Assessment {
                 pending: 0.0,
                 ahead: f64::INFINITY,
                 speed: 0.0,
-                slack: cfg.pace_slack,
+                slack: slack(cfg.pace_slack, w.length),
             });
             let mut ap = measure(w, target, now);
             ap.stale = !w.ok || now.duration_since(w.read_at) > stale_after;
@@ -423,6 +424,16 @@ pub fn assess(input: &Input<'_>) -> Assessment {
     }
 
     as_state
+}
+
+/// A short window starts anew within hours, and a few steps put it ahead of its
+/// line at once. Being far ahead matters there, and `STOP_AT_PCT`.
+fn slack(slack: f64, length: SignedDuration) -> f64 {
+    if length > SignedDuration::ZERO && length < SignedDuration::from_hours(24) {
+        slack.max(SHORT_WINDOW_SLACK)
+    } else {
+        slack
+    }
 }
 
 fn measure(w: &Window, target: f64, now: Timestamp) -> AccountPace {
@@ -549,6 +560,15 @@ mod tests {
             let got = needed_speed(target, used, 0.0, now + left, len, now);
             close(got, want, 0.01, name);
         }
+    }
+
+    #[test]
+    fn a_short_window_may_run_further_ahead_than_a_week() {
+        let hours = SignedDuration::from_hours;
+        assert_eq!(slack(2.0, hours(5)), SHORT_WINDOW_SLACK);
+        assert_eq!(slack(30.0, hours(5)), 30.0, "the user allows more");
+        assert_eq!(slack(2.0, hours(7 * 24)), 2.0);
+        assert_eq!(slack(2.0, SignedDuration::ZERO), 2.0);
     }
 
     #[test]
@@ -737,6 +757,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         };
         let reading_codex_unknown = Reading {
             provider: "codex".to_string(),
@@ -747,6 +768,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         };
         let mut readings = BTreeMap::new();
         readings.insert("claude".to_string(), reading_claude);

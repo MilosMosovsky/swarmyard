@@ -865,6 +865,16 @@ fn effective_without_swarmyard(
     {
         return EntryState::Missing;
     }
+    // What sync added to the user's own file.
+    if let EntryState::File { ref data, mode } = cur
+        && manifest.file(Area::Home, rel).is_some()
+    {
+        let text = String::from_utf8_lossy(data);
+        return EntryState::File {
+            data: crate::install::without_dispatch(&text).into_bytes(),
+            mode,
+        };
+    }
     cur
 }
 

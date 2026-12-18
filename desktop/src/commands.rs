@@ -3,7 +3,7 @@
 
 use crate::live;
 use crate::popup;
-use crate::swarm_view;
+use crate::swarm_view::{self, SetupCard};
 use crate::tray::{self, Snapshot};
 use crate::update;
 use crate::usage_view;
@@ -131,6 +131,23 @@ pub fn clear_usage(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn live_snapshot(app: AppHandle) -> Live {
     tray::lock(&app).live.now.clone()
+}
+
+#[tauri::command]
+pub fn setup_snapshot(app: AppHandle) -> Option<SetupCard> {
+    tray::lock(&app).live.setup.clone()
+}
+
+/// Puts the setup card aside: the same problem is not told again.
+#[tauri::command(async)]
+pub fn setup_close(app: AppHandle, key: String) {
+    swarm_view::close_setup(&key);
+    tray::on_main(&app, |app| tray::lock(app).live.setup = None);
+}
+
+#[tauri::command]
+pub fn setup_open(app: AppHandle) {
+    tray::on_main(&app, live::open_setup);
 }
 
 /// The size the live card needs, in CSS px, its shadow included.

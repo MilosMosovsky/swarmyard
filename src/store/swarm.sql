@@ -50,3 +50,8 @@ CREATE TABLE IF NOT EXISTS swarm_tasks (
   error            TEXT    NOT NULL DEFAULT '',
   UNIQUE (run_id, step, round, item)
 );
+
+-- Swarms that start nothing new and pause once their running workers are done.
+CREATE TABLE IF NOT EXISTS swarm_pauses (
+  run_id INTEGER PRIMARY KEY REFERENCES swarms(run_id)
+);

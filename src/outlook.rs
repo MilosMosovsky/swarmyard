@@ -184,6 +184,7 @@ mod tests {
 
     fn quota_of(name: &str, used: f64, line: f64, resets_in: i64) -> QuotaStatus {
         QuotaStatus {
+            monthly: false,
             quota: name.into(),
             target_pct: 100.0,
             ahead: Some(used - line),

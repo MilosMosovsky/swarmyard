@@ -243,6 +243,7 @@ mod tests {
                 reason: String::new(),
                 reading_taken_at: Some(now),
                 quotas: vec![QuotaStatus {
+                    monthly: false,
                     quota: "weekly".to_string(),
                     target_pct: 100.0,
                     ahead: Some(5.2),
@@ -327,6 +328,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                plan: String::new(),
             })
             .unwrap();
         drop(store);

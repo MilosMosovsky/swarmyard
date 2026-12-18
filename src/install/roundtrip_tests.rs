@@ -1626,3 +1626,40 @@ fn setup_follows_what_is_installed_now() {
     assert_eq!(state, SyncState::NeedsYou);
     assert!(reason.contains("Open Antigravity once"), "{reason}");
 }
+
+#[test]
+fn removal_takes_only_our_lines_out_of_the_users_own_files() {
+    let rig = Rig::empty();
+    rig.put(".claude/CLAUDE.md", "# Claude\n");
+    rig.put(".codex/AGENTS.md", "# Codex\n");
+    rig.put(
+        ".gemini/GEMINI.md",
+        "# Gemini\n@~/.agents/INSTRUCTIONS.md\n",
+    );
+    rig.install(SyncOptions::default());
+    assert!(
+        rig.read(".claude/CLAUDE.md")
+            .contains("@~/.agents/INSTRUCTIONS.md")
+    );
+    assert!(rig.read(".codex/AGENTS.md").contains(DISPATCH_START));
+
+    // An older block of ours is brought up to date where it stands.
+    let old = format!("# Codex\n\n{DISPATCH_START}\nold\n{DISPATCH_END}\n\nMine, later\n");
+    rig.put(".codex/AGENTS.md", &old);
+    assert_eq!(rig.state_of(Host::Codex).0, SyncState::OutOfDate);
+    rig.install(SyncOptions::default());
+    assert!(rig.read(".codex/AGENTS.md").contains("Call `plan` once"));
+
+    rig.put(
+        ".claude/CLAUDE.md",
+        &format!("{}\nMine, later\n", rig.read(".claude/CLAUDE.md")),
+    );
+    rig.uninstall(false);
+    assert_eq!(rig.read(".claude/CLAUDE.md"), "# Claude\n\n\nMine, later\n");
+    assert_eq!(rig.read(".codex/AGENTS.md"), "# Codex\n\nMine, later\n");
+    assert_eq!(
+        rig.read(".gemini/GEMINI.md"),
+        "# Gemini\n@~/.agents/INSTRUCTIONS.md\n",
+        "the user wrote that line"
+    );
+}

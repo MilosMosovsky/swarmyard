@@ -2,7 +2,8 @@
 //! app's live card.
 //!
 //! An agent of a run counts from the moment it joins. When it ends is known for
-//! the ones Swarmyard started itself; the others end with their run.
+//! the ones Swarmyard started itself and from Claude Code's own events; the
+//! others end with their run.
 
 use crate::config::origin_provider;
 use crate::store::{Store, StoreError, Tx};
@@ -10,6 +11,7 @@ use crate::swarm::{self, SwarmState, TaskState};
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::path::Path;
 
@@ -189,6 +191,15 @@ pub(crate) fn resumed(store: &Store, agent_id: i64) -> Result<(), StoreError> {
             [agent_id],
         )?;
         Ok(())
+    })
+}
+
+/// The step of each worker of a run, by agent.
+pub(crate) fn steps(store: &Store, run_id: i64) -> Result<HashMap<i64, String>, StoreError> {
+    store.view(|tx| {
+        let mut stmt = (tx.conn()).prepare("SELECT id, step FROM agents WHERE run_id = ?1")?;
+        let rows = stmt.query_map([run_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     })
 }
 

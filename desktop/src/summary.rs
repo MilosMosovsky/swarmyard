@@ -405,6 +405,7 @@ pub(crate) mod fixtures {
 
     pub fn quota(name: &str, used: f64, ahead: f64) -> QuotaStatus {
         QuotaStatus {
+            monthly: false,
             quota: name.to_string(),
             target_pct: 100.0,
             ahead: Some(ahead),

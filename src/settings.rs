@@ -178,7 +178,9 @@ pub fn describe(cfg: &Config) -> Vec<Setting> {
     ));
     out.push(setting(
         "Chooser (AI picks between close models)",
-        if cfg.chooser.cli_model_id.is_empty() {
+        if cfg.chooser.provider == crate::config::AUTO_CHOOSER && cfg.chooser.enabled {
+            "on, automatic".to_string()
+        } else if cfg.chooser.cli_model_id.is_empty() {
             on_off(cfg.chooser.enabled).to_string()
         } else {
             format!(

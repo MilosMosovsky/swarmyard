@@ -90,17 +90,44 @@ When no provider has room, the swarm pauses, says why and when it goes on, and t
 
 ## Watching and stopping
 
-The live card shows every worker as it joins. The app's **Swarm** page has the steps, the models and a Stop button. In a terminal:
+The live card shows every worker as it joins. The app's **Swarm** page has the steps, the models, and buttons to pause and stop. In a terminal:
 
 ```sh
 swarmyard swarm list
 swarmyard swarm show 18
 swarmyard swarm wait 18
+swarmyard swarm pause 18
 swarmyard swarm stop 18
 swarmyard swarm resume 18
 ```
 
-Anyone can stop a swarm, also an agent. Only you can resume one you stopped.
+**Pause** lets the running workers finish and starts nothing new. **Stop** cuts them off at once. Both keep the finished steps, and **Resume** goes on from there, also days later and from another session. Agents can pause and stop a swarm; they are told to resume one only when you ask.
+
+## Writing to a swarm
+
+You can talk to a swarm while it works, from the session that started it or from any other one. Ask your agent ("tell the swarm to leave the tests alone"), or in a terminal:
+
+```sh
+swarmyard swarm message 18 all "Leave the tests alone"
+swarmyard swarm message 18 review "Look at the login first"
+swarmyard swarm message 18 coord "Wrap it up, please"
+```
+
+`all` reaches every worker, a step's name reaches the workers of that step, and `coord` reaches the session that started the swarm. An agent reads a message after its next tool call. It is a request: a model can overlook it, so use Pause or Stop when the work must end.
+
+The same works for agents that your session dispatched itself (a run from `plan`). Swarmyard did not start those, so it can write to them but not pause or stop them.
+
+## Saving a swarm
+
+Tell your agent to save a swarm that worked well ("save this swarm as weekly audit") and later to start it again ("run the weekly audit swarm here"). Or:
+
+```sh
+swarmyard swarm save 18 weekly audit
+swarmyard swarm saved
+swarmyard swarm run weekly audit
+```
+
+A saved swarm is the plan: the goal, the steps and the checks. It starts from the beginning, in the project you choose, from Claude Code, Codex or Antigravity. It is a JSON file in `~/.config/swarmyard/swarms` that you can edit and share.
 
 ## The result
 

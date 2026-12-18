@@ -1416,70 +1416,34 @@ mod tests {
     }
 
     #[test]
-    fn install_leaves_regular_instructions_files_untouched_and_reports_notices() {
+    fn install_adds_itself_to_regular_instructions_files_and_keeps_the_rest() {
         let home = tempfile::tempdir().unwrap();
-        let claude_content = "# My Claude rules\n";
-        let gemini_content = "# My Gemini rules\n";
-        let codex_content = "# My Codex rules\n";
-        install_fixture(home.path(), ".claude/CLAUDE.md", claude_content);
-        install_fixture(home.path(), ".gemini/GEMINI.md", gemini_content);
-        install_fixture(home.path(), ".codex/AGENTS.md", codex_content);
-
-        let home_str = home.path().to_string_lossy().into_owned();
-        let (code, out, diag) = run_cli_install(&["--home", &home_str], Timestamp::UNIX_EPOCH);
-        assert_eq!(code, 0, "notices must not fail install: {diag}");
-
-        for (rel, want) in [
-            (".claude/CLAUDE.md", claude_content),
-            (".gemini/GEMINI.md", gemini_content),
-            (".codex/AGENTS.md", codex_content),
-        ] {
-            let path = home.path().join(rel);
-            assert!(
-                std::fs::symlink_metadata(&path).unwrap().is_file(),
-                "{rel} should remain a regular file"
-            );
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+        let files = [
+            (".claude/CLAUDE.md", "# My Claude rules\n"),
+            (".gemini/GEMINI.md", "# My Gemini rules, no line end"),
+            (".codex/AGENTS.md", "# My Codex rules\n"),
+        ];
+        for (rel, text) in files {
+            install_fixture(home.path(), rel, text);
         }
-
-        assert!(
-            !out.lines().any(|l| l.starts_with("link ")),
-            "unexpected link line: {out:?}"
-        );
-        let lines: Vec<&str> = out.lines().collect();
-        let claude_notice = lines
-            .iter()
-            .find(|l| l.contains(".claude/CLAUDE.md"))
-            .expect("missing Claude notice");
-        assert!(claude_notice.starts_with("notice: "));
-        assert!(
-            claude_notice.contains("@~/.agents/INSTRUCTIONS.md"),
-            "Claude notice: {claude_notice}"
-        );
-
-        let gemini_notice = lines
-            .iter()
-            .find(|l| l.contains(".gemini/GEMINI.md"))
-            .expect("missing Gemini notice");
-        assert!(gemini_notice.starts_with("notice: "));
-        assert!(
-            gemini_notice.contains("@~/.agents/INSTRUCTIONS.md"),
-            "Gemini notice: {gemini_notice}"
-        );
-
-        let codex_notice = lines
-            .iter()
-            .find(|l| l.contains(".codex/AGENTS.md"))
-            .expect("missing Codex notice");
-        assert!(codex_notice.starts_with("notice: "));
-        assert!(
-            codex_notice.contains("symlink") && codex_notice.contains("copy"),
-            "Codex notice: {codex_notice}"
-        );
-        assert!(
-            !codex_notice.contains("@~/.agents/INSTRUCTIONS.md"),
-            "Codex does not support imports: {codex_notice}"
-        );
+        let home_str = home.path().to_string_lossy().into_owned();
+        let read = |rel: &str| std::fs::read_to_string(home.path().join(rel)).unwrap();
+        for round in 0..2 {
+            let (code, out, diag) = run_cli_install(&["--home", &home_str], Timestamp::UNIX_EPOCH);
+            assert_eq!(code, 0, "{diag}");
+            assert!(!out.contains("notice: "), "round {round}: {out}");
+            assert_eq!(
+                read(".claude/CLAUDE.md"),
+                "# My Claude rules\n\n@~/.agents/INSTRUCTIONS.md\n"
+            );
+            assert_eq!(
+                read(".gemini/GEMINI.md"),
+                "# My Gemini rules, no line end\n\n@~/.agents/INSTRUCTIONS.md\n"
+            );
+            let codex = read(".codex/AGENTS.md");
+            assert!(codex.starts_with("# My Codex rules\n\n<!-- swarmyard dispatch -->"));
+            assert_eq!(codex.matches("## Swarmyard run dispatch").count(), 1);
+        }
     }
 
     #[test]
@@ -1574,8 +1538,8 @@ mod tests {
             "absent .gemini dir should be skipped: {out:?}"
         );
         assert!(
-            out.contains("notice: ") && out.contains(".claude/CLAUDE.md"),
-            "dry run should report notice for existing CLAUDE.md: {out:?}"
+            out.contains("+@~/.agents/INSTRUCTIONS.md"),
+            "dry run should show the line for an existing CLAUDE.md: {out:?}"
         );
 
         // Apply on a separate fresh home without .codex or .gemini: only .claude/CLAUDE.md is linked.

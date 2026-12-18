@@ -244,6 +244,7 @@ mod tests {
             credits: Vec::new(),
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         };
         let day = SignedDuration::from_hours(24);
         let week = |used| reading(used, day, "weekly");
@@ -292,6 +293,7 @@ mod tests {
                 credits: Vec::new(),
                 available_credits: 0,
                 newer_err: String::new(),
+                plan: String::new(),
             };
             let input = pace::Input {
                 config: &config,

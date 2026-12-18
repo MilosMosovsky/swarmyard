@@ -89,14 +89,16 @@ descriptions:
 
 # An AI picks among the models pacing found under pace, rotating subscriptions.
 # Its pick is checked: anything outside that set falls back to the rules.
+# `auto` uses the cheapest model of the installed provider where you have the
+# biggest plan. Or name one: provider: claude, cli_model_id: haiku.
 chooser:
   enabled: true
-  provider: antigravity
-  cli_model_id: gemini-4-neon-low
+  provider: auto
   timeout_seconds: 45
 
 # Points a quota may run ahead of its pace line and still be used. Without it a
 # week that has just started looks "ahead" after its first few steps.
+# A 5-hour window may always run at least 20 points ahead.
 pace_slack: 2
 
 # Percent of a weekly quota one step is assumed to use until the next snapshot.

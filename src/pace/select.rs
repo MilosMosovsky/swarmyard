@@ -687,6 +687,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
             credits: Vec::new(),
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         }
     }
 
@@ -878,6 +879,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         };
         let out = plan(&world(&cfg, vec![gem]), &steps("implementation", "low", 3)).unwrap();
         assert_eq!(counts(&out).get("sol").copied().unwrap_or(0), 3);
@@ -984,6 +986,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                plan: String::new(),
             }],
         );
         let a = &plan(&input, &steps("implementation", "low", 1))
@@ -1006,6 +1009,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
                     credits: vec![],
                     available_credits: 0,
                     newer_err: String::new(),
+                    plan: String::new(),
                 },
             );
         }

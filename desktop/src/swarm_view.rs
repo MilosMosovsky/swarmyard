@@ -201,20 +201,44 @@ fn fetch_command(home: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("The swarmyard command could not be downloaded: {e}."))
 }
 
-/// Whether to open the popup by itself: once, for somebody who has coding agents
-/// and has not set up any of them.
-pub fn is_first_start(check: &CliCheck) -> bool {
-    Store::open(default_db_path()).is_ok_and(|store| first_start_in(&store, check))
+/// What the card says when a coding agent is not set up, or not any more.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SetupCard {
+    /// This very problem; closing the card puts it aside for good.
+    pub key: String,
+    /// Nothing was ever set up here.
+    pub fresh: bool,
+    pub clis: Vec<CliSync>,
 }
 
-fn first_start_in(store: &Store, check: &CliCheck) -> bool {
-    let has = |state| check.clis.iter().any(|c| c.state == state);
-    has(SyncState::OutOfDate)
-        && !has(SyncState::Ready)
-        && matches!(
-            store.claim_notification("welcome", Timestamp::now()),
-            Ok(true)
-        )
+/// The card for `check`, unless all is well or the user closed the same one.
+pub fn setup_card(check: &CliCheck) -> Option<SetupCard> {
+    let db = default_db_path();
+    let fresh = install::recorded_binary(&state_dir_for(&db).ok()?).is_none();
+    setup_card_in(&Store::open(db).ok()?, check, fresh)
+}
+
+fn setup_card_in(store: &Store, check: &CliCheck, fresh: bool) -> Option<SetupCard> {
+    let open = |c: &&CliSync| matches!(c.state, SyncState::OutOfDate | SyncState::NeedsYou);
+    let clis: Vec<CliSync> = check.clis.iter().filter(open).cloned().collect();
+    if clis.is_empty() {
+        return None;
+    }
+    let told: Vec<_> = (clis.iter())
+        .map(|c| (c.cli, c.state, &c.reason, &c.changes))
+        .collect();
+    let key = format!("setup:{}", serde_json::to_string(&told).ok()?);
+    match store.is_claimed(&key) {
+        Ok(false) => Some(SetupCard { key, fresh, clis }),
+        _ => None,
+    }
+}
+
+/// The user closed the card with this key.
+pub fn close_setup(key: &str) {
+    if let Ok(store) = Store::open(default_db_path()) {
+        let _ = store.claim_notification(key, Timestamp::now());
+    }
 }
 
 pub fn sync_clis_in(
@@ -301,8 +325,9 @@ pub fn control_swarm_in(
     }
     let parsed = match action {
         "stop" => Action::Stop,
+        "pause" => Action::Pause,
         "resume" => Action::Resume,
-        _ => return Err("Action must be stop or resume.".to_string()),
+        _ => return Err("Action must be stop, pause or resume.".to_string()),
     };
     if !db_path.exists() {
         return Err(format!("There is no swarm {id}."));
@@ -616,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn the_popup_opens_by_itself_once_and_only_when_nothing_is_set_up() {
+    fn the_setup_card_tells_each_problem_until_it_is_closed() {
         let store = Store::open_memory().unwrap();
         let check = |states: &[SyncState]| CliCheck {
             clis: [Host::Claude, Host::Codex, Host::Agy]
@@ -632,15 +657,16 @@ mod tests {
                 .collect(),
             ultracode: None,
         };
-        use SyncState::{NotInstalled, OutOfDate, Ready};
-        assert!(!first_start_in(&store, &check(&[NotInstalled; 3])));
-        assert!(!first_start_in(
-            &store,
-            &check(&[Ready, OutOfDate, NotInstalled])
-        ));
-        let new = check(&[OutOfDate, NotInstalled, NotInstalled]);
-        assert!(first_start_in(&store, &new));
-        assert!(!first_start_in(&store, &new));
+        use SyncState::{NeedsYou, NotInstalled, OutOfDate, Ready};
+        let card = |states: &[SyncState]| setup_card_in(&store, &check(states), true);
+        assert_eq!(card(&[NotInstalled; 3]), None);
+        assert_eq!(card(&[Ready, NotInstalled, Ready]), None);
+        let new = card(&[OutOfDate, Ready, NotInstalled]).unwrap();
+        assert_eq!(new.clis.len(), 1);
+        assert_eq!(card(&[OutOfDate, Ready, NotInstalled]), Some(new.clone()));
+        (store.claim_notification(&new.key, Timestamp::now())).unwrap();
+        assert_eq!(card(&[OutOfDate, Ready, NotInstalled]), None);
+        assert!(card(&[OutOfDate, NeedsYou, NotInstalled]).is_some());
     }
 
     #[test]

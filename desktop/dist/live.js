@@ -10,6 +10,10 @@ let expandedUntil = 0;
 let hovering = false;
 let hoverTimer, deadline;
 let received = false;
+// The card about coding agents that are not set up, and how far setting up is.
+let setup = null;
+let setupStep = 'asked';
+let setupError = '';
 
 async function invoke(command, args) {
   try {
@@ -57,6 +61,76 @@ function accept(data) {
   refresh();
 }
 
+function acceptSetup(card) {
+  // What comes while setting up is told when that has ended.
+  setup = card || (setupStep !== 'asked' && setup ? { ...setup, clis: [] } : null);
+  refresh();
+}
+
+async function runSetup() {
+  setupStep = 'running';
+  setupError = '';
+  refresh();
+  try {
+    await bridge.core.invoke('sync_clis', { cli: null });
+    setupStep = 'done';
+  } catch (error) {
+    setupError = String(error);
+    setupStep = 'failed';
+  }
+  refresh();
+}
+
+function closeSetup() {
+  if (setup) invoke('setup_close', { key: setup.key });
+  setup = null;
+  setupStep = 'asked';
+  refresh();
+}
+
+const cliNames = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
+
+function setupSection() {
+  const { fresh, clis } = setup;
+  const names = list => list.map(c => cliNames[c.cli]).join(', ').replace(/, ([^,]*)$/, ' and $1');
+  const open = clis.filter(c => c.state === 'out_of_date' || c.changes.length);
+  const yours = clis.filter(c => c.state === 'needs_you');
+  const done = setupStep === 'done';
+  const running = setupStep === 'running';
+  const title = done ? (yours.length ? 'Almost ready' : 'Swarmyard is ready')
+    : fresh ? 'Set up Swarmyard'
+    : open.length ? 'Swarmyard’s setup is out of date' : 'Swarmyard needs you';
+  const close = action('close', closeSetup);
+  close.setAttribute('aria-label', 'Close');
+  close.append(icon('cross'));
+  const header = el('header');
+  const head = group('goal', el('span', 'mark'), group('copy', el('span', 'title', title)));
+  header.append(head);
+  if (!running) header.append(close);
+  const body = group('setup');
+  if (done) body.append(el('p', '', 'Close your open sessions and start them again. Then end a request with “just swarm it”.'));
+  else if (fresh) body.append(el('p', '', names(clis) + (clis.length > 1 ? ' don’t' : ' doesn’t') + ' know Swarmyard yet, so swarms can’t start.'));
+  else if (open.length) body.append(el('p', '', names(open) + (open.length > 1 ? ' need' : ' needs') + ' an update to work with this version.'));
+  for (const cli of yours) if (cli.reason) body.append(el('p', '', cliNames[cli.cli] + ': ' + cli.reason));
+  if (setupError) body.append(el('p', 'danger', setupError));
+  const buttons = group('buttons');
+  if (!done && open.length) {
+    const go = action('primary', runSetup);
+    go.disabled = running;
+    if (running) go.append(el('span', 'ring'));
+    go.append(running ? 'Setting up…' : setupStep === 'failed' ? 'Try again' : fresh ? 'Set up' : 'Update');
+    buttons.append(go);
+  }
+  if (done) buttons.append(Object.assign(action('primary', closeSetup), { textContent: 'Got it' }));
+  if (!running && (!done || yours.length)) {
+    buttons.append(Object.assign(action('link', () => invoke('setup_open')), { textContent: open.length ? 'What changes?' : 'Open Swarmyard' }));
+  }
+  body.append(buttons);
+  const section = el('section');
+  section.append(header, body);
+  return section;
+}
+
 // Each outcome has its own lifetime. Retain dismissed IDs while the host
 // keeps sending them, even after the last group has hidden the window.
 function refresh() {
@@ -70,7 +144,7 @@ function refresh() {
     visible.push(entry);
     if (entry.expires) until = Math.min(until, entry.expires);
   }
-  const expanded = hovering || time < expandedUntil;
+  const expanded = visible.length && (hovering || time < expandedUntil);
   if (!hovering && expandedUntil > time) until = Math.min(until, expandedUntil);
   if (!hovering && finite(until)) deadline = setTimeout(refresh, until - time);
   if (!visible.length) {
@@ -78,7 +152,9 @@ function refresh() {
     expandedUntil = 0;
   }
   tick();
-  present(!visible.length ? null : expanded ? sheet(visible) : pill(visible));
+  // The setup stays until it is done or closed; work shows with it when it opens.
+  present(setup ? sheet(expanded ? visible : [], setupSection())
+    : !visible.length ? null : expanded ? sheet(visible) : pill(visible));
 }
 
 function expand() {
@@ -241,7 +317,7 @@ function sectionFor(tasks) {
   return section;
 }
 
-function sheet(entries) {
+function sheet(entries, ...before) {
   // Share the six places round-robin so a large group can't hide a small one.
   const limits = entries.map(() => 0);
   let left = 6;
@@ -259,7 +335,7 @@ function sheet(entries) {
     if (!projects.has(project)) projects.set(project, []);
     projects.get(project).push({ entry, limit: limits[i] });
   });
-  return group('face sheet', ...[...projects.values()].map(sectionFor));
+  return group('face sheet', ...before, ...[...projects.values()].map(sectionFor));
 }
 
 // One resize in flight at a time. While the window or card is moving,
@@ -379,8 +455,18 @@ async function start() {
     updateTimes();
   }, 1000);
   await bridge.event.listen('live', event => accept(event.payload));
-  const initial = await bridge.core.invoke('live_snapshot');
+  let told = false;
+  await bridge.event.listen('setup', event => {
+    told = true;
+    acceptSetup(event.payload);
+  });
+  // Both are known before anything is drawn: with nothing to show the page hides
+  // the window, and only a new event would bring it back.
+  const [initial, card] = await Promise.all([
+    bridge.core.invoke('live_snapshot'), bridge.core.invoke('setup_snapshot')]);
+  if (!told) setup = card;
   if (!received) accept(initial);
+  else refresh();
 }
 
 start().catch(console.error);

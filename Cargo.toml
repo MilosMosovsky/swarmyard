@@ -5,7 +5,7 @@ default-members = ["."]
 
 # The one version: of the command, the app and the release tag.
 [workspace.package]
-version = "0.2.3"
+version = "0.2.4"
 
 [package]
 name = "swarmyard"

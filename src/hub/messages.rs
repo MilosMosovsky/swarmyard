@@ -1,7 +1,10 @@
 //! Hub message posting, inbox replay, push delivery, expiration, and envelopes.
 
 use crate::foreign::is_hidden;
-use crate::hub::{ADVISOR_ROLE, Agent, COORDINATOR, HubError, Participant, add_agent};
+use crate::hub::{
+    ADVISOR_ROLE, Agent, COORDINATOR, HubError, Participant, SELECT_AGENT, add_agent,
+    require_open_run, scan_agent_row,
+};
 use crate::store::{StoreError, Tx};
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
@@ -52,6 +55,91 @@ pub(crate) fn recipient_id(tx: &Tx<'_>, run_id: i64, step: &str) -> Result<Optio
         .optional()
         .map_err(StoreError::from)?;
     to.map(Some).ok_or(HubError::Recipient)
+}
+
+/// Who speaks when it is neither the starter nor an agent of the run. A space
+/// cannot be in the name of a step.
+const OTHER_SESSION: &str = "another session";
+
+fn agent_of_run(tx: &Tx<'_>, run_id: i64, step: &str) -> Result<Option<Agent>, HubError> {
+    let sql = format!("{SELECT_AGENT} WHERE a.run_id = ?1 AND a.step = ?2");
+    let found = (tx.conn())
+        .query_row(&sql, params![run_id, step], scan_agent_row)
+        .optional()
+        .map_err(StoreError::from)?;
+    Ok(found.map(|(agent, _)| agent))
+}
+
+/// The agents that one name means: a step of a swarm can have several workers,
+/// named `step:number`.
+fn agents_named(tx: &Tx<'_>, run_id: i64, name: &str) -> Result<Vec<i64>, HubError> {
+    let mut stmt = (tx.conn())
+        .prepare(
+            "SELECT id FROM agents WHERE run_id = ?1 \
+             AND (step = ?2 OR substr(step, 1, length(?2) + 1) = ?2 || ':') ORDER BY id",
+        )
+        .map_err(StoreError::from)?;
+    let ids = stmt
+        .query_map(params![run_id, name], |row| row.get(0))
+        .and_then(|rows| rows.collect::<Result<Vec<i64>, _>>())
+        .map_err(StoreError::from)?;
+    if ids.is_empty() {
+        return Err(HubError::Recipient);
+    }
+    Ok(ids)
+}
+
+/// A message from a session of the user, which has no token of the run. To the
+/// workers of a swarm it speaks for the session that started it. To that session
+/// itself, and in a run that others coordinate, it is another session.
+pub(crate) fn post_from_session_tx(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    run_id: i64,
+    to: &str,
+    body: &str,
+) -> Result<Vec<i64>, HubError> {
+    let (coordinator, is_swarm) = (
+        agent_of_run(tx, run_id, COORDINATOR)?
+            .ok_or_else(|| HubError::InvalidArg(format!("there is no run {run_id}")))?,
+        is_swarm(tx, run_id)?,
+    );
+    require_open_run(tx, run_id)?;
+    let from = if is_swarm && to != COORDINATOR {
+        coordinator
+    } else {
+        if agent_of_run(tx, run_id, OTHER_SESSION)?.is_none() {
+            let nobody = Participant::default();
+            add_agent(tx, run_id, OTHER_SESSION, COORDINATOR, &nobody)?;
+        }
+        agent_of_run(tx, run_id, OTHER_SESSION)?.ok_or(HubError::Recipient)?
+    };
+    let recipients = match to {
+        ALL => vec![None],
+        _ => (agents_named(tx, run_id, to)?.into_iter().map(Some)).collect(),
+    };
+    (recipients.into_iter())
+        .map(|to| post_tx(tx, now, &from, to, "message", body, None))
+        .collect()
+}
+
+fn is_swarm(tx: &Tx<'_>, run_id: i64) -> Result<bool, HubError> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM swarms WHERE run_id = ?1)";
+    let found = tx.conn().query_row(sql, [run_id], |row| row.get(0));
+    Ok(found.map_err(StoreError::from)?)
+}
+
+/// What the agents of a run wrote to its coordinator, the newest `limit`.
+pub(crate) fn to_coordinator(
+    tx: &Tx<'_>,
+    run_id: i64,
+    limit: usize,
+) -> Result<Vec<Message>, HubError> {
+    let Some(coordinator) = agent_of_run(tx, run_id, COORDINATOR)? else {
+        return Ok(Vec::new());
+    };
+    let mut all = inbox_tx(tx, coordinator.id, 0, MAX_RUN_POSTS, false)?;
+    Ok(all.split_off(all.len().saturating_sub(limit)))
 }
 
 /// A queued or running job owns one completion slot. The completion

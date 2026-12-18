@@ -59,10 +59,15 @@ The word "ultracode" then starts a swarm in Claude Code instead of its built-in 
 No CLI reads `~/.agents/INSTRUCTIONS.md` on its own, so `swarmyard install` also checks each detected CLI's global instructions file (`~/.claude/CLAUDE.md`, and when `~/.gemini` or `~/.codex` exist, `~/.gemini/GEMINI.md` and `~/.codex/AGENTS.md`):
 
 - **Missing:** creates a relative symlink (`../.agents/INSTRUCTIONS.md`) and prints `link <path> -> ~/.agents/INSTRUCTIONS.md`.
-- **Already linked to `~/.agents/INSTRUCTIONS.md`** (or a regular file that already contains `<!-- swarmyard dispatch -->`, or `@~/.agents/INSTRUCTIONS.md` for Claude Code / Gemini): left alone.
-- **Any other existing file or symlink:** never modified, replaced, or followed; `swarmyard install` succeeds and prints a notice with the manual step:
-  - **Claude Code** (`~/.claude/CLAUDE.md`) and **Antigravity / Gemini** (`~/.gemini/GEMINI.md`): add `@~/.agents/INSTRUCTIONS.md` on its own line.
-  - **Codex CLI** (`~/.codex/AGENTS.md`, which does not support file imports): replace it with a symlink (`ln -s ../.agents/INSTRUCTIONS.md ~/.codex/AGENTS.md`) or copy the `<!-- swarmyard dispatch -->` section from `~/.agents/INSTRUCTIONS.md` into it.
+- **Already linked to `~/.agents/INSTRUCTIONS.md`**, or a file that already contains `@~/.agents/INSTRUCTIONS.md`: left alone.
+- **Your own file:** gets a small addition and keeps everything else, with a backup beside it. `swarmyard uninstall` takes exactly that out again.
+  - **Claude Code** and **Antigravity / Gemini** get one line at the end: `@~/.agents/INSTRUCTIONS.md`.
+  - **Codex**, which cannot import files, gets the section between `<!-- swarmyard dispatch -->` marks. Later syncs keep it up to date.
+- **A symlink that leads elsewhere:** never changed or followed. Swarmyard prints what to add and where.
+
+If the setup is missing or broken but the MCP server is connected, the agent can call the `instructions` tool: it returns the same instructions and says what the setup lacks. The server mentions this tool when a session connects.
+
+The app shows a card in the corner when it starts and a coding agent is not set up, or not any more. **Set up** does it all; closing the card puts that problem aside.
 
 ## Keep usage fresh
 

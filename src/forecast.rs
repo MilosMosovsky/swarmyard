@@ -190,6 +190,7 @@ mod tests {
             credits: Vec::new(),
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         }
     }
 
@@ -205,6 +206,7 @@ mod tests {
                 credits: Vec::new(),
                 available_credits: 0,
                 quotas: vec![QuotaStatus {
+                    monthly: false,
                     quota: "weekly".into(),
                     target_pct: 100.0,
                     ahead: None,

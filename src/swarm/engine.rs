@@ -166,6 +166,13 @@ impl<'a> Engine<'a> {
                 self.stop_workers()?;
                 return self.held.finish_stopped();
             }
+            if (self.deps.store).view(|tx| store::is_to_pause(tx, swarm.id))? {
+                if self.active.is_empty() {
+                    return self.held.pause(super::PAUSED, None);
+                }
+                self.look_at_workers()?;
+                continue;
+            }
             let new = Flow::new(&self.plan, &tasks).next();
             if !new.is_empty() {
                 self.deps

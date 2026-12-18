@@ -232,6 +232,7 @@ mod tests {
                 available_credits: st.credits.len() as i64,
                 credits: st.credits.clone(),
                 newer_err: String::new(),
+                plan: String::new(),
             };
             Box::pin(async move { reading })
         }

@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.2.4
+
+### Added
+
+- **Pause a swarm:** running agents finish, nothing new starts, and it waits until you resume it. In the app, with `swarmyard swarm pause <id>`, or by asking your agent (`swarm_control`).
+- **Write to work in progress** with `swarm_message` or `swarmyard swarm message`: to every agent, to one step, or to the session that started it, also from another session. `swarm_list` shows what is at work. What workers write to the starter now reaches that session and is in `swarm_wait`.
+- **Saved swarms:** keep the plan of a swarm under a name and start it again later, in any project and from any of the three CLIs (`swarm_saved`, or `swarmyard swarm save`, `saved` and `run`). Each is a JSON file in `~/.config/swarmyard/swarms`.
+- **A setup card:** when the app starts and a coding agent is not set up, or not any more, a card in the corner says so and sets it up with one click.
+- **`instructions`,** a tool for sessions where the setup is missing or failed: it returns how to use Swarmyard and says what the setup lacks.
+
+### Changed
+
+- **Nothing to edit by hand:** Set up now adds its line to an existing `CLAUDE.md` or `GEMINI.md`, and its section to an existing `AGENTS.md`, instead of asking you to. The rest of the file stays, a backup is kept, and removing Swarmyard takes it out again.
+- **Pacer AI picks its own model:** by default it is the cheapest one of the installed provider where you have the biggest plan, such as Haiku with Claude Max. Before, it was always Gemini, and off without Antigravity. A choice you made stays.
+- Swarms name cheaper kinds of work: the skill now says what each kind costs, and steps that only find or list things go to light models. Before, they followed an example that sent them to Opus.
+- A 5-hour window may run 20 points ahead before new work goes elsewhere. Before, 6% used in the first minutes was enough.
+
+### Fixed
+
+- Codex plans with a monthly limit, and limits that nobody has used yet, are read. Before, they showed "no account was measured". If a limit is still unknown, the message now says what Codex sent.
+- Workers of a swarm no longer fail their first `join`: Swarmyard knows who they are without it.
+
 ## 0.2.3
 
 ### Added

@@ -4,6 +4,7 @@
 //! the place under the menu bar, and shows the window when a group starts. It
 //! never takes the focus from what the user is doing.
 
+use crate::swarm_view::SetupCard;
 use crate::{placement, popup, tray};
 use jiff::Timestamp;
 use std::collections::BTreeMap;
@@ -16,6 +17,10 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindo
 pub const LABEL: &str = "live";
 /// The event the card listens to.
 const EVENT: &str = "live";
+/// The event that brings the setup card or takes it away.
+const SETUP_EVENT: &str = "setup";
+/// The event that takes the popup to the setup.
+const OPEN_SETUP_EVENT: &str = "open-setup";
 /// The event that takes the popup to one swarm.
 const OPEN_EVENT: &str = "open-swarm";
 
@@ -23,6 +28,8 @@ type Size = (f64, f64);
 
 pub struct LiveState {
     pub now: Live,
+    /// A coding agent that is not set up. Told even when the live card is off.
+    pub setup: Option<SetupCard>,
     /// What the page asked for; until then there is nothing to see.
     size: Size,
     shown: bool,
@@ -34,6 +41,7 @@ impl LiveState {
     pub fn new() -> Self {
         Self {
             now: nothing(),
+            setup: None,
             size: (1.0, 1.0),
             shown: false,
             on: None,
@@ -126,7 +134,10 @@ pub fn update(app: &AppHandle, live: Live, enabled: bool) {
         if !enabled {
             // Forget what was known: switched on again, the card shows at once.
             state.now = nothing();
-            (false, std::mem::take(&mut state.shown))
+            (
+                false,
+                std::mem::take(&mut state.shown) && state.setup.is_none(),
+            )
         } else {
             let show = starts(&state.now.groups, &live.groups);
             if !show && state.now.groups == live.groups {
@@ -152,6 +163,37 @@ pub fn update(app: &AppHandle, live: Live, enabled: bool) {
         if let Err(err) = window.show() {
             eprintln!("swarmyard-desktop: show the live card: {err}");
         }
+    }
+}
+
+/// Takes a new look at the setup to the page. Only a start of the app brings the
+/// card up; later looks change or close the one that is there.
+pub fn setup(app: &AppHandle, card: Option<SetupCard>, start: bool) {
+    let show = {
+        let state = &mut tray::lock(app).live;
+        if state.setup == card || (state.setup.is_none() && !start) {
+            return;
+        }
+        state.setup.clone_from(&card);
+        card.is_some()
+    };
+    let Some(window) = window(app) else { return };
+    if let Err(err) = app.emit_to(LABEL, SETUP_EVENT, card) {
+        eprintln!("swarmyard-desktop: send the setup card: {err}");
+    }
+    if show {
+        place(app, &window);
+        if let Err(err) = window.show() {
+            eprintln!("swarmyard-desktop: show the setup card: {err}");
+        }
+    }
+}
+
+/// Opens the popup at the setup.
+pub fn open_setup(app: &AppHandle) {
+    tray::open_popup(app);
+    if let Err(err) = app.emit_to(popup::LABEL, OPEN_SETUP_EVENT, ()) {
+        eprintln!("swarmyard-desktop: open the setup: {err}");
     }
 }
 

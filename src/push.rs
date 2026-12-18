@@ -93,6 +93,10 @@ pub(crate) trait PushHub {
     fn at_work(&self, _agent: &Agent) {}
     /// The agent's turn is over.
     fn done(&self, _agent: &Agent) {}
+    /// The mailbox of the swarm that this session started.
+    fn started_by(&self, _cli: &str, _session: &str) -> Result<Agent, HubError> {
+        Err(HubError::NoBinding)
+    }
     fn take_finished_notes(&self, _cli: &str, _session: &str) -> Vec<FinishedNotice> {
         Vec::new()
     }
@@ -137,6 +141,10 @@ impl PushHub for RealPushHub {
 
     fn envelope(&self, messages: &[Message]) -> String {
         crate::hub::envelope(messages)
+    }
+
+    fn started_by(&self, cli: &str, session: &str) -> Result<Agent, HubError> {
+        self.hub.started_by(cli, session)
     }
 
     // Only for the live card: a failure must not cost the agent its messages.
@@ -331,7 +339,15 @@ fn deliver<H, F>(
             agent,
             tool,
             input,
-        } => claude_mailbox(&hub, session, agent, tool, *input),
+        } => claude_mailbox(&hub, session, agent, tool, *input).or_else(|e| {
+            // A worker that Swarmyard started is known without a `join`.
+            if token.is_empty() || agent != "main" {
+                return Err(e);
+            }
+            let known = hub.resolve(token)?;
+            hub.bind(&known, "claude", session, agent)?;
+            Ok(known)
+        }),
         ParsedEvent::Codex { .. } => {
             if token.is_empty() {
                 Err(HubError::NoBinding)
@@ -373,17 +389,21 @@ fn deliver<H, F>(
         } if token.is_empty() && *is_root => Some(conversation.as_str()),
         _ => None,
     };
+    let lead_session = lead_session.filter(|s| !s.is_empty());
     let finished_notes = lead_session
-        .filter(|s| !s.is_empty())
         .map(|s| hub.take_finished_notes(cli, s))
         .unwrap_or_default();
     let finished_text = format_finished_notes(&finished_notes);
 
+    if let Ok(agent) = &agent_res
+        && cli == "claude"
+    {
+        hub.at_work(agent);
+    }
+    let led = lead_session.and_then(|s| hub.started_by(cli, s).ok());
     let mut sent_with_mailbox = false;
-    if let Ok(agent) = agent_res {
-        if cli == "claude" {
-            hub.at_work(&agent);
-        }
+    // One event takes one answer, so a second mailbox waits for the next one.
+    for agent in agent_res.ok().into_iter().chain(led) {
         let _ = hub.deliver(&agent, &mut |messages| {
             sent_with_mailbox = true;
             let envelope = hub.envelope(messages);
@@ -394,6 +414,9 @@ fn deliver<H, F>(
             };
             emit(&parsed, &combined, send)
         });
+        if sent_with_mailbox {
+            break;
+        }
     }
     if !sent_with_mailbox && !finished_text.is_empty() {
         let _ = emit(&parsed, &finished_text, send);
@@ -610,6 +633,77 @@ mod tests {
         let mut output = Vec::new();
         hook(cli, token, db_path, &mut input, &mut output);
         String::from_utf8(output).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn messages_reach_the_workers_of_a_swarm_and_the_session_that_started_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("swarmyard.db");
+        let store = Store::open(&db).unwrap();
+        let hub = Hub::with_system_clock(store.clone());
+        let nobody = crate::hub::Participant::default();
+        let make = |steps: usize| {
+            let steps = vec![nobody.clone(); steps];
+            let run = store.write_tx(|tx| {
+                let now = Timestamp::now();
+                crate::hub::create_run_for_workspace_tx(tx, now, tmp.path(), &nobody, &steps)
+            });
+            run.unwrap()
+        };
+        let swarm = make(2);
+        store
+            .write_tx(|tx| {
+                tx.conn().execute(
+                    "INSERT INTO swarms(run_id, goal, project, plan_json, weekly_share, state, \
+                     progress_at, started_at, lead_cli, lead_session) \
+                     VALUES (?1, 'g', 'p', '{}', 10, 'running', 0, 0, 'claude', 'lead')",
+                    [swarm.run_id],
+                )?;
+                Ok::<_, crate::store::StoreError>(())
+            })
+            .unwrap();
+        let tool = |token: &str, session: &str| {
+            let event = json!({"hook_event_name": "PostToolUse", "session_id": session,
+                "tool_name": "Read"});
+            call_hook("claude", token, &db, event)
+        };
+        for (step, token) in swarm.step_tokens.iter().enumerate() {
+            let agent = hub.resolve(token).unwrap();
+            hub.bind(&agent, "claude", &format!("w{step}"), "main")
+                .unwrap();
+        }
+        hub.post_from_session(swarm.run_id, "all", "stop after this")
+            .unwrap();
+        hub.post_from_session(swarm.run_id, "coord", "how far are you?")
+            .unwrap();
+        hub.post(&swarm.step_tokens[0], "coord", "t", "found it", None)
+            .unwrap();
+        for worker in ["w0", "w1"] {
+            let got = tool("", worker);
+            assert!(
+                got.contains("stop after this") && got.contains("coord"),
+                "{got}"
+            );
+            assert!(!got.contains("how far"), "{got}");
+            assert_eq!(tool("", worker), "{}", "once");
+        }
+        let got = tool("", "lead");
+        assert!(
+            got.contains("how far") && got.contains("another session"),
+            "{got}"
+        );
+        assert!(got.contains("found it"), "{got}");
+        assert_eq!(tool("", "lead"), "{}");
+        assert_eq!(tool("", "somebody"), "{}");
+
+        // In a run of somebody else it never speaks for the coordinator.
+        let run = make(1);
+        hub.post_from_session(run.run_id, "1", "hello").unwrap();
+        let got = hub.inbox(&run.step_tokens[0], 0, 0).unwrap();
+        assert_eq!(got[0].from_step, "another session");
+        hub.close(&run.coordinator_token).unwrap();
+        assert!(hub.post_from_session(run.run_id, "1", "late").is_err());
+        assert!(hub.post_from_session(999, "all", "x").is_err());
     }
 
     #[test]

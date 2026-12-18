@@ -25,6 +25,8 @@ pub const TIERS: &[&str] = &["light", "standard", "frontier"];
 pub const ULTRAHARD_TIER: &str = "frontier";
 pub const MAX_DESCRIPTION_CHARS: usize = 500;
 pub const CHOOSER_PROVIDERS: &[&str] = &["claude", "codex", "antigravity"];
+/// Let Swarmyard find the provider and the model that pick.
+pub const AUTO_CHOOSER: &str = "auto";
 pub const DEFAULT_CHOOSER_PROVIDER: &str = "antigravity";
 
 const TIER_WEIGHTS: &[i32] = &[50, 30, 10];
@@ -216,17 +218,24 @@ fn effort_rank(effort: &str) -> usize {
         .unwrap_or(KNOWN_EFFORTS.len())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ChooserConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub provider: String,
-    #[serde(default)]
     pub cli_model_id: String,
-    #[serde(default)]
     pub timeout_seconds: u64,
+}
+
+impl Default for ChooserConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider: String::new(),
+            cli_model_id: String::new(),
+            timeout_seconds: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1070,7 +1079,11 @@ impl Config {
                 .or_insert(default_val);
         }
         if self.chooser.provider.is_empty() {
-            self.chooser.provider = DEFAULT_CHOOSER_PROVIDER.to_string();
+            // A model without a provider is from before there was a choice.
+            self.chooser.provider = match self.chooser.cli_model_id.is_empty() {
+                true => AUTO_CHOOSER.to_string(),
+                false => DEFAULT_CHOOSER_PROVIDER.to_string(),
+            };
         }
         if self.chooser.timeout_seconds == 0 {
             self.chooser.timeout_seconds = DEFAULT_CHOOSER_TIMEOUT_SECONDS;
@@ -1257,11 +1270,13 @@ impl Config {
                 ));
             }
         }
-        if !CHOOSER_PROVIDERS.contains(&self.chooser.provider.as_str())
+        if self.chooser.provider == AUTO_CHOOSER {
+            // Found when it is needed.
+        } else if !CHOOSER_PROVIDERS.contains(&self.chooser.provider.as_str())
             && !self.providers.contains_key(&self.chooser.provider)
         {
             errs.push(format!(
-                "chooser: provider {:?} must be one of {}",
+                "chooser: provider {:?} must be auto or one of {}",
                 self.chooser.provider,
                 CHOOSER_PROVIDERS.join(", ")
             ));

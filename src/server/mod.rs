@@ -2,6 +2,7 @@
 
 pub mod advisor;
 pub mod hub;
+mod instructions;
 pub mod plan;
 mod session;
 pub mod settings;
@@ -22,9 +23,10 @@ pub use settings::{
 };
 pub use swarm::{
     SWARM_RESULT_NOTICE, SWARM_TOOL_NAMES, SwarmControlAction, SwarmControlInput,
-    SwarmControlResult, SwarmLimitsOut, SwarmRepeatInput, SwarmRepeatUntil, SwarmReturnType,
-    SwarmStartInput, SwarmStartResult, SwarmStepInput, SwarmTaskOut, SwarmWaitInput,
-    SwarmWaitResult,
+    SwarmControlResult, SwarmLimitsOut, SwarmListInput, SwarmListResult, SwarmMessageInput,
+    SwarmMessageResult, SwarmRepeatInput, SwarmRepeatUntil, SwarmReturnType, SwarmSavedInput,
+    SwarmSavedResult, SwarmStartInput, SwarmStartResult, SwarmStepInput, SwarmTaskOut,
+    SwarmWaitInput, SwarmWaitResult,
 };
 
 use crate::BoxFuture;
@@ -34,6 +36,7 @@ use crate::config::{Config, ConfigError, DIFFICULTIES, WRAPPERS};
 use crate::hub::{Hub, JOIN_TOOL, JoinInput, MESSAGE_NOTICE};
 use crate::store::{Store, StoreError};
 use crate::trigger::Host;
+use instructions::{INSTRUCTIONS_TOOL, InstructionsInput, InstructionsResult};
 use jiff::Timestamp;
 use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
@@ -332,12 +335,55 @@ impl SwarmyardServer {
                 Tool::new(
                     "swarm_control",
                     format!(
-                        "Stop a running or paused swarm, or resume a paused or stopped swarm. Resume only when the user asks for it. {SWARM_RESULT_NOTICE}"
+                        "Stop or pause a swarm, or resume a paused or stopped one. Resume only when the user asks for it. {SWARM_RESULT_NOTICE}"
                     ),
                     JsonObject::new(),
                 )
                 .with_input_schema::<SwarmControlInput>()
                 .with_output_schema::<SwarmControlResult>(),
+            );
+
+            tools.push(
+                Tool::new(
+                    "swarm_list",
+                    "Show the swarms and runs at work now, in every session on this computer: number, name, project, and each agent's step, model and state.",
+                    JsonObject::new(),
+                )
+                .with_input_schema::<SwarmListInput>()
+                .with_output_schema::<SwarmListResult>(),
+            );
+
+            tools.push(
+                Tool::new(
+                    "swarm_message",
+                    format!(
+                        "Send a message to work in progress, also when another session started it: to every agent, to one step, or to the session that started it. \
+                         Agents read it after their next tool call. To end or pause a swarm use swarm_control, which does not depend on an agent's reading. Answers to the starter are in swarm_wait. {MESSAGE_NOTICE}"
+                    ),
+                    JsonObject::new(),
+                )
+                .with_input_schema::<SwarmMessageInput>()
+                .with_output_schema::<SwarmMessageResult>(),
+            );
+
+            tools.push(
+                Tool::new(
+                    "swarm_saved",
+                    "Keep the plan of a swarm under a name and start it again later, also in another project or from another CLI. Save, start and remove only when the user asks for it.",
+                    JsonObject::new(),
+                )
+                .with_input_schema::<SwarmSavedInput>()
+                .with_output_schema::<SwarmSavedResult>(),
+            );
+
+            tools.push(
+                Tool::new(
+                    INSTRUCTIONS_TOOL,
+                    "How to use Swarmyard: dispatching the steps of a plan, and writing and starting swarms. Call it when your context has no Swarmyard instructions or skills, when a Swarmyard tool or hook refuses something you do not understand, or when the user asks why Swarmyard does not work: it also says what is missing in the setup.",
+                    JsonObject::new(),
+                )
+                .with_input_schema::<InstructionsInput>()
+                .with_output_schema::<InstructionsResult>(),
             );
         }
 
@@ -492,6 +538,7 @@ fn error_marker(kind: &'static str) -> rmcp::model::MetaObject {
 fn is_our_tool(name: &str) -> bool {
     name == "plan"
         || name == "status"
+        || name == INSTRUCTIONS_TOOL
         || HUB_TOOL_NAMES.contains(&name)
         || SWARM_TOOL_NAMES.contains(&name)
         || SETTINGS_TOOL_NAMES.contains(&name)
@@ -516,8 +563,13 @@ impl ServerHandler for SwarmyardServer {
         } else {
             ServerCapabilities::builder().enable_tools().build()
         };
-        ServerConfig::new(caps)
-            .with_server_info(Implementation::new(crate::APP_NAME, self.version.clone()))
+        let info = ServerConfig::new(caps)
+            .with_server_info(Implementation::new(crate::APP_NAME, self.version.clone()));
+        if self.mode == ToolMode::Full {
+            info.with_instructions(instructions::ON_CONNECT)
+        } else {
+            info
+        }
     }
 
     async fn list_tools(
@@ -564,7 +616,7 @@ fn asks_user() -> MetaObject {
 
 /// The tools an install may approve ahead: all but those that ask the user.
 pub fn preapproved_tools() -> Vec<&'static str> {
-    ["plan", "status"]
+    ["plan", "status", INSTRUCTIONS_TOOL]
         .iter()
         .chain(hub::HUB_TOOL_NAMES)
         .chain(swarm::SWARM_TOOL_NAMES)
@@ -708,6 +760,19 @@ impl SwarmyardServer {
                 let input: SwarmControlInput = decode_args(arguments)?;
                 tool_outcome(swarm::handle_swarm_control(swarm_deps, input))
             }
+            "swarm_list" => {
+                let _input: SwarmListInput = decode_args(arguments)?;
+                tool_outcome(swarm::handle_swarm_list(swarm_deps))
+            }
+            "swarm_message" => {
+                let input: SwarmMessageInput = decode_args(arguments)?;
+                tool_outcome(swarm::handle_swarm_message(swarm_deps, input))
+            }
+            "swarm_saved" => {
+                let input: SwarmSavedInput = decode_args(arguments)?;
+                let file = self.config_file.as_deref();
+                tool_outcome(swarm::handle_swarm_saved(swarm_deps, caller, file, input))
+            }
             _ => unreachable!("a swarm tool"),
         }
     }
@@ -759,9 +824,26 @@ impl SwarmyardServer {
         if self.mode == ToolMode::Empty {
             return Err(McpError::method_not_found::<CallToolRequestMethod>());
         }
+        let mut request = request;
+        if let Some(token) = request.arguments.as_mut().and_then(|a| a.get_mut("token"))
+            && token == hub::SELF
+        {
+            // A worker never sees its token: it is in the environment of this server.
+            let own = self.caller().and_then(|(_, _, own)| own);
+            let Some(own) = own.filter(|own| !own.is_empty()) else {
+                return tool_outcome::<Value>(Err(ServerError::Message(
+                    "`self` works only for the workers of a swarm; use the token from the first \
+                     line of your task, or go on without the mailbox if it has none"
+                        .to_string(),
+                )));
+            };
+            *token = Value::String(own);
+        }
         let name = request.name.as_ref();
         let user_only = session::UserOnly::of(name);
-        if (name == "plan" || user_only.is_some()) && self.mode != ToolMode::Full {
+        if (name == "plan" || name == INSTRUCTIONS_TOOL || user_only.is_some())
+            && self.mode != ToolMode::Full
+        {
             return Err(McpError::invalid_params(
                 format!("unknown tool {name:?}; workers and advisors cannot use this tool"),
                 None,
@@ -785,6 +867,15 @@ impl SwarmyardServer {
                 session::UserOnly::Swarm => self.swarm_tool(name, request.arguments, context).await,
                 session::UserOnly::Settings => self.settings_tool(name, request.arguments),
             };
+        }
+
+        if name == INSTRUCTIONS_TOOL {
+            let _input: InstructionsInput = decode_args(request.arguments)?;
+            let problems = match &self.backend {
+                ServerBackend::Real(_) => instructions::setup_problems(),
+                _ => Vec::new(),
+            };
+            return tool_outcome(Ok(instructions::instructions(problems)));
         }
 
         match &self.backend {
@@ -1128,6 +1219,7 @@ pub(crate) mod test_support {
                                 });
                             }
                             ps.quotas.push(QuotaStatus {
+                                monthly: false,
                                 quota: qname,
                                 target_pct: target,
                                 ahead: Some(best_ahead + pend),
@@ -1374,6 +1466,7 @@ pub(crate) mod test_support {
                     credits: Vec::new(),
                     available_credits: row.get(5)?,
                     newer_err: String::new(),
+                    plan: String::new(),
                 },
             ))
         })?;
@@ -1839,6 +1932,7 @@ pub(crate) mod test_support {
                     },
                 ],
                 newer_err: String::new(),
+                plan: String::new(),
             },
             Reading {
                 provider: "claude".to_string(),
@@ -1876,6 +1970,7 @@ pub(crate) mod test_support {
                 ],
                 credits: Vec::new(),
                 newer_err: String::new(),
+                plan: String::new(),
             },
             Reading {
                 provider: "antigravity".to_string(),
@@ -1913,6 +2008,7 @@ pub(crate) mod test_support {
                 ],
                 credits: Vec::new(),
                 newer_err: String::new(),
+                plan: String::new(),
             },
         ]
     }
@@ -2078,10 +2174,14 @@ mod tests {
             "swarm_start",
             "swarm_wait",
             "swarm_control",
+            "swarm_list",
+            "swarm_message",
+            "swarm_saved",
             "config_show",
             "config_change",
             "config_undo",
             "usage",
+            "instructions",
         ]
         .into_iter()
         .map(String::from)
@@ -2130,6 +2230,11 @@ mod tests {
             );
         }
         assert!(desc_map["advise"].contains("second opinion"));
+        let told = full_info.instructions.as_deref().unwrap_or("");
+        assert!(told.contains("`instructions`"), "{told}");
+        let guide: InstructionsResult = call_ok(&full_client, "instructions", json!({})).await;
+        assert!(guide.dispatch.contains("Call `plan` once"));
+        assert!(guide.swarm.contains("swarm_start"));
         assert!(desc_map["advice"].contains("private job_id"));
         let _ = full_client.cancel().await;
 
@@ -2147,17 +2252,17 @@ mod tests {
         let worker_names: BTreeSet<String> =
             worker_tools.iter().map(|t| t.name.to_string()).collect();
         let mut want_worker = want_full.clone();
-        for coordinator_only in ["plan", "swarm_start", "swarm_wait", "swarm_control"]
+        for coordinator_only in ["plan", INSTRUCTIONS_TOOL]
             .into_iter()
+            .chain(SWARM_TOOL_NAMES.iter().copied())
             .chain(SETTINGS_TOOL_NAMES.iter().copied())
         {
             want_worker.remove(coordinator_only);
         }
         assert_eq!(worker_names, want_worker);
 
-        for forbidden in ["swarm_start", "swarm_wait", "swarm_control"]
-            .into_iter()
-            .chain(SETTINGS_TOOL_NAMES.iter().copied())
+        for forbidden in
+            (SWARM_TOOL_NAMES.iter().copied()).chain(SETTINGS_TOOL_NAMES.iter().copied())
         {
             let err = worker_client
                 .call_tool(CallToolRequestParams::new(forbidden))
@@ -2746,6 +2851,16 @@ mod tests {
         require_tool_error(&cs, "join", json!({"token": bad}), "invalid agent token").await;
         require_tool_error(
             &cs,
+            "join",
+            json!({"token": "self"}),
+            "only for the workers",
+        )
+        .await;
+        *env.env_token.lock().unwrap() = Some("not a token".to_string());
+        require_tool_error(&cs, "join", json!({"token": "self"}), "invalid agent token").await;
+        *env.env_token.lock().unwrap() = None;
+        require_tool_error(
+            &cs,
             "post",
             json!({"token": bad, "to": "1", "topic": "test", "body": "body"}),
             "invalid agent token",
@@ -3127,6 +3242,7 @@ mod tests {
                     credits: Vec::new(),
                     available_credits: 0,
                     newer_err: String::new(),
+                    plan: String::new(),
                 });
                 HashMap::from([(
                     1,
@@ -3202,6 +3318,7 @@ mod tests {
                         credits: Vec::new(),
                         available_credits: 0,
                         newer_err: String::new(),
+                        plan: String::new(),
                     });
                 }
             }

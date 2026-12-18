@@ -7,6 +7,7 @@ use crate::provider::product_name;
 use crate::runner::worker::{CliWorkers, end_leftover};
 use crate::store::Store;
 use crate::supervise::start_detached;
+use crate::swarm::saved;
 use crate::swarm::{
     self, Action, StartRequest, Started, Starter, SwarmDeps, SwarmState, SwarmView,
 };
@@ -27,8 +28,16 @@ const USAGE: &str = "swarm <command> [--json]
   list         list the last swarms
   show <id>    show a swarm and its result
   wait <id>    wait for its end [--after-change N] [--wait-seconds S]
-  stop <id>    stop it for good
-  resume <id>  let a paused or stopped swarm go on";
+  stop <id>    stop it at once
+  pause <id>   let its running workers finish and start nothing new
+  resume <id>  let a paused or stopped swarm go on
+  message <id> <all|coord|step> <text>
+               write to its workers, or to the session that started it
+  save <id> <name> [--replace]
+               keep its plan under a name
+  saved        list the saved swarms
+  run <name> [--project DIR]
+               start a saved swarm, by default in this folder";
 
 /// The outside world of a swarm, for every command and server that has one.
 pub(crate) fn deps(
@@ -119,12 +128,15 @@ fn run_in(env: &mut CliEnv, args: &[String], var: &dyn Fn(&str) -> Option<OsStri
     let wait_flags = [Flag::Value("after-change"), Flag::Value("wait-seconds")];
     let mut flags = vec![Flag::Bool("json")];
     let needs_id = match command {
+        "message" | "save" | "saved" | "run" => {
+            return named(env, command, rest, var);
+        }
         "start" | "list" => false,
         "wait" => {
             flags.extend(wait_flags);
             true
         }
-        "show" | "stop" | "resume" => true,
+        "show" | "stop" | "pause" | "resume" => true,
         _ => return usage(env, ""),
     };
     let (pos, flags) = match parse(env, rest, &flags) {
@@ -202,10 +214,96 @@ fn run_in(env: &mut CliEnv, args: &[String], var: &dyn Fn(&str) -> Option<OsStri
         _ => with_deps(env, |env, deps| {
             let view = match command {
                 "stop" => swarm::control(deps, id, Action::Stop)?,
+                "pause" => swarm::control(deps, id, Action::Pause)?,
                 _ => swarm::show(deps, id)?,
             };
             show(env, json, deps, &view)
         }),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(env.stderr, "{e}");
+            1
+        }
+    }
+}
+
+/// The commands that take more than the number of a swarm. They write or start
+/// something, so a worker may use none but the list.
+fn named(
+    env: &mut CliEnv,
+    command: &str,
+    args: &[String],
+    var: &dyn Fn(&str) -> Option<OsString>,
+) -> i32 {
+    let flags = [
+        Flag::Bool("json"),
+        Flag::Bool("replace"),
+        Flag::Value("project"),
+    ];
+    let (pos, flags) = match parse(env, args, &flags) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    let pos: Vec<&str> = pos.iter().map(String::as_str).collect();
+    let number = |id: &str| id.parse::<i64>().ok().filter(|id| *id > 0);
+    if command != "saved"
+        && let Some(name) = var_of_worker(var)
+    {
+        let _ = writeln!(
+            env.stderr,
+            "a worker or an advisor cannot do this ({name} is set)"
+        );
+        return 1;
+    }
+    let json = flags.contains_key("json");
+    let folder = saved::folder(&env.config_file());
+    let result = match (command, pos.as_slice()) {
+        ("message", [id, to, text @ ..]) if number(id).is_some() && !text.is_empty() => {
+            let (id, text) = (number(id).unwrap_or_default(), text.join(" "));
+            with_deps(env, |env, deps| {
+                let hub = crate::hub::Hub::new(deps.store.clone(), Arc::clone(&deps.now));
+                let sent = hub.post_from_session(id, to, &text)?;
+                print(env, json, &sent, |w, _| writeln!(w, "sent"));
+                Ok(())
+            })
+        }
+        ("save", [id, name @ ..]) if number(id).is_some() && !name.is_empty() => {
+            let (id, name) = (number(id).unwrap_or_default(), name.join(" "));
+            let replace = flags.contains_key("replace");
+            with_deps(env, |env, deps| {
+                let kept = swarm::save(deps, &folder, id, &name, replace)?;
+                print(env, json, &kept, |w, k| writeln!(w, "saved in {}", k.path));
+                Ok(())
+            })
+        }
+        ("saved", []) => {
+            let all = saved::list(&folder);
+            print(env, json, &all, |w, all| {
+                if all.is_empty() {
+                    return writeln!(w, "no saved swarms");
+                }
+                (all.iter()).try_for_each(|s| writeln!(w, "{}: {}", s.name, s.goal))
+            });
+            Ok(())
+        }
+        ("run", name) if !name.is_empty() => {
+            let name = name.join(" ");
+            let project = match flags.get("project") {
+                Some(dir) => abs_path(Path::new(dir)).map_err(|e| e.to_string()),
+                None => std::env::current_dir().map_err(|e| e.to_string()),
+            };
+            project.and_then(|project| {
+                with_deps(env, |env, deps| {
+                    let request = saved::load(&folder, &name, &project)?;
+                    let started = swarm::start(deps, request, Starter::default())?;
+                    print(env, json, &started, print_started);
+                    Ok(())
+                })
+            })
+        }
+        _ => return usage(env, ""),
     };
     match result {
         Ok(()) => 0,

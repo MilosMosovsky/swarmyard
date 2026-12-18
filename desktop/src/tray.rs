@@ -340,8 +340,15 @@ pub fn begin_sync(app: &AppHandle) -> Result<(), String> {
         .map_err(|_| "Could not reach the main thread.".to_string())?
 }
 
+/// Brings a setup card that is there up to date.
+fn tell_setup(app: &AppHandle, check: &CliCheck) {
+    let card = swarm_view::setup_card(check);
+    on_main(app, move |app| live::setup(app, card, false));
+}
+
 /// Clears `syncing` and updates the cached CLI setup check on the main thread.
 pub fn finish_sync(app: &AppHandle, check: CliCheck) {
+    tell_setup(app, &check);
     update(app, move |tray| {
         tray.syncing = false;
         tray.set_cli_check(check);
@@ -400,16 +407,12 @@ fn poll(app: AppHandle) {
         // Initial CLI check and swarm load happen off the main thread right away.
         let initial_clis = swarm_view::check_clis();
         let initial_swarms = swarm_view::revive_and_load_swarms();
-        let welcome = swarm_view::is_first_start(&initial_clis);
+        let setup = swarm_view::setup_card(&initial_clis);
         update(&app, move |tray| {
             tray.set_cli_check(initial_clis);
             tray.swarms = initial_swarms;
         });
-        if welcome {
-            // macOS needs a moment to give a new menu bar icon its place.
-            std::thread::sleep(CONFIG_INTERVAL);
-            on_main(&app, open_popup);
-        }
+        on_main(&app, move |app| live::setup(app, setup, true));
 
         let mut last_poll = Instant::now();
         let mut last_swarm = Instant::now();
@@ -437,6 +440,9 @@ fn poll(app: AppHandle) {
                 let reading = Reading::take();
                 let swarms = swarm_view::revive_and_load_swarms();
                 let clis = cli_due.then(swarm_view::check_clis);
+                if let Some(check) = &clis {
+                    tell_setup(&app, check);
+                }
                 update(&app, move |tray| {
                     if tray.epoch == epoch {
                         tray.reading = reading;

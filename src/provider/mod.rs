@@ -106,9 +106,29 @@ pub struct Reading {
     pub credits: Vec<Credit>,
     #[serde(default)]
     pub available_credits: i64,
+    /// The subscription as the provider names it, such as `pro`; empty when unknown.
+    #[serde(default)]
+    pub plan: String,
     /// Set by `store` on a last-known reading when a newer read failed.
     #[serde(default)]
     pub newer_err: String,
+}
+
+/// How big a subscription is: 0 free, 1 an ordinary plan or not known, 2 and 3 the
+/// large ones. For comparing providers, not prices.
+pub fn plan_size(provider: &str, plan: &str) -> u8 {
+    let plan = plan.to_lowercase();
+    let says = |part: &str| plan.contains(part);
+    match provider {
+        _ if says("free") => 0,
+        "claude" if says("20x") => 3,
+        "claude" if says("max") => 2,
+        "codex" if plan == "go" => 0,
+        "codex" if plan == "pro" => 3,
+        "codex" if says("pro") => 2,
+        "antigravity" if says("ultra") => 3,
+        _ => 1,
+    }
 }
 
 /// Reads fresh usage data from a provider subscription.

@@ -610,6 +610,39 @@ impl Hub {
         })
     }
 
+    /// Sends a message of one of the user's sessions to a run, by its number.
+    pub fn post_from_session(
+        &self,
+        run_id: i64,
+        to: &str,
+        body: &str,
+    ) -> Result<Vec<i64>, HubError> {
+        let now = self.now();
+        self.write_tx(|tx| messages::post_from_session_tx(tx, now, run_id, to, body))
+    }
+
+    /// The newest messages to whoever coordinates the run.
+    pub fn to_coordinator(&self, run_id: i64, limit: usize) -> Result<Vec<Message>, HubError> {
+        self.view(|tx| messages::to_coordinator(tx, run_id, limit))
+    }
+
+    /// The mailbox of an open swarm that this session started. Nobody gave the
+    /// session a token for it.
+    pub fn started_by(&self, cli: &str, session: &str) -> Result<Agent, HubError> {
+        self.view(|tx| {
+            let sql = format!(
+                "{SELECT_AGENT} JOIN swarms s ON s.run_id = r.id \
+                 WHERE s.lead_cli = ?1 AND s.lead_session = ?2 AND a.step = ?3 \
+                 AND r.closed_at IS NULL ORDER BY r.id DESC LIMIT 1"
+            );
+            let found = (tx.conn())
+                .query_row(&sql, params![cli, session, COORDINATOR], scan_agent_row)
+                .optional()
+                .map_err(StoreError::from)?;
+            found.map(|(a, _)| a).ok_or(HubError::NoBinding)
+        })
+    }
+
     pub fn inbox(&self, token: &str, after_id: i64, limit: i64) -> Result<Vec<Message>, HubError> {
         if after_id < 0 || limit < 0 {
             return Err(HubError::InvalidArg(

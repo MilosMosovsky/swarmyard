@@ -1,7 +1,7 @@
 //! MCP `plan` and `status` tool implementations.
 
 use crate::advice::{self, Advice};
-use crate::chooser::ChooserStep;
+use crate::chooser::{self, ChooserStep};
 use crate::config::{self, Cell, Config};
 use crate::hub::{Participant, create_run_tx};
 use crate::pace::{self, Assignment, Choice, Input, Output, Step, Use};
@@ -120,6 +120,9 @@ fn is_false(v: &bool) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct QuotaStatus {
     pub quota: String,
+    /// The long quota of this plan lasts a month, not a week.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub monthly: bool,
     pub target_pct: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ahead: Option<f64>,
@@ -339,25 +342,34 @@ async fn choose(
     let Some(build_chooser) = deps.chooser.as_ref() else {
         return (Vec::new(), "rules: no chooser".to_string());
     };
-    let Some(chooser) = build_chooser(cfg) else {
-        return (Vec::new(), "rules: chooser disabled in config".to_string());
-    };
-    let (dry, chooser_stopped) = match deps.store.view(|tx| {
+    let (dry, who, chooser_stopped) = match deps.store.view(|tx| {
         let mut in_p = plan_input(tx, cfg, cells, now)?;
-        let c = &cfg.chooser;
-        let quotas = cfg
-            .models
-            .values()
-            .find(|m| m.provider == c.provider && m.model_use == config::ModelUse::Tasks)
-            .map_or(&[][..], |m| &m.quotas);
-        let stopped = pace::assess(&in_p)
-            .limit_reached(cfg, &c.provider, quotas, &c.cli_model_id)
-            .is_some();
+        let state = pace::assess(&in_p);
+        let stopped = |c: &config::ChooserConfig| {
+            let quotas = cfg
+                .models
+                .values()
+                .find(|m| m.provider == c.provider && m.model_use == config::ModelUse::Tasks)
+                .map_or(&[][..], |m| &m.quotas);
+            state
+                .limit_reached(cfg, &c.provider, quotas, &c.cli_model_id)
+                .is_some()
+        };
+        let who = chooser::resolved(cfg, &in_p.readings, |c| !stopped(c));
+        let is_stopped = who.enabled && stopped(&who);
         in_p.exclude = exclude.clone();
-        Ok::<_, ServerError>((pace::plan_cells(&in_p, steps, cells)?, stopped))
+        Ok::<_, ServerError>((pace::plan_cells(&in_p, steps, cells)?, who, is_stopped))
     }) {
         Ok(out) => out,
         Err(err) => return (Vec::new(), format!("rules: {err}")),
+    };
+    let mut asking = cfg.clone();
+    asking.chooser = who;
+    let Some(chooser) = build_chooser(&asking) else {
+        return (
+            Vec::new(),
+            "rules: no AI picks (switched off, or none can be used now)".to_string(),
+        );
     };
     if chooser_stopped {
         return (
@@ -520,6 +532,8 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
             for q in quotas {
                 let mut qs = QuotaStatus {
                     quota: q.quota.clone(),
+                    monthly: (q.accounts.iter())
+                        .any(|a| a.length > jiff::SignedDuration::from_hours(8 * 24)),
                     target_pct: q.target,
                     ahead: None,
                     speed: None,
@@ -674,6 +688,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            plan: String::new(),
         }
     }
 

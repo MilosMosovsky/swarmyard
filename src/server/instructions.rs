@@ -1,0 +1,80 @@
+//! MCP `instructions`: what the files and skills would have told a session, for
+//! one where setting them up failed or never happened.
+
+use crate::install::{self, SyncEnv, SyncOptions, SyncState};
+use crate::{installed, skills, store};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub(crate) const INSTRUCTIONS_TOOL: &str = "instructions";
+
+/// Sent to every client when it connects, so it has to be short.
+pub(crate) const ON_CONNECT: &str = "Swarmyard picks the model for each step of delegated work and runs swarms: plans that many agents of Claude Code, Codex and Antigravity work through in the background. \
+     If nothing in your context explains \"Swarmyard run dispatch\" and there is no `swarm` skill, its setup is missing: call the `instructions` tool before you use `plan`, start a subagent or start a swarm.";
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+pub struct InstructionsInput {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SetupProblem {
+    pub cli: String,
+    pub reason: String,
+    /// What setting it up would change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InstructionsResult {
+    /// How to dispatch the steps of a `plan` yourself.
+    pub dispatch: String,
+    /// How to write, start and follow a swarm.
+    pub swarm: String,
+    /// What is missing or broken in the setup; empty when all is in place.
+    pub setup_problems: Vec<SetupProblem>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tell_the_user: String,
+}
+
+pub(crate) fn instructions(setup_problems: Vec<SetupProblem>) -> InstructionsResult {
+    InstructionsResult {
+        dispatch: skills::dispatch_section().to_string(),
+        swarm: skills::swarm_skill().to_string(),
+        tell_the_user: if setup_problems.is_empty() {
+            String::new()
+        } else {
+            "Swarmyard is not fully set up. Say what is missing, and that the Swarm page of the Swarmyard app or `swarmyard sync` puts it right. Do not change those files yourself. The work can go on meanwhile with the instructions here."
+                .to_string()
+        },
+        setup_problems,
+    }
+}
+
+/// Looks at the setup of this computer without starting or changing anything.
+pub(crate) fn setup_problems() -> Vec<SetupProblem> {
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return Vec::new();
+    };
+    let db = store::default_db_path();
+    let binary = (db.parent())
+        .and_then(install::recorded_binary)
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from(crate::APP_NAME));
+    let env = SyncEnv {
+        home: PathBuf::from(home),
+        binary,
+        db,
+        path_dirs: installed::path_dirs(),
+        opts: SyncOptions::default(),
+    };
+    install::check(&env)
+        .into_iter()
+        .filter(|c| matches!(c.state, SyncState::OutOfDate | SyncState::NeedsYou))
+        .map(|c| SetupProblem {
+            cli: c.cli.display().to_string(),
+            reason: c.reason,
+            changes: c.changes,
+        })
+        .collect()
+}

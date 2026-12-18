@@ -1248,6 +1248,7 @@ fn plan_instructions_links(
         }
         let mut notices: Vec<String> = Vec::new();
         let mut link_change: Option<Change> = None;
+        let mut text_change: Option<(Change, String)> = None;
         if !target.always {
             let Some(r) = root else {
                 continue;
@@ -1302,8 +1303,25 @@ fn plan_instructions_links(
                         let data = r.read(target.path).map_err(|e| {
                             InstallError::Message(format!("read {}: {e}", target.path))
                         })?;
-                        if !file_already_loads_dispatch(&data, target.style) {
-                            notices.push(instructions_notice(home, target));
+                        if let Some((after, says)) = with_dispatch(&data, target) {
+                            #[cfg(unix)]
+                            let mode = {
+                                use cap_std::fs::PermissionsExt;
+                                meta.permissions().mode() & 0o777
+                            };
+                            #[cfg(not(unix))]
+                            let mode = 0o600;
+                            let change = Change {
+                                root: None,
+                                base: PathBuf::new(),
+                                path: target.path.to_string(),
+                                kind: ChangeKind::File {
+                                    before: Some(data),
+                                    after,
+                                    mode,
+                                },
+                            };
+                            text_change = Some((change, says));
                         }
                     }
                     Ok(_) => notices.push(instructions_notice(home, target)),
@@ -1324,6 +1342,10 @@ fn plan_instructions_links(
                     target.path
                 )],
             ));
+            planned.changes.push(change);
+        }
+        if let Some((change, says)) = text_change {
+            planned.says.push((target.path.to_string(), vec![says]));
             planned.changes.push(change);
         }
         if target.host == Host::Codex
@@ -1374,6 +1396,56 @@ fn file_already_loads_dispatch(data: &[u8], style: InstructionsStyle) -> bool {
     }
     matches!(style, InstructionsStyle::Import)
         && text.lines().any(|line| line.trim() == DISPATCH_IMPORT_LINE)
+}
+
+/// The user's own instructions file with what makes its CLI read Swarmyard's
+/// instructions, and the words for it. None when it has that already.
+fn with_dispatch(data: &[u8], target: &InstructionsTarget) -> Option<(Vec<u8>, String)> {
+    let (path, name) = (target.path, target.host.display());
+    if originals::has_dispatch_block(data) {
+        let after = merge_dispatch(Some(data));
+        let says = format!("Update Swarmyard's run instructions in ~/{path}");
+        return (after != data).then_some((after, says));
+    }
+    if file_already_loads_dispatch(data, target.style) {
+        return None;
+    }
+    Some(match target.style {
+        InstructionsStyle::Import => {
+            let mut after = data.to_vec();
+            if !data.is_empty() {
+                after.extend(if data.ends_with(b"\n") { "\n" } else { "\n\n" }.bytes());
+            }
+            after.extend(format!("{DISPATCH_IMPORT_LINE}\n").bytes());
+            let says = format!(
+                "Add one line to ~/{path}, so {name} reads ~/{DISPATCH} too. The rest stays as it is"
+            );
+            (after, says)
+        }
+        InstructionsStyle::Manual => (
+            merge_dispatch(Some(data)),
+            format!(
+                "Add Swarmyard's run instructions at the end of ~/{path}. The rest stays as it is"
+            ),
+        ),
+    })
+}
+
+/// Takes out what `with_dispatch` added.
+pub(crate) fn without_dispatch(text: &str) -> String {
+    let text = match remove::remove_dispatch_block(text, false) {
+        remove::Outcome::Write(data) => String::from_utf8_lossy(&data).into_owned(),
+        _ => text.to_string(),
+    };
+    let Some(at) = text.lines().position(|l| l.trim() == DISPATCH_IMPORT_LINE) else {
+        return text;
+    };
+    let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+    lines.remove(at);
+    if at > 0 && at == lines.len() && lines[at - 1].trim().is_empty() {
+        lines.pop();
+    }
+    lines.concat()
 }
 
 fn instructions_notice(home: &Path, target: &InstructionsTarget) -> String {

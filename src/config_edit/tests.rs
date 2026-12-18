@@ -261,10 +261,6 @@ fn scalar_ops_on_block_flow_and_minimal_styles() {
         .edit(r#"{"op":"set_reserve","provider":"codex","reserve":4}"#)
         .unwrap();
     assert!(new.contains("  codex: {reserve: 4}\n"));
-    let err = f
-        .edit(r#"{"op":"set_chooser_enabled","enabled":true}"#)
-        .unwrap_err();
-    assert!(err.contains("chooser"), "{err}");
     // Disabling a chooser that is not there writes an explicit `enabled: false`.
     let new = f
         .edit(r#"{"op":"set_chooser_enabled","enabled":false}"#)

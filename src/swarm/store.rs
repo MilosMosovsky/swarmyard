@@ -416,6 +416,43 @@ pub(crate) fn set_usage(tx: &Tx<'_>, id: i64, usage: &Usage) -> Result<bool, Sto
     update(tx, id, "usage_json = ?1", "1", &[&to_json(usage)?])
 }
 
+/// Asks a swarm to pause when its running workers are done.
+pub(crate) fn ask_to_pause(tx: &Tx<'_>, id: i64) -> Result<(), StoreError> {
+    let set = "why = 'pausing', change = change + 1";
+    if update(tx, id, set, "state = 'running' AND stop_requested = 0", &[])? {
+        (tx.conn()).execute(
+            "INSERT INTO swarm_pauses(run_id) VALUES (?1) ON CONFLICT DO NOTHING",
+            [id],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn is_to_pause(tx: &Tx<'_>, id: i64) -> Result<bool, StoreError> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM swarm_pauses WHERE run_id = ?1)";
+    Ok(tx.conn().query_row(sql, [id], |r| r.get(0))?)
+}
+
+/// Returns whether the swarm was asked to pause.
+fn forget_pause(tx: &Tx<'_>, id: i64) -> Result<bool, StoreError> {
+    let sql = "DELETE FROM swarm_pauses WHERE run_id = ?1";
+    Ok(tx.conn().execute(sql, [id])? == 1)
+}
+
+/// A swarm that was asked to pause and still runs goes on as before.
+pub(crate) fn go_on(tx: &Tx<'_>, id: i64) -> Result<(), StoreError> {
+    if forget_pause(tx, id)? {
+        update(
+            tx,
+            id,
+            "why = '', change = change + 1",
+            "state = 'running'",
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
 /// Takes the one place for a running swarm, if it is free. What the swarm has
 /// used so far still counts.
 pub(crate) fn resume(tx: &Tx<'_>, id: i64, by_user: Option<Timestamp>) -> Result<bool, HubError> {
@@ -429,12 +466,14 @@ pub(crate) fn resume(tx: &Tx<'_>, id: i64, by_user: Option<Timestamp>) -> Result
                finished_at = NULL, delivered_at = NULL, opened_at = NULL";
     let resumed = update(tx, id, set, free, &[&by_user.map(|t| t.as_millisecond())])?;
     if resumed {
+        forget_pause(tx, id)?;
         hub::reopen_run_tx(tx, id)?;
     }
     Ok(resumed)
 }
 
-/// Not when the user wants it stopped. A clean pause is no failed start.
+/// Not when the user wants it stopped. One that was asked to pause does not go
+/// on by itself, whatever else it waits for. A clean pause is no failed start.
 pub(crate) fn pause(
     tx: &Tx<'_>,
     id: i64,
@@ -444,6 +483,8 @@ pub(crate) fn pause(
     let set = "state = 'paused', why = ?1, resume_at = ?2, starts = MAX(starts - 1, 0), \
                change = change + 1";
     let open = "state IN ('running', 'paused') AND stop_requested = 0";
+    let asked = forget_pause(tx, id)?;
+    let resume_at = resume_at.filter(|_| !asked);
     update(
         tx,
         id,

@@ -9,7 +9,11 @@ Tool visibility depends on process environment variables:
 | `plan` | Yes | No | No | Assign model, effort, and wrapper per step; optionally create a run and tokens |
 | `swarm_start` | Yes | No | No | Check a swarm plan and start it |
 | `swarm_wait` | Yes | No | No | Progress of a swarm, and its result once it ended |
-| `swarm_control` | Yes | No | No | Stop a swarm or resume it |
+| `swarm_control` | Yes | No | No | Stop, pause or resume a swarm |
+| `swarm_list` | Yes | No | No | The swarms and runs at work now, with their agents, in every session |
+| `swarm_message` | Yes | No | No | Write to every agent, one step, or the session that started the work |
+| `swarm_saved` | Yes | No | No | Keep the plan of a swarm under a name, list, start or remove saved ones |
+| `instructions` | Yes | No | No | How to use Swarmyard, and what its setup lacks: for a session that has no instructions or skills of it |
 | `status` | Yes | Yes | No | Show provider usage against pace lines, pending estimates, credits, and reset advice |
 | `join` | Yes | Yes | No | Identify your mailbox in a run with your token |
 | `post` | Yes | Yes | No | Send a message to a step, `coord`, or `all` |
@@ -32,7 +36,9 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard swarm list` | The last swarms |
 | `swarmyard swarm show <id>` | One swarm and its result |
 | `swarmyard swarm wait <id>` | Wait until it ends |
-| `swarmyard swarm stop <id>`, `resume <id>` | Stop it, or let it go on |
+| `swarmyard swarm stop <id>`, `pause <id>`, `resume <id>` | Stop it at once, let its running workers finish first, or let it go on |
+| `swarmyard swarm message <id> <all\|coord\|step> <text>` | Write to its workers, or to the session that started it |
+| `swarmyard swarm save <id> <name>`, `saved`, `run <name>` | Keep its plan, list the kept ones, start one in this folder or `--project DIR` |
 | `swarmyard runs` | List hub runs as JSON |
 | `swarmyard show <run>` | Inspect a hub run and its advisor jobs as JSON |
 | `swarmyard serve` | Run the MCP server over stdio |

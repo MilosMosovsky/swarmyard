@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
 
+/// What a worker of a swarm gives as its token.
+pub(crate) const SELF: &str = "self";
+
 pub const MAX_WAIT_SECONDS: f64 = 50.0;
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(50);
 

@@ -93,7 +93,8 @@ function sync(clis, cli = null) {
 }
 
 function control(swarm, action) {
-  send(swarm.id, action === 'stop' ? 'Stopping…' : 'Resuming…', 'control_swarm', { id: swarm.id, action },
+  const doing = { stop: 'Stopping…', pause: 'Pausing…', resume: 'Resuming…' }[action];
+  send(swarm.id, doing, 'control_swarm', { id: swarm.id, action },
     () => { if (action === 'stop') stopping.add(swarm.id); });
 }
 
@@ -278,7 +279,13 @@ function swarmActions(swarm, left) {
   row.append(left);
   const doing = busy.get(id) || (stopping.has(id) && 'Stopping…');
   if (isOpen(swarm)) {
-    const stop = commandButton('stop-' + id, 'target', 'Stop', doing === 'Resuming…' ? 'Stop' : doing,
+    const pausing = doing === 'Pausing…' || swarm.why === 'pausing';
+    if (swarm.state === 'running' && doing !== 'Stopping…') {
+      const pause = commandButton('pause-' + id, 'target', 'Pause', pausing && 'Pausing…', () => control(swarm, 'pause'));
+      pause.title = 'Running agents finish, and nothing new starts';
+      row.append(pause);
+    }
+    const stop = commandButton('stop-' + id, 'target', 'Stop', doing === 'Stopping…' && doing,
       () => ask(id, 'keep-' + id));
     stop.prepend(icon('stop'));
     if (doing !== 'Resuming…') row.append(stop);
@@ -602,7 +609,7 @@ function renderSwarm() {
 // place, such as Resume after Stop.
 function heirs(key) {
   const [, what, name] = /^([^-]*)-?(.*)$/.exec(key);
-  if (['stop', 'resume', 'keep', 'confirm', 'result', 'swarm'].includes(what) && name !== 'remove') {
+  if (['stop', 'pause', 'resume', 'keep', 'confirm', 'result', 'swarm'].includes(what) && name !== 'remove') {
     return ['stop-', 'resume-', 'result-', 'swarm-'].map(start => start + name);
   }
   return place.keywords ? ['keyword', 'back'] : ['restarted', 'sync', 'setup'];

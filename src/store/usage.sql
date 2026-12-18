@@ -26,3 +26,9 @@ CREATE TABLE IF NOT EXISTS tool_call_picks (
   provider   TEXT    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tool_call_picks_call ON tool_call_picks(call_id);
+
+-- The subscription each provider last named, such as `pro`.
+CREATE TABLE IF NOT EXISTS provider_plans (
+  provider TEXT PRIMARY KEY,
+  plan     TEXT NOT NULL
+);

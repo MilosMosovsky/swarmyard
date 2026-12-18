@@ -1,15 +1,19 @@
 //! Asks an AI to pick among under-pace models in the winning band.
 
 use crate::BoxFuture;
-use crate::config::{Config, DEFAULT_CHOOSER_PROVIDER, is_agy_model_id};
+use crate::config::{
+    AUTO_CHOOSER, CHOOSER_PROVIDERS, ChooserConfig, Config, DEFAULT_CHOOSER_PROVIDER, ModelConfig,
+    ModelUse, TIERS, is_agy_model_id,
+};
 use crate::pace::{Choice, ModelOption};
+use crate::provider::{Reading, ReadingStatus, plan_size};
 use crate::runner::CommandSpec;
 use crate::runner::advisor::{
     advisor_env, claude_result, claude_toolless_invocation, codex_advisor_available,
     codex_toolless_invocation,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -459,6 +463,58 @@ pub fn can_run_on(provider: &str) -> bool {
     }
 }
 
+/// The settings with `auto` made into a provider and its cheapest model: the
+/// installed provider with the biggest plan that `usable` does not refuse. Also
+/// when the CLI of the named provider is gone. Off when there is none.
+pub fn resolved(
+    cfg: &Config,
+    readings: &BTreeMap<String, Reading>,
+    usable: impl Fn(&ChooserConfig) -> bool,
+) -> ChooserConfig {
+    let set = &cfg.chooser;
+    if !set.enabled || (set.provider != AUTO_CHOOSER && cfg.installed(&set.provider)) {
+        return set.clone();
+    }
+    let found = (CHOOSER_PROVIDERS.iter())
+        .filter(|p| cfg.enabled(p))
+        .filter_map(|p| {
+            let one = ChooserConfig {
+                provider: (*p).to_string(),
+                cli_model_id: cheapest_model(cfg, p)?,
+                ..set.clone()
+            };
+            usable(&one).then_some(one)
+        })
+        // The first of equals: `min_by_key` keeps it, `max_by_key` would not.
+        .min_by_key(|one| {
+            let reading = readings.get(&one.provider);
+            let works = reading.is_some_and(|r| r.status == ReadingStatus::Ok);
+            let plan = reading.map_or("", |r| r.plan.as_str());
+            let size = plan_size(&one.provider, plan);
+            std::cmp::Reverse((works && can_run_on(&one.provider), size))
+        });
+    found.unwrap_or_else(|| ChooserConfig {
+        enabled: false,
+        ..set.clone()
+    })
+}
+
+/// The provider's model in the lowest level, at its lowest effort.
+fn cheapest_model(cfg: &Config, provider: &str) -> Option<String> {
+    let ours = |m: &&ModelConfig| m.provider == provider && m.model_use == ModelUse::Tasks;
+    let m = TIERS
+        .iter()
+        .filter_map(|level| cfg.levels.get(*level))
+        .flatten()
+        .filter_map(|entry| cfg.models.get(&entry.model))
+        .find(ours)
+        .or_else(|| cfg.models.values().find(ours))?;
+    Some(match m.efforts.first() {
+        Some(lowest) => m.resolved_cli_model_id(lowest),
+        None => m.cli_model_id.clone(),
+    })
+}
+
 /// Builds the configured chooser (`antigravity`, `claude`, or `codex`), returning `None` if disabled.
 pub fn from_config(cfg: &Config) -> Option<Arc<dyn Chooser>> {
     if !cfg.chooser.enabled {
@@ -815,7 +871,6 @@ mod tests {
     #[tokio::test]
     async fn from_config_refuses_non_gemini_agy_and_premium_models() {
         let mut cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
-        assert_eq!(from_config(&cfg).unwrap().name(), "gemini-4-neon-low");
 
         cfg.chooser.provider = "antigravity".to_string();
         cfg.chooser.cli_model_id = "opus".to_string();
@@ -847,5 +902,55 @@ mod tests {
 
         cfg.chooser.enabled = false;
         assert!(from_config(&cfg).is_none());
+    }
+
+    #[test]
+    fn the_cheapest_model_of_the_biggest_plan_picks() {
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let readings = |plans: &[(&str, &str)]| -> BTreeMap<String, Reading> {
+            (plans.iter())
+                .map(|(provider, plan)| {
+                    let reading = serde_json::json!({
+                        "provider": provider, "taken_at": "2026-12-07T17:30:00Z",
+                        "status": "ok", "plan": plan,
+                    });
+                    (
+                        provider.to_string(),
+                        serde_json::from_value(reading).unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let pick = |cfg: &Config, plans: &[(&str, &str)]| {
+            let found = resolved(cfg, &readings(plans), |_| true);
+            assert!(found.enabled);
+            (found.provider, found.cli_model_id)
+        };
+        let is = |provider: &str, model: &str| (provider.to_string(), model.to_string());
+
+        let max = ("claude", "default_claude_max_20x");
+        assert_eq!(
+            pick(&cfg, &[max, ("antigravity", "")]),
+            is("claude", "haiku")
+        );
+        let small = [("claude", "pro"), ("antigravity", "ultra")];
+        let neon = is("antigravity", "gemini-4-neon-low");
+        assert_eq!(pick(&cfg, &small), neon);
+        // A provider that could not be read comes last, whatever its plan.
+        assert_eq!(pick(&cfg, &[("antigravity", "")]), neon);
+
+        let refused = resolved(&cfg, &readings(&[max, ("antigravity", "")]), |one| {
+            one.provider != "claude"
+        });
+        assert_eq!(refused.provider, "antigravity", "Claude is at its limit");
+        assert!(!resolved(&cfg, &readings(&[max]), |_| false).enabled);
+
+        // The CLI of the named provider is not there.
+        let mut named = cfg.clone();
+        named.chooser.provider = "antigravity".to_string();
+        named.chooser.cli_model_id = "gemini-4-neon-low".to_string();
+        assert_eq!(pick(&named, &[max]), neon);
+        let gone = named.with_missing(["antigravity".to_string()].into());
+        assert_eq!(pick(&gone, &[max]), is("claude", "haiku"));
     }
 }
