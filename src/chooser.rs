@@ -72,45 +72,75 @@ pub struct AgyChooser {
     pub run: AgyRunner,
 }
 
+/// Runs `agy` with `args` in an empty folder, without Swarmyard's own settings.
+pub(crate) fn agy_spawn(
+    model_id: String,
+    args: Vec<String>,
+) -> BoxFuture<'static, Result<Vec<u8>, ChooserError>> {
+    Box::pin(async move {
+        if !is_agy_model_id(&model_id) {
+            return Err(ChooserError::Failed(format!(
+                "agy requires a gemini-* model, got {model_id:?}"
+            )));
+        }
+        let (overrides, removals) = advisor_env();
+        let mut cmd = Command::new("agy");
+        cmd.args(&args)
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for k in &removals {
+            cmd.env_remove(k);
+        }
+        for (k, v) in &overrides {
+            cmd.env(k, v);
+        }
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| ChooserError::Failed(e.to_string()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ChooserError::Failed(format!(
+                "{}: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+        Ok(output.stdout)
+    })
+}
+
+/// The arguments that ask `agy` one question with a JSON schema.
+pub(crate) fn agy_args(
+    model_id: &str,
+    prompt: &str,
+    schema: &str,
+    timeout: Duration,
+) -> Vec<String> {
+    vec![
+        "-p".to_string(),
+        prompt.to_string(),
+        "--model".to_string(),
+        model_id.to_string(),
+        "--output-format".to_string(),
+        "json".to_string(),
+        "--json-schema".to_string(),
+        schema.to_string(),
+        "--disable-slash-commands".to_string(),
+        "--sandbox".to_string(),
+        "--print-timeout".to_string(),
+        format!("{}s", timeout.as_secs()),
+    ]
+}
+
 impl AgyChooser {
     pub fn new(model_id: String, timeout: Duration) -> Self {
         let checked_model = model_id.clone();
         Self::with_runner(model_id, timeout, move |args| {
-            let checked_model = checked_model.clone();
-            Box::pin(async move {
-                if !is_agy_model_id(&checked_model) {
-                    return Err(ChooserError::Failed(format!(
-                        "agy requires a gemini-* model, got {checked_model:?}"
-                    )));
-                }
-                let (overrides, removals) = advisor_env();
-                let mut cmd = Command::new("agy");
-                cmd.args(&args)
-                    .current_dir(std::env::temp_dir())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true);
-                for k in &removals {
-                    cmd.env_remove(k);
-                }
-                for (k, v) in &overrides {
-                    cmd.env(k, v);
-                }
-                let output = cmd
-                    .output()
-                    .await
-                    .map_err(|e| ChooserError::Failed(e.to_string()))?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(ChooserError::Failed(format!(
-                        "{}: {}",
-                        output.status,
-                        stderr.trim()
-                    )));
-                }
-                Ok(output.stdout)
-            })
+            agy_spawn(checked_model.clone(), args)
         })
     }
 
@@ -140,20 +170,12 @@ impl Chooser for AgyChooser {
     ) -> BoxFuture<'a, Result<HashMap<usize, Choice>, ChooserError>> {
         Box::pin(async move {
             let body = serde_json::to_string(steps)?;
-            let args = vec![
-                "-p".to_string(),
-                format!("{INSTRUCTIONS}{body}"),
-                "--model".to_string(),
-                self.model_id.clone(),
-                "--output-format".to_string(),
-                "json".to_string(),
-                "--json-schema".to_string(),
-                SCHEMA.to_string(),
-                "--disable-slash-commands".to_string(),
-                "--sandbox".to_string(),
-                "--print-timeout".to_string(),
-                format!("{}s", self.timeout.as_secs()),
-            ];
+            let args = agy_args(
+                &self.model_id,
+                &format!("{INSTRUCTIONS}{body}"),
+                SCHEMA,
+                self.timeout,
+            );
 
             let out = tokio::time::timeout(self.timeout, (self.run)(args))
                 .await
@@ -167,7 +189,7 @@ impl Chooser for AgyChooser {
 struct Answer {
     #[serde(default)]
     status: String,
-    structured_output: Option<StructuredOutput>,
+    structured_output: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -184,20 +206,20 @@ struct Pick {
     reason: String,
 }
 
-fn parse(out: &[u8]) -> Result<HashMap<usize, Choice>, ChooserError> {
+/// The structured answer inside what `agy` printed.
+pub(crate) fn agy_answer(out: &[u8]) -> Result<serde_json::Value, ChooserError> {
     let ans: Answer = serde_json::from_slice(out)?;
-    if ans.status != "SUCCESS" {
-        return Err(ChooserError::Failed(format!(
+    match ans.structured_output {
+        Some(structured) if ans.status == "SUCCESS" => Ok(structured),
+        _ => Err(ChooserError::Failed(format!(
             "agy answered with status {:?} and no structured output",
             ans.status
-        )));
+        ))),
     }
-    let Some(structured) = ans.structured_output else {
-        return Err(ChooserError::Failed(format!(
-            "agy answered with status {:?} and no structured output",
-            ans.status
-        )));
-    };
+}
+
+fn parse(out: &[u8]) -> Result<HashMap<usize, Choice>, ChooserError> {
+    let structured: StructuredOutput = serde_json::from_value(agy_answer(out)?)?;
     Ok(choices_from_picks(structured.picks))
 }
 
@@ -228,22 +250,193 @@ fn strip_json_fence(s: &str) -> &str {
     s
 }
 
-fn parse_structured_json(text: &str) -> Result<HashMap<usize, Choice>, ChooserError> {
+/// The JSON in a model's text answer, with or without a code fence around it.
+pub(crate) fn parse_json_text<T: serde::de::DeserializeOwned>(
+    text: &str,
+) -> Result<T, ChooserError> {
     let trimmed = strip_json_fence(text);
-    let structured: StructuredOutput = match serde_json::from_str(trimmed) {
-        Ok(s) => s,
+    match serde_json::from_str(trimmed) {
+        Ok(s) => Ok(s),
         Err(first_err) => {
             if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
                 && start < end
             {
                 serde_json::from_str(&trimmed[start..=end])
-                    .map_err(|_| ChooserError::Parse(first_err))?
+                    .map_err(|_| ChooserError::Parse(first_err))
             } else {
-                return Err(ChooserError::Parse(first_err));
+                Err(ChooserError::Parse(first_err))
             }
         }
-    };
+    }
+}
+
+fn parse_structured_json(text: &str) -> Result<HashMap<usize, Choice>, ChooserError> {
+    let structured: StructuredOutput = parse_json_text(text)?;
     Ok(choices_from_picks(structured.picks))
+}
+
+/// Runs a confined CLI command: its input on stdin, its answer on stdout or in a file.
+pub(crate) fn spawn_spec(
+    spec: CommandSpec,
+    stdin: Vec<u8>,
+    output_file: Option<PathBuf>,
+) -> BoxFuture<'static, Result<Vec<u8>, ChooserError>> {
+    Box::pin(async move {
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(dir) = &spec.dir {
+            cmd.current_dir(dir);
+        }
+        for k in &spec.env_removals {
+            cmd.env_remove(k);
+        }
+        for (k, v) in &spec.env_overrides {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| ChooserError::Failed(e.to_string()))?;
+        if let Some(mut child_stdin) = child.stdin.take() {
+            tokio::spawn(async move {
+                let _ = child_stdin.write_all(&stdin).await;
+                let _ = child_stdin.shutdown().await;
+            });
+        }
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|e| ChooserError::Failed(e.to_string()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ChooserError::Failed(format!(
+                "{}: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+        if let Some(path) = output_file {
+            tokio::fs::read(&path)
+                .await
+                .map_err(|e| ChooserError::Failed(e.to_string()))
+        } else {
+            Ok(output.stdout)
+        }
+    })
+}
+
+/// Asks `claude` or `codex` one question without tools, in an empty folder, and
+/// gives back the text of the answer. Codex needs a CLI that can switch its tools off.
+pub(crate) async fn toolless_text(
+    provider: &str,
+    model_id: &str,
+    prompt: &str,
+    schema: &str,
+    codex_check: &Arc<dyn Fn() -> bool + Send + Sync>,
+    run: &SpecRunner,
+) -> Result<String, ChooserError> {
+    let invocation = match provider {
+        "claude" => claude_toolless_invocation(model_id, None, prompt, "swarmyard-chooser-", false)
+            .map_err(|e| ChooserError::Failed(e.to_string()))?,
+        "codex" => {
+            let check = Arc::clone(codex_check);
+            let available = tokio::task::spawn_blocking(move || check())
+                .await
+                .unwrap_or(false);
+            if !available {
+                return Err(ChooserError::Failed(
+                    "Codex exec lacks a native tool allowlist".to_string(),
+                ));
+            }
+            codex_toolless_invocation(
+                model_id,
+                None,
+                prompt,
+                Some(schema),
+                "swarmyard-chooser-",
+                false,
+            )
+            .map_err(|e| ChooserError::Failed(e.to_string()))?
+        }
+        other => {
+            return Err(ChooserError::Failed(format!(
+                "unsupported chooser provider {other:?}"
+            )));
+        }
+    };
+    let out = run(invocation.spec, invocation.stdin, invocation.output_file).await?;
+    match provider {
+        "claude" => claude_result(&out).map_err(|e| ChooserError::Failed(e.to_string())),
+        _ => {
+            String::from_utf8(out).map_err(|e| ChooserError::Failed(format!("invalid UTF-8: {e}")))
+        }
+    }
+}
+
+/// How the model of a question is run. Tests put fakes here.
+pub(crate) struct Runners {
+    pub spec: SpecRunner,
+    pub agy: AgyRunner,
+    pub codex_check: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Runners {
+    pub(crate) fn real() -> Self {
+        Self {
+            spec: Box::new(spawn_spec),
+            agy: Box::new(|args| {
+                // The model is named in the arguments after `--model`.
+                let model = args
+                    .windows(2)
+                    .find(|w| w[0] == "--model")
+                    .map(|w| w[1].clone())
+                    .unwrap_or_default();
+                agy_spawn(model, args)
+            }),
+            codex_check: Arc::new(codex_advisor_available),
+        }
+    }
+}
+
+/// Asks the chosen model one question without tools and gives back its JSON answer.
+pub(crate) async fn ask_json(
+    who: &ChooserConfig,
+    prompt: &str,
+    schema: &str,
+    timeout: Duration,
+    runners: &Runners,
+) -> Result<serde_json::Value, ChooserError> {
+    tokio::time::timeout(timeout, async {
+        match who.provider.as_str() {
+            "antigravity" => {
+                // The question goes in one argument, which the system limits.
+                if prompt.len() > 100_000 {
+                    return Err(ChooserError::Failed(
+                        "the text is too long for this model".to_string(),
+                    ));
+                }
+                let args = agy_args(&who.cli_model_id, prompt, schema, timeout);
+                agy_answer(&(runners.agy)(args).await?)
+            }
+            provider => {
+                let text = toolless_text(
+                    provider,
+                    &who.cli_model_id,
+                    prompt,
+                    schema,
+                    &runners.codex_check,
+                    &runners.spec,
+                )
+                .await?;
+                parse_json_text(&text)
+            }
+        }
+    })
+    .await
+    .map_err(|_| ChooserError::Timeout(timeout))?
 }
 
 pub type SpecRunner = Box<
@@ -272,53 +465,7 @@ impl CliChooser {
             model_id,
             timeout,
             Arc::new(codex_advisor_available),
-            |spec, stdin, output_file| {
-                Box::pin(async move {
-                    let mut cmd = Command::new(&spec.program);
-                    cmd.args(&spec.args)
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .kill_on_drop(true);
-                    if let Some(dir) = &spec.dir {
-                        cmd.current_dir(dir);
-                    }
-                    for k in &spec.env_removals {
-                        cmd.env_remove(k);
-                    }
-                    for (k, v) in &spec.env_overrides {
-                        cmd.env(k, v);
-                    }
-                    let mut child = cmd
-                        .spawn()
-                        .map_err(|e| ChooserError::Failed(e.to_string()))?;
-                    if let Some(mut child_stdin) = child.stdin.take() {
-                        tokio::spawn(async move {
-                            let _ = child_stdin.write_all(&stdin).await;
-                            let _ = child_stdin.shutdown().await;
-                        });
-                    }
-                    let output = child
-                        .wait_with_output()
-                        .await
-                        .map_err(|e| ChooserError::Failed(e.to_string()))?;
-                    if !output.status.success() {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        return Err(ChooserError::Failed(format!(
-                            "{}: {}",
-                            output.status,
-                            stderr.trim()
-                        )));
-                    }
-                    if let Some(path) = output_file {
-                        tokio::fs::read(&path)
-                            .await
-                            .map_err(|e| ChooserError::Failed(e.to_string()))
-                    } else {
-                        Ok(output.stdout)
-                    }
-                })
-            },
+            spawn_spec,
         )
     }
 
@@ -363,57 +510,16 @@ impl Chooser for CliChooser {
             let prompt = format!("{INSTRUCTIONS}{body}");
 
             tokio::time::timeout(self.timeout, async move {
-                let invocation = match self.provider.as_str() {
-                    "claude" => claude_toolless_invocation(
-                        &self.model_id,
-                        None,
-                        &prompt,
-                        "swarmyard-chooser-",
-                        false,
-                    )
-                    .map_err(|e| ChooserError::Failed(e.to_string()))?,
-                    "codex" => {
-                        let check = Arc::clone(&self.codex_check);
-                        let available = tokio::task::spawn_blocking(move || check())
-                            .await
-                            .unwrap_or(false);
-                        if !available {
-                            return Err(ChooserError::Failed(
-                                "Codex exec lacks a native tool allowlist".to_string(),
-                            ));
-                        }
-                        codex_toolless_invocation(
-                            &self.model_id,
-                            None,
-                            &prompt,
-                            Some(SCHEMA),
-                            "swarmyard-chooser-",
-                            false,
-                        )
-                        .map_err(|e| ChooserError::Failed(e.to_string()))?
-                    }
-                    other => {
-                        return Err(ChooserError::Failed(format!(
-                            "unsupported chooser provider {other:?}"
-                        )));
-                    }
-                };
-
-                let out =
-                    (self.run)(invocation.spec, invocation.stdin, invocation.output_file).await?;
-                match self.provider.as_str() {
-                    "claude" => {
-                        let text =
-                            claude_result(&out).map_err(|e| ChooserError::Failed(e.to_string()))?;
-                        parse_structured_json(&text)
-                    }
-                    "codex" => {
-                        let text = String::from_utf8(out)
-                            .map_err(|e| ChooserError::Failed(format!("invalid UTF-8: {e}")))?;
-                        parse_structured_json(&text)
-                    }
-                    _ => unreachable!(),
-                }
+                let text = toolless_text(
+                    &self.provider,
+                    &self.model_id,
+                    &prompt,
+                    SCHEMA,
+                    &self.codex_check,
+                    &self.run,
+                )
+                .await?;
+                parse_structured_json(&text)
             })
             .await
             .map_err(|_| ChooserError::Timeout(self.timeout))?
