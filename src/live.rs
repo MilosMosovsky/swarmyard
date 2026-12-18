@@ -182,9 +182,49 @@ fn now_ms() -> i64 {
 /// Everything at work now, and what ended within the last minute. `home` is not
 /// a project: a run started there has no title.
 pub fn load(store: &Store, home: Option<&Path>, now: Timestamp) -> Result<Live, StoreError> {
+    load_since(store, home, now, started_up())
+}
+
+/// When this computer started. No agent from before that can still be at work.
+fn started_up() -> Option<Timestamp> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut at = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let mut size = std::mem::size_of::<libc::timeval>();
+        // SAFETY: the name ends with a zero, and `at` has room for the `size` bytes.
+        let got = unsafe {
+            libc::sysctlbyname(
+                c"kern.boottime".as_ptr(),
+                (&raw mut at).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (got == 0)
+            .then(|| Timestamp::from_second(at.tv_sec).ok())
+            .flatten()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let at = stat.lines().find_map(|l| l.strip_prefix("btime "))?;
+        Timestamp::from_second(at.trim().parse().ok()?).ok()
+    }
+}
+
+fn load_since(
+    store: &Store,
+    home: Option<&Path>,
+    now: Timestamp,
+    started_up: Option<Timestamp>,
+) -> Result<Live, StoreError> {
     store.view(|tx| {
         let mut groups = swarm_groups(tx, now)?;
-        groups.extend(run_groups(tx, home, now)?);
+        groups.extend(run_groups(tx, home, now, started_up)?);
         groups.sort_by_key(|g| std::cmp::Reverse((g.started_at, g.id)));
         let mut groups = in_place(groups);
         groups.truncate(LIMIT);
@@ -310,7 +350,12 @@ fn time(ms: Option<i64>) -> Option<Timestamp> {
     ms.and_then(|ms| Timestamp::from_millisecond(ms).ok())
 }
 
-fn run_groups(tx: &Tx<'_>, home: Option<&Path>, now: Timestamp) -> Result<Vec<Group>, StoreError> {
+fn run_groups(
+    tx: &Tx<'_>,
+    home: Option<&Path>,
+    now: Timestamp,
+    started_up: Option<Timestamp>,
+) -> Result<Vec<Group>, StoreError> {
     let mut stmt = tx.conn().prepare(
         "SELECT r.id, r.closed_at, COALESCE(r.workspace_root, ''), MIN(w.began_at), \
                 MAX(MAX(COALESCE(w.began_at, 0), COALESCE(w.ended_at, 0), COALESCE(a.last_seen, 0))) \
@@ -334,7 +379,8 @@ fn run_groups(tx: &Tx<'_>, home: Option<&Path>, now: Timestamp) -> Result<Vec<Gr
     for row in rows {
         let (id, closed, root, began, moved) = row?;
         let closed = time(closed);
-        if closed.is_none() && now_ms - moved > FORGET_MS {
+        let before_start = started_up.is_some_and(|at| moved < at.as_millisecond());
+        if closed.is_none() && (before_start || now_ms - moved > FORGET_MS) {
             continue;
         }
         let agents = run_agents(tx, id, closed)?;
@@ -486,6 +532,24 @@ mod tests {
 
     fn later(secs: i64) -> Timestamp {
         Timestamp::from_second(Timestamp::now().as_second() + secs).unwrap()
+    }
+
+    #[test]
+    fn nobody_from_before_a_restart_is_still_at_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_memory().unwrap();
+        let run = run(&store, Timestamp::now(), dir.path(), 1);
+        let one = agent(&store, run.run_id, "1");
+        write(&store, |tx| joined(tx, one));
+        let shown = |start| {
+            let live = load_since(&store, None, later(20), start).unwrap();
+            live.groups.len()
+        };
+        assert_eq!(shown(Some(later(10))), 0);
+        assert_eq!(shown(Some(later(-10))), 1);
+        assert_eq!(shown(None), 1);
+        let start = started_up().expect("this system says when it started");
+        assert!(start < Timestamp::now());
     }
 
     #[test]

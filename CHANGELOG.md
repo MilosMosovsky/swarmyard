@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- After a restart of the computer, the live card no longer shows agents from before it as running.
+
 ## 0.2.0
 
 ### Changed
