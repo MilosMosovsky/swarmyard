@@ -3,9 +3,13 @@ members = [".", "desktop"]
 # The CLI is the default build; the desktop app needs `-p swarmyard-desktop`.
 default-members = ["."]
 
+# The one version: of the command, the app and the release tag.
+[workspace.package]
+version = "0.2.0"
+
 [package]
 name = "swarmyard"
-version = "0.2.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"

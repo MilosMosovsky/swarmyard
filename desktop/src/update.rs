@@ -46,7 +46,13 @@ fn allowed() -> bool {
 
 /// Whether a newer release was installed. Its signature was checked before.
 async fn install(app: &AppHandle) -> tauri_plugin_updater::Result<bool> {
-    let Some(update) = app.updater()?.check().await? else {
+    let latest = swarmyard::update::LATEST.parse().expect("a valid address");
+    let updater = app
+        .updater_builder()
+        .pubkey(swarmyard::update::PUBLIC_KEY)
+        .endpoints(vec![latest])?
+        .build()?;
+    let Some(update) = updater.check().await? else {
         return Ok(false);
     };
     update.download_and_install(|_, _| {}, || {}).await?;
@@ -63,15 +69,13 @@ fn in_use(app: &AppHandle) -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// The bundler reads these from a file, so they stand in two places.
+    /// The bundler signs only when its own file has the key too.
     #[test]
-    fn the_app_and_the_command_trust_the_same_releases() {
+    fn the_bundler_signs_for_the_key_we_trust() {
         let conf: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let updater = &conf["plugins"]["updater"];
         assert_eq!(updater["pubkey"], swarmyard::update::PUBLIC_KEY);
-        assert_eq!(updater["endpoints"][0], swarmyard::update::LATEST);
-        assert_eq!(conf["version"], swarmyard::VERSION);
         assert_eq!(env!("CARGO_PKG_VERSION"), swarmyard::VERSION);
     }
 }

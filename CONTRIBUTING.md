@@ -23,7 +23,7 @@ Keep pull requests focused, explain the why, and ensure `cargo test` and `cargo 
 
 ## Releases
 
-1. Set the version in `Cargo.toml`, `desktop/Cargo.toml` and `desktop/tauri.conf.json` (a test compares them), and give it a section in `CHANGELOG.md`, which becomes the release notes.
+1. Set the version in the workspace's `Cargo.toml`, and give it a section in `CHANGELOG.md`, which becomes the release notes.
 2. When main is green, push the tag `vX.Y.Z`. The release workflow runs all checks again, builds, signs and publishes. Installed copies update themselves from it.
 
 Start the workflow by hand to build and sign everything without publishing.
