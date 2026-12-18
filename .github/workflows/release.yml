@@ -1,23 +1,59 @@
 name: Release
 
-# A tag `vX.Y.Z` on main publishes a release. Started by hand, it builds and
-# signs the same files and publishes nothing.
+# Publishes the version in Cargo.toml once, as soon as it is on main. A tag
+# `vX.Y.Z` pushed by hand does the same. Started by hand, it builds and signs
+# the same files and publishes nothing.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# One at a time, so a run sees what the one before it has published.
 concurrency: release
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      due: ${{ steps.version.outputs.due }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: See if this version is already published
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "the tag is not v$version"; exit 1; }
+            git merge-base --is-ancestor HEAD origin/main || { echo "the tag is not on main"; exit 1; }
+          fi
+          found=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v$version")
+          case "$GITHUB_EVENT_NAME $found" in
+            workflow_dispatch*|*404) due=true ;;
+            *200) due=false ;;
+            *) echo "GitHub answered $found"; exit 1 ;;
+          esac
+          echo "v$version: due=$due"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "due=$due" >> "$GITHUB_OUTPUT"
+
   checks:
+    needs: version
+    if: needs.version.outputs.due == 'true'
     uses: ./.github/workflows/ci.yml
 
   release:
-    needs: checks
+    needs: [version, checks]
     # On macOS, for the app and for Apple's frameworks. zig and cargo-zigbuild
     # build the static Linux programs.
     runs-on: macos-latest
@@ -25,19 +61,21 @@ jobs:
       contents: write
     env:
       OUT: target/release-app
+      VERSION: ${{ needs.version.outputs.version }}
+      TRIAL: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check the tag
+      # GoReleaser reads the version from a tag. This one stays on the runner:
+      # GitHub makes the real one when the release is published.
+      - name: Tag this commit
+        if: env.TRIAL != 'true'
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "the tag is not v$version"; exit 1; }
-            git merge-base --is-ancestor HEAD origin/main || { echo "the tag is not on main"; exit 1; }
-          fi
+          git tag "v$VERSION" 2>/dev/null || true
+          [ "$(git rev-parse "v$VERSION^{commit}")" = "$(git rev-parse HEAD)" ] ||
+            { echo "v$VERSION is already the tag of another commit"; exit 1; }
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -67,14 +105,23 @@ jobs:
           version: "~> v2"
           args: >-
             release --clean --release-notes=target/release-app/notes.md
-            ${{ github.ref_type != 'tag' && '--snapshot' || '' }}
+            ${{ env.TRIAL == 'true' && '--snapshot' || '' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      # The release is a draft until here. An installed copy refuses files with
+      # a wrong signature, so it could never update itself past such a release.
+      - name: Check the signatures as an installed copy does
+        run: cargo test --locked --lib -- --ignored --exact update::tests::the_built_release_is_signed
+      - name: Publish
+        if: env.TRIAL != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "v$VERSION" --draft=false
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.ref_type != 'tag'
+        if: env.TRIAL == 'true'
         with:
           name: release-files
           retention-days: 3

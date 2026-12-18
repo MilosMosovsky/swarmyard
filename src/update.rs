@@ -359,4 +359,26 @@ mod tests {
         let said = verify(PUBLIC_KEY, b"", wrapped("x").as_bytes()).unwrap_err();
         assert!(said.starts_with("release signature"), "{said}");
     }
+
+    /// The release workflow runs this on the files it has just built.
+    #[test]
+    #[ignore = "needs a built release"]
+    fn the_built_release_is_signed() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |path: &str| std::fs::read(root.join(path)).expect(path);
+        let sums = read("dist/checksums.txt");
+        verify(PUBLIC_KEY, &sums, &read("dist/checksums.txt.sig")).unwrap();
+
+        let latest: serde_json::Value =
+            serde_json::from_slice(&read("target/release-app/latest.json")).unwrap();
+        for (platform, file) in latest["platforms"].as_object().unwrap() {
+            let name = file["url"].as_str().unwrap().rsplit('/').next().unwrap();
+            let app = read(&format!("target/release-app/{name}"));
+            let signature = file["signature"].as_str().unwrap();
+            verify(PUBLIC_KEY, &app, signature.as_bytes()).expect(platform);
+            let line = format!("{}  {name}", checksum(&app));
+            let sums = std::str::from_utf8(&sums).unwrap();
+            assert!(sums.lines().any(|l| l == line), "{name} is not in the list");
+        }
+    }
 }

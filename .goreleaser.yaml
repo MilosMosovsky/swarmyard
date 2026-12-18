@@ -50,6 +50,10 @@ release:
     owner: MilosMosovsky
     name: swarmyard
   prerelease: auto
+  # The workflow publishes it after checking the signatures.
+  draft: true
+  replace_existing_draft: true
+  target_commitish: "{{ .FullCommit }}"
   extra_files:
     - glob: ./target/release-app/Swarmyard_*
     - glob: ./target/release-app/latest.json

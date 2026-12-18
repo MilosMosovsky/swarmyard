@@ -24,6 +24,8 @@ Keep pull requests focused, explain the why, and ensure `cargo test` and `cargo 
 ## Releases
 
 1. Set the version in the workspace's `Cargo.toml`, and give it a section in `CHANGELOG.md`, which becomes the release notes.
-2. When main is green, push the tag `vX.Y.Z`. The release workflow runs all checks again, builds, signs and publishes. Installed copies update themselves from it.
+2. Push it to main. The release workflow sees a version that is not published yet, runs all checks, builds, signs, checks the signatures, publishes and creates the tag `vX.Y.Z`. Installed copies update themselves from it.
+
+A push that keeps the version publishes nothing. If a release fails, push the fix: the version is still unpublished, so it tries again.
 
 Start the workflow by hand to build and sign everything without publishing.
