@@ -1,4 +1,5 @@
 /target/
+/dist/
 .DS_Store
 /.cargo-home/
 /desktop/gen/

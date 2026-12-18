@@ -98,7 +98,12 @@ jobs:
         run: scripts/release-files.sh "$VERSION" "$OUT"
       # GoReleaser refuses such a tree, but not in a trial run.
       - name: Check that the build changed no file
-        run: git status --porcelain | tee /dev/stderr | (! grep -q .)
+        run: |
+          changed=$(git status --porcelain)
+          if [ -n "$changed" ]; then
+            echo "$changed"
+            exit 1
+          fi
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           distribution: goreleaser
