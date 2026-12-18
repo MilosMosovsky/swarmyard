@@ -1628,6 +1628,37 @@ fn setup_follows_what_is_installed_now() {
 }
 
 #[test]
+fn removal_keeps_what_only_looks_like_ours() {
+    // Codex has no imports: such a line is the user's own.
+    let rig = Rig::empty();
+    let own = "# Codex\n@~/.agents/INSTRUCTIONS.md\nMine\n";
+    rig.put(".codex/AGENTS.md", own);
+    rig.install(SyncOptions::default());
+    assert!(rig.read(".codex/AGENTS.md").contains(DISPATCH_START));
+    rig.uninstall(false);
+    assert_eq!(rig.read(".codex/AGENTS.md"), own);
+
+    // A file that held nothing else holds nothing of ours afterwards.
+    let rig = Rig::empty();
+    rig.put(".codex/AGENTS.md", "");
+    rig.install(SyncOptions::default());
+    let edited = rig.read(".codex/AGENTS.md").replace("plan", "Plan");
+    rig.put(".codex/AGENTS.md", &edited);
+    rig.uninstall(false);
+    assert!(rig.read(".codex/AGENTS.md").trim().is_empty());
+
+    // Pasted without its marks, or imported in other words: nothing is added.
+    let rig = Rig::empty();
+    let pasted = "# Codex\n\n## Swarmyard run dispatch\n\nCall plan.\n";
+    let sentence = "See @/Users/me/.agents/INSTRUCTIONS.md for more.\n";
+    rig.put(".codex/AGENTS.md", pasted);
+    rig.put(".claude/CLAUDE.md", sentence);
+    rig.install(SyncOptions::default());
+    assert_eq!(rig.read(".codex/AGENTS.md"), pasted);
+    assert_eq!(rig.read(".claude/CLAUDE.md"), sentence);
+}
+
+#[test]
 fn a_file_that_is_not_utf8_is_left_alone() {
     let rig = Rig::empty();
     for (dir, name) in [(".claude", "CLAUDE.md"), (".codex", "AGENTS.md")] {

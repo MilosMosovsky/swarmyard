@@ -282,7 +282,7 @@ pub(crate) fn uninstall_with(
                     let Ok(text) = std::str::from_utf8(cur) else {
                         return Ok(Outcome::Keep);
                     };
-                    let rest = crate::install::without_dispatch(text);
+                    let rest = crate::install::without_dispatch(target.path, text);
                     Ok(match rest == text {
                         true => Outcome::Keep,
                         false => Outcome::Write(rest.into_bytes()),

@@ -871,7 +871,7 @@ fn effective_without_swarmyard(
     {
         let text = String::from_utf8_lossy(data);
         return EntryState::File {
-            data: crate::install::without_dispatch(&text).into_bytes(),
+            data: crate::install::without_dispatch(rel, &text).into_bytes(),
             mode,
         };
     }

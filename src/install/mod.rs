@@ -61,6 +61,7 @@ pub(crate) const CLAUDE_JSON: &str = ".claude.json";
 pub(crate) const AGY_PROMPT_KEY: &str = "swarmyard-prompt";
 pub(crate) const USER_CONFIG: &str = ".config/swarmyard/config.yaml";
 
+const DISPATCH_HEADING: &str = "## Swarmyard run dispatch";
 pub(crate) const DISPATCH_START: &str = "<!-- swarmyard dispatch -->";
 pub(crate) const DISPATCH_END: &str = "<!-- /swarmyard dispatch -->";
 
@@ -1396,11 +1397,15 @@ fn new_dispatch_link(path: &str) -> Change {
 
 fn file_already_loads_dispatch(data: &[u8], style: InstructionsStyle) -> bool {
     let text = String::from_utf8_lossy(data);
-    if text.contains(DISPATCH_START) {
+    // Also a section that was pasted without its marks, and an import spelled in
+    // another way or within a sentence.
+    if text.contains(DISPATCH_START) || text.lines().any(|l| l.trim() == DISPATCH_HEADING) {
         return true;
     }
     matches!(style, InstructionsStyle::Import)
-        && text.lines().any(|line| line.trim() == DISPATCH_IMPORT_LINE)
+        && text
+            .split_whitespace()
+            .any(|word| word.starts_with('@') && word.contains(DISPATCH))
 }
 
 /// The user's own instructions file with what makes its CLI read Swarmyard's
@@ -1436,14 +1441,20 @@ fn with_dispatch(data: &[u8], target: &InstructionsTarget) -> Option<(Vec<u8>, S
     })
 }
 
-/// Takes out what `with_dispatch` added.
-pub(crate) fn without_dispatch(text: &str) -> String {
-    let text = match remove::remove_dispatch_block(text, false) {
-        remove::Outcome::Write(data) => String::from_utf8_lossy(&data).into_owned(),
-        _ => text.to_string(),
-    };
-    let Some(at) = text.lines().position(|l| l.trim() == DISPATCH_IMPORT_LINE) else {
-        return text;
+/// Takes out what `with_dispatch` added to the file at `path`: the marked section,
+/// or else the import line, and that only where sync writes one. Another such line
+/// is the user's own.
+pub(crate) fn without_dispatch(path: &str, text: &str) -> String {
+    match remove::remove_dispatch_block(text, false) {
+        remove::Outcome::Write(data) => return String::from_utf8_lossy(&data).into_owned(),
+        remove::Outcome::Delete => return String::new(),
+        _ => {}
+    }
+    let imports = (INSTRUCTIONS_TARGETS.iter())
+        .any(|t| t.path == path && matches!(t.style, InstructionsStyle::Import));
+    let at = text.lines().position(|l| l.trim() == DISPATCH_IMPORT_LINE);
+    let Some(at) = at.filter(|_| imports) else {
+        return text.to_string();
     };
     let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
     lines.remove(at);
@@ -1711,7 +1722,7 @@ pub(crate) fn write_new(
 fn merge_dispatch(before: Option<&[u8]>) -> Vec<u8> {
     // A delimited section lets upgrades preserve the surrounding routing rules.
     let section = format!(
-        "{DISPATCH_START}\n## Swarmyard run dispatch\n\n{}\n{DISPATCH_END}",
+        "{DISPATCH_START}\n{DISPATCH_HEADING}\n\n{}\n{DISPATCH_END}",
         skills::dispatch_section()
     );
     let mut text = before
