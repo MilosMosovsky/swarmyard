@@ -428,6 +428,54 @@ function allTogether({ hours_left: hours, next_reset, gap, providers }) {
   return node;
 }
 
+// The mode: what new agents and swarms may use for now. The house marks the one
+// the user's own settings are closest to. Burn first asks for how long.
+let choosingBurn = false;
+
+function modePicker({ all, home, active }) {
+  const left = burnLeft(snapshot.modes);
+  const on = choosingBurn ? 'burn' : active?.mode || home;
+  const own = all.find(mode => mode.id === home)?.name;
+  const choose = open => { choosingBurn = open; render('mode-burn'); };
+  const start = minutes => { choosingBurn = false; action('set_mode', { mode: 'burn', minutes }); };
+  const bar = group('mode-options', ...all.map(({ id, name, about }) => {
+    const option = button('mode-' + id, 'mode', name, () => {
+      if (id === 'burn') return left || choose(!choosingBurn);
+      choosingBurn = false;
+      if (id === on) return;
+      action('set_mode', { mode: id, minutes: null });
+    });
+    option.classList.toggle('burn', id === 'burn');
+    option.setAttribute('aria-pressed', String(id === on));
+    option.title = id === home ? 'Closest to your own settings' : about;
+    if (id === home) option.prepend(icon('home'));
+    if (id === 'burn') option.prepend(flame());
+    return option;
+  }));
+  bar.setAttribute('role', 'group');
+  bar.setAttribute('aria-label', 'Mode for new agents');
+  const node = group('modes', bar);
+  if (choosingBurn) {
+    const reset = Date.parse(snapshot.together?.next_reset) - now;
+    const times = [['1 hour', 60], ['4 hours', 240], ['24 hours', 1440]];
+    // Burn may last 48 hours at most.
+    if (reset > 60000 && reset <= 48 * 3600000) times.push(['Until reset, ' + inHours(reset), Math.floor(reset / 60000)]);
+    node.append(group('row burn-head', el('strong', '', 'Burn for how long?'), button('burn-cancel', 'link', 'Cancel', () => choose(false))),
+      el('p', 'burn-text', burnText),
+      group('durations', ...times.map(([text, minutes]) => button('burn-' + text, 'burn-button', text, () => start(minutes)))));
+  } else if (left) {
+    node.append(group('row burn-on', el('span', 'burn-left', inHours(left) + ' left'),
+      button('burn-off', 'link', 'Turn off', () => action('end_mode')),
+      button('burn-more', 'burn-button', '+1 hour', () => action('extend_burn'))));
+  } else if (active) {
+    const order = id => all.findIndex(mode => mode.id === id);
+    const note = group('mode-note', el('strong', '', order(active.mode) < order(home) ? 'Saving for now' : 'More for now'), ' · your setting is ');
+    note.append(el('b', '', own));
+    node.append(note);
+  }
+  return node;
+}
+
 function renderPace() {
   const { status, error, refresh_error, usage } = snapshot;
   if (activity) return renderActivity(usage);
@@ -443,6 +491,7 @@ function renderPace() {
     : 'No readings yet. Refresh to check usage.'));
   const all = visible.length > 1 && snapshot.together && allTogether(snapshot.together);
   if (all) content.append(all);
+  if (visible.length && snapshot.modes) content.append(modePicker(snapshot.modes));
   mainQuotas = new Set(visible.map(p => p.provider + '/' + orderedQuotas(p)[0]?.quota));
   for (const provider of visible) content.append(providerSection(provider, visible.length === 1));
   if (usage) content.append(activityPreview(usage));
@@ -1572,6 +1621,13 @@ for (const end of ['pointerup', 'pointercancel', 'blur']) {
     setTimeout(catchUp, 0); // after the click
   });
 }
+
+// The question how long to burn is not there any more the next time.
+addEventListener('blur', () => {
+  if (!choosingBurn || document.hasFocus()) return;
+  choosingBurn = false;
+  if (view === 'pace') render();
+});
 
 // The second half of a double click must not press what the first half put under it.
 let lastClick;

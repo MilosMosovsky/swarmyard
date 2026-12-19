@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- **Switch modes on the Usage page:** Occasional, Power, Ultra or Burn, for now. A mode lies over your own settings and never changes them; the house marks the one they are closest to. Open sessions follow at once, without a restart. A swarm that is already running keeps its limits.
+- **Burn**, for when a reset is near or you are about to be away: most jobs start one level higher, and a swarm may use 8 agents at once, 32 in total, for 4 hours. You choose how long, 48 hours at most, and it ends by itself. While it is on, the floating card shows it with the time left, also when you turned the card off for agents. Only you can start it.
+- **Suggestions that follow your pace.** When all your AI is likely to run out before a reset, a card suggests the next lower mode. When there is room again, it suggests going back. When your plans allow more than your settings use, it says so.
+- **Switch modes automatically**, in Config and off by default. The app then saves and goes back by itself, and each time a card says so, with Undo. It never goes above your own settings and never starts Burn.
+- **A card when a provider changes:** likely to run out, at its limit, or lasting again. A change counts when two readings in a row show it, and the same card comes at most every six hours. Turn it off with **Tell me when the pace changes** in Config.
+
 ### Changed
 
 - **A new Usage page**, less than half as tall and with a new look. Each provider is one row: whether it lasts, when the limit and the reset come, how much is used, and a small chart of the last 24 hours. Click it for the rest. A further limit in trouble, such as the 5-hour one, shows without a click. Activity is one line that opens its page.

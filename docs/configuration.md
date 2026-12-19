@@ -94,3 +94,17 @@ swarmyard usage --clear         # delete every record
 ```
 
 Turn it off with `usage: {enabled: false}` in the config. The menu bar app shows the same counts and has a button to delete them.
+
+## Modes
+
+A mode is a profile that is on for now. You switch it on the app's **Usage** page. It is kept in Swarmyard's database, not in this file, so your settings stay as you wrote them.
+
+| Mode | What it does to your settings |
+|---|---|
+| Lower than yours | Takes levels and swarm limits down to those of the mode. Each model works one effort step lower, but not below medium |
+| Higher than yours | Takes levels and swarm limits up to those of the mode |
+| Burn | Starts most jobs one level higher. A swarm may use 8 agents at once, 32 in total, 4 hours and 25% of a provider's week. Lasts as long as you choose, 48 hours at most |
+
+Models you chose for one kind of job stay in every mode. A swarm keeps the limits it started with. Modes change the work Swarmyard hands out, not the model you are chatting with.
+
+**Switch modes automatically** (off by default) and **Tell me when the pace changes** (on by default) are in the app's **Config** page. Agents cannot switch modes or start Burn.

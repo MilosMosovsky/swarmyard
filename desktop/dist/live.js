@@ -230,12 +230,6 @@ function acceptModes(next) {
 
 const modeName = id => modes?.all.find(mode => mode.id === id)?.name || label(id);
 
-// The milliseconds Burn still has, or 0.
-function burnLeft() {
-  const on = modes?.active;
-  return on?.mode === 'burn' ? Math.max(0, Date.parse(on.until) - now) : 0;
-}
-
 async function answer(id, yes) {
   try {
     await bridge.core.invoke('notice_answer', { id, yes });
@@ -251,53 +245,59 @@ async function answer(id, yes) {
   refresh();
 }
 
-// The symbol, the words, and the answers: yes, no. Without a yes it goes by itself.
+const strong = (text, tone) => el('b', tone, text);
+
+// The sign, the title, the words, and the answers: yes, no. Without a yes it
+// goes by itself.
 function noticeWords(notice) {
   const { wish, gap, hours_left: hours } = notice;
-  const room = finite(hours) && hours <= 336 ? inHours(hours * 3600000) : 'More than 2 weeks';
-  const runsOut = verb => 'At this rate all your AI ' + verb + ' ' + when(Date.parse(gap?.from))
-    + ', ' + inHours(Date.parse(gap?.until) - Date.parse(gap?.from)) + ' before the first reset.';
+  const room = ['There is room again: ', strong(finite(hours) && hours <= 336 ? inHours(hours * 3600000) + ' left' : 'more than 2 weeks', 'fine'), ' at this rate.'];
+  const from = Date.parse(gap?.from);
+  const runsOut = verb => ['At this rate all your AI ' + verb + ' ', strong(when(from)), ', ',
+    strong(inHours(Date.parse(gap?.until) - from) + ' before the first reset.', 'warm')];
+  const save = wish?.why === 'save';
+  const to = modeName(wish?.to || notice.to);
   if (notice.kind === 'suggest') {
-    const to = modeName(wish.to);
-    if (wish.why === 'save') return ['save', 'Switch to ' + to + ' for now?', runsOut('runs out'), 'Switch to ' + to, 'Not now'];
-    if (wish.why === 'room') return ['mode', 'Back to ' + to + '?', 'There is room again: ' + room + ' left at this rate.', 'Switch back', 'Stay on ' + modeName(notice.from)];
-    return ['mode', 'Your plans have room for ' + to, 'It uses stronger models and bigger swarms than your settings. ' + room + ' left at this rate.', 'Switch to ' + to, 'Keep my settings'];
+    if (save) return [[icon('wait'), 'warm'], 'Switch to ' + to + ' for now?', runsOut('runs out'), 'Switch to ' + to, 'Not now'];
+    if (wish.why === 'room') return [[icon('home')], 'Back to ' + to + '?', room, 'Switch back', 'Stay on ' + modeName(notice.from)];
+    return [[icon('up')], 'Your plans have room for ' + to, ['It uses stronger models and bigger swarms than your own setting.'], 'Switch to ' + to, 'Keep mine'];
   }
-  if (notice.kind === 'switched') {
-    return [wish.why === 'save' ? 'save' : 'mode', 'Switched to ' + modeName(wish.to),
-      wish.why === 'save' ? runsOut('would run out') : 'There is room again: ' + room + ' left at this rate.', 'Undo', 'OK'];
-  }
-  if (notice.kind === 'burn_ended') return ['flame', 'Burn has ended', 'Back to ' + modeName(notice.to) + '.'];
+  if (notice.kind === 'switched') return [[icon('swap')], 'Switched to ' + to, save ? runsOut('would run out') : room, 'Undo', 'OK'];
+  if (notice.kind === 'burn_ended') return [[flame(), 'over', 'check'], 'Burn has ended', ['Back to ', strong(to + '.')]];
   const { name, stand } = notice;
   const limit = Date.parse(notice.limit_at);
   const reset = Date.parse(notice.resets_at);
-  const resets = reset > now ? 'esets in ' + inHours(reset - now) + '.' : '';
-  if (stand === 'lasts') return [null, name + ' lasts again', 'It should last until the reset' + (reset > now ? ' in ' + inHours(reset - now) : '') + '.'];
-  if (stand === 'at_limit') return [null, name + ' is at its limit', resets && 'R' + resets + ' Other providers take over new work.'];
-  return [null, name + ' is likely to run out', limit > now
-    ? 'Limit likely ' + when(limit) + ', in ' + inHours(limit - now) + '.' + (resets && ' R' + resets)
-    : 'It is used faster than it lasts.' + (resets && ' R' + resets)];
+  const resets = reset > now ? [' Resets in ', strong(inHours(reset - now) + '.')] : [];
+  const logo = (tone, symbol) => [providerLogo(notice.provider), tone, symbol];
+  if (stand === 'lasts') return [logo('fine', 'check'), name + ' lasts again', reset > now
+    ? ['It should last until the reset in ', strong(inHours(reset - now) + '.', 'fine')] : ['It should last until the reset.']];
+  if (stand === 'at_limit') return [logo('hot', 'cross'), name + ' is at its limit', ['Nothing is left for now.', ...resets]];
+  return [logo('warm', 'wait'), name + ' is likely to run out', [...limit > now
+    ? ['Limit likely ', strong(when(limit) + ', in ' + inHours(limit - now) + '.', 'warm')] : ['It is used faster than it lasts.'], ...resets]];
 }
 
 function noticeSection(notice) {
-  const [symbol, title, text, yes, no] = noticeWords(notice);
-  const tone = notice.kind === 'provider' ? notice.stand : notice.kind;
-  const header = el('header');
+  const [[mark, tone = 'fine', badge], title, words, yes, no] = noticeWords(notice);
   const close = action('close', () => answer(notice.id, false));
   close.setAttribute('aria-label', 'Close');
   close.append(icon('cross'));
-  const mark = symbol === 'mode' ? strength(modeLevels[notice.wish.to]) : symbol ? icon(symbol) : providerLogo(notice.provider);
-  header.append(group('goal', group('sign', mark), group('copy', el('span', 'title', title))), close);
-  const body = group('setup', el('p', '', text));
+  const sign = group('sign ' + tone, mark);
+  if (badge) sign.append(group('badge', icon(badge)));
+  const header = el('header');
+  header.append(group('goal', sign, group('copy', el('span', 'title', title))), close);
+  const text = el('p');
+  text.append(...words);
+  const body = group('setup', text);
   if (noticeError) body.append(el('p', 'danger', noticeError));
   if (yes) {
-    // Undo is the way back, not what we advise: there OK comes first.
-    const undo = notice.kind === 'switched';
     const on = (classes, text, value) => Object.assign(action(classes, () => answer(notice.id, value)), { textContent: text });
-    body.append(undo ? group('buttons', on('primary', no, false), on('link', yes, true))
-      : group('buttons', on('primary', yes, true), on('link', no, false)));
+    if (notice.kind === 'switched') {
+      const undo = on('link undo', yes, true);
+      undo.prepend(icon('undo'));
+      body.append(group('buttons', on('primary', no, false), undo));
+    } else body.append(group('buttons', on('primary', yes, true), on('link', no, false)));
   }
-  const section = el('section', 'notice ' + tone);
+  const section = el('section', 'notice');
   section.append(header, body);
   return section;
 }
@@ -313,13 +313,15 @@ async function changeBurn(command) {
 }
 
 function burnSection(left) {
+  const title = el('span', 'title', 'Burn · ');
+  title.append(el('span', 'burn-time', inHours(left) + ' left'));
   const header = el('header');
-  header.append(group('goal', group('sign', icon('flame')), group('copy', el('span', 'title', 'Burn · ' + inHours(left) + ' left'))));
-  const body = group('setup', el('p', '', 'Stronger models and bigger swarms. Uses your limits faster.'));
+  header.append(group('goal', group('sign', flame()), group('copy', title)));
+  const body = group('setup', el('p', '', burnText));
   if (noticeError && !notices.length) body.append(el('p', 'danger', noticeError));
-  const button = (text, command) => Object.assign(action('quiet', () => changeBurn(command)), { textContent: text });
-  body.append(group('buttons', button('Turn off', 'end_mode'), button('+1 hour', 'extend_burn')));
-  const section = el('section', 'burn');
+  const button = (classes, text, command) => Object.assign(action(classes, () => changeBurn(command)), { textContent: text });
+  body.append(group('buttons', button('burn-button', '+1 hour', 'extend_burn'), button('link', 'Turn off', 'end_mode')));
+  const section = el('section', 'notice');
   section.append(header, body);
   return section;
 }
@@ -338,7 +340,7 @@ function refresh() {
     if (entry.expires) until = Math.min(until, entry.expires);
   }
   tick();
-  const burn = burnLeft();
+  const burn = burnLeft(modes);
   const notice = setup ? null : notices[0];
   // What asks nothing goes after a while, but not from under the pointer.
   if (notice && ['provider', 'burn_ended'].includes(notice.kind)) {
@@ -441,12 +443,12 @@ function pill(entries, burn) {
   const items = entries.map(e => e.item);
   const button = action('face pill', expand);
   if (burn) {
-    button.classList.add('burning');
-    button.append(icon('flame'), el('span', 'burn-time', (items.length ? '' : 'Burn · ') + inHours(burn)));
+    button.append(flame(), el('span', 'burn-time', (items.length ? '' : 'Burn · ') + inHours(burn)));
     if (!items.length) {
       button.append(icon('down'));
       return button;
     }
+    button.append(el('span', 'divider'));
   }
   const paused = items.every(item => item.state === 'paused');
   if (!items.some(isOpen)) {
@@ -734,7 +736,7 @@ let burnShown = '';
 function followBurn() {
   if (modes?.active?.mode !== 'burn') return;
   tick();
-  const text = burnLeft() ? inHours(burnLeft()) : '';
+  const text = burnLeft(modes) ? inHours(burnLeft(modes)) : '';
   if (text !== burnShown) refresh();
   burnShown = text;
 }

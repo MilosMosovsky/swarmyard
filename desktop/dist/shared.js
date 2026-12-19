@@ -13,8 +13,6 @@ const hosts = {
 // The levels of models, weakest first, and what the app calls them.
 const tiers = ['light', 'standard', 'frontier'];
 const roles = { light: 'Worker', standard: 'Mid', frontier: 'Frontier' };
-// The bars that stand for a mode; Burn has its flame.
-const modeLevels = { occasional: 'light', power: 'standard', ultra: 'frontier' };
 const finite = Number.isFinite;
 let now;
 
@@ -61,8 +59,9 @@ const paths = {
   stop: 'M6 6h4v4H6zM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
   wait: 'M8 4.5V8l2.5 1.5M1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
   update: 'M8 11V5M5.5 7.5 8 5l2.5 2.5M1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
-  flame: 'M8 1.5c.4 2.6 4.2 4 4.2 8a4.2 4.2 0 0 1-8.4 0c0-1.7.8-2.9 1.8-3.8.1 1.2.6 1.8 1.2 2.1C6.7 5.5 6.9 3.3 8 1.5z',
-  save: 'M13.5 2.5C7 2.5 3 5 3 9.2c0 2.3 1.6 3.8 3.8 3.8 4.7 0 6.7-5 6.7-10.5zM2 14.5 8.5 7.5',
+  home: 'M1.7 7.4l5.5-5a1.2 1.2 0 0 1 1.6 0l5.5 5M3.3 6.1v6.3c0 .8.4 1.2 1.2 1.2h2V9.7h3v3.9h2c.8 0 1.2-.4 1.2-1.2V6.1',
+  swap: 'M2 5h11.5m-3-3 3 3-3 3M14 11H2.5m3-3-3 3 3 3',
+  undo: 'M6 3 2.3 6.7 6 10.4M2.5 6.7h6.7c3 0 4.5 1.7 4.5 4.5v1.3',
   you: 'M8 4.5V9M8 11.4v.1M1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
 };
 
@@ -70,6 +69,20 @@ function icon(name) {
   const node = svg('svg', { class: 'glyph', viewBox: '0 0 16 16', 'aria-hidden': true });
   node.append(svg('path', { d: paths[name] }));
   return node;
+}
+
+function flame() {
+  const node = svg('svg', { class: 'flame', viewBox: '0 0 18 22', 'aria-hidden': true });
+  node.append(svg('path', { 'fill-rule': 'evenodd', d: 'M8.2.8c.2-.4.6-.4.9-.2 3.2 2.3 5 5.1 4.8 8 .8-.4 1.4-1.1 1.9-2 .2-.4.7-.4.9 0 .8 1.9 1.1 3.7 1 5.5C17.5 17 14 21 9 21 4.2 21 .6 17.5.5 12.9.4 10.2 1.8 7.8 4.3 5.2c.3-.3.7-.2.8.2.2 1.1.6 2 1.3 2.7C8.1 6.3 8.8 3.8 8.2.8ZM9 19.6c2.1 0 3.8-1.5 3.8-3.7 0-1.4-.7-2.7-1.8-4-.2 1.2-.9 2-1.5 2.4.2-1.9-.5-3.4-1.7-4.4.1 2.5-2.7 3.5-2.7 6.1 0 2 1.7 3.6 3.9 3.6Z' }));
+  return node;
+}
+
+const burnText = 'Stronger models, bigger swarms, faster use.';
+
+// The milliseconds Burn still has, or 0.
+function burnLeft(modes) {
+  const on = modes?.active;
+  return on?.mode === 'burn' ? Math.max(0, Date.parse(on.until) - now) : 0;
 }
 
 function label(value) {

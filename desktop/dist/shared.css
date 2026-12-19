@@ -16,6 +16,11 @@
   --alert: #fff0ed;
   --accent: #145db8;
   --switch: #6f7f95;
+  --segment: #fff;
+  --burn: #a34509;
+  --burn-tint: #fbe9d8;
+  --burn-active: #f6dbbe;
+  --burn-ink: #833304;
   font: 13px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
   color: var(--ink);
@@ -40,6 +45,11 @@
     --alert: #432b32;
     --accent: #91caff;
     --switch: #64758c;
+    --segment: #3b4b60;
+    --burn: #ffb56e;
+    --burn-tint: #3d3029;
+    --burn-active: #55402e;
+    --burn-ink: #ffca91;
   }
 }
 
@@ -107,6 +117,9 @@ button svg:not(.strength), .glyph {
   stroke-linejoin: round;
   fill: none;
 }
+button svg.flame, .flame { flex: none; width: 13px; height: 16px; fill: currentColor; stroke: none; color: var(--burn); }
+.burn-button { color: var(--burn-ink); background: var(--burn-tint); font-size: 12px; font-weight: 600; }
+.burn-button:enabled:hover, .burn-button:enabled:active { background: var(--burn-active); }
 .strength { flex: none; width: 16px; height: 16px; stroke: none; }
 .strength .on { fill: var(--accent); }
 .strength .off { fill: var(--track); }

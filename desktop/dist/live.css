@@ -163,8 +163,26 @@ header { position: relative; }
 .places svg { width: 13px; height: 13px; color: var(--secondary); }
 .places .place { margin-right: auto; font-weight: 550; }
 .places .effort { color: var(--secondary); }
-.buttons { display: flex; align-items: center; gap: 6px; padding-top: 2px; }
+/* The advised answer comes first for the keyboard and stands last, on the right. */
+.buttons { display: flex; flex-direction: row-reverse; align-items: center; gap: 6px; padding-top: 2px; }
 .buttons button { font-size: 12px; font-weight: 580; }
 .buttons .primary { padding: 0 13px; }
-.buttons .link { color: var(--accent); }
-.buttons .link:first-child { margin-left: -9px; }
+.buttons .link { color: var(--ink); }
+.buttons .burn-button { padding: 0 13px; border-radius: 7px; }
+.buttons .undo { margin-right: auto; margin-left: -9px; color: var(--accent); }
+.undo .glyph { width: 13px; height: 13px; }
+.sign { display: grid; place-items: center; position: relative; flex: none; width: 21px; height: 21px; color: var(--tone); }
+.sign > .glyph { width: 19px; height: 19px; stroke-width: 1.5; }
+.sign > .flame { width: 19px; height: 22px; }
+.sign.over > .flame { color: var(--secondary); }
+.sign .badge { color: var(--tone); }
+.notice { --tone: var(--accent); }
+.notice .fine, .notice .over { --tone: var(--accent); }
+.notice .warm { --tone: var(--warning); }
+.notice .hot { --tone: var(--danger); }
+.notice .setup { margin-top: -5px; }
+.notice p b { color: var(--ink); font-weight: 590; }
+.notice p b.fine, .notice p b.warm { color: var(--tone); }
+.burn-time { color: var(--burn); }
+.pill .flame { width: 14px; height: 16px; margin-right: -2px; }
+.divider { width: 1px; height: 14px; background: var(--hairline); }
