@@ -23,7 +23,7 @@ Keep pull requests focused, explain the why, and ensure `cargo test` and `cargo 
 
 ## New models
 
-The skill [`update-models`](.claude/skills/update-models/SKILL.md) looks for new models, compares them and prepares the pull request. It also says how the defaults and the list of updates for users belong together.
+The skill [`update-models`](.claude/skills/update-models/SKILL.md) looks for new models, re-evaluates all defaults, suggests changes to the task groups, and prepares the pull request. It also says how the defaults and the list of updates for users belong together.
 
 ## Releases
 

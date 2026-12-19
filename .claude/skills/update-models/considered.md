@@ -1,6 +1,6 @@
 # Models already looked at
 
-What the CLIs offer and the default config does not use. A run looks only at models and efforts that are neither here nor in `config/default.yaml`. No scores here: they are not ours to publish, and they go out of date.
+What the CLIs offer and the default config does not use. Models and efforts that are neither here nor in `config/default.yaml` are new. Refused suggestions for task groups and settings go here too. No scores here: they are not ours to publish, and they go out of date.
 
 | CLI model | Date | Why it is not a default |
 |---|---|---|
