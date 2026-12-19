@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.6
+
+### Added
+
+- **Switch modes on the Usage page:** Occasional, Power, Ultra or Burn, for now. A mode lies over your own settings and never changes them; a line below says which one they are closest to. Open sessions follow at once; one opened before this update needs a restart first. A swarm that is already running keeps its limits.
+- **Burn**, for when a reset is near or you are about to be away: most jobs start one level higher, and a swarm may use 8 agents at once, 32 in total, for 4 hours. You choose how long, 48 hours at most, and it ends by itself. While it is on, the floating card shows it with the time left, also when you turned the card off for agents. Only you can start it.
+- **Suggestions that follow your pace.** When all your AI is likely to run out before a reset, a card suggests the next lower mode. When there is room again, it suggests going back. When your plans allow more than your settings use, it says so.
+- **Switch modes automatically**, in Config and off by default. The app then saves and goes back by itself, and each time a card says so, with Undo. It never goes above your own settings and never starts Burn.
+- **A card when a provider changes:** likely to run out, at its limit, or lasting again. A change counts when two readings in a row show it, and the same card comes at most every six hours. Turn it off with **Tell me when the pace changes** in Config.
+
+### Changed
+
+- **A new Usage page**, less than half as tall and with a new look. Each provider is one row: whether it lasts, when the limit and the reset come, how much is used, and a small chart of the last 24 hours. Click it for the rest. A further limit in trouble, such as the 5-hour one, shows without a click. Activity is one line that opens its page.
+- **How long all your AI lasts, in hours:** "55 h left · next reset in 52 h" counts what is left of all providers at the rate of the last 24 hours. The sky behind it follows your clock, from sunrise to moonlight.
+- **The last 24 hours as a chart**, one bar for every two hours. A line marks the use that would just last until the reset, so you see when you went too fast.
+- **One colour per provider.** The menu bar, the headline, the bar and the words beside it now come from one verdict: blue when the quota should last until its reset, orange when it likely runs out before, red when that is within a day or it is used up. "To spare" no longer stands beside "Limit likely": when the last day was too fast to last, it says "Faster lately".
+- **The providers that last come first** on the Usage page, then the ones likely to run out, then those at their limit. The order follows each new reading. Which provider gets the next piece of work has not changed.
+- **Hours instead of days:** "Limit likely Mon at 08:49, in 47 h" and "Resets in 52 h" can be compared at a glance.
+
+### Fixed
+
+- A model name in Config was cut off although there was room for it.
+- A session that was open during an update could not read newer settings, and its agent could "repair" the config by removing them. It now says that the session has to be restarted and that the file is fine. This works from this version on.
+
 ## 0.2.5
 
 ### Added

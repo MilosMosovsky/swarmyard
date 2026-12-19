@@ -1,5 +1,6 @@
 //! Loads and validates the routing configuration (YAML).
 
+use crate::outdated::{RESTART, is_outdated};
 use crate::provider::QUOTA_WEEKLY;
 use crate::provider::antigravity::QUOTA_GEMINI;
 use crate::provider::claude::QUOTA_FIVE_HOUR;
@@ -50,8 +51,22 @@ pub enum ConfigError {
     },
     #[error("Config {path} is not valid: {msg}")]
     Invalid { path: String, msg: String },
+    #[error("{RESTART}.")]
+    Outdated,
     #[error("{0}")]
     Message(String),
+}
+
+impl ConfigError {
+    /// What is wrong with the file in truth: nothing, when this process is older
+    /// than the installed program.
+    fn of_file(self) -> Self {
+        if matches!(self, Self::Parse { .. } | Self::Invalid { .. }) && is_outdated() {
+            Self::Outdated
+        } else {
+            self
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -477,6 +492,9 @@ pub struct Config {
     /// Providers whose CLI is not on this Mac, as of now. Never read from or written to the file.
     #[serde(skip)]
     missing: BTreeSet<String>,
+    /// A lower mode is on: each model thinks a step less.
+    #[serde(skip)]
+    think_less: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -710,14 +728,16 @@ impl Config {
     /// Load, apply defaults, and validate a routing config file.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let raw = std::fs::read_to_string(path)?;
-        Self::from_yaml(&raw, &path.display().to_string())
+        Self::from_yaml(&raw, &path.display().to_string()).map_err(ConfigError::of_file)
     }
 
     /// Like `load`, but when `path` is the default location and the file does not
     /// exist, uses the built-in default config. Any other path must exist.
     pub fn load_or_builtin(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(raw) => Self::from_yaml(&raw, &path.display().to_string()),
+            Ok(raw) => {
+                Self::from_yaml(&raw, &path.display().to_string()).map_err(ConfigError::of_file)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && builtin_applies(path) => {
                 Self::from_yaml(DEFAULT_YAML, "built-in default config")
             }
@@ -1009,6 +1029,7 @@ impl Config {
             advisor_legacy_off,
             advisor_legacy_no_last_resort,
             missing: BTreeSet::new(),
+            think_less: false,
         };
 
         cfg.apply_defaults();
@@ -1564,21 +1585,39 @@ impl Config {
         self.model_level(id)
     }
 
+    pub(crate) fn think_less(&mut self, less: bool) {
+        self.think_less = less;
+    }
+
+    /// The effort a step gets now: in a lower mode the next one down that the
+    /// model has, but no lower than medium.
+    fn effort_now(&self, model: &ModelConfig, usual: String) -> String {
+        if !self.think_less {
+            return usual;
+        }
+        let below = effort_rank("medium")..effort_rank(&usual);
+        (model.efforts.iter())
+            .filter(|e| below.contains(&effort_rank(e)))
+            .max_by_key(|e| effort_rank(e))
+            .cloned()
+            .unwrap_or(usual)
+    }
+
     fn resolve_cell_entries(&self, entries: &[Entry], difficulty: &str) -> Vec<Entry> {
         entries
             .iter()
             .map(|e| {
                 let (effort, level) = match self.models.get(&e.model) {
                     Some(m) => {
-                        let resolved = m.resolve_effort(&e.effort, difficulty);
+                        let usual = m.resolve_effort(&e.effort, difficulty);
                         let lvl = if e.level.is_empty() {
-                            self.model_level_for_effort(&e.model, &resolved)
+                            self.model_level_for_effort(&e.model, &usual)
                                 .unwrap_or_default()
                                 .to_string()
                         } else {
                             e.level.clone()
                         };
-                        (resolved, lvl)
+                        (self.effort_now(m, usual), lvl)
                     }
                     None => (e.effort.clone(), e.level.clone()),
                 };
@@ -1813,7 +1852,7 @@ impl Config {
                     model: le.model.clone(),
                     weight: if prioritize { PRIORITY_WEIGHT } else { weight },
                     prioritize,
-                    effort: m.resolve_effort(&le.effort, difficulty),
+                    effort: self.effort_now(m, m.resolve_effort(&le.effort, difficulty)),
                     level: tier.to_string(),
                 });
             }

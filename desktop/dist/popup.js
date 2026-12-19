@@ -4,9 +4,6 @@ const main = $('main');
 const login = $('#login');
 const refresh = $('#refresh');
 const percent = new Intl.NumberFormat('en', { maximumFractionDigits: 0, roundingMode: 'halfEven' });
-const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' });
-const weekday = new Intl.DateTimeFormat('en', { weekday: 'short' });
-const date = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' });
 let snapshot;
 let view = 'pace';
 let requesting = false;
@@ -17,12 +14,6 @@ function providerName(name, tag = 'span', text = label(name)) {
   if (providers.includes(name)) node.append(providerLogo(name));
   node.append(el(tag, '', text));
   return node;
-}
-
-function when(time) {
-  const day = new Date(time).toDateString() === new Date(now).toDateString() ? 'today'
-    : time - now < 6 * 86400000 ? weekday.format(time) : date.format(time);
-  return day + ' at ' + clock.format(time);
 }
 
 function ago(time) {
@@ -40,29 +31,26 @@ function reading(value) {
   return stamp;
 }
 
-function pace(ahead) {
-  if (!finite(ahead)) return 'unknown';
-  return ahead > 0 ? 'ahead' : ahead < 0 ? 'under' : 'even';
+// How a quota stands, decided in the app for the menu bar and this page alike.
+function verdictOf(provider, quota, account) {
+  return snapshot.verdicts?.find(v => v.provider === provider.provider && v.quota === quota?.quota
+    && v.account === (account?.account || '')) || { heat: 'dim', trend: 'unknown' };
 }
 
-// The menu and meter show measured usage. Pending work may shift the
-// scheduler's pace across zero, in which case its direction takes priority.
-function gap(quota) {
-  if (!finite(quota?.ahead)) return null;
-  const first = [...(quota.accounts || [])].sort(accountOrder)[0];
-  if (!finite(first?.used_pct) || !finite(first.line_pct)) return quota.ahead;
-  const measured = first.used_pct - first.line_pct;
-  return Math.sign(measured) === Math.sign(quota.ahead) ? measured : quota.ahead;
-}
-
-function verdict(ahead) {
-  const key = pace(ahead);
-  const amount = Math.abs(ahead) < .5 ? '<1' : String(Math.round(Math.abs(ahead)));
-  const words = { unknown: 'Not known yet', ahead: amount + '% too fast',
-    under: amount + '% to spare', even: 'On track' };
-  const node = group('verdict', el('span', '', words[key]));
-  node.title = 'Compared with using the limit evenly until it resets';
-  if (key !== 'unknown') node.prepend(icon(key));
+function verdict({ trend, off }) {
+  const amount = Math.abs(off) < .5 ? '<1' : String(Math.round(Math.abs(off)));
+  const [symbol, words] = {
+    to_spare: ['under', amount + '% to spare'],
+    on_track: ['even', 'On track'],
+    too_fast: ['ahead', amount + '% too fast'],
+    faster: ['ahead', 'Faster lately'],
+    slower: ['under', 'Slower lately'],
+  }[trend] || [null, 'Not known yet'];
+  const node = group('verdict', el('span', '', words));
+  node.title = trend === 'faster' ? 'The last 24 hours used more than the limit allows until it resets'
+    : trend === 'slower' ? 'More is used than evenly, but the last 24 hours used little enough to last'
+    : 'Compared with using the limit evenly until it resets';
+  if (symbol) node.prepend(icon(symbol));
   return node;
 }
 
@@ -75,15 +63,19 @@ function forecast(account, estimate) {
     text = 'Waiting for a new reading';
   } else if (account?.used_pct >= 100) {
     text = 'Limit reached';
-    tone = 'risk';
+    tone = 'alarm';
   } else if (finite(limit)) {
     text = limit > now ? 'Limit likely ' + when(limit) : 'Limit may be reached';
-    tone = 'risk';
+    tone = 'alarm';
   } else if (estimate?.hits_limit_at === null) {
     text = 'Should last until reset';
     tone = '';
   }
-  const node = el('p', 'forecast ' + tone, text);
+  const node = el('span', 'forecast ' + tone);
+  node.append(el('span', '', text));
+  if (finite(limit) && limit > now && tone === 'alarm' && account.used_pct < 100) {
+    node.append(el('small', '', 'in ' + inHours(limit - now)));
+  }
   if (finite(estimate?.pct_per_day)) {
     const basis = estimate.basis === 'last_24h' ? 'last 24 hours' : 'average since reset';
     const projection = estimate.projected_pct_at_reset;
@@ -106,6 +98,70 @@ function meter(used) {
   return node;
 }
 
+// What the last day used, every two hours. Heights share one scale over all
+// providers, so that a tall bar means the same everywhere.
+function useChart(estimate, level, size) {
+  const { width, height, gap } = size;
+  const steps = estimate.recent;
+  const every = (snapshot.forecasts || []).filter(f => mainQuotas.has(f.provider + '/' + f.quota)).flatMap(f => f.recent || []);
+  const top = Math.max(3, level || 0, ...every.map(n => n ?? 0), ...steps.map(n => n ?? 0));
+  const node = svg('svg', { class: 'chart', viewBox: `0 0 ${width} ${height}`, 'aria-hidden': true });
+  const y = n => n / top * (height - 2);
+  const step = (width + gap) / steps.length;
+  const rect = (kind, i, from, to) => node.append(svg('rect', { class: kind, x: i * step,
+    y: height - to, width: step - gap, height: to - from, rx: Math.min(size.rx, (to - from) / 2) }));
+  steps.forEach((used, i) => {
+    if (used === null) return;
+    if (used < .05) return rect('none', i, 0, 1);
+    const line = finite(level) ? y(level) : 0;
+    // Too small to split: the whole step takes the colour.
+    if (!size.line) return rect(y(used) > line + .5 ? 'over' : 'use', i, 0, Math.max(1.5, y(used)));
+    if (line) rect('use', i, 0, Math.max(1.5, Math.min(y(used), line)));
+    if (y(used) > line + .5) rect('over', i, line ? line + 1.5 : 0, Math.max(y(used), line + 2.5));
+  });
+  if (size.line && level > 0) {
+    node.append(svg('path', { class: 'level', d: `M0 ${height - y(level)}H${width}` }));
+  }
+  return node;
+}
+
+const tiny = { width: 64, height: 18, gap: 1.5, rx: 1 };
+const large = { width: 302, height: 72, gap: 8, rx: 2.5, line: true };
+
+// The use every two hours that just lasts until the reset.
+function lastingUse(account) {
+  const hours = (Date.parse(account?.resets_at) - now) / 3600000;
+  return hours > 2 && account.used_pct < 100 ? (100 - account.used_pct) / hours * 2 : null;
+}
+
+const hasHistory = estimate => estimate?.recent?.filter(n => n !== null).length > 1;
+
+// What the marks on the bar and in the chart stand for, and how the use compares.
+function detailBox(estimate, account, judged, takenAt) {
+  const box = group('history');
+  const key = (symbol, name, ...value) => box.append(group('row key', symbol, el('span', '', name), group('value', ...value)));
+  const level = lastingUse(account);
+  if (hasHistory(estimate)) {
+    const used = estimate.recent.reduce((sum, n) => sum + (n ?? 0), 0);
+    box.append(
+      group('row', el('strong', '', 'Last 24 hours'), el('strong', '', percent.format(used) + '% used')),
+      useChart(estimate, level, large),
+      group('row axis', el('span', '', '24 h ago'), el('span', '', '12 h ago'), reading(takenAt)));
+    if (level) {
+      const line = svg('svg', { class: 'chart', viewBox: '0 0 20 8', 'aria-hidden': true });
+      line.append(svg('path', { class: 'level', d: 'M0 4H20' }));
+      key(line, 'Lasts until reset', el('b', '', level.toFixed(1) + '% every 2 h'));
+    }
+  } else {
+    key('', 'Last read', reading(takenAt));
+  }
+  if (finite(account?.line_pct)) {
+    const mark = el('span', 'mark-key');
+    key(mark, 'On track', judged.trend === 'on_track' ? '' : verdict(judged), el('b', '', percent.format(account.line_pct) + '%'));
+  }
+  return box;
+}
+
 // A fixed 0–100 scale, with a separate cursor for today's target.
 function bar(used, target) {
   const node = meter(used);
@@ -121,23 +177,22 @@ function bar(used, target) {
 
 const quotaName = quota => quota.monthly ? 'Monthly' : label(quota.quota);
 
-function numbers(account, name) {
-  const { used_pct: used, line_pct: target, resets_at } = account;
-  const reset = Date.parse(resets_at);
-  const row = group('row numbers');
-  if (name) row.append(el('span', '', name));
-  row.append(el('strong', '', finite(used) ? percent.format(used) + '% used' : 'Usage unknown'));
-  if (finite(target)) {
-    const even = el('span', 'legend', 'On track: ' + percent.format(target) + '%');
-    even.title = 'Used evenly until the reset, ' + percent.format(target) + '% would be gone by now';
-    row.append(even);
-  }
-  if (finite(reset)) {
-    const countdown = el('span', '', reset > now ? 'Resets in ' + span(reset - now) : 'Reset due');
-    countdown.title = 'Reset ' + date.format(reset) + ' at ' + clock.format(reset);
-    row.append(countdown);
-  }
-  return row;
+const usedText = account => finite(account?.used_pct) ? percent.format(account.used_pct) + '% used' : 'Usage unknown';
+
+function evenUse({ line_pct: target }) {
+  if (!finite(target)) return '';
+  const even = el('span', 'legend', 'On track: ' + percent.format(target) + '%');
+  even.title = 'Used evenly until the reset, ' + percent.format(target) + '% would be gone by now';
+  return even;
+}
+
+function resets(account) {
+  const reset = Date.parse(account?.resets_at);
+  if (!finite(reset)) return '';
+  const countdown = el('span', 'resets', reset > now ? 'Resets in ' : 'Reset due');
+  if (reset > now) countdown.append(el('b', '', inHours(reset - now)));
+  countdown.title = 'Reset ' + date.format(reset) + ' at ' + clock.format(reset);
+  return countdown;
 }
 
 function note(symbol, text) {
@@ -150,68 +205,81 @@ function accountOrder(a, b) {
   return Number(!!a.stale) - Number(!!b.stale) || a.ahead - b.ahead;
 }
 
-function showAccount(section, provider, quota, account, first, primary) {
-  const key = account?.account || '';
-  const ahead = primary ? gap(quota) : account?.ahead;
-  const box = first ? section : group('extra ' + pace(ahead));
-  const parts = [];
-  if (!first && primary) parts.push(quotaName(quota));
-  if (key) parts.push(key);
-  if (account?.inactive) parts.push('Inactive');
-  else if (key) parts.push('Active');
-  if (account?.stale && provider.state !== 'stale') parts.push('Stale');
-  const estimate = snapshot.forecasts?.find(f =>
-    f.provider === provider.provider && f.quota === quota.quota && (f.account || '') === key);
-  const outlook = forecast(account, estimate);
-  if (first) {
-    if (parts.length) box.append(el('p', 'account', parts.join(' · ')));
-    box.append(outlook);
-  } else {
-    const heading = el('h3', '', parts.join(' · ') || label(quota.quota));
-    const projected = estimate?.projected_pct_at_reset;
-    if (estimate?.hits_limit_at === null && finite(projected) && projected < 99.5 &&
-        Date.parse(account?.resets_at) > now && account.used_pct < 100) {
-      outlook.textContent = '≈' + percent.format(projected) + '% at reset';
-      box.append(group('row', group('summary', heading, outlook), verdict(ahead)));
-    } else {
-      box.append(group('row', heading, verdict(ahead)), outlook);
-    }
-    section.append(box);
-  }
-  if (account) {
-    box.append(bar(account.used_pct, account.line_pct), numbers(account, first ? quotaName(quota) : ''));
-  }
-  const stopped = Date.parse(quota.stopped_until);
-  if (first && stopped > now) {
-    box.append(note('pause', 'At its limit · Not used until ' + when(stopped)));
-  } else if (primary && quota.depleted) {
-    const free = Date.parse(quota.free_at);
-    if (!finite(free) || free > now) {
-      box.append(note('pause', finite(free) ? 'New work goes elsewhere until ' + when(free) : 'New work goes elsewhere for now'));
-    }
-  }
+function accountsOf(quota) {
+  const accounts = [...(quota?.accounts || [])].sort(accountOrder);
+  return accounts.length ? accounts : [null];
 }
 
-function credits(section, provider) {
+function estimateOf(provider, quota, account) {
+  return snapshot.forecasts?.find(f => f.provider === provider.provider
+    && f.quota === quota?.quota && (f.account || '') === (account?.account || ''));
+}
+
+function accountName(provider, account) {
+  const parts = [];
+  if (account?.account) parts.push(account.account);
+  if (account?.inactive) parts.push('Inactive');
+  else if (account?.account) parts.push('Active');
+  if (account?.stale && provider.state !== 'stale') parts.push('Stale');
+  return parts;
+}
+
+// Why new work stays away from a quota. It shows whether or not the provider is open.
+function held(quota, main) {
+  const stopped = Date.parse(quota?.stopped_until);
+  if (main && stopped > now) return note('pause', 'At its limit · Not used until ' + when(stopped));
+  if (!quota?.depleted) return null;
+  const free = Date.parse(quota.free_at);
+  if (free <= now) return null;
+  return note('pause', finite(free) ? 'New work goes elsewhere until ' + when(free) : 'New work goes elsewhere for now');
+}
+
+// A further limit of a provider, or the same limit of another account.
+function furtherLimit(provider, quota, account, primary) {
+  const judged = verdictOf(provider, quota, account);
+  const estimate = estimateOf(provider, quota, account);
+  const outlook = forecast(account, estimate);
+  const box = group('extra ' + judged.heat);
+  const parts = [...(primary ? [quotaName(quota)] : []), ...accountName(provider, account)];
+  const heading = el('h3', '', parts.join(' · ') || label(quota.quota));
+  const projected = estimate?.projected_pct_at_reset;
+  if (estimate?.hits_limit_at === null && finite(projected) && projected < 99.5 &&
+      Date.parse(account?.resets_at) > now && account.used_pct < 100) {
+    outlook.firstChild.textContent = '≈' + percent.format(projected) + '% at reset';
+    box.append(group('row', group('summary', heading, outlook), verdict(judged)));
+  } else {
+    box.append(group('row', heading, verdict(judged)), outlook);
+  }
+  if (account) {
+    box.append(bar(account.used_pct, account.line_pct),
+      group('row numbers', el('strong', '', usedText(account)), evenUse(account), resets(account)));
+  }
+  const pause = primary && held(quota);
+  if (pause) box.append(pause);
+  return box;
+}
+
+function credits(provider) {
   const available = (provider.credits || [])
     .filter(c => c.status === 'available' && Date.parse(c.expires_at) > now)
     .sort((a, b) => Date.parse(a.expires_at) - Date.parse(b.expires_at));
   const n = provider.credits?.length ? available.length : provider.available_credits;
-  if (n > 0) {
-    let text = n === 1 ? '1 reset credit' : n + ' reset credits';
-    if (available.length) {
-      text += (n === 1 ? ' · Expires in ' : ' · First expires in ') + span(Date.parse(available[0].expires_at) - now);
-    }
-    section.append(note('credit', text));
+  if (!(n > 0)) return '';
+  let text = n === 1 ? '1 reset credit' : n + ' reset credits';
+  if (available.length) {
+    text += (n === 1 ? ' · Expires in ' : ' · First expires in ') + span(Date.parse(available[0].expires_at) - now);
   }
-  for (const advice of snapshot.status.reset_advice || []) {
-    if (advice.provider !== provider.provider) continue;
+  return note('credit', text);
+}
+
+function resetAdvice(provider) {
+  return (snapshot.status.reset_advice || []).filter(a => a.provider === provider.provider).map(advice => {
     const block = group('advice', el('strong', '', 'Reset advice'), el('p', '', advice.message));
     if (advice.command && !advice.message?.includes(advice.command)) {
       block.append(el('p', '', advice.command));
     }
-    section.append(block);
-  }
+    return block;
+  });
 }
 
 function orderedQuotas(provider) {
@@ -220,43 +288,190 @@ function orderedQuotas(provider) {
   return [...(provider.quotas || [])].sort((a, b) => rank(a) - rank(b));
 }
 
-function providerSection(provider) {
-  const quotas = orderedQuotas(provider);
-  const ahead = provider.state === 'unknown' ? null : gap(quotas[0]);
-  const section = el('section', pace(ahead));
-  const name = providerName(provider.provider, 'h2');
-  name.append(reading(provider.reading_taken_at));
-  section.append(group('row', name, verdict(ahead)));
+// The sign beside the forecast: it tells the cases apart without their colour.
+function sign(heat, account) {
+  if (heat === 'fine') {
+    const seal = svg('svg', { class: 'glyph seal', viewBox: '0 0 16 16', 'aria-hidden': true });
+    seal.append(svg('circle', { cx: 8, cy: 8, r: 7.2 }), svg('path', { d: 'M4.8 8.2l2.2 2.2 4.2-4.6' }));
+    return seal;
+  }
+  return icon(account?.used_pct >= 100 ? 'pause' : 'wait');
+}
 
+// The quotas in the closed rows. Their charts share one scale.
+let mainQuotas = new Set();
+
+// Which providers the user opened or closed. A provider on its own starts open.
+const opened = new Map();
+
+// The whole row opens the provider. What it says has to be enough without opening it.
+function providerRow(provider, quota, account, open, heat) {
+  const key = 'provider-' + provider.provider;
+  const head = button(key, 'provider', '', () => {
+    opened.set(provider.provider, !open);
+    render(key);
+    document.getElementById(key + '-details')?.classList.toggle('opening', !open);
+  });
+  head.setAttribute('aria-expanded', String(open));
+  if (open) head.setAttribute('aria-controls', key + '-details');
+  const estimate = estimateOf(provider, quota, account);
+  const outlook = forecast(account, estimate);
+  const reset = resets(account);
+  let spark = '';
+  if (!open && heat !== 'dim' && hasHistory(estimate)) {
+    spark = useChart(estimate, lastingUse(account), tiny);
+    spark.classList.add('spark');
+  }
+  const line = (...parts) => {
+    const row = el('span', 'row');
+    row.append(...parts);
+    return row;
+  };
+  head.append(
+    line(providerLogo(provider.provider), el('span', 'title', label(provider.provider)),
+      el('span', 'read', quotaName(quota)), spark, el('strong', '', usedText(account)), icon(open ? 'up' : 'down')),
+    bar(account?.used_pct, account?.line_pct),
+    line(outlook, reset));
+  outlook.prepend(sign(heat, account));
+  head.setAttribute('aria-label', [label(provider.provider), quotaName(quota), usedText(account),
+    outlook.textContent.replace(/(?<!^)in (?=\d)/, ', in '), reset && reset.textContent]
+    .filter(Boolean).join(', ').replace(/(\d) h\b/g, '$1 hours'));
+  const heading = el('h2');
+  heading.append(head);
+  return heading;
+}
+
+function providerSection(provider, alone) {
+  const quotas = orderedQuotas(provider);
+  const [quota] = quotas;
+  const [account] = accountsOf(quota);
+  const judged = verdictOf(provider, quota, account);
+  const open = opened.get(provider.provider) ?? alone;
+  const section = el('section', 'usage ' + judged.heat);
+  if (quota) {
+    section.append(providerRow(provider, quota, account, open, judged.heat));
+  } else {
+    const name = providerName(provider.provider, 'h2');
+    name.append(reading(provider.reading_taken_at));
+    section.append(name);
+    if (provider.state === 'fresh') section.append(el('p', 'note', 'No usage data yet'));
+  }
   if (provider.state !== 'fresh' || provider.reason) {
     const state = provider.state === 'stale' ? 'Stale reading' : 'Reading failed';
     section.append(el('p', 'alert', state + (provider.reason ? ' · ' + provider.reason : '')));
   }
-  if (!quotas.length && provider.state === 'fresh') section.append(el('p', 'note', 'No usage data yet'));
-  for (const [index, quota] of quotas.entries()) {
-    const accounts = [...(quota.accounts || [])].sort(accountOrder);
-    if (!accounts.length) accounts.push(null);
-    accounts.forEach((account, i) => showAccount(section, provider, quota, account, !index && !i, !i));
+  const pause = held(quota, true);
+  if (pause) section.append(pause);
+
+  const details = group('details');
+  details.id = 'provider-' + provider.provider + '-details';
+  if (open && quota) {
+    const names = accountName(provider, account);
+    if (names.length) details.append(el('p', 'account', names.join(' · ')));
+    details.append(detailBox(estimateOf(provider, quota, account), account, judged, provider.reading_taken_at));
   }
-  credits(section, provider);
+  // A further limit in trouble shows by itself: the main one can look fine beside it.
+  for (const [index, each] of quotas.entries()) {
+    accountsOf(each).forEach((other, i) => {
+      if (!index && !i) return;
+      const trouble = !other?.inactive && ['warm', 'hot'].includes(verdictOf(provider, each, other).heat);
+      if (open || trouble || (!i && held(each))) details.append(furtherLimit(provider, each, other, !i));
+    });
+  }
+  if (open || !quota) details.append(credits(provider));
+  details.append(...resetAdvice(provider));
+  if (details.childElementCount) section.append(details);
   return section;
 }
 
-// One line for all providers: is there a time when none of them is left?
-function allTogether({ ahead, gap, providers }) {
+// The sky at the user's own time of day. The sun rises in the morning, crosses
+// the sky and sets in the evening; at night the moon takes its place.
+const dayParts = [
+  // From which hour, for how long, the way of its light, and how high it arches.
+  { name: 'dawn', start: 5, hours: 5, from: [-8, 12], to: [6, -10], arch: 0 },
+  { name: 'day', start: 10, hours: 6, from: [-30, 5], to: [28, 5], arch: 7 },
+  { name: 'dusk', start: 16, hours: 4, from: [-2, -18], to: [10, 8], arch: 0 },
+  { name: 'night', start: 20, hours: 9, from: [-34, 6], to: [24, 6], arch: 8 },
+];
+
+function sky() {
+  const local = new Date(now);
+  const hour = local.getHours() + local.getMinutes() / 60;
+  const { name, start, hours, from, to, arch } = dayParts.findLast(part => hour >= part.start) || dayParts.at(-1);
+  const done = (hour - start + 24) % 24 / hours;
+  const [x, y] = from.map((n, i) => n + (to[i] - n) * done);
+  const scene = svg('svg', { class: 'landscape', viewBox: '0 0 164 62', preserveAspectRatio: 'xMaxYMid slice', 'aria-hidden': true });
+  const draw = (id, more = {}) => scene.append(svg('use', { href: '#' + id, ...more }));
+  draw(name + '-sky');
+  draw(name + '-light', { transform: `translate(${x.toFixed(1)} ${(y - arch * Math.sin(Math.PI * done)).toFixed(1)})` });
+  draw('hills');
+  if (name === 'night') draw('night-windows');
+  return { name, scene };
+}
+
+// All providers together: is there a time when none of them is left?
+function allTogether({ hours_left: hours, next_reset, gap, providers }) {
   const from = Date.parse(gap?.from);
   const until = Date.parse(gap?.until);
   if (until <= now) return null;
-  const node = group('row together ' + (gap ? 'ahead' : pace(ahead)));
-  if (gap) {
-    const out = from <= now;
-    node.append(el('strong', 'risk', out ? 'No AI left right now' : 'No AI left from ' + when(from)),
-      el('span', 'read', 'Back ' + when(until)));
-  } else {
-    node.append(el('strong', '', 'Enough AI at this rate'), verdict(ahead));
+  const reset = Date.parse(next_reset) - now;
+  const left = !finite(hours) || hours > 336 ? 'More than 2 weeks left' : inHours(hours * 3600000) + ' left';
+  const [symbol, title, text] = gap && from <= now ? ['pause', 'No AI left right now', 'Back ' + when(until)]
+    : gap ? ['wait', 'No AI left from ' + when(from), 'In ' + inHours(from - now) + ' · back ' + when(until)]
+    : [null, 'Enough AI at this rate', left + (reset > 0 ? ' · next reset in ' + inHours(reset) : '')];
+  const { name, scene } = sky();
+  const heading = el('strong', '', title);
+  if (symbol) heading.prepend(icon(symbol));
+  const node = group('sky ' + name + (gap ? ' short' : ''), scene, heading, el('span', '', text));
+  node.title = 'What is left of ' + providers.join(', ') + ' together, at the rate of the last 24 hours. When one '
+    + 'runs out, its work moves to the others until it resets. Every plan counts as equally large.';
+  return node;
+}
+
+// The mode: what new agents and swarms may use for now, with the bars it has in
+// the welcome window. Burn first asks for how long.
+let choosingBurn = false;
+
+function modePicker({ all, home, active }) {
+  const left = burnLeft(snapshot.modes);
+  const on = choosingBurn ? 'burn' : active?.mode || home;
+  const own = all.find(mode => mode.id === home)?.name;
+  const choose = open => { choosingBurn = open; render('mode-burn'); };
+  const start = minutes => { choosingBurn = false; action('set_mode', { mode: 'burn', minutes }); };
+  const bar = group('mode-options', ...all.map(({ id, name, about }, index) => {
+    const option = button('mode-' + id, 'mode', name, () => {
+      if (id === 'burn') return left || choose(!choosingBurn);
+      choosingBurn = false;
+      if (id === on) return;
+      action('set_mode', { mode: id, minutes: null });
+    });
+    option.classList.toggle('burn', id === 'burn');
+    option.setAttribute('aria-pressed', String(id === on));
+    option.title = id === home ? 'Closest to your own settings' : about;
+    option.prepend(id === 'burn' ? flame() : strength(tiers[index]));
+    return option;
+  }));
+  bar.setAttribute('role', 'group');
+  bar.setAttribute('aria-label', 'Mode for new agents');
+  const node = group('modes', bar);
+  if (choosingBurn) {
+    const reset = Date.parse(snapshot.together?.next_reset) - now;
+    const times = [['1 hour', 60], ['4 hours', 240], ['24 hours', 1440]];
+    // Burn may last 48 hours at most.
+    if (reset > 60000 && reset <= 48 * 3600000) times.push(['Until reset, ' + inHours(reset), Math.floor(reset / 60000)]);
+    node.append(group('row burn-head', el('strong', '', 'Burn for how long?'), button('burn-cancel', 'link', 'Cancel', () => choose(false))),
+      el('p', 'burn-text', burnText),
+      group('durations', ...times.map(([text, minutes]) => button('burn-' + text, 'burn-button', text, () => start(minutes)))));
+  } else if (left) {
+    node.append(group('row burn-on', el('span', 'burn-left', inHours(left) + ' left'),
+      button('burn-off', 'link', 'Turn off', () => action('end_mode')),
+      button('burn-more', 'burn-button', '+1 hour', () => action('extend_burn'))));
+  } else if (active) {
+    const order = id => all.findIndex(mode => mode.id === id);
+    const note = group('mode-note', el('strong', '', order(active.mode) < order(home) ? 'Saving for now' : 'More for now'), ' · your setting is ');
+    note.append(el('b', '', own));
+    node.append(note);
   }
-  node.title = providers.join(', ') + ' together, at the rate you use them now. When one runs out, its work '
-    + 'moves to the others until it resets. Every plan counts as equally large.';
   return node;
 }
 
@@ -266,16 +481,18 @@ function renderPace() {
   renderWelcome();
   if (refresh_error) content.append(el('p', 'alert', 'Refresh failed · ' + refresh_error));
   if (error) content.append(el('p', 'alert', 'Couldn’t read usage · ' + error));
-  // They arrive in the order they get work.
+  // They arrive with the ones that last first.
   const visible = (status?.providers || []).filter(p => p.state !== 'unavailable');
   const known = snapshot.config?.providers || [];
   const none = known.length && known.every(p => p.installed === false);
   if (!visible.length && !error) content.append(el('p', 'empty', none
     ? 'Install Claude Code, Codex or Antigravity. It shows up here by itself.'
     : 'No readings yet. Refresh to check usage.'));
-  const all = snapshot.together && allTogether(snapshot.together);
+  const all = visible.length > 1 && snapshot.together && allTogether(snapshot.together);
   if (all) content.append(all);
-  for (const provider of visible) content.append(providerSection(provider));
+  if (visible.length && snapshot.modes) content.append(modePicker(snapshot.modes));
+  mainQuotas = new Set(visible.map(p => p.provider + '/' + orderedQuotas(p)[0]?.quota));
+  for (const provider of visible) content.append(providerSection(provider, visible.length === 1));
   if (usage) content.append(activityPreview(usage));
 }
 
@@ -296,10 +513,12 @@ let shownPace;
 let shownConfig;
 let shownSwarm;
 
+const settingsShown = () => JSON.stringify([snapshot?.config, snapshot?.modes?.auto, snapshot?.modes?.warn]);
+
 function outdated() {
   if (view === 'pace') return snapshot !== shownPace;
   if (view === 'swarm') return JSON.stringify(snapshot?.swarm) !== shownSwarm;
-  return JSON.stringify(snapshot?.config) !== JSON.stringify(shownConfig);
+  return settingsShown() !== shownConfig;
 }
 
 function button(key, classes, text, click) {
@@ -595,6 +814,18 @@ function renderHome(config) {
     card.title = 'Shows who is at work, on top of other windows. Drag it anywhere.';
     card.prepend(el('span', 'identity', 'Floating card'));
     settings.append(card);
+  }
+  for (const [choice, name, title] of [
+    ['auto', 'Switch modes automatically', 'Saves when all your AI is likely to run out, and goes back when there is room. Never starts Burn.'],
+    ['warn', 'Tell me when the pace changes', 'A card when a provider is likely to run out, and when it lasts again.'],
+  ]) {
+    const on = snapshot.modes?.[choice];
+    if (typeof on !== 'boolean') continue;
+    const row = toggle('modes-' + choice, name, on, () => action('set_mode_choice', { choice, on: !on }));
+    row.className = 'line';
+    row.title = title;
+    row.prepend(el('span', 'identity', name));
+    settings.append(row);
   }
   if (chooser) {
     const current = chooser.options?.find(option => isChosen(chooser, option));
@@ -1047,37 +1278,43 @@ function hasRecords(usage) {
   return usage.calls || usage.tools?.length || usage.picks?.length;
 }
 
-function activityCounts(box, usage, limit) {
+function activityTotal(usage) {
+  const tools = (usage.tools || []).filter(Boolean);
+  if (!usage.calls && !tools.length) return null;
+  const sum = key => tools.reduce((total, item) => total + (item[key] ?? 0), 0);
+  const calls = usage.calls ?? sum('calls');
+  const failed = usage.failed ?? sum('failed');
+  const total = el('span', 'call-count', calls + (calls === 1 ? ' call' : ' calls'));
+  if (failed) total.append(' ', el('span', 'pill failed', failed + ' failed'));
+  return total;
+}
+
+function activityCounts(box, usage) {
   // Each list ranks individual rows, including each task/model combination.
   const tools = (usage.tools || []).filter(Boolean).sort((a, b) => b.calls - a.calls);
   const picks = (usage.picks || []).filter(Boolean).sort((a, b) => b.count - a.count);
-  if (usage.calls || tools.length) {
-    const calls = usage.calls ?? tools.reduce((total, item) => total + item.calls, 0);
-    const failed = usage.failed ?? tools.reduce((total, item) => total + (item.failed ?? 0), 0);
-    const total = el('p', 'call-count', calls + (calls === 1 ? ' tool call' : ' tool calls'));
-    total.append(el('span', failed ? 'risk' : 'muted', ' · ' + failed + ' failed'));
-    box.append(total);
-  }
+  const total = activityTotal(usage);
+  if (total) box.append(total);
   if (tools.length) box.append(activityTable('tools', 'Tool calls',
-    ['Tool', 'Calls', 'Failed'], tools.slice(0, limit), toolActivity));
+    ['Tool', 'Calls', 'Failed'], tools, toolActivity));
   if (picks.length) box.append(group('list assignments', activityTable('tasks', 'Work by task and model',
-    ['Task', 'Model', 'Times'], picks.slice(0, limit), taskActivity)));
+    ['Task', 'Model', 'Times'], picks, taskActivity)));
 }
 
 function activityPreview(usage) {
   const box = el('section', 'activity');
   const records = hasRecords(usage);
-  const open = button('activity', 'link', records ? 'See all' : 'Manage', () => {
+  const period = activityPeriod(usage);
+  const open = button('activity', 'provider row', '', () => {
     activity = { top: main.scrollTop };
     render('title', 0);
   });
-  open.setAttribute('aria-label', open.textContent + ' activity');
-  open.append(icon('next'));
-  const period = activityPeriod(usage);
-  const caption = records ? period : usage.error ? 'Records unavailable'
-    : usage.enabled === false ? 'Recording off' : 'None in the ' + period.toLowerCase();
-  box.append(group('row', el('h2', '', 'Activity'), el('span', 'caption', caption), open));
-  if (records) activityCounts(box, usage, 3);
+  const counts = records && activityTotal(usage);
+  open.append(icon('pulse'), el('span', 'title', 'Activity'),
+    el('span', 'read', records ? period : usage.error ? 'Records unavailable'
+      : usage.enabled === false ? 'Recording off' : 'None in the ' + period.toLowerCase()),
+    counts || '', icon('next'));
+  box.append(open);
   return box;
 }
 
@@ -1327,7 +1564,7 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
       shownSwarm = JSON.stringify(snapshot.swarm);
       renderSwarm();
     } else {
-      shownConfig = snapshot.config;
+      shownConfig = settingsShown();
       renderConfig();
     }
     if (editPage()) showIssue();
@@ -1383,6 +1620,13 @@ for (const end of ['pointerup', 'pointercancel', 'blur']) {
     setTimeout(catchUp, 0); // after the click
   });
 }
+
+// The question how long to burn is not there any more the next time.
+addEventListener('blur', () => {
+  if (!choosingBurn || document.hasFocus()) return;
+  choosingBurn = false;
+  if (view === 'pace') render();
+});
 
 // The second half of a double click must not press what the first half put under it.
 let lastClick;

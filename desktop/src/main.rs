@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod adaptive;
 mod commands;
 mod config_view;
 #[cfg(target_os = "macos")]
@@ -7,6 +8,7 @@ mod glyph;
 mod live;
 #[cfg(target_os = "macos")]
 mod menubar;
+mod mode_control;
 mod model_offer;
 mod onboarding;
 mod placement;
@@ -60,6 +62,12 @@ fn main() {
             commands::offer_snapshot,
             commands::offer_accept,
             commands::offer_close,
+            commands::set_mode,
+            commands::extend_burn,
+            commands::end_mode,
+            commands::set_mode_choice,
+            commands::modes_snapshot,
+            commands::notice_answer,
             commands::onboarding_snapshot,
             commands::onboarding_check,
             commands::onboarding_finish,

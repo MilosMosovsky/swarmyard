@@ -18,6 +18,13 @@ let setupError = '';
 let offer = null;
 let offerStep = 'asked';
 let offerError = '';
+// Which mode is on, and what the app has to say about the pace, oldest first.
+let modes = null;
+let notices = [];
+let noticeError = '';
+// Until when a notice that asks nothing stays, by its number.
+const noticeEnds = new Map();
+const noticeTime = 20000;
 
 async function invoke(command, args) {
   try {
@@ -213,6 +220,112 @@ function offerSection() {
   return section;
 }
 
+function acceptModes(next) {
+  modes = next?.modes;
+  if (modes) syncClock(modes.now);
+  if (next?.notices[0]?.id !== notices[0]?.id) noticeError = '';
+  notices = next?.notices || [];
+  refresh();
+}
+
+const modeName = id => modes?.all.find(mode => mode.id === id)?.name || label(id);
+
+async function answer(id, yes) {
+  try {
+    await bridge.core.invoke('notice_answer', { id, yes });
+    noticeError = '';
+  } catch (error) {
+    noticeError = yes ? String(error) : '';
+  }
+  // A no closes it in any case; a yes that failed stays, to try again.
+  if (!noticeError) {
+    notices = notices.filter(notice => notice.id !== id);
+    noticeEnds.delete(id);
+  }
+  refresh();
+}
+
+const strong = (text, tone) => el('b', tone, text);
+
+// The sign, the title, the words, and the answers: yes, no. Without a yes it
+// goes by itself.
+function noticeWords(notice) {
+  const { wish, gap, hours_left: hours } = notice;
+  const room = ['There is room again: ', strong(finite(hours) && hours <= 336 ? inHours(hours * 3600000) + ' left' : 'more than 2 weeks', 'fine'), ' at this rate.'];
+  const from = Date.parse(gap?.from);
+  const runsOut = verb => ['At this rate all your AI ' + verb + ' ', strong(when(from)), ', ',
+    strong(inHours(Date.parse(gap?.until) - from) + ' before the first reset.', 'warm')];
+  const save = wish?.why === 'save';
+  const to = modeName(wish?.to || notice.to);
+  if (notice.kind === 'suggest') {
+    if (save) return [[icon('wait'), 'warm'], 'Switch to ' + to + ' for now?', runsOut('runs out'), 'Switch to ' + to, 'Not now'];
+    if (wish.why === 'room') return [[icon('home')], 'Back to ' + to + '?', room, 'Switch back', 'Stay on ' + modeName(notice.from)];
+    return [[icon('up')], 'Your plans have room for ' + to, ['It uses stronger models and bigger swarms than your own setting.'], 'Switch to ' + to, 'Keep mine'];
+  }
+  if (notice.kind === 'switched') return [[icon('swap')], 'Switched to ' + to, save ? runsOut('would run out') : room, 'Undo', 'OK'];
+  if (notice.kind === 'burn_ended') return [[flame(), 'over', 'check'], 'Burn has ended', ['Back to ', strong(to + '.')]];
+  const { name, stand } = notice;
+  const limit = Date.parse(notice.limit_at);
+  const reset = Date.parse(notice.resets_at);
+  const resets = reset > now ? [' Resets in ', strong(inHours(reset - now) + '.')] : [];
+  const logo = (tone, symbol) => [providerLogo(notice.provider), tone, symbol];
+  if (stand === 'lasts') return [logo('fine', 'check'), name + ' lasts again', reset > now
+    ? ['It should last until the reset in ', strong(inHours(reset - now) + '.', 'fine')] : ['It should last until the reset.']];
+  if (stand === 'at_limit') return [logo('hot', 'cross'), name + ' is at its limit', ['Nothing is left for now.', ...resets]];
+  return [logo('warm', 'wait'), name + ' is likely to run out', [...limit > now
+    ? ['Limit likely ', strong(when(limit) + ', in ' + inHours(limit - now) + '.', 'warm')] : ['It is used faster than it lasts.'], ...resets]];
+}
+
+function noticeSection(notice) {
+  const [[mark, tone = 'fine', badge], title, words, yes, no] = noticeWords(notice);
+  const close = action('close', () => answer(notice.id, false));
+  close.setAttribute('aria-label', 'Close');
+  close.append(icon('cross'));
+  const sign = group('sign ' + tone, mark);
+  if (badge) sign.append(group('badge', icon(badge)));
+  const header = el('header');
+  header.append(group('goal', sign, group('copy', el('span', 'title', title))), close);
+  const text = el('p');
+  text.append(...words);
+  const body = group('setup', text);
+  if (noticeError) body.append(el('p', 'danger', noticeError));
+  if (yes) {
+    const on = (classes, text, value) => Object.assign(action(classes, () => answer(notice.id, value)), { textContent: text });
+    if (notice.kind === 'switched') {
+      const undo = on('link undo', yes, true);
+      undo.prepend(icon('undo'));
+      body.append(group('buttons', on('primary', no, false), undo));
+    } else body.append(group('buttons', on('primary', yes, true), on('link', no, false)));
+  }
+  const section = el('section', 'notice');
+  section.append(header, body);
+  return section;
+}
+
+async function changeBurn(command) {
+  try {
+    await bridge.core.invoke(command);
+    noticeError = '';
+  } catch (error) {
+    noticeError = String(error);
+  }
+  refresh();
+}
+
+function burnSection(left) {
+  const title = el('span', 'title', 'Burn · ');
+  title.append(el('span', 'burn-time', inHours(left) + ' left'));
+  const header = el('header');
+  header.append(group('goal', group('sign', flame()), group('copy', title)));
+  const body = group('setup', el('p', '', burnText));
+  if (noticeError && !notices.length) body.append(el('p', 'danger', noticeError));
+  const button = (classes, text, command) => Object.assign(action(classes, () => changeBurn(command)), { textContent: text });
+  body.append(group('buttons', button('burn-button', '+1 hour', 'extend_burn'), button('link', 'Turn off', 'end_mode')));
+  const section = el('section', 'notice');
+  section.append(header, body);
+  return section;
+}
+
 // Each outcome has its own lifetime. Retain dismissed IDs while the host
 // keeps sending them, even after the last group has hidden the window.
 function refresh() {
@@ -226,18 +339,28 @@ function refresh() {
     visible.push(entry);
     if (entry.expires) until = Math.min(until, entry.expires);
   }
-  const expanded = visible.length && (hovering || time < expandedUntil);
+  tick();
+  const burn = burnLeft(modes);
+  const notice = setup ? null : notices[0];
+  // What asks nothing goes after a while, but not from under the pointer.
+  if (notice && ['provider', 'burn_ended'].includes(notice.kind)) {
+    if (!noticeEnds.has(notice.id)) noticeEnds.set(notice.id, time + noticeTime);
+    const end = noticeEnds.get(notice.id);
+    if (end > time) until = Math.min(until, end);
+    else if (!hovering) return answer(notice.id, false);
+  }
+  const expanded = (visible.length || burn) && (hovering || time < expandedUntil);
   if (!hovering && expandedUntil > time) until = Math.min(until, expandedUntil);
   if (!hovering && finite(until)) deadline = setTimeout(refresh, until - time);
-  if (!visible.length) {
+  if (!visible.length && !burn && !notice) {
     hovering = false;
     expandedUntil = 0;
   }
-  tick();
   // What asks stays until it is answered; folded work is one line below it.
-  const asks = setup ? setupSection() : offer ? offerSection() : null;
-  present(asks ? sheet(visible, !expanded, asks)
-    : !visible.length ? null : expanded ? sheet(visible) : pill(visible));
+  const asks = setup ? setupSection() : notice ? noticeSection(notice) : offer ? offerSection() : null;
+  const burns = burn ? [burnSection(burn)] : [];
+  present(asks ? sheet(visible, !expanded, asks, ...burns)
+    : !visible.length && !burn ? null : expanded ? sheet(visible, false, ...burns) : pill(visible, burn));
 }
 
 function expand() {
@@ -258,7 +381,7 @@ async function arrive() {
   asking = false;
   if (!here) return;
   hovering = true;
-  if (setup || offer || content.querySelector('.pill')) hoverTimer = setTimeout(expand, 180);
+  if (setup || offer || notices.length || content.querySelector('.pill')) hoverTimer = setTimeout(expand, 180);
 }
 content.addEventListener('pointerenter', arrive);
 // The pointer can really come after a false report, without entering again.
@@ -316,9 +439,17 @@ function levelCounts(items) {
   return [counts];
 }
 
-function pill(entries) {
+function pill(entries, burn) {
   const items = entries.map(e => e.item);
   const button = action('face pill', expand);
+  if (burn) {
+    button.append(flame(), el('span', 'burn-time', (items.length ? '' : 'Burn · ') + inHours(burn)));
+    if (!items.length) {
+      button.append(icon('down'));
+      return button;
+    }
+    button.append(el('span', 'divider'));
+  }
   const paused = items.every(item => item.state === 'paused');
   if (!items.some(isOpen)) {
     button.append(summary(items), icon('down'));
@@ -600,10 +731,21 @@ async function present(face) {
   }
 }
 
+// The time left is told in minutes, so it is drawn again only when one is over.
+let burnShown = '';
+function followBurn() {
+  if (modes?.active?.mode !== 'burn') return;
+  tick();
+  const text = burnLeft(modes) ? inHours(burnLeft(modes)) : '';
+  if (text !== burnShown) refresh();
+  burnShown = text;
+}
+
 async function start() {
   if (!bridge) return;
   setInterval(() => {
     checkPointer().catch(console.error);
+    followBurn();
     if (document.hidden || !content.querySelector('.timed')) return;
     tick();
     updateTimes();
@@ -619,12 +761,18 @@ async function start() {
     asked = true;
     acceptOffer(event.payload);
   });
+  let paced = false;
+  await bridge.event.listen('modes', event => {
+    paced = true;
+    acceptModes(event.payload);
+  });
   // All are known before anything is drawn: with nothing to show the page hides
   // the window, and only a new event would bring it back.
-  const [initial, card, model] = await Promise.all(
-    ['live_snapshot', 'setup_snapshot', 'offer_snapshot'].map(c => bridge.core.invoke(c)));
+  const [initial, card, model, pace] = await Promise.all(
+    ['live_snapshot', 'setup_snapshot', 'offer_snapshot', 'modes_snapshot'].map(c => bridge.core.invoke(c)));
   if (!told) setup = card;
   if (!asked) offer = model;
+  if (!paced && pace) ({ modes, notices } = pace);
   if (!received) accept(initial);
   else refresh();
 }

@@ -27,6 +27,13 @@ pub struct Together {
     pub ahead: f64,
     /// The first time when every provider is used up.
     pub gap: Option<Gap>,
+    /// How long everything left lasts at today's rate of all providers, without
+    /// counting any reset. `None` when nothing is being used.
+    pub hours_left: Option<f64>,
+    /// Whether it lasts with time to spare: also at a faster rate than today's.
+    pub room: bool,
+    /// When the first provider is full again.
+    pub next_reset: Timestamp,
     /// The providers counted, by product name.
     pub providers: Vec<String>,
 }
@@ -47,9 +54,17 @@ struct Tank {
     blocked_for: f64,
 }
 
+/// Use this much faster than today must still last for there to be room.
+const ROOM: f64 = 1.25;
+
 /// `None` with fewer than two providers to count, or without any rate yet.
 /// Providers whose last reading failed are left out: they cannot be relied on.
 pub fn together(status: &StatusResult, forecasts: &[Forecast]) -> Option<Together> {
+    all_of(status, forecasts).filter(|t| t.providers.len() > 1)
+}
+
+/// As [`together`], also for someone with a single provider.
+pub fn all_of(status: &StatusResult, forecasts: &[Forecast]) -> Option<Together> {
     let days = |t: Timestamp| t.duration_since(status.now).as_secs_f64() / DAY_SECS;
     let mut tanks = Vec::new();
     let mut providers = Vec::new();
@@ -77,7 +92,7 @@ pub fn together(status: &StatusResult, forecasts: &[Forecast]) -> Option<Togethe
             blocked_for,
         });
     }
-    if tanks.len() < 2 || !measured {
+    if !measured {
         return None;
     }
     let at = |d: f64| {
@@ -85,8 +100,22 @@ pub fn together(status: &StatusResult, forecasts: &[Forecast]) -> Option<Togethe
             .ok()
             .and_then(|d| status.now.checked_add(d).ok())
     };
+    let left: f64 = tanks.iter().map(|t| t.left).sum();
+    let rate: f64 = tanks.iter().map(|t| t.rate).sum();
+    let faster = tanks.iter().map(|t| Tank {
+        rate: t.rate * ROOM,
+        ..*t
+    });
+    let faster = faster.collect();
+    let next_reset = tanks
+        .iter()
+        .map(|t| t.refill_in)
+        .fold(f64::INFINITY, f64::min);
     Some(Together {
         ahead: ahead / tanks.len() as f64,
+        hours_left: (rate > TINY).then(|| left / rate * 24.0),
+        room: first_gap(faster).is_none(),
+        next_reset: at(next_reset)?,
         gap: first_gap(tanks).and_then(|(from, until)| {
             Some(Gap {
                 from: at(from)?,
@@ -235,6 +264,7 @@ mod tests {
                 pct_per_day: rate,
                 hits_limit_at: None,
                 projected_pct_at_reset: 0.0,
+                recent: vec![],
             })
             .collect();
         let status = StatusResult {
@@ -264,6 +294,40 @@ mod tests {
         assert!((t.ahead + 10.0).abs() < 1e-9);
         assert_eq!(t.gap, None);
         assert_eq!(t.providers.len(), 2);
+    }
+
+    #[test]
+    fn what_is_left_lasts_this_long_at_the_rate_of_all() {
+        // 42 + 64 + 37 points left, 62 used per day.
+        let (s, f) = world(&[
+            ("antigravity", 58.0, 69.0, 52, 24.0),
+            ("claude", 36.0, 44.0, 85, 29.0),
+            ("codex", 63.0, 64.0, 61, 9.0),
+        ]);
+        let t = together(&s, &f).unwrap();
+        assert!((t.hours_left.unwrap() - 143.0 / 62.0 * 24.0).abs() < 1e-9);
+        assert_eq!(t.next_reset, hours(52));
+
+        let (s, f) = world(&[
+            ("claude", 5.0, 40.0, 96, 0.0),
+            ("codex", 9.0, 50.0, 72, 0.0),
+        ]);
+        assert_eq!(together(&s, &f).unwrap().hours_left, None);
+    }
+
+    #[test]
+    fn room_means_it_lasts_at_a_faster_rate_too() {
+        let room = |cases: &[Case]| {
+            let (s, f) = world(cases);
+            let t = all_of(&s, &f).unwrap();
+            (t.gap.is_none(), t.room)
+        };
+        // 50 left for 5 days: 8 a day lasts with room, 9.5 a day only just.
+        assert_eq!(room(&[("codex", 50.0, 30.0, 120, 8.0)]), (true, true));
+        assert_eq!(room(&[("codex", 50.0, 30.0, 120, 9.5)]), (true, false));
+        assert_eq!(room(&[("codex", 50.0, 30.0, 120, 12.0)]), (false, false));
+        let (s, f) = world(&[("codex", 50.0, 30.0, 120, 8.0)]);
+        assert!(together(&s, &f).is_none());
     }
 
     #[test]

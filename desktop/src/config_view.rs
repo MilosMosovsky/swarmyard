@@ -1,5 +1,6 @@
 //! View of the routing config for the popup's second page.
 
+use crate::mode_control::{self, ModesView};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -129,6 +130,7 @@ pub struct Loaded {
     /// Whether tool calls are being recorded; not while the file is broken,
     /// because the server then records nothing either.
     pub usage_enabled: bool,
+    pub modes: Option<ModesView>,
 }
 
 pub fn load_all(path: &Path) -> Loaded {
@@ -146,6 +148,7 @@ pub fn load_all(path: &Path) -> Loaded {
         Err(_) => Vec::new(),
     };
     let found = loaded.as_ref().ok().and_then(found_chooser);
+    let modes = loaded.as_ref().ok().and_then(mode_control::view);
     let mut view = describe(path, home.as_deref().map(Path::new), loaded);
     view.chooser.found = found;
     view.suggested_models = suggested;
@@ -163,6 +166,7 @@ pub fn load_all(path: &Path) -> Loaded {
         swarm_weekly_share: share,
         swarm_keywords,
         usage_enabled,
+        modes,
     }
 }
 

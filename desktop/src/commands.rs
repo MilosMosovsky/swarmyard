@@ -2,6 +2,7 @@
 //! and allowed in `capabilities/`, for the popup or for the live card.
 
 use crate::live;
+use crate::mode_control::{self, CardView, Choice};
 use crate::model_offer;
 use crate::onboarding;
 use crate::popup;
@@ -176,6 +177,39 @@ pub fn offer_accept(app: AppHandle, id: String) -> Result<(), String> {
 #[tauri::command(async)]
 pub fn offer_close(app: AppHandle, id: String, for_good: bool) {
     model_offer::close(&app, &id, for_good);
+}
+
+/// Switches the mode for now. Burn needs a time.
+#[tauri::command(async)]
+pub fn set_mode(app: AppHandle, mode: String, minutes: Option<u32>) -> Result<(), String> {
+    mode_control::set(&app, &mode, minutes)
+}
+
+#[tauri::command(async)]
+pub fn extend_burn(app: AppHandle) -> Result<(), String> {
+    mode_control::extend(&app)
+}
+
+/// Back to the user's own settings.
+#[tauri::command(async)]
+pub fn end_mode(app: AppHandle) -> Result<(), String> {
+    mode_control::end(&app)
+}
+
+#[tauri::command(async)]
+pub fn set_mode_choice(app: AppHandle, choice: Choice, on: bool) -> Result<(), String> {
+    mode_control::choose(&app, choice, on)
+}
+
+/// What the live card shows about modes.
+#[tauri::command]
+pub fn modes_snapshot(app: AppHandle) -> CardView {
+    tray::lock(&app).card()
+}
+
+#[tauri::command(async)]
+pub fn notice_answer(app: AppHandle, id: u64, yes: bool) -> Result<(), String> {
+    mode_control::answer(&app, id, yes)
 }
 
 /// What the welcome window shows.

@@ -10,10 +10,12 @@
 //! when the item sits among the hidden menu bar items, and the app never hears
 //! of the click. Everything a menu would offer is in the popup.
 
+use crate::adaptive::Notice;
 use crate::config_view::{self, ConfigView};
 use crate::live::{self, LiveState};
 #[cfg(target_os = "macos")]
 use crate::menubar;
+use crate::mode_control::{self, Card, CardView, ModesView};
 use crate::model_offer;
 use crate::onboarding::{self, OnboardingState};
 use crate::popup::{self, PopupState};
@@ -27,6 +29,7 @@ use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use swarmyard::cli::status;
 use swarmyard::forecast::Forecast;
+use swarmyard::modes::Active;
 use swarmyard::outlook::{Together, together};
 use swarmyard::server::StatusResult;
 use swarmyard::swarm::{SwarmState, SwarmView};
@@ -60,12 +63,16 @@ pub struct Snapshot {
     pub version: &'static str,
     /// When each quota is likely to run out; a quota may have no entry.
     pub forecasts: Vec<Forecast>,
+    /// How each quota stands: the colours and words of the popup.
+    pub verdicts: Vec<summary::Verdict>,
     /// Whether all providers together last; `None` when that cannot be told.
     pub together: Option<Together>,
     pub config: ConfigView,
     pub swarm: SwarmSnapshot,
     /// Counts of the tool calls of the last week.
     pub usage: Summary,
+    /// Which mode is on; `None` while the settings cannot be read.
+    pub modes: Option<ModesView>,
 }
 
 /// Tells one state of the config file from another without reading it. A save
@@ -103,6 +110,7 @@ struct Reading {
     swarm_weekly_share: Option<f64>,
     swarm_keywords: KeywordsView,
     usage: Summary,
+    modes: Option<ModesView>,
 }
 
 impl Reading {
@@ -123,7 +131,16 @@ impl Reading {
             swarm_weekly_share: loaded.swarm_weekly_share,
             swarm_keywords: loaded.swarm_keywords,
             usage: usage_view::load(loaded.usage_enabled),
+            modes: loaded.modes,
         }
+    }
+
+    /// A new look that also tells about the pace, and may switch the mode.
+    fn take_and_tell(app: &AppHandle) -> Self {
+        let reading = Self::take();
+        let switched = (reading.status.as_ref())
+            .is_ok_and(|status| mode_control::look(app, status, &reading.forecasts));
+        if switched { Self::take() } else { reading }
     }
 }
 
@@ -144,13 +161,22 @@ pub struct Tray {
     epoch: u64,
     pub popup: PopupState,
     pub live: LiveState,
+    /// What waits to be told on the card, the oldest first.
+    pub notices: Vec<Card>,
+    /// The last number given to a notice.
+    last_notice: u64,
+    card_shown: CardView,
     pub onboarding: OnboardingState,
 }
 
 impl Tray {
     pub fn snapshot(&self) -> Snapshot {
         let (status, error) = match &self.reading.status {
-            Ok(res) => (Some(res.clone()), None),
+            Ok(res) => {
+                let mut res = res.clone();
+                summary::best_first(&mut res, &self.reading.forecasts);
+                (Some(res), None)
+            }
             Err(err) => (None, Some(err.clone())),
         };
         let (swarms, swarm_error) = match &self.swarms {
@@ -160,8 +186,12 @@ impl Tray {
         let together = status
             .as_ref()
             .and_then(|s| together(s, &self.reading.forecasts));
+        let verdicts = (status.as_ref())
+            .map(|s| summary::verdicts(s, &self.reading.forecasts))
+            .unwrap_or_default();
         Snapshot {
             status,
+            verdicts,
             together,
             error,
             refreshing: self.refreshing,
@@ -180,6 +210,45 @@ impl Tray {
                 syncing: self.syncing,
             },
             usage: self.reading.usage.clone(),
+            modes: self.reading.modes.clone(),
+        }
+    }
+
+    pub fn modes(&self) -> Option<&ModesView> {
+        self.reading.modes.as_ref()
+    }
+
+    /// Puts a notice on the card. The next `show` brings it there.
+    pub fn tell(&mut self, notice: Notice, before: Option<Active>) {
+        self.last_notice += 1;
+        let card = Card::new(self.last_notice, notice, before);
+        self.notices.push(card);
+    }
+
+    /// What the card shows about modes.
+    pub fn card(&self) -> CardView {
+        // One thing at a time: they come when the welcome window is closed.
+        let notices = match self.onboarding.holds_card() {
+            true => Vec::new(),
+            false => self.notices.clone(),
+        };
+        CardView {
+            modes: self.reading.modes.clone(),
+            notices,
+        }
+    }
+
+    /// Brings the card in line with the mode and the notices.
+    pub fn send_card(&mut self, app: &AppHandle) {
+        let card = self.card();
+        let same = |a: &CardView, b: &CardView| {
+            let on = |c: &CardView| c.modes.as_ref().map(|m| (m.home.clone(), m.active.clone()));
+            a.notices == b.notices && on(a) == on(b)
+        };
+        if !same(&card, &self.card_shown) {
+            let news = card.asks() && !self.card_shown.asks();
+            self.card_shown = card.clone();
+            live::modes(&mut self.live, app, card, news);
         }
     }
 
@@ -208,6 +277,7 @@ impl Tray {
             self.shown = Some(view);
         }
         send(app, self.snapshot());
+        self.send_card(app);
         Ok(())
     }
 }
@@ -297,7 +367,7 @@ pub fn start_refresh(app: &AppHandle) {
         let app = app.clone();
         std::thread::spawn(move || {
             let outcome = refresh::collect_once();
-            let reading = Reading::take();
+            let reading = Reading::take_and_tell(&app);
             update(&app, move |tray| {
                 tray.refreshing = false;
                 tray.epoch += 1;
@@ -422,6 +492,12 @@ fn poll(app: AppHandle) {
         loop {
             std::thread::sleep(CONFIG_INTERVAL);
             follow_live(&app, &mut live_seen);
+            let mode_over = (lock(&app).modes())
+                .and_then(|m| m.active.as_ref())
+                .is_some_and(|a| a.is_over(jiff::Timestamp::now()));
+            if mode_over {
+                mode_control::expire(&app);
+            }
             let (epoch, shown, open_swarm, cli_due) = {
                 let tray = lock(&app);
                 let cli_due = tray
@@ -439,7 +515,7 @@ fn poll(app: AppHandle) {
                 last_poll = Instant::now();
                 last_swarm = Instant::now();
             } else if last_poll.elapsed() >= POLL_INTERVAL {
-                let reading = Reading::take();
+                let reading = Reading::take_and_tell(&app);
                 let swarms = swarm_view::revive_and_load_swarms();
                 let clis = cli_due.then(swarm_view::check_clis);
                 if let Some(check) = &clis {
@@ -542,6 +618,9 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
         epoch: 0,
         popup: PopupState::new(),
         live: LiveState::new(),
+        notices: Vec::new(),
+        last_notice: 0,
+        card_shown: CardView::default(),
         onboarding: OnboardingState::new(),
     };
     tray.show(app)?;
