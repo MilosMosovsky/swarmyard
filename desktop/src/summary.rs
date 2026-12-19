@@ -197,6 +197,19 @@ pub fn assess(p: &ProviderStatus, forecasts: &[Forecast], now: Timestamp) -> Ass
     )
 }
 
+/// Puts the providers that last first, then those likely to run out, those at
+/// their limit, and those with nothing to go by. Equal ones keep the order in
+/// which they get work, so the list follows the colours on the page.
+pub fn best_first(status: &mut StatusResult, forecasts: &[Forecast]) {
+    let now = status.now;
+    (status.providers).sort_by_cached_key(|p| match assess(p, forecasts, now).outlook.heat() {
+        Heat::Fine => 0,
+        Heat::Warm => 1,
+        Heat::Hot => 2,
+        Heat::Dim => 3,
+    });
+}
+
 fn forecast_of<'f>(
     provider: &str,
     q: &QuotaStatus,
@@ -798,6 +811,33 @@ mod tests {
         let v = view(&Ok(res), &forecasts, &TimeZone::UTC);
         let brands: Vec<_> = v.marks.iter().map(|m| m.brand).collect();
         assert_eq!(brands, [Brand::Codex]);
+    }
+
+    #[test]
+    fn providers_that_last_come_first() {
+        let names = |s: &StatusResult| {
+            let names: Vec<_> = s.providers.iter().map(|p| p.provider.clone()).collect();
+            names.join(" ")
+        };
+        let runs_out = |p, q| forecast(p, q, "", Some("2026-12-21T10:58:00Z"));
+        // Work goes to the first two first, but only the last one is likely to last.
+        let (mut res, _) = real_day();
+        res.providers.swap(1, 2);
+        assert_eq!(names(&res), "claude antigravity codex");
+        let day = [
+            runs_out("claude", "weekly"),
+            runs_out("antigravity", "gemini"),
+        ];
+        let mut sorted = res.clone();
+        sorted.providers[2].quotas[0].accounts[0].used_pct = 50.0;
+        sorted.providers[2].quotas[0].accounts[0].line_pct = 50.0;
+        best_first(&mut sorted, &day);
+        assert_eq!(names(&sorted), "codex claude antigravity");
+        // At its limit, then without a fresh reading.
+        res.providers[0].quotas[1].accounts[0].used_pct = 100.0;
+        res.providers[1].state = "stale".to_string();
+        best_first(&mut res, &[runs_out("codex", "weekly")]);
+        assert_eq!(names(&res), "codex claude antigravity");
     }
 
     #[test]

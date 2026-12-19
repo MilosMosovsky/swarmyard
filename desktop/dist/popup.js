@@ -338,7 +338,7 @@ function renderPace() {
   renderWelcome();
   if (refresh_error) content.append(el('p', 'alert', 'Refresh failed · ' + refresh_error));
   if (error) content.append(el('p', 'alert', 'Couldn’t read usage · ' + error));
-  // They arrive in the order they get work.
+  // They arrive with the ones that last first.
   const visible = (status?.providers || []).filter(p => p.state !== 'unavailable');
   const known = snapshot.config?.providers || [];
   const none = known.length && known.every(p => p.installed === false);
