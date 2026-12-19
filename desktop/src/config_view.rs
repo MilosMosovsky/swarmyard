@@ -628,12 +628,12 @@ pub fn suggested_models_for(
 }
 
 #[cfg(test)]
-fn cached_agy_models() -> Vec<SuggestedModelView> {
+pub fn cached_agy_models() -> Vec<SuggestedModelView> {
     Vec::new()
 }
 
 #[cfg(not(test))]
-fn cached_agy_models() -> Vec<SuggestedModelView> {
+pub fn cached_agy_models() -> Vec<SuggestedModelView> {
     use std::process::{Command, Stdio};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};

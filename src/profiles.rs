@@ -1,8 +1,6 @@
 //! Built-in setup choices and the suggestion based on installed subscriptions.
 
-use crate::config::{
-    Config, DEFAULT_DIFFICULTY, DEFAULT_YAML, Entry, IMAGE_KIND, ModelEntry, ModelUse,
-};
+use crate::config::{Config, DEFAULT_DIFFICULTY, Entry, IMAGE_KIND, ModelEntry, ModelUse};
 use crate::provider::{Reading, plan_size};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -48,11 +46,9 @@ pub struct OwnModels {
 /// What the user chose stays. Without the first choice a job follows its level,
 /// save for images, which need one of their models.
 pub fn missing_own_models(cfg: &Config) -> Vec<OwnModels> {
-    static SHIPPED: LazyLock<Config> = LazyLock::new(|| {
-        Config::from_yaml(DEFAULT_YAML, "built-in default config").expect("valid built-in config")
-    });
+    let shipped = crate::model_updates::shipped();
     let theirs = |entry: &Entry| {
-        let model = &SHIPPED.models[&entry.model];
+        let model = &shipped.models[&entry.model];
         let same = cfg.models.iter().find(|(_, m)| {
             m.provider == model.provider
                 && m.cli_model_id == model.cli_model_id
@@ -64,7 +60,7 @@ pub fn missing_own_models(cfg: &Config) -> Vec<OwnModels> {
             prioritize: entry.prioritize,
         })
     };
-    (SHIPPED.cells.iter())
+    (shipped.cells.iter())
         .filter(|(kind, _)| cfg.cells.get(*kind).is_none_or(BTreeMap::is_empty))
         .filter_map(|(kind, by)| {
             let models: Vec<_> = by[DEFAULT_DIFFICULTY].iter().map(theirs).collect();
@@ -74,7 +70,7 @@ pub fn missing_own_models(cfg: &Config) -> Vec<OwnModels> {
             let models: Vec<_> = models.into_iter().flatten().collect();
             (!models.is_empty()).then(|| OwnModels {
                 kind: kind.clone(),
-                description: SHIPPED.descriptions.get(kind).cloned().unwrap_or_default(),
+                description: shipped.descriptions.get(kind).cloned().unwrap_or_default(),
                 models,
             })
         })
@@ -136,6 +132,7 @@ pub fn of_config(cfg: &Config) -> Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_YAML;
     use crate::provider::ReadingStatus;
 
     #[test]

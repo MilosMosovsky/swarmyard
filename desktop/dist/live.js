@@ -14,6 +14,10 @@ let received = false;
 let setup = null;
 let setupStep = 'asked';
 let setupError = '';
+// The question about a new model, and how far the answer is.
+let offer = null;
+let offerStep = 'asked';
+let offerError = '';
 
 async function invoke(command, args) {
   try {
@@ -130,6 +134,85 @@ function setupSection() {
   return section;
 }
 
+function acceptOffer(next) {
+  // The answer stays on the card until it is closed.
+  if (offerStep === 'asked') offer = next;
+  refresh();
+}
+
+async function adopt() {
+  offerStep = 'running';
+  offerError = '';
+  refresh();
+  try {
+    await bridge.core.invoke('offer_accept', { id: offer.id });
+    offerStep = 'done';
+  } catch (error) {
+    offerError = String(error);
+    offerStep = 'asked';
+  }
+  refresh();
+}
+
+async function closeOffer(forGood) {
+  if (offerStep !== 'done') await invoke('offer_close', { id: offer.id, forGood });
+  offerStep = 'asked';
+  offerError = '';
+  // Another one may have come while this one was answered.
+  offer = await bridge.core.invoke('offer_snapshot').catch(() => null);
+  refresh();
+}
+
+// What changes, a line for each place in the user's own lists.
+function replaced(changes) {
+  const olds = [...new Set(changes.map(change => change.old))];
+  return olds.map(old => {
+    const places = el('ul', 'places');
+    for (const change of changes.filter(c => c.old === old)) {
+      const row = el('li');
+      const level = change.list === 'level';
+      row.append(level ? strength(change.name) : icon('list'),
+        el('span', 'place', level ? roles[change.name]
+          : change.list === 'advisor' ? 'Advisor'
+          : taskName(change.name) + (change.difficulty === 'default' ? '' : ', ' + label(change.difficulty).toLowerCase())),
+        el('span', 'effort', (change.old_effort === change.new_effort ? ''
+          : label(change.old_effort) + ' → ') + label(change.new_effort) + ' effort'));
+      places.append(row);
+    }
+    return group('swap', el('p', '', 'Replaces ' + old + ' in'), places);
+  });
+}
+
+function offerSection() {
+  const done = offerStep === 'done';
+  const running = offerStep === 'running';
+  const header = el('header');
+  header.append(group('goal', providerLogo(offer.provider), group('copy',
+    el('span', 'title', done ? offer.name + ' is in use' : offer.known ? 'A better pick: ' + offer.name : offer.company + ' released ' + offer.name))));
+  if (!running) {
+    const close = action('close', () => closeOffer(false));
+    close.setAttribute('aria-label', done ? 'Close' : 'Ask me later');
+    close.append(icon('cross'));
+    header.append(close);
+  }
+  const body = group('setup');
+  body.append(el('p', '', done ? 'New work uses it from now on. Undo is in Config.' : offer.why));
+  if (!done) body.append(...replaced(offer.changes));
+  if (offerError) body.append(el('p', 'danger', offerError));
+  const buttons = group('buttons');
+  if (done) buttons.append(Object.assign(action('primary', () => closeOffer(false)), { textContent: 'Got it' }));
+  else {
+    const yes = Object.assign(action('primary', adopt), { textContent: running ? 'Switching…' : 'Switch' });
+    const no = Object.assign(action('link', () => closeOffer(true)), { textContent: 'No, keep mine' });
+    yes.disabled = no.disabled = running;
+    buttons.append(yes, no);
+  }
+  body.append(buttons);
+  const section = el('section');
+  section.append(header, body);
+  return section;
+}
+
 // Each outcome has its own lifetime. Retain dismissed IDs while the host
 // keeps sending them, even after the last group has hidden the window.
 function refresh() {
@@ -151,8 +234,9 @@ function refresh() {
     expandedUntil = 0;
   }
   tick();
-  // The setup stays until it is done or closed; folded work is one line below it.
-  present(setup ? sheet(visible, !expanded, setupSection())
+  // What asks stays until it is answered; folded work is one line below it.
+  const asks = setup ? setupSection() : offer ? offerSection() : null;
+  present(asks ? sheet(visible, !expanded, asks)
     : !visible.length ? null : expanded ? sheet(visible) : pill(visible));
 }
 
@@ -174,7 +258,7 @@ async function arrive() {
   asking = false;
   if (!here) return;
   hovering = true;
-  if (setup || content.querySelector('.pill')) hoverTimer = setTimeout(expand, 180);
+  if (setup || offer || content.querySelector('.pill')) hoverTimer = setTimeout(expand, 180);
 }
 content.addEventListener('pointerenter', arrive);
 // The pointer can really come after a false report, without entering again.
@@ -530,11 +614,17 @@ async function start() {
     told = true;
     acceptSetup(event.payload);
   });
-  // Both are known before anything is drawn: with nothing to show the page hides
+  let asked = false;
+  await bridge.event.listen('offer', event => {
+    asked = true;
+    acceptOffer(event.payload);
+  });
+  // All are known before anything is drawn: with nothing to show the page hides
   // the window, and only a new event would bring it back.
-  const [initial, card] = await Promise.all([
-    bridge.core.invoke('live_snapshot'), bridge.core.invoke('setup_snapshot')]);
+  const [initial, card, model] = await Promise.all(
+    ['live_snapshot', 'setup_snapshot', 'offer_snapshot'].map(c => bridge.core.invoke(c)));
   if (!told) setup = card;
+  if (!asked) offer = model;
   if (!received) accept(initial);
   else refresh();
 }

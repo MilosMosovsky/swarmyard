@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- **New models, one click away.** When a release brings a better model, a card in the corner says who released it, what it replaces and where in your own setup. Switch changes exactly those places and keeps your efforts, order and stars; No keeps your setup and does not ask again. One undo in Config takes it back. It asks only when your CLI offers the model.
+
+### Changed
+
+- **Gemini Helium takes the place of Gemini 4 Hydrogen** in the Mid and Frontier levels and for images.
+- **Gemini 4 Neon at X-high effort takes the place of Gemini 4 Carbon** in the Frontier level.
+
 ## 0.2.4
 
 ### Added

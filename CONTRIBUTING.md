@@ -21,6 +21,10 @@ cargo fmt --check
 
 Keep pull requests focused, explain the why, and ensure `cargo test` and `cargo clippy --all-targets` pass cleanly before opening a PR.
 
+## New models
+
+The skill [`update-models`](.claude/skills/update-models/SKILL.md) looks for new models, compares them and prepares the pull request. It also says how the defaults and the list of updates for users belong together.
+
 ## Releases
 
 1. Set the version in the workspace's `Cargo.toml`, and give it a section in `CHANGELOG.md`, which becomes the release notes.

@@ -1,0 +1,16 @@
+[
+  {
+    "id": "gemini-helium",
+    "company": "Google",
+    "model": "helium",
+    "why": "It does better work than Gemini 4 Hydrogen and answers faster, at the same price.",
+    "replaces": [{ "cli_model_id": "gemini-4-hydrogen" }]
+  },
+  {
+    "id": "gemini-4-neon-xhigh",
+    "company": "Google",
+    "model": "neon",
+    "why": "At its new X-high effort it does better work than Gemini 4 Carbon, and is faster and cheaper.",
+    "replaces": [{ "cli_model_id": "gemini-4-carbon", "effort": "high", "with_effort": "xhigh" }]
+  }
+]

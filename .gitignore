@@ -3,3 +3,4 @@
 .DS_Store
 /.cargo-home/
 /desktop/gen/
+/.env

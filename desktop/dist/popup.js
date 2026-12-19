@@ -282,24 +282,6 @@ function renderPace() {
 // The coding agent gives every job one of these ratings.
 const ratings = ['low', 'medium', 'ultrahard'];
 const taglines = { light: 'Cheap and fast', standard: 'Everyday work', frontier: 'The strongest' };
-const taskNames = {
-  mechanical: ['Mechanical edits', 'Renames, formatting'],
-  triage: ['Triage', 'Summaries, sorting logs'],
-  exploration: ['Exploration', 'Code search, test runs'],
-  research: ['Research', 'Find and compare sources'],
-  browser: ['Browser', 'Interact with websites'],
-  implementation: ['Implementation', 'Features, fixes, tests'],
-  docs: ['Documentation', 'Specs, guides, reports'],
-  ui: ['Interface design', 'Layout and visual polish'],
-  review: ['Code review', 'Find defects in changes'],
-  architecture: ['Architecture', 'System design, refactoring'],
-  scientific: ['Scientific work', 'Calculations, data analysis'],
-  verification: ['Verification', 'Fact checks'],
-  animation: ['Animation', 'Motion and transitions'],
-  critique: ['Visual review', 'Critique a design'],
-  image: ['Images', 'Make or edit pictures'],
-};
-
 // The open page with everything open on it, and the pages behind it. Keeping
 // this out of the DOM lets a new snapshot redraw the page as the user left it.
 let at = { page: 'home' };
@@ -433,11 +415,6 @@ function exceptions(task) {
   return ratings.filter(rating => ownList(task, rating));
 }
 
-function words(key) {
-  const text = (key || '').replaceAll('-', ' ').replace(/\bxhigh$/, 'x-high');
-  return text.charAt(0).toUpperCase() + text.slice(1);
-}
-
 // Keep summaries short even when the editor holds dozens of entries.
 function order(config, picks, joiner = ', then ') {
   // Prioritized ones go first, whatever their place.
@@ -494,10 +471,6 @@ function covered(task) {
   const special = exceptions(task);
   return ratings.filter(r => !special.includes(r) &&
     (r !== 'ultrahard' || levelOf(task) === 'own' || task.min_tier === 'frontier'));
-}
-
-function taskName(key) {
-  return Object.hasOwn(taskNames, key) ? taskNames[key][0] : words(key);
 }
 
 function taskHint(task) {

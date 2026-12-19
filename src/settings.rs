@@ -383,6 +383,11 @@ pub const CHANGES: &[ChangeKind] = &[
         example: r#"{"op":"apply_profile","profile":"occasional","limits":{"at_once":2,"agents":6,"hours":1,"weekly_share":5},"kinds":{"docs":"standard"}}"#,
     },
     ChangeKind {
+        op: "adopt_model",
+        does: "Put a newly released model in every place of the one it replaces. The app offers these; one undo takes all of it back.",
+        example: r#"{"op":"adopt_model","update":"new-model"}"#,
+    },
+    ChangeKind {
         op: "set_advisors",
         does: "Save explicit normal and last-resort advisor lists, ending automatic advisor selection.",
         example: r#"{"op":"set_advisors","normal":[{"model":"strong","effort":"auto"}],"last_resort":[]}"#,

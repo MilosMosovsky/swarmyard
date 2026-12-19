@@ -1758,7 +1758,7 @@ fn a_profile_gives_design_and_images_their_models() {
     for kind in ["ui", "animation", "critique"] {
         assert_eq!(names(&f.cfg(), kind), ["astra", "opus"], "{kind}");
     }
-    assert_eq!(names(&f.cfg(), "image"), ["sol", "hydrogen"]);
+    assert_eq!(names(&f.cfg(), "image"), ["sol", "helium"]);
     assert_eq!(f.cfg().kinds["image"], "standard");
     assert!(crate::profiles::missing_own_models(&f.cfg()).is_empty());
     let once = f.text();

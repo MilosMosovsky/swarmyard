@@ -166,7 +166,7 @@ pub fn begin(app: &AppHandle, due: bool) {
 pub fn open(app: &AppHandle) {
     popup::hide(app);
     tray::lock(app).onboarding.opened();
-    live::withdraw_setup(app);
+    live::withdraw(app);
     let (window, again) = match window(app) {
         Some(window) => (window, true),
         None => match create(app) {

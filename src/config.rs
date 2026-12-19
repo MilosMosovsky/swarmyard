@@ -1869,6 +1869,17 @@ impl Config {
         })
     }
 
+    /// Whether a level, a task, the advisor's own lists or the chooser name it.
+    pub fn uses_model(&self, model_id: &str) -> bool {
+        let listed = |list: &[ModelEntry]| list.iter().any(|e| e.model == model_id);
+        self.levels.values().any(|l| listed(l))
+            || (self.cells.values().flat_map(BTreeMap::values).flatten())
+                .any(|e| e.model == model_id)
+            || !self.advisor.automatic
+                && (listed(&self.advisor.normal) || listed(&self.advisor.last_resort))
+            || self.chooser_uses_model(model_id)
+    }
+
     /// Whether `chooser` points at `model_id`.
     pub fn chooser_uses_model(&self, model_id: &str) -> bool {
         let Some(m) = self.models.get(model_id) else {
@@ -2119,7 +2130,7 @@ fn is_difficulty(d: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;

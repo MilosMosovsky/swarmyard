@@ -58,8 +58,8 @@ flowchart LR
 | The task | Starts at | Picks from, by default |
 |---|---|---|
 | Rename, format, search code, read logs | light | Haiku, GPT-6 Luna, Gemini Neon |
-| Build a feature, fix a bug, write docs, research | standard | Sonnet, GPT-6.2 Sol, Gemini Neon and Hydrogen |
-| Review code, design a system, check facts, anything very hard | frontier | Opus, GPT-6.3 Astra, Gemini Carbon and Hydrogen |
+| Build a feature, fix a bug, write docs, research | standard | Sonnet, GPT-6.2 Sol, Gemini Neon and Helium |
+| Review code, design a system, check facts, anything very hard | frontier | Opus, GPT-6.3 Astra, Gemini Neon and Helium |
 
 It adapts as you work. The provider with the most to spare gets the next step, and one that is used too fast gets a rest. Each pick counts at once, so a batch of steps spreads out instead of landing on one provider. When a level has no room, a stronger one can step in.
 

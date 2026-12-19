@@ -34,9 +34,8 @@ models:
   luna:     {name: GPT-6 Luna,        provider: codex,       cli_model_id: gpt-6-luna,        efforts: [low, medium, high, xhigh],      quotas: [weekly]}
   sol:      {name: GPT-6.2 Sol,       provider: codex,       cli_model_id: gpt-6.2-sol,       efforts: [low, medium, high, xhigh],      quotas: [weekly]}
   astra:    {name: GPT-6.3 Astra,     provider: codex,       cli_model_id: gpt-6.3-astra,     efforts: [low, medium, high, xhigh],      quotas: [weekly]}
-  neon:     {name: Gemini 4 Neon,     provider: antigravity, cli_model_id: gemini-4-neon,     efforts: [low, medium, high],             quotas: [gemini]}
-  hydrogen: {name: Gemini 4 Hydrogen, provider: antigravity, cli_model_id: gemini-4-hydrogen, efforts: [low, medium, high, xhigh],      quotas: [gemini]}
-  carbon:   {name: Gemini 4 Carbon,   provider: antigravity, cli_model_id: gemini-4-carbon,   efforts: [low, medium, high],             quotas: [gemini]}
+  neon:     {name: Gemini 4 Neon,     provider: antigravity, cli_model_id: gemini-4-neon,     efforts: [low, medium, high, xhigh],      quotas: [gemini]}
+  helium:   {name: Gemini Helium,     provider: antigravity, cli_model_id: gemini-helium,     efforts: [low, medium, high, xhigh],      quotas: [gemini]}
 
 levels:
   light:
@@ -47,12 +46,12 @@ levels:
     - {model: sonnet,   effort: auto}
     - {model: sol,      effort: auto}
     - {model: neon,     effort: high}
-    - {model: hydrogen, effort: high}
+    - {model: helium,   effort: high}
   frontier:
     - {model: opus,     effort: auto}
     - {model: astra,    effort: auto}
-    - {model: carbon,   effort: high}
-    - {model: hydrogen, effort: xhigh}
+    - {model: neon,     effort: xhigh}
+    - {model: helium,   effort: xhigh}
 
 # Minimum level per task kind.
 kinds:
@@ -103,7 +102,7 @@ cells:
   critique:
     default: [{model: astra, effort: auto, prioritize: true}, {model: opus, effort: auto}]
   image:
-    default: [{model: sol, effort: medium}, {model: hydrogen, effort: high}]
+    default: [{model: sol, effort: medium}, {model: helium, effort: high}]
 
 # An AI picks among the models pacing found under pace, rotating subscriptions.
 # Its pick is checked: anything outside that set falls back to the rules.

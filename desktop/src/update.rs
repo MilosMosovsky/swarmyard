@@ -96,9 +96,8 @@ fn in_use(app: &AppHandle) -> bool {
         app.get_webview_window(label)
             .is_some_and(|w| w.is_visible().unwrap_or(false))
     };
-    [popup::LABEL, live::LABEL, onboarding::LABEL]
-        .into_iter()
-        .any(shown)
+    // A question that waits for an answer comes back after the start.
+    shown(popup::LABEL) || shown(onboarding::LABEL) || shown(live::LABEL) && !live::only_asks(app)
 }
 
 #[cfg(test)]

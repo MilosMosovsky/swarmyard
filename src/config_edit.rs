@@ -15,6 +15,7 @@ use crate::config::{
     MAX_DESCRIPTION_CHARS, MAX_SWARM_WEEKLY_SHARE, ModelConfig, ModelEntry, ModelUse, TIERS,
     default_quotas_for_provider, is_agy_model_id, split_agy_effort_suffix,
 };
+use crate::model_updates::ModelUpdate;
 use crate::store::Store;
 use jiff::{SignedDuration, Timestamp};
 use schemars::JsonSchema;
@@ -143,6 +144,11 @@ pub enum ConfigEdit {
         profile: String,
         limits: Option<crate::profiles::Limits>,
         kinds: Option<BTreeMap<String, String>>,
+    },
+    /// Put a newly released model in the places of the one it replaces. `update`
+    /// is an ID from the list that comes with this version.
+    AdoptModel {
+        update: String,
     },
     SetSwarmLimits {
         at_once: Option<usize>,
@@ -476,6 +482,7 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
                 })
                 .collect())
         }
+        ConfigEdit::AdoptModel { update } => plan_replace(cfg, raw, model_update(update)?),
         ConfigEdit::ApplyProfile {
             profile,
             limits,
@@ -1400,6 +1407,98 @@ fn plan_remove_model(cfg: &Config, raw: &Value, model_id: &str) -> R<Vec<Plan>> 
         path: vec!["models".to_string(), model_id.to_string()],
         leaf: Leaf::Remove,
     });
+    Ok(plans)
+}
+
+fn model_update(id: &str) -> R<&'static ModelUpdate> {
+    crate::model_updates::find(id)
+        .ok_or_else(|| format!("This version knows no model update {id:?}."))
+}
+
+/// The new model of an update in the user's own file.
+fn adopted<'c>(cfg: &'c Config, update: &ModelUpdate) -> Option<(&'c String, &'c ModelConfig)> {
+    let new = update.new_model();
+    cfg.models.iter().find(|(_, m)| {
+        m.provider == new.provider
+            && m.cli_model_id == new.cli_model_id
+            && m.model_use == ModelUse::Tasks
+    })
+}
+
+/// Every list with a replaced model gets the new one in its place, with the same
+/// weight and star. Where the new one is in the list already, the old one goes.
+fn plan_replace(cfg: &Config, raw: &Value, update: &ModelUpdate) -> R<Vec<Plan>> {
+    let Some((id, _)) = adopted(cfg, update) else {
+        return Err(format!(
+            "{} is not in the config yet.",
+            update.new_model().name
+        ));
+    };
+    let swap = |e: &ModelEntry| match update.instead(cfg, &e.model, &e.effort) {
+        Some(effort) => ModelEntry {
+            model: id.clone(),
+            effort,
+            prioritize: e.prioritize,
+        },
+        None => e.clone(),
+    };
+    let mut plans = migrate_legacy_levels(cfg, raw);
+    for &tier in TIERS {
+        let old = cfg.levels.get(tier).map_or(&[][..], Vec::as_slice);
+        let mut new: Vec<ModelEntry> = Vec::new();
+        for e in old.iter().map(swap) {
+            match new
+                .iter_mut()
+                .find(|n| (&n.model, &n.effort) == (&e.model, &e.effort))
+            {
+                Some(same) => same.prioritize |= e.prioritize,
+                None => new.push(e),
+            }
+        }
+        if new != old {
+            let path = vec!["levels".to_string(), tier.to_string()];
+            upsert_plan(&mut plans, path, Leaf::Entries(new));
+        }
+    }
+    for (kind, by) in &cfg.cells {
+        for (difficulty, entries) in by {
+            let replaced = |e: &crate::config::Entry| update.instead(cfg, &e.model, &e.effort);
+            if !entries.iter().any(|e| replaced(e).is_some()) {
+                continue;
+            }
+            let mut pins: Vec<Pin> = Vec::new();
+            for e in entries {
+                let pin = Pin {
+                    model: replaced(e).map_or(&e.model, |_| id).clone(),
+                    weight: e.weight,
+                    effort: replaced(e).unwrap_or_else(|| e.effort.clone()),
+                    prioritize: e.prioritize,
+                };
+                match pins.iter_mut().find(|p| p.model == pin.model) {
+                    Some(same) if same.weight >= pin.weight => {}
+                    Some(same) => *same = pin,
+                    None => pins.push(pin),
+                }
+            }
+            let path = vec!["cells".to_string(), kind.clone(), difficulty.clone()];
+            upsert_plan(&mut plans, path, Leaf::Pins(pins));
+        }
+    }
+    if !cfg.advisor.automatic {
+        let mut seen = BTreeSet::new();
+        for (field, list) in [
+            ("normal", &cfg.advisor.normal),
+            ("last_resort", &cfg.advisor.last_resort),
+        ] {
+            let new: Vec<_> = (list.iter().map(swap))
+                .filter(|e| seen.insert(e.model.clone()))
+                .collect();
+            if new != *list {
+                let path = vec!["advisor".to_string(), field.to_string()];
+                upsert_plan(&mut plans, path, Leaf::Entries(new));
+            }
+        }
+    }
     Ok(plans)
 }
 
@@ -3011,6 +3110,72 @@ fn verify(old_text: &str, new_text: &str, plan: &Plan) -> R<()> {
 
 /// Compute the new text for `edit`; `Ok(None)` when nothing would change.
 fn edit_text(text: &str, edit: &ConfigEdit) -> R<Option<String>> {
+    match edit {
+        ConfigEdit::AdoptModel { update } => adopt_text(text, model_update(update)?, edit),
+        _ => planned_text(text, edit),
+    }
+}
+
+/// The new model first, then its places, then the old one goes if nothing uses
+/// it: each step plans on what the one before it wrote.
+fn adopt_text(text: &str, update: &ModelUpdate, edit: &ConfigEdit) -> R<Option<String>> {
+    let read = |text: &str| Config::from_yaml(text, "config").map_err(|e| sentence(&e));
+    let before = read(text)?;
+    if update.changes(&before).is_empty() {
+        return Ok(None);
+    }
+    let mut now = text.to_string();
+    let mut step = |edit: &ConfigEdit| -> R<Config> {
+        if let Some(new) = planned_text(&now, edit)? {
+            now = new;
+        }
+        read(&now)
+    };
+    let new = update.new_model();
+    match adopted(&before, update) {
+        None => {
+            step(&ConfigEdit::AddModel {
+                name: new.name.clone(),
+                provider: new.provider.clone(),
+                cli_model_id: new.cli_model_id.clone(),
+                efforts: new.efforts.clone(),
+                quotas: Some(new.quotas.clone()),
+                model_use: None,
+                levels: Vec::new(),
+            })?;
+        }
+        Some((id, theirs)) => {
+            let mut efforts = theirs.efforts.clone();
+            efforts.extend(new.efforts.iter().cloned());
+            efforts.sort_by_key(|e| KNOWN_EFFORTS.iter().position(|k| k == e));
+            efforts.dedup();
+            if efforts != theirs.efforts {
+                step(&ConfigEdit::EditModel {
+                    model: id.clone(),
+                    name: None,
+                    cli_model_id: None,
+                    efforts: Some(efforts),
+                    quotas: None,
+                    model_use: None,
+                })?;
+            }
+        }
+    }
+    let after = step(edit)?;
+    for (id, old) in &before.models {
+        let replaced = old.provider == new.provider
+            && update
+                .replaces
+                .iter()
+                .any(|r| r.cli_model_id == old.cli_model_id);
+        if replaced && !after.uses_model(id) {
+            step(&ConfigEdit::RemoveModel { model: id.clone() })?;
+        }
+    }
+    Ok((now != text).then_some(now))
+}
+
+fn planned_text(text: &str, edit: &ConfigEdit) -> R<Option<String>> {
     let old_cfg = Config::from_yaml(text, "config").map_err(|e| {
         format!(
             "The config file has a problem, so nothing was changed: {}",
