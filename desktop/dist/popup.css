@@ -50,12 +50,13 @@ main:focus-visible { outline-offset: -2px; }
 .mode .strength .off { fill: var(--edge); }
 .mode.burn:enabled:hover { color: var(--burn-ink); background: var(--burn-tint); }
 .mode.burn[aria-pressed="true"], .mode.burn[aria-pressed="true"]:hover { color: var(--burn-ink); background: var(--burn-active); }
-.mode-note { padding: 6px 5px 0; color: var(--secondary); line-height: 16px; }
+.mode-note { padding: 6px 0 0; color: var(--secondary); line-height: 16px; }
 .mode-note strong { color: var(--accent); font-weight: 600; }
 .mode-note b { color: var(--ink); font-weight: 600; }
-.burn-head, .burn-on { justify-content: space-between; gap: 5px; padding: 5px 0 0 5px; }
+.burn-head, .burn-on { justify-content: space-between; gap: 5px; padding: 5px 0 0; }
+.burn-head .link { margin-right: -5px; }
 .burn-head strong { font-size: 13px; font-weight: 620; letter-spacing: -.2px; }
-.burn-text { padding: 0 5px; color: var(--secondary); line-height: 16px; }
+.burn-text { color: var(--secondary); line-height: 16px; }
 .burn-left { margin-right: auto; font-weight: 600; color: var(--burn); }
 .burn-on .link { color: var(--ink); font-size: 12px; }
 .durations { display: flex; gap: 5px; padding-top: 9px; }
@@ -248,7 +249,7 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
   justify-content: center;
   gap: 3px;
   height: 62px;
-  margin: 12px -5px 2px;
+  margin: 12px 0 2px;
   padding-left: 13px;
   border-radius: 12px;
   color: var(--sky-ink);
