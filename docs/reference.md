@@ -71,15 +71,15 @@ An agent that starts its own subagents does not need a swarm. It asks `plan` whi
    ```
    For CLI workers (`swarmyard exec -- <claude|codex|agy> [options]`), send the step token on line 1 of stdin followed by the prompt.
    <a id="mcp-servers-of-a-worker"></a>
-   **MCP servers of a worker.** A worker started with `swarmyard exec` can use your own MCP servers. Nobody is there to approve a call, so the rules you have set in that CLI decide, and a call that would have to ask is refused:
+   **MCP servers of a worker.** A worker started with `swarmyard exec` gets your own MCP servers, and your own settings in that CLI decide what it may call. Nobody is there to answer, so a call that would have to ask is refused:
 
-   | CLI | What a worker can use |
+   | CLI | What counts |
    |---|---|
-   | Claude Code | Servers and tools in `permissions.allow`, such as `mcp__context7` or `mcp__linear__get_issue`, from your own settings and from a project you trust. Your `ask` and `deny` rules count too. Servers from plugins and claude.ai connectors are not included. |
-   | Codex | The servers in `config.toml`: tools marked read-only, and those you set to `approve`. Apps and plugins are not included. |
-   | Antigravity | Servers named in `permissions.allow`, such as `mcp(linear/get_issue)`. If you allow only some tools of a server, a call to another one ends the run, and `exec` reports a failure if there is no answer. |
+   | Claude Code | Your permission mode and your rules for MCP tools. In `auto` mode Claude decides by itself, also about commands you let the worker run. Servers from plugins and claude.ai connectors are not included. |
+   | Codex | The approval settings in `config.toml`. With `approval_policy = "never"` and full access, every tool of your servers runs; the worker's commands stay in its sandbox. Apps and plugins are not included. |
+   | Antigravity | Your `permissions` rules. A call that would have to ask ends the run, and `exec` reports a failure if there is no answer. |
 
-   A server can act outside your computer, also when the worker itself is read-only. `--no-mcp` leaves only Swarmyard's own. Workers of a [swarm](swarms.md) never get your servers.
+   A server can act outside your computer, also when the worker itself is read-only: it can send a message or place an order if your settings let it. `--no-mcp` leaves only Swarmyard's own. Workers of a [swarm](swarms.md) never get your servers.
 3. **Coordinate**: Agents exchange findings with `post` and `inbox`. Unread messages are also delivered at tool boundaries as `<swarmyard-messages>` blocks.
 4. **Close**: Call `run_close` with `coordinator_token` at the end and inspect the returned `unread` counts.
 

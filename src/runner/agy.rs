@@ -137,14 +137,13 @@ impl Runner {
         let mut keep = false;
         let result = (|| -> Result<(), RunnerError> {
             let home = home_dir()?;
-            let user = if self.user_mcp {
-                AgyRules::of_user(&home)?
+            let deny = if self.user_mcp {
+                let user = AgyRules::of_user(&home)?;
+                allow.extend(user.allow);
+                user.deny
             } else {
-                AgyRules::default()
+                agy_other_servers(&home, &dir)?
             };
-            let mut deny = agy_other_servers(&home, &dir, &user.servers())?;
-            allow.extend(user.allow);
-            deny.extend(user.deny);
             let installed = configure_agy(&self.binary, &dir, AGY_AGENT_TOOLS)
                 .map_err(|e| RunnerError::Invalid(format!("configure agy worktree: {e}")))?;
             let base = tree.text(&["rev-parse", "HEAD"])?;

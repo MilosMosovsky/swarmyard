@@ -454,7 +454,7 @@ impl CliWorkers {
     fn agy(&self, spec: &WorkerSpec) -> Result<(Vec<String>, Reader), RunnerError> {
         let refused = agy_refused_tools(spec.web);
         configure_agy(&self.binary, &spec.dir, &refused)?;
-        let mut deny = agy_other_servers(&home_dir()?, &spec.dir, &[])?;
+        let mut deny = agy_other_servers(&home_dir()?, &spec.dir)?;
         deny.extend(mailbox_rules(&other_tools()));
         // Its sandbox does not keep writes inside the worktree, so it may not
         // write at all. A refusal wins over anything the user has allowed.

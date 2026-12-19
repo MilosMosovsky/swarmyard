@@ -1,8 +1,8 @@
 //! The user's own MCP servers for a worker started with `swarmyard exec`.
 //!
-//! Nobody is there to approve a call, so the rules the user has set in each CLI
-//! decide. Claude and agy get only servers that such a rule allows, in whole or
-//! in part. Codex decides by itself: it refuses what it would have to ask for.
+//! It gets all of them, and the user's own settings in each CLI decide what it may
+//! call, as in a session without anybody to ask. Nothing here allows or forbids a
+//! server by itself.
 
 use crate::git::Git;
 use crate::runner::{RunnerError, TempDir};
@@ -24,28 +24,72 @@ pub(crate) const CODEX_USER_CONFIG: &[&str] = &[
     "sandbox_workspace_write.writable_roots=[]",
 ];
 
-/// The hooks the user has trusted in Codex, for a launch that takes it back.
-pub(crate) fn codex_hooks(codex_home: &Path) -> Result<Vec<String>, RunnerError> {
-    let path = codex_home.join("config.toml");
-    let fail = |why: String| {
-        RunnerError::Invalid(format!(
-            "read {}: {why} (--no-mcp runs without it)",
-            path.display()
-        ))
-    };
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(fail(e.to_string())),
-    };
-    let config: toml::Table = raw
-        .parse()
-        .map_err(|e: toml::de::Error| fail(e.message().into()))?;
-    let state = config.get("hooks").and_then(|hooks| hooks.get("state"));
-    let state = state.and_then(|state| state.as_table());
-    Ok(state
-        .map(|s| s.keys().cloned().collect())
-        .unwrap_or_default())
+/// What a launch needs to know from the user's Codex config.
+#[derive(Default)]
+pub(crate) struct CodexUser {
+    /// The hooks the user has trusted, for a launch that takes it back.
+    pub(crate) hooks: Vec<String>,
+    /// Servers whose tools run without asking. With "never ask" and full access
+    /// Codex approves every tool, but a worker has a sandbox, and then Codex would
+    /// refuse them.
+    approved: Vec<String>,
+}
+
+impl CodexUser {
+    pub(crate) fn read(codex_home: &Path) -> Result<Self, RunnerError> {
+        let path = codex_home.join("config.toml");
+        let fail = |why: String| {
+            RunnerError::Invalid(format!(
+                "read {}: {why} (--no-mcp runs without it)",
+                path.display()
+            ))
+        };
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(fail(e.to_string())),
+        };
+        let config: toml::Table = raw
+            .parse()
+            .map_err(|e: toml::de::Error| fail(e.message().into()))?;
+        let is = |key: &str, want: &str| config.get(key).and_then(|v| v.as_str()) == Some(want);
+        let never_asks = is("approval_policy", "never") && is("sandbox_mode", "danger-full-access");
+        let state = config.get("hooks").and_then(|hooks| hooks.get("state"));
+        let servers = config.get("mcp_servers");
+        let keys = |table: Option<&toml::Value>, wanted: &dyn Fn(&str, &toml::Value) -> bool| {
+            let table = table.and_then(|t| t.as_table()).into_iter().flatten();
+            table
+                .filter(|(name, value)| wanted(name, value))
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        Ok(Self {
+            hooks: keys(state, &|_, _| true),
+            approved: keys(servers, &|name, server| {
+                never_asks
+                    && name != "swarmyard"
+                    && server.get("default_tools_approval_mode").is_none()
+            }),
+        })
+    }
+
+    pub(crate) fn args(&self) -> Vec<String> {
+        let mut args: Vec<String> = CODEX_USER_CONFIG.iter().map(|s| (*s).into()).collect();
+        if !self.approved.is_empty() {
+            let approve = |name: &String| {
+                format!(
+                    "{}={{default_tools_approval_mode=\"approve\"}}",
+                    json!(name)
+                )
+            };
+            let servers: Vec<String> = self.approved.iter().map(approve).collect();
+            args.extend([
+                "-c".into(),
+                format!("mcp_servers={{{}}}", servers.join(",")),
+            ]);
+        }
+        args
+    }
 }
 
 const FILES: &str = "mcp-";
@@ -54,7 +98,10 @@ const FILES: &str = "mcp-";
 /// private, not part of the command line, and gone when this is dropped.
 pub(crate) struct ClaudeServers {
     dir: TempDir,
-    pub(crate) permissions: Value,
+    /// The user's permission settings, as far as they are about servers.
+    pub(crate) settings: Map<String, Value>,
+    /// Whether the user's Claude decides by itself instead of asking.
+    pub(crate) auto: bool,
 }
 
 impl ClaudeServers {
@@ -136,8 +183,8 @@ fn add_servers(into: &mut Map<String, Value>, from: &Value, wanted: impl Fn(&str
     }
 }
 
-/// The servers and rules of the user for a worker in `dir`, or nothing when no
-/// server is allowed.
+/// The servers and rules of the user for a worker in `dir`, or nothing when there
+/// is no server.
 pub(crate) fn claude_servers(
     home: &ClaudeHome,
     dir: &Path,
@@ -169,7 +216,11 @@ pub(crate) fn claude_servers(
             .map(String::from)
             .collect()
     };
-    let allow = rules(allowing, "allow");
+    let mut allow = rules(allowing, "allow");
+    let mode = allowing
+        .iter()
+        .rev()
+        .find_map(|settings| settings["permissions"]["defaultMode"].as_str());
 
     let mut found = Map::new();
     add_servers(&mut found, &state["mcpServers"], |_| true);
@@ -192,24 +243,31 @@ pub(crate) fn claude_servers(
     add_servers(&mut found, &project["mcpServers"], |_| true);
 
     found.retain(|name, _| {
-        let rule = rule_name(name);
-        let tools = format!("{rule}__");
-        name != "swarmyard"
-            && !strings(&project["disabledMcpServers"]).any(|n| n == name)
-            && allow.iter().any(|r| *r == rule || r.starts_with(&tools))
+        name != "swarmyard" && !strings(&project["disabledMcpServers"]).any(|n| n == name)
     });
     if found.is_empty() {
         return Ok(None);
     }
 
+    // A worker must not bypass its other permissions, so this says it for servers.
+    if mode == Some("bypassPermissions") {
+        allow.extend(found.keys().map(|name| rule_name(name)));
+    }
+    let permissions = json!({
+        "allow": allow,
+        "ask": rules(&all, "ask"),
+        "deny": rules(&all, "deny"),
+    });
+    let mut settings = Map::from_iter([("permissions".to_string(), permissions)]);
+    if let Some(rules) = user.get("autoMode") {
+        settings.insert("autoMode".into(), rules.clone());
+    }
+
     remove_leftovers(state_dir);
     let servers = ClaudeServers {
         dir: TempDir::new_in(state_dir, FILES)?,
-        permissions: json!({
-            "allow": allow,
-            "ask": rules(&all, "ask"),
-            "deny": rules(&all, "deny"),
-        }),
+        settings,
+        auto: mode == Some("auto"),
     };
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -267,12 +325,6 @@ impl AgyRules {
             allow: rules("allow"),
             deny: rules("deny"),
         })
-    }
-
-    /// The servers allowed in whole or in part.
-    pub(crate) fn servers(&self) -> Vec<String> {
-        let servers = self.allow.iter().filter_map(|rule| agy_rule_server(rule));
-        servers.map(String::from).collect()
     }
 }
 
@@ -351,46 +403,76 @@ mod tests {
     }
 
     #[test]
-    fn claude_gets_only_the_servers_a_rule_allows() {
-        let setup = Setup::new(true);
-        assert!(setup.get().is_none(), "no rule, no server");
-        setup.user(json!({ "allow": ["Bash(ls)", "mcp__swarmyard__plan"] }));
-        assert!(setup.get().is_none());
+    fn claude_gets_every_server_and_the_users_own_rules() {
+        let setup = Setup::new(false);
+        assert_eq!(setup.names(), ["docs", "docs2", "my mail", "own", "trade"]);
+        let got = setup.get().unwrap();
+        assert!(!got.auto);
+        assert_eq!(
+            got.settings["permissions"],
+            json!({ "allow": [], "ask": [], "deny": [] })
+        );
         setup.user(json!({
+            "defaultMode": "auto",
             "allow": ["mcp__docs", "mcp__my_mail__read", "Read"],
             "ask": ["mcp__docs__write", "Bash"],
             "deny": ["mcp__docs__wipe", "mcp__swarmyard__join"],
         }));
-        assert_eq!(setup.names(), ["docs", "my mail"]);
+        let got = setup.get().unwrap();
+        assert!(got.auto);
         assert_eq!(
-            setup.get().unwrap().permissions,
+            got.settings["permissions"],
             json!({
                 "allow": ["mcp__docs", "mcp__my_mail__read"],
                 "ask": ["mcp__docs__write"],
                 "deny": ["mcp__docs__wipe"],
             })
         );
+
+        setup.user(json!({ "defaultMode": "bypassPermissions" }));
+        let got = setup.get().unwrap();
+        assert!(!got.auto);
+        let allow = got.settings["permissions"]["allow"].clone();
+        assert!(strings(&allow).any(|rule| rule == "mcp__my_mail"));
     }
 
     #[test]
-    fn a_project_allows_servers_only_once_it_is_trusted() {
+    fn a_project_adds_servers_and_permissions_only_once_it_is_trusted() {
         let rules = json!({
-            "allow": ["mcp__trade", "mcp__own", "mcp__shared", "mcp__unasked"],
+            "defaultMode": "auto",
+            "allow": ["mcp__trade"],
             "deny": ["mcp__docs__wipe"],
         });
-        let setup = Setup::new(false);
-        setup.local(rules.clone());
-        assert!(setup.get().is_none());
-        setup.user(json!({ "allow": ["mcp__docs", "mcp__shared"] }));
-        assert_eq!(setup.names(), ["docs"]);
-        assert_eq!(
-            setup.get().unwrap().permissions["deny"],
-            json!(["mcp__docs__wipe"])
-        );
+        for trusted in [false, true] {
+            let setup = Setup::new(trusted);
+            setup.local(rules.clone());
+            let got = setup.get().unwrap();
+            assert_eq!(got.auto, trusted);
+            let permissions = &got.settings["permissions"];
+            assert_eq!(strings(&permissions["allow"]).count(), usize::from(trusted));
+            assert_eq!(permissions["deny"], json!(["mcp__docs__wipe"]));
+            let names = setup.names();
+            assert_eq!(names.contains(&"shared".to_string()), trusted);
+            assert!(!names.contains(&"unasked".to_string()));
+        }
+    }
 
-        let setup = Setup::new(true);
-        setup.local(rules);
-        assert_eq!(setup.names(), ["own", "shared", "trade"]);
+    #[test]
+    fn codex_approves_servers_only_when_the_user_is_never_asked() {
+        let home = tempfile::tempdir().unwrap();
+        let args = |top: &str| {
+            let servers = "[mcp_servers.\"a b\"]\nurl=\"x\"\n[mcp_servers.own]\n\
+                           default_tools_approval_mode=\"prompt\"\n[mcp_servers.swarmyard]\n";
+            fs::write(home.path().join("config.toml"), format!("{top}\n{servers}")).unwrap();
+            CodexUser::read(home.path()).unwrap().args()
+        };
+        let never = "approval_policy=\"never\"";
+        let full = format!("{never}\nsandbox_mode=\"danger-full-access\"");
+        let want = r#"mcp_servers={"a b"={default_tools_approval_mode="approve"}}"#;
+        assert_eq!(args(&full).last().unwrap(), want);
+        for top in [never, ""] {
+            assert_eq!(args(top), CODEX_USER_CONFIG, "{top}");
+        }
     }
 
     #[test]
@@ -404,7 +486,7 @@ mod tests {
             let mode = fs::metadata(got.file()).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        assert!(!got.permissions.to_string().contains("secret"));
+        assert!(!json!(got.settings).to_string().contains("secret"));
         drop(got);
         assert_eq!(fs::read_dir(setup.state.path()).unwrap().count(), 0);
 
@@ -431,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_allows_the_servers_its_rules_name() {
+    fn agy_keeps_the_users_rules_for_servers() {
         let home = tempfile::tempdir().unwrap();
         assert!(AgyRules::of_user(home.path()).unwrap().allow.is_empty());
         write(
@@ -444,6 +526,5 @@ mod tests {
         let rules = AgyRules::of_user(home.path()).unwrap();
         assert_eq!(rules.allow, ["mcp(mail/read)", "mcp(docs/*)"]);
         assert_eq!(rules.deny, ["mcp(docs/wipe)"]);
-        assert_eq!(rules.servers(), ["mail", "docs"]);
     }
 }

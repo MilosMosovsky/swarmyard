@@ -18,7 +18,7 @@ use crate::config::{Config, ConfigError};
 use crate::hub::Agent;
 use crate::pace::Assignment;
 use crate::provider::codex::CodexError;
-use crate::runner::user_mcp::{CODEX_USER_CONFIG, ClaudeHome};
+use crate::runner::user_mcp::{ClaudeHome, CodexUser};
 use regex::Regex;
 use std::fs;
 use std::future::Future;
@@ -94,7 +94,7 @@ pub type CommandExec = Arc<
 
 pub struct Runner {
     pub supervised: bool,
-    /// Whether a worker gets the user's own MCP servers, as far as they allow it.
+    /// Whether a worker gets the user's own MCP servers.
     pub user_mcp: bool,
     pub binary: PathBuf,
     pub db_path: PathBuf,
@@ -358,6 +358,15 @@ impl Runner {
                 } else {
                     None
                 };
+                // In these two modes nobody would answer for a server. Another one
+                // is what the caller asked for.
+                if servers.as_ref().is_some_and(|s| s.auto)
+                    && let Some(at) = worker.iter().rposition(|a| a == "--permission-mode")
+                    && (worker[at + 1] == "acceptEdits"
+                        || !args.iter().any(|a| a.starts_with("--permission-mode")))
+                {
+                    worker[at + 1] = "auto".into();
+                }
                 worker.extend(lockdown::claude_lock(
                     &self.binary,
                     runs_commands.then_some(None),
@@ -367,7 +376,7 @@ impl Runner {
                 self.child(token, None, cli, &worker)
             }
             "codex" => {
-                let hooks = if self.user_mcp {
+                let user = if self.user_mcp {
                     let home = std::env::var_os("CODEX_HOME")
                         .filter(|dir| !dir.is_empty())
                         .map(PathBuf::from);
@@ -375,17 +384,17 @@ impl Runner {
                         || Ok(lockdown::home_dir()?.join(".codex")),
                         Ok::<_, RunnerError>,
                     )?;
-                    user_mcp::codex_hooks(&home)?
+                    Some(CodexUser::read(&home)?)
                 } else {
-                    Vec::new()
+                    None
                 };
-                let overrides = self.codex_overrides(&hooks)?;
+                let hooks = user.as_ref().map_or(&[][..], |u| &u.hooks);
+                let overrides = self.codex_overrides(hooks)?;
                 let dir = args::last_value(&worker, &["-C", "--cd"]).unwrap_or(".");
                 self.add_instructions(&PathBuf::from(dir))?;
-                if self.user_mcp {
-                    worker.extend(CODEX_USER_CONFIG.iter().map(|s| (*s).to_string()));
-                } else {
-                    worker.push(lockdown::CODEX_NO_CONFIG.into());
+                match &user {
+                    Some(user) => worker.extend(user.args()),
+                    None => worker.push(lockdown::CODEX_NO_CONFIG.into()),
                 }
                 worker.extend(overrides);
                 worker.push("-".into());
@@ -872,7 +881,7 @@ mod tests {
         fs::write(home.join(".claude.json"), r#"{"mcpServers":{"docs":{}}}"#).unwrap();
         fs::write(
             home.join(".claude/settings.json"),
-            r#"{"permissions":{"allow":["mcp__docs"]}}"#,
+            r#"{"permissions":{"defaultMode":"auto","allow":["mcp__docs"]}}"#,
         )
         .unwrap();
 
@@ -907,6 +916,18 @@ mod tests {
             assert_eq!(servers.is_some_and(|s| s.contains("docs")), user_mcp);
             let allowed = args.iter().any(|a| a.contains(r#""allow":["mcp__docs"]"#));
             assert_eq!(allowed, user_mcp);
+            let mode = |args: &[&str]| {
+                let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+                let (got, _) = launch("anthropic", "claude", &args);
+                args::last_value(&got, &["--permission-mode"])
+                    .unwrap()
+                    .to_string()
+            };
+            assert_eq!(mode(&[]), if user_mcp { "auto" } else { "dontAsk" });
+            let edit = mode(&["--permission-mode", "acceptEdits"]);
+            assert_eq!(edit, if user_mcp { "auto" } else { "acceptEdits" });
+            assert_eq!(mode(&["--permission-mode=dontAsk"]), "dontAsk");
+            assert_eq!(mode(&["--permission-mode", "plan"]), "plan");
             assert!(args.iter().any(|a| a == "--restricted"));
             assert!(args.iter().any(|a| a == "--strict-mcp-config"));
 

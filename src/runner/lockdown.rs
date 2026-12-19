@@ -1,7 +1,7 @@
 //! What a worker never gets, for `swarmyard exec` and for swarms alike: agents of
 //! its own, the user's hooks and settings, and commands outside the CLI's sandbox.
 //! A swarm's worker does not get the user's other MCP servers either; for `exec`,
-//! [`user_mcp`](super::user_mcp) adds those the user has allowed.
+//! [`user_mcp`](super::user_mcp) adds them, with the user's own rules.
 //!
 //! Started plainly, each CLI hands a worker everything the user has set up,
 //! such as sending mail or placing orders. So nothing here relies on defaults.
@@ -78,7 +78,9 @@ pub(crate) fn claude_lock(
         servers.to_string(),
     ];
     if let Some(user) = user {
-        settings["permissions"] = user.permissions.clone();
+        for (key, value) in &user.settings {
+            settings[key] = value.clone();
+        }
         lock.push(user.file().to_string_lossy().into());
     }
     lock.extend(["--settings".into(), settings.to_string()]);
@@ -153,31 +155,22 @@ pub(crate) const AGY_PROJECT_DIRS: &[&str] = &[".agents", "_agents", ".agent", "
 /// The files it reads as instructions. No setting keeps it from that.
 pub(crate) const AGY_INSTRUCTIONS: &[&str] = &["AGENTS.md", "GEMINI.md"];
 
-/// agy's rules that refuse every MCP server except ours and the `allowed` ones. It
-/// knows no "all others", so each one is named, with and without the name of its
-/// plugin.
-pub(crate) fn agy_other_servers(
-    home: &Path,
-    project: &Path,
-    allowed: &[String],
-) -> Result<Vec<String>, RunnerError> {
-    let is_allowed = |name: &String| allowed.contains(name);
+/// agy's rules that refuse every MCP server except ours. It knows no "all
+/// others", so each one is named, with and without the name of its plugin.
+pub(crate) fn agy_other_servers(home: &Path, project: &Path) -> Result<Vec<String>, RunnerError> {
     let mut roots = vec![home.join(".gemini/config")];
     roots.extend(AGY_PROJECT_DIRS.iter().map(|dir| project.join(dir)));
     let mut servers = BTreeSet::new();
     for root in roots {
-        let named = agy_servers(&root.join("mcp_config.json"))?;
-        servers.extend(named.into_iter().filter(|name| !is_allowed(name)));
+        servers.extend(agy_servers(&root.join("mcp_config.json"))?);
         let Ok(plugins) = fs::read_dir(root.join("plugins")) else {
             continue;
         };
         for plugin in plugins.flatten() {
             let name = plugin.file_name().to_string_lossy().into_owned();
             for server in agy_servers(&plugin.path().join("mcp_config.json"))? {
-                let names = [format!("{name}_{server}"), server];
-                if !names.iter().any(is_allowed) {
-                    servers.extend(names);
-                }
+                servers.insert(format!("{name}_{server}"));
+                servers.insert(server);
             }
         }
     }
@@ -300,7 +293,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         };
-        let deny = || agy_other_servers(home.path(), project.path(), &[]);
+        let deny = || agy_other_servers(home.path(), project.path());
         assert!(deny().unwrap().is_empty());
 
         let config = home.path().join(".gemini/config");
@@ -331,12 +324,6 @@ mod tests {
                 "mcp(pay/*)",
                 "mcp(shop_pay/*)"
             ]
-        );
-
-        let some = ["mail", "shop_pay"].map(String::from);
-        assert_eq!(
-            agy_other_servers(home.path(), project.path(), &some).unwrap(),
-            ["mcp(local/*)"]
         );
 
         write(config.join("mcp_config.json"), "");
