@@ -60,6 +60,8 @@ pub struct Snapshot {
     pub version: &'static str,
     /// When each quota is likely to run out; a quota may have no entry.
     pub forecasts: Vec<Forecast>,
+    /// How each quota stands: the colours and words of the popup.
+    pub verdicts: Vec<summary::Verdict>,
     /// Whether all providers together last; `None` when that cannot be told.
     pub together: Option<Together>,
     pub config: ConfigView,
@@ -160,8 +162,12 @@ impl Tray {
         let together = status
             .as_ref()
             .and_then(|s| together(s, &self.reading.forecasts));
+        let verdicts = (status.as_ref())
+            .map(|s| summary::verdicts(s, &self.reading.forecasts))
+            .unwrap_or_default();
         Snapshot {
             status,
+            verdicts,
             together,
             error,
             refreshing: self.refreshing,

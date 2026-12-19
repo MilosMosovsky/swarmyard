@@ -1,5 +1,6 @@
 //! Loads and validates the routing configuration (YAML).
 
+use crate::outdated::{RESTART, is_outdated};
 use crate::provider::QUOTA_WEEKLY;
 use crate::provider::antigravity::QUOTA_GEMINI;
 use crate::provider::claude::QUOTA_FIVE_HOUR;
@@ -50,8 +51,22 @@ pub enum ConfigError {
     },
     #[error("Config {path} is not valid: {msg}")]
     Invalid { path: String, msg: String },
+    #[error("{RESTART}.")]
+    Outdated,
     #[error("{0}")]
     Message(String),
+}
+
+impl ConfigError {
+    /// What is wrong with the file in truth: nothing, when this process is older
+    /// than the installed program.
+    fn of_file(self) -> Self {
+        if matches!(self, Self::Parse { .. } | Self::Invalid { .. }) && is_outdated() {
+            Self::Outdated
+        } else {
+            self
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -710,14 +725,16 @@ impl Config {
     /// Load, apply defaults, and validate a routing config file.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let raw = std::fs::read_to_string(path)?;
-        Self::from_yaml(&raw, &path.display().to_string())
+        Self::from_yaml(&raw, &path.display().to_string()).map_err(ConfigError::of_file)
     }
 
     /// Like `load`, but when `path` is the default location and the file does not
     /// exist, uses the built-in default config. Any other path must exist.
     pub fn load_or_builtin(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(raw) => Self::from_yaml(&raw, &path.display().to_string()),
+            Ok(raw) => {
+                Self::from_yaml(&raw, &path.display().to_string()).map_err(ConfigError::of_file)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && builtin_applies(path) => {
                 Self::from_yaml(DEFAULT_YAML, "built-in default config")
             }

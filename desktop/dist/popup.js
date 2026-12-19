@@ -25,6 +25,13 @@ function when(time) {
   return day + ' at ' + clock.format(time);
 }
 
+// Hours, never days, so that the limit and the reset can be compared at a glance.
+function inHours(ms) {
+  const minutes = Math.max(1, Math.round(ms / 60000));
+  if (minutes < 120) return minutes + ' min';
+  return Math.round(minutes / 60) + ' hours';
+}
+
 function ago(time) {
   const age = now - time;
   return age < 60000 ? 'Just now' :
@@ -40,29 +47,26 @@ function reading(value) {
   return stamp;
 }
 
-function pace(ahead) {
-  if (!finite(ahead)) return 'unknown';
-  return ahead > 0 ? 'ahead' : ahead < 0 ? 'under' : 'even';
+// How a quota stands, decided in the app for the menu bar and this page alike.
+function verdictOf(provider, quota, account) {
+  return snapshot.verdicts?.find(v => v.provider === provider.provider && v.quota === quota?.quota
+    && v.account === (account?.account || '')) || { heat: 'dim', trend: 'unknown' };
 }
 
-// The menu and meter show measured usage. Pending work may shift the
-// scheduler's pace across zero, in which case its direction takes priority.
-function gap(quota) {
-  if (!finite(quota?.ahead)) return null;
-  const first = [...(quota.accounts || [])].sort(accountOrder)[0];
-  if (!finite(first?.used_pct) || !finite(first.line_pct)) return quota.ahead;
-  const measured = first.used_pct - first.line_pct;
-  return Math.sign(measured) === Math.sign(quota.ahead) ? measured : quota.ahead;
-}
-
-function verdict(ahead) {
-  const key = pace(ahead);
-  const amount = Math.abs(ahead) < .5 ? '<1' : String(Math.round(Math.abs(ahead)));
-  const words = { unknown: 'Not known yet', ahead: amount + '% too fast',
-    under: amount + '% to spare', even: 'On track' };
-  const node = group('verdict', el('span', '', words[key]));
-  node.title = 'Compared with using the limit evenly until it resets';
-  if (key !== 'unknown') node.prepend(icon(key));
+function verdict({ trend, off }) {
+  const amount = Math.abs(off) < .5 ? '<1' : String(Math.round(Math.abs(off)));
+  const [symbol, words] = {
+    to_spare: ['under', amount + '% to spare'],
+    on_track: ['even', 'On track'],
+    too_fast: ['ahead', amount + '% too fast'],
+    faster: ['ahead', 'Faster lately'],
+    slower: ['under', 'Slower lately'],
+  }[trend] || [null, 'Not known yet'];
+  const node = group('verdict', el('span', '', words));
+  node.title = trend === 'faster' ? 'The last 24 hours used more than the limit allows until it resets'
+    : trend === 'slower' ? 'More is used than evenly, but the last 24 hours used little enough to last'
+    : 'Compared with using the limit evenly until it resets';
+  if (symbol) node.prepend(icon(symbol));
   return node;
 }
 
@@ -75,15 +79,18 @@ function forecast(account, estimate) {
     text = 'Waiting for a new reading';
   } else if (account?.used_pct >= 100) {
     text = 'Limit reached';
-    tone = 'risk';
+    tone = 'alarm';
   } else if (finite(limit)) {
     text = limit > now ? 'Limit likely ' + when(limit) : 'Limit may be reached';
-    tone = 'risk';
+    tone = 'alarm';
   } else if (estimate?.hits_limit_at === null) {
     text = 'Should last until reset';
     tone = '';
   }
   const node = el('p', 'forecast ' + tone, text);
+  if (finite(limit) && limit > now && tone === 'alarm' && account.used_pct < 100) {
+    node.append(el('small', '', 'in ' + inHours(limit - now)));
+  }
   if (finite(estimate?.pct_per_day)) {
     const basis = estimate.basis === 'last_24h' ? 'last 24 hours' : 'average since reset';
     const projection = estimate.projected_pct_at_reset;
@@ -133,7 +140,7 @@ function numbers(account, name) {
     row.append(even);
   }
   if (finite(reset)) {
-    const countdown = el('span', '', reset > now ? 'Resets in ' + span(reset - now) : 'Reset due');
+    const countdown = el('span', '', reset > now ? 'Resets in ' + inHours(reset - now) : 'Reset due');
     countdown.title = 'Reset ' + date.format(reset) + ' at ' + clock.format(reset);
     row.append(countdown);
   }
@@ -151,9 +158,9 @@ function accountOrder(a, b) {
 }
 
 function showAccount(section, provider, quota, account, first, primary) {
+  const judged = verdictOf(provider, quota, account);
   const key = account?.account || '';
-  const ahead = primary ? gap(quota) : account?.ahead;
-  const box = first ? section : group('extra ' + pace(ahead));
+  const box = first ? section : group('extra ' + judged.heat);
   const parts = [];
   if (!first && primary) parts.push(quotaName(quota));
   if (key) parts.push(key);
@@ -172,9 +179,9 @@ function showAccount(section, provider, quota, account, first, primary) {
     if (estimate?.hits_limit_at === null && finite(projected) && projected < 99.5 &&
         Date.parse(account?.resets_at) > now && account.used_pct < 100) {
       outlook.textContent = '≈' + percent.format(projected) + '% at reset';
-      box.append(group('row', group('summary', heading, outlook), verdict(ahead)));
+      box.append(group('row', group('summary', heading, outlook), verdict(judged)));
     } else {
-      box.append(group('row', heading, verdict(ahead)), outlook);
+      box.append(group('row', heading, verdict(judged)), outlook);
     }
     section.append(box);
   }
@@ -222,11 +229,11 @@ function orderedQuotas(provider) {
 
 function providerSection(provider) {
   const quotas = orderedQuotas(provider);
-  const ahead = provider.state === 'unknown' ? null : gap(quotas[0]);
-  const section = el('section', pace(ahead));
+  const judged = verdictOf(provider, quotas[0], [...(quotas[0]?.accounts || [])].sort(accountOrder)[0]);
+  const section = el('section', judged.heat);
   const name = providerName(provider.provider, 'h2');
   name.append(reading(provider.reading_taken_at));
-  section.append(group('row', name, verdict(ahead)));
+  section.append(group('row', name, verdict(judged)));
 
   if (provider.state !== 'fresh' || provider.reason) {
     const state = provider.state === 'stale' ? 'Stale reading' : 'Reading failed';
@@ -247,13 +254,14 @@ function allTogether({ ahead, gap, providers }) {
   const from = Date.parse(gap?.from);
   const until = Date.parse(gap?.until);
   if (until <= now) return null;
-  const node = group('row together ' + (gap ? 'ahead' : pace(ahead)));
+  const node = group('row together ' + (gap ? 'warm' : 'fine'));
   if (gap) {
     const out = from <= now;
     node.append(el('strong', 'risk', out ? 'No AI left right now' : 'No AI left from ' + when(from)),
       el('span', 'read', 'Back ' + when(until)));
   } else {
-    node.append(el('strong', '', 'Enough AI at this rate'), verdict(ahead));
+    node.append(el('strong', '', 'Enough AI at this rate'),
+      verdict({ trend: ahead <= -.5 ? 'to_spare' : 'on_track', off: ahead }));
   }
   node.title = providers.join(', ') + ' together, at the rate you use them now. When one runs out, its work '
     + 'moves to the others until it resets. Every plan counts as equally large.';

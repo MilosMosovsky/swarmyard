@@ -73,9 +73,10 @@ pub struct UsageInput {
 
 fn load(path: &Path) -> Result<Config, ServerError> {
     Config::load_or_builtin(path).map_err(|e: ConfigError| {
-        ServerError::Message(format!(
-            "The config file has a problem, so nothing was changed: {e}"
-        ))
+        ServerError::Message(match e {
+            ConfigError::Outdated => e.to_string(),
+            e => format!("The config file has a problem, so nothing was changed: {e}"),
+        })
     })
 }
 

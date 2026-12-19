@@ -17,6 +17,7 @@ pub mod installed;
 pub mod instructions_check;
 pub mod live;
 pub mod model_updates;
+mod outdated;
 pub mod outlook;
 pub mod pace;
 pub mod profiles;

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **One colour per provider.** The menu bar, the headline, the bar and the words beside it now come from one verdict: blue when the quota should last until its reset, orange when it likely runs out before, red when that is within a day or it is used up. "To spare" no longer stands beside "Limit likely": when the last day was too fast to last, it says "Faster lately".
+- **Hours instead of days:** "Limit likely Mon at 08:49, in 47 hours" and "Resets in 52 hours" can be compared at a glance.
+
+### Fixed
+
+- A session that was open during an update could not read newer settings, and its agent could "repair" the config by removing them. It now says that the session has to be restarted and that the file is fine. This works from this version on.
+
 ## 0.2.5
 
 ### Added

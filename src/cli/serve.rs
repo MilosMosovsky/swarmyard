@@ -102,6 +102,8 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
         return run_server(env, SwarmyardServer::empty(VERSION));
     }
 
+    // This process stays while updates replace the program.
+    crate::outdated::watch();
     let (_cfg, store) = match env.open() {
         Ok(pair) => pair,
         Err(err) => {

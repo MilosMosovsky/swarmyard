@@ -56,7 +56,6 @@ main { min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
 section { padding: 15px 0; }
 .together { padding: 11px 0; border-bottom: 1px solid var(--hairline); }
 .together strong { font-weight: 620; }
-.together .risk { color: var(--warning); }
 section + section { border-top: 1px solid var(--hairline); }
 .row { justify-content: space-between; gap: 6px; }
 .name { gap: 7px; min-width: 0; }
@@ -69,9 +68,10 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
   flex: none;
   color: var(--tone);
 }
-.under, .even { --tone: var(--accent); --fill: var(--accent); }
-.ahead { --tone: var(--warning); --fill: var(--warning); }
-.unknown { --tone: var(--secondary); --fill: var(--switch); }
+.fine { --tone: var(--accent); --fill: var(--accent); }
+.warm { --tone: var(--warning); --fill: var(--warning); }
+.hot { --tone: var(--danger); --fill: var(--danger); }
+.dim { --tone: var(--secondary); --fill: var(--switch); }
 .forecast {
   font-size: 19px;
   font-weight: 580;
@@ -79,6 +79,8 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
   letter-spacing: -.48px;
   margin: 6px 0 8px;
 }
+.forecast small { margin-left: 7px; font-size: 12px; font-weight: 400; letter-spacing: 0; color: var(--secondary); white-space: nowrap; }
+.alarm { color: var(--tone); }
 .risk { color: var(--warning); }
 .muted { color: var(--secondary); }
 .bar {
@@ -96,10 +98,10 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
   font-size: 12px;
   margin-top: 3px;
   flex-wrap: wrap;
-  gap: 3px 8px;
+  gap: 3px 5px;
 }
 .numbers strong { color: var(--ink); font-weight: 560; }
-.legend { gap: 5px; margin-right: auto; margin-left: 5px; }
+.legend { gap: 4px; margin-right: auto; margin-left: 3px; }
 .legend::before {
   content: "";
   height: 10px;
