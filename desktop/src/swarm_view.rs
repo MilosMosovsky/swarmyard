@@ -227,7 +227,11 @@ fn setup_card_in(store: &Store, check: &CliCheck, fresh: bool) -> Option<SetupCa
     let told: Vec<_> = (clis.iter())
         .map(|c| (c.cli, c.state, &c.reason, &c.changes))
         .collect();
-    let key = format!("setup:{}", serde_json::to_string(&told).ok()?);
+    let key = format!(
+        "setup:{}:{}",
+        swarmyard::VERSION,
+        serde_json::to_string(&told).ok()?
+    );
     match store.is_claimed(&key) {
         Ok(false) => Some(SetupCard { key, fresh, clis }),
         _ => None,

@@ -5,7 +5,7 @@ use crate::config::{
     AUTO_CHOOSER, CHOOSER_PROVIDERS, ChooserConfig, Config, DEFAULT_CHOOSER_PROVIDER, ModelConfig,
     ModelUse, TIERS, is_agy_model_id,
 };
-use crate::pace::{Choice, ModelOption};
+use crate::pace::{Assessment, Choice, ModelOption};
 use crate::provider::{Reading, ReadingStatus, plan_size};
 use crate::runner::CommandSpec;
 use crate::runner::advisor::{
@@ -603,6 +603,16 @@ pub fn resolved(
         enabled: false,
         ..set.clone()
     })
+}
+
+/// Whether the AI that picks has used up a limit its provider would bill past.
+pub(crate) fn at_limit(cfg: &Config, state: &Assessment, who: &ChooserConfig) -> bool {
+    let quotas = (cfg.models.values())
+        .find(|m| m.provider == who.provider && m.model_use == ModelUse::Tasks)
+        .map_or(&[][..], |m| &m.quotas);
+    state
+        .limit_reached(cfg, &who.provider, quotas, &who.cli_model_id)
+        .is_some()
 }
 
 /// The provider's model in the lowest level, at its lowest effort.

@@ -7,26 +7,21 @@
 
 use crate::chooser::{self, Runners};
 use crate::config::{ChooserConfig, Config};
+use crate::install::originals::{GLOBAL_INSTRUCTIONS, strip_dispatch_blocks};
 use crate::install::{
-    AGY_INSTRUCTIONS, CLAUDE_INSTRUCTIONS, CODEX_INSTRUCTIONS, DISPATCH, DISPATCH_END,
-    DISPATCH_START, format_utc_stamp, random_token, write_new,
+    self, DISPATCH_END, DISPATCH_IMPORT_LINE, DISPATCH_START, format_utc_stamp, random_token,
+    write_new,
 };
+use crate::pace;
 use crate::provider::Reading;
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The files that are looked at, below the home folder.
-const FILES: [&str; 4] = [
-    CLAUDE_INSTRUCTIONS,
-    CODEX_INSTRUCTIONS,
-    AGY_INSTRUCTIONS,
-    DISPATCH,
-];
 /// Bigger files are left alone.
 const MAX_BYTES: u64 = 200 * 1024;
 const MAX_EDITS: usize = 8;
@@ -97,7 +92,7 @@ struct Source {
     /// The name it is shown with, `~/...`.
     shown: String,
     text: String,
-    /// The text without Swarmyard's own section, the only part the model sees.
+    /// The text without what Swarmyard added, the only part the model sees.
     visible: String,
 }
 
@@ -129,7 +124,7 @@ fn mode_of(_: &std::fs::Metadata) -> u32 {
 fn gather(home: &Path) -> Vec<Source> {
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut out = Vec::new();
-    for rel in FILES {
+    for &rel in GLOBAL_INSTRUCTIONS {
         let Ok(real) = std::fs::canonicalize(home.join(rel)) else {
             continue;
         };
@@ -140,13 +135,13 @@ fn gather(home: &Path) -> Vec<Source> {
         let Some((text, _)) = read_text(&real) else {
             continue;
         };
-        let Some(rest) = crate::install::originals::strip_dispatch_blocks(text.as_bytes(), false)
-        else {
+        let Some(rest) = strip_dispatch_blocks(text.as_bytes(), false) else {
             continue;
         };
-        let Ok(visible) = String::from_utf8(rest) else {
+        let Ok(rest) = String::from_utf8(rest) else {
             continue;
         };
+        let visible = install::without_dispatch(rel, &rest);
         out.push(Source {
             shown: format!("~/{rel}"),
             text,
@@ -162,7 +157,8 @@ fn may_matter(text: &str) -> bool {
     WORDS.iter().any(|w| low.contains(w))
 }
 
-/// The byte ranges of Swarmyard's own sections: from the start marker to the end of the end marker.
+/// The byte ranges of what Swarmyard added: its sections with their markers, and
+/// the lines that import them.
 fn sections(text: &str) -> Vec<(usize, usize)> {
     let mut found = Vec::new();
     let mut at = 0;
@@ -175,6 +171,14 @@ fn sections(text: &str) -> Vec<(usize, usize)> {
         let end = body + end + DISPATCH_END.len();
         found.push((start, end));
         at = end;
+    }
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let end = start + line.len();
+        if line.trim() == DISPATCH_IMPORT_LINE {
+            found.push((start, end));
+        }
+        start = end;
     }
     found
 }
@@ -371,8 +375,19 @@ pub fn picker(
     cfg: &Config,
     readings: &BTreeMap<String, Reading>,
 ) -> Option<(ChooserConfig, String)> {
-    let who = chooser::resolved(cfg, readings, |_| true);
+    let state = pace::assess(&pace::Input {
+        config: cfg,
+        now: Timestamp::now(),
+        readings: readings.clone(),
+        pending: Vec::new(),
+        cursors: HashMap::new(),
+        prefer: Vec::new(),
+        exclude: BTreeSet::new(),
+    });
+    let who = chooser::resolved(cfg, readings, |c| !chooser::at_limit(cfg, &state, c));
     let unusable = !who.enabled
+        || !cfg.enabled(&who.provider)
+        || chooser::at_limit(cfg, &state, &who)
         || who.cli_model_id.trim().is_empty()
         || cfg.is_on_request_cli_model(&who.provider, &who.cli_model_id);
     (!unusable).then(|| {
@@ -429,7 +444,7 @@ fn plan(home: &Path, edits: &[Edit]) -> Result<Vec<Plan>, String> {
     type Placed<'a> = Vec<(usize, usize, &'a Edit)>;
     let mut by_file: BTreeMap<PathBuf, (String, u32, Placed)> = BTreeMap::new();
     for e in edits {
-        let rel = (FILES.iter())
+        let rel = (GLOBAL_INSTRUCTIONS.iter())
             .find(|rel| e.file == format!("~/{rel}"))
             .ok_or_else(|| format!("{} is not a file that is changed", e.file))?;
         let real = std::fs::canonicalize(home.join(rel))
@@ -481,8 +496,18 @@ fn plan(home: &Path, edits: &[Edit]) -> Result<Vec<Plan>, String> {
 /// Makes the edits, all or nothing. Each `old` must occur exactly once, outside
 /// Swarmyard's section. A copy of every changed file stays next to it
 /// (`<name>.<time>.<token>.bak`), as the installer keeps them. A link is written
-/// through to its real file, and the mode stays.
-pub fn apply(home: &Path, edits: &[Edit]) -> Result<(), String> {
+/// through to its real file, and the mode stays. The files as they were before
+/// Swarmyard are kept first, so that `uninstall --reset-instructions` can bring
+/// them back.
+pub fn apply(home: &Path, db: &Path, edits: &[Edit]) -> Result<(), String> {
+    if edits.is_empty() {
+        return Ok(());
+    }
+    install::keep_originals(home, db, Timestamp::now()).map_err(|e| e.to_string())?;
+    change(home, edits)
+}
+
+fn change(home: &Path, edits: &[Edit]) -> Result<(), String> {
     if edits.is_empty() {
         return Ok(());
     }
@@ -832,7 +857,7 @@ mod tests {
         let file = h.path().join(".claude/CLAUDE.md");
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
 
-        apply(
+        change(
             h.path(),
             &[
                 real_edit("~/.claude/CLAUDE.md", RULE, "Use Swarmyard when asked."),
@@ -884,7 +909,7 @@ mod tests {
         let link = h.path().join(".claude/CLAUDE.md");
         std::os::unix::fs::symlink("../.agents/INSTRUCTIONS.md", &link).unwrap();
 
-        apply(
+        change(
             h.path(),
             &[real_edit("~/.claude/CLAUDE.md", "Always", "Often")],
         )
@@ -921,7 +946,7 @@ mod tests {
             real_edit("/etc/passwd", "root", "x"),             // not ours
         ];
         for bad in wrong {
-            let r = apply(h.path(), &[good.clone(), bad.clone()]);
+            let r = change(h.path(), &[good.clone(), bad.clone()]);
             assert!(r.is_err(), "{bad:?}");
             assert_eq!(std::fs::read_to_string(&claude).unwrap(), text);
             assert_eq!(
@@ -936,14 +961,14 @@ mod tests {
             real_edit("~/.claude/CLAUDE.md", "Keep.", "a"),
             real_edit("~/.claude/CLAUDE.md", "ep.", "b"),
         ];
-        assert!(apply(h.path(), &overlap).is_err());
+        assert!(change(h.path(), &overlap).is_err());
         let many = vec![good.clone(); 9];
-        assert!(apply(h.path(), &many).is_err());
+        assert!(change(h.path(), &many).is_err());
         assert!(backups(&h.path().join(".codex")).is_empty());
         // The file itself is not text.
         std::fs::write(h.path().join(".codex/AGENTS.md"), [0xff, 0xfe]).unwrap();
-        assert!(apply(h.path(), &[good]).is_err());
-        assert!(apply(h.path(), &[]).is_ok());
+        assert!(change(h.path(), &[good]).is_err());
+        assert!(change(h.path(), &[]).is_ok());
     }
 
     #[test]
@@ -953,5 +978,93 @@ mod tests {
         let c = find(h.path(), &cfg, &BTreeMap::new());
         assert_eq!(c.status, "clean");
         assert!(c.edits.is_empty());
+    }
+
+    #[test]
+    fn the_originals_are_kept_before_the_first_change() {
+        let h = home();
+        let db = h.path().join(".local/state/swarmyard/swarmyard.db");
+        put(h.path(), ".claude/CLAUDE.md", "Never run agents.\n");
+        let edit = Edit {
+            file: "~/.claude/CLAUDE.md".to_string(),
+            old: "Never".to_string(),
+            new: "Always".to_string(),
+            why: String::new(),
+        };
+        apply(h.path(), &db, &[edit]).unwrap();
+        let now = std::fs::read_to_string(h.path().join(".claude/CLAUDE.md")).unwrap();
+        assert_eq!(now, "Always run agents.\n");
+        let kept = db.parent().unwrap().join("originals");
+        let has_old = std::fs::read_dir(kept)
+            .unwrap()
+            .flatten()
+            .any(|f| std::fs::read_to_string(f.path()).is_ok_and(|t| t == "Never run agents.\n"));
+        assert!(has_old);
+    }
+
+    #[test]
+    fn every_global_file_is_read_and_our_import_line_is_safe() {
+        let h = home();
+        put(h.path(), ".codex/AGENTS.override.md", "One model only.\n");
+        put(
+            h.path(),
+            ".claude/CLAUDE.md",
+            "Be short.\n@~/.agents/INSTRUCTIONS.md\n",
+        );
+        let sources = gather(h.path());
+        let shown: Vec<_> = sources.iter().map(|s| s.shown.as_str()).collect();
+        assert_eq!(
+            shown,
+            ["~/.claude/CLAUDE.md", "~/.codex/AGENTS.override.md"]
+        );
+        // Its "agents" is ours and no reason to ask a model.
+        assert_eq!(sources[0].visible, "Be short.\n");
+        let edit = Edit {
+            file: "~/.claude/CLAUDE.md".to_string(),
+            old: "short.\n@~/.agents/INSTRUCTIONS.md".to_string(),
+            new: "long.".to_string(),
+            why: String::new(),
+        };
+        assert!(change(h.path(), &[edit]).unwrap_err().contains("section"));
+    }
+
+    #[test]
+    fn a_provider_at_its_limit_or_switched_off_is_not_asked() {
+        use crate::provider::{QUOTA_WEEKLY, ReadingStatus, Window};
+        let mut cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "test").unwrap();
+        let now = Timestamp::now();
+        let reading = |used_pct| Reading {
+            provider: "claude".to_string(),
+            taken_at: now,
+            status: ReadingStatus::Ok,
+            err: String::new(),
+            windows: vec![Window {
+                quota: QUOTA_WEEKLY.to_string(),
+                account: String::new(),
+                used_pct,
+                resets_at: now + jiff::SignedDuration::from_hours(48),
+                length: jiff::SignedDuration::from_hours(168),
+                read_at: now,
+                ok: true,
+                active: true,
+            }],
+            credits: Vec::new(),
+            available_credits: 0,
+            plan: "default_claude_max_20x".to_string(),
+            newer_err: String::new(),
+        };
+        let told = |cfg: &Config, used| {
+            let readings = BTreeMap::from([("claude".to_string(), reading(used))]);
+            picker(cfg, &readings).map(|(who, _)| who.provider)
+        };
+        assert_eq!(told(&cfg, 20.0).as_deref(), Some("claude"));
+        assert_ne!(told(&cfg, 100.0).as_deref(), Some("claude"));
+        // Named in the settings: nobody else steps in.
+        let model = cfg.models.values().find(|m| m.provider == "claude");
+        cfg.chooser.cli_model_id = model.unwrap().cli_model_id.clone();
+        cfg.chooser.provider = "claude".to_string();
+        assert_eq!(told(&cfg, 100.0), None);
+        cfg.providers.get_mut("claude").unwrap().enabled = Some(false);
+        assert_eq!(told(&cfg, 20.0), None);
     }
 }

@@ -3,7 +3,6 @@
 // The onboarding window: three pages and an end. Everything the user chose is
 // kept in the variables below, so a page can be drawn again at any time.
 
-const tiers = ['light', 'standard', 'frontier'];
 const tierNames = { light: 'Light', standard: 'Standard', frontier: 'Strongest' };
 const taglines = {
   light: 'Cheap and fast',
@@ -160,13 +159,6 @@ function section(title, ...children) {
   return node;
 }
 
-function strength(tier) {
-  const node = svg('svg', { class: 'strength', viewBox: '0 0 16 16', 'aria-hidden': true });
-  tiers.forEach((each, i) => node.append(svg('rect', { x: 1 + i * 5, y: 10 - i * 4, width: 4,
-    height: 5 + i * 4, rx: 1, class: i <= tiers.indexOf(tier) ? 'on' : 'off' })));
-  return node;
-}
-
 function atWork(text) {
   return group('status quiet', el('span', 'ring'), el('span', '', text));
 }
@@ -231,13 +223,15 @@ function checkResult() {
       el('span', 'value', accepted.size + ' of ' + edits.length + ' selected')],
     () => group('changes', ...edits.map(changeItem)));
     return [group('rows', row),
-      said('Selected changes are made when you finish. A backup of each file is kept.', by)];
+      said('Selected changes are made when you finish. A backup of each file is kept.', by),
+      button('check-again', 'link', 'Check again', runCheck)];
   }
+  const again = text => button('check-again', 'link', text, runCheck);
   if (state === 'clean') return [status(['check', 'good', 'They fit']), said('Nothing to change.', by)];
-  if (state === 'skipped') return [status(['remove', 'quiet', 'Not checked']), said(message)];
+  if (state === 'skipped') return [status(['remove', 'quiet', 'Not checked']), said(message), again('Check again')];
   if (state === 'failed') {
     return [status(['you', 'attention', 'The check did not finish']),
-      said(message, 'You can go on without it.'), button('check-again', 'link', 'Try again', runCheck)];
+      said(message, 'You can go on without it.'), again('Try again')];
   }
   const who = snapshot?.picker?.label;
   return [atWork('Checking…'),
@@ -627,8 +621,10 @@ function reopened() {
     opened.clear();
     if (check.status !== 'working') check = { status: 'waiting', edits: [] };
   }
+  leaveProblem();
   load();
-  if (!['clean', 'conflicts'].includes(check.status)) runCheck();
+  // The files may have changed since.
+  if (check.status !== 'working') runCheck();
 }
 
 // The check costs a little, so it waits until the window is seen.

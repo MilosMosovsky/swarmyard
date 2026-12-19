@@ -163,9 +163,6 @@ dd.gone { font: inherit; font-size: 12px; background: none; padding-inline: 0; c
 .amount { min-width: 76px; font-weight: 600; text-align: center; }
 .step { width: 28px; padding: 0; background: var(--hover); }
 .step[aria-disabled="true"] { cursor: default; opacity: .4; }
-.strength { flex: none; width: 16px; height: 16px; }
-.strength .on { fill: var(--accent); }
-.strength .off { fill: var(--track); }
 .tier { align-items: flex-start; }
 .tier .strength { margin-top: 1px; }
 .tier-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }

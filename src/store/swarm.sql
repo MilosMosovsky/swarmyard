@@ -61,3 +61,10 @@ CREATE TABLE IF NOT EXISTS swarm_limits (
   run_id           INTEGER PRIMARY KEY REFERENCES swarms(run_id) ON DELETE CASCADE,
   limits_json      TEXT NOT NULL
 );
+
+-- The check that runs on the merged result, while one does.
+CREATE TABLE IF NOT EXISTS swarm_checks (
+  run_id INTEGER PRIMARY KEY REFERENCES swarms(run_id),
+  number INTEGER NOT NULL,                       -- from 1
+  total  INTEGER NOT NULL
+);

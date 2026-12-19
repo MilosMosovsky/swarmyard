@@ -1,7 +1,7 @@
 //! Keeps the app current. The command updates itself with the same key and the
 //! same list of releases (`swarmyard::update`).
 
-use crate::{config_view, live, popup, swarm_view};
+use crate::{config_view, live, onboarding, popup, swarm_view};
 use std::time::Duration;
 use tauri::async_runtime::Mutex;
 use tauri::{AppHandle, Manager};
@@ -96,7 +96,9 @@ fn in_use(app: &AppHandle) -> bool {
         app.get_webview_window(label)
             .is_some_and(|w| w.is_visible().unwrap_or(false))
     };
-    shown(popup::LABEL) || shown(live::LABEL)
+    [popup::LABEL, live::LABEL, onboarding::LABEL]
+        .into_iter()
+        .any(shown)
 }
 
 #[cfg(test)]

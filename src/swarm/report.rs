@@ -28,6 +28,12 @@ pub(crate) fn outcome(plan: &Plan, tasks: &[Task]) -> (SwarmState, String) {
             .filter(|t| t.state != TaskState::Done && t.error != NO_INPUT)
             .collect();
         match missing.as_slice() {
+            [] if step.edits
+                && all > 0
+                && flow.tasks(&step.id, None).all(|t| t.commit.is_empty()) =>
+            {
+                why.push(format!("{}: was to change files but changed none", step.id));
+            }
             [] => {}
             [one] if all == 1 => why.push(format!("{}: {}", step.id, one.error)),
             [first, ..] => {

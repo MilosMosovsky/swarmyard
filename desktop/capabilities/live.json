@@ -8,6 +8,8 @@
     "allow-live-hide",
     "allow-live-pointed",
     "allow-live-open",
+    "allow-live-drag",
+    "allow-live-off",
     "allow-setup-snapshot",
     "allow-setup-close",
     "allow-setup-open",

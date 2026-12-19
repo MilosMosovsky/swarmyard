@@ -226,7 +226,7 @@ pub fn describe(cfg: &Config) -> Vec<Setting> {
         format_entries(&last_resort),
     ));
     out.push(setting("Usage records", on_off(cfg.usage.enabled)));
-    out.push(setting("Live card", on_off(cfg.app.live_card)));
+    out.push(setting("Floating card", on_off(cfg.app.live_card)));
     out.push(setting("Automatic updates", on_off(cfg.app.auto_update)));
     out
 }

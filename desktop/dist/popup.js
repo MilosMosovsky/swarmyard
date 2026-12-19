@@ -3,7 +3,6 @@
 const main = $('main');
 const login = $('#login');
 const refresh = $('#refresh');
-const tiers = ['light', 'standard', 'frontier'];
 const percent = new Intl.NumberFormat('en', { maximumFractionDigits: 0, roundingMode: 'halfEven' });
 const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' });
 const weekday = new Intl.DateTimeFormat('en', { weekday: 'short' });
@@ -499,11 +498,7 @@ function sortedTasks(config) {
 }
 
 function symbol(where) {
-  if (where === 'own') return icon('list');
-  const node = svg('svg', { class: 'strength', viewBox: '0 0 16 16', 'aria-hidden': true });
-  tiers.forEach((tier, i) => node.append(svg('rect', { x: 1 + i * 5, y: 10 - i * 4, width: 4,
-    height: 5 + i * 4, rx: 1, class: i <= tiers.indexOf(where) ? 'on' : 'off' })));
-  return node;
+  return where === 'own' ? icon('list') : strength(where);
 }
 
 function lineup(config, where) {
@@ -604,6 +599,14 @@ function renderHome(config) {
   content.append(config.kinds?.length ? tasks : el('p', 'empty', 'No tasks yet.'));
   const { chooser, advisor } = config;
   const settings = group('list settings');
+  if (typeof config.live_card === 'boolean') {
+    const card = toggle('live-card', 'Floating card', config.live_card,
+      () => save([{ op: 'set_live_card', enabled: !config.live_card }]));
+    card.className = 'line';
+    card.title = 'Shows who is at work, on top of other windows. Drag it anywhere.';
+    card.prepend(el('span', 'identity', 'Floating card'));
+    settings.append(card);
+  }
   if (chooser) {
     const current = chooser.options?.find(option => isChosen(chooser, option));
     const { found } = chooser;
@@ -612,13 +615,6 @@ function renderHome(config) {
       : found ? 'Automatic, ' + found.label : current?.label || chooser.cli_model_id, picks && (found || chooser).provider));
   }
   if (advisor) settings.append(setting('advisor', 'Advisor', advisor.enabled ? 'On' : 'Off'));
-  if (typeof config.live_card === 'boolean') {
-    const live = toggle('live-card', 'Live card', config.live_card,
-      () => save([{ op: 'set_live_card', enabled: !config.live_card }]));
-    live.className = 'line';
-    live.prepend(el('span', 'identity', 'Live card'));
-    settings.append(live);
-  }
   if (typeof config.auto_update === 'boolean') {
     const updates = toggle('auto-update', 'Automatic updates', config.auto_update,
       () => save([{ op: 'set_auto_update', enabled: !config.auto_update }]));

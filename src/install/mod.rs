@@ -49,7 +49,7 @@ pub(crate) const CLAUDE_INSTRUCTIONS: &str = ".claude/CLAUDE.md";
 pub(crate) const DISPATCH: &str = ".agents/INSTRUCTIONS.md";
 pub(crate) const HOME_AGENTS: &str = "AGENTS.md";
 const DISPATCH_LINK_TARGET: &str = "../.agents/INSTRUCTIONS.md";
-const DISPATCH_IMPORT_LINE: &str = "@~/.agents/INSTRUCTIONS.md";
+pub(crate) const DISPATCH_IMPORT_LINE: &str = "@~/.agents/INSTRUCTIONS.md";
 pub(crate) const AGY_SERVER: &str = ".gemini/config/mcp_config.json";
 pub(crate) const AGY_HOOKS: &str = ".gemini/config/hooks.json";
 pub(crate) const AGY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
@@ -434,6 +434,19 @@ pub fn current_ultracode(home: &Path) -> Option<&'static str> {
             }
         }
     }
+}
+
+/// Keeps the global instruction files as they are now, unless that was done before:
+/// what is kept is what was there before Swarmyard changed anything.
+pub(crate) fn keep_originals(home: &Path, db: &Path, now: Timestamp) -> Result<(), InstallError> {
+    let home = abs_path(home)?;
+    let root = install_root(&home, false)?
+        .ok_or_else(|| InstallError::Message("missing home directory handle".to_string()))?;
+    let db = abs_path(db)?;
+    let state_dir = db
+        .parent()
+        .ok_or_else(|| InstallError::Message("database path has no parent".to_string()))?;
+    originals::capture_if_missing(&home, &root, state_dir, now)
 }
 
 /// Sets who owns `"ultracode"` in Claude Code (`Swarmyard` or `Claude`) without running a full sync.

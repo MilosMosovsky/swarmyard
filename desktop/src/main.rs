@@ -51,6 +51,8 @@ fn main() {
             commands::live_hide,
             commands::live_pointed,
             commands::live_open,
+            commands::live_drag,
+            commands::live_off,
             commands::setup_snapshot,
             commands::setup_close,
             commands::setup_open,

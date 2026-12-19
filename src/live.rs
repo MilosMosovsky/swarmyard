@@ -7,7 +7,7 @@
 
 use crate::config::origin_provider;
 use crate::store::{Store, StoreError, Tx};
-use crate::swarm::{self, SwarmState, TaskState};
+use crate::swarm::{self, Checking, SwarmState, TaskState};
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,8 @@ pub struct Group {
     pub finished_at: Option<Timestamp>,
     /// How many agents are expected so far.
     pub planned: usize,
+    /// The check that runs on the result, once the agents are done.
+    pub checking: Option<Checking>,
     pub agents: Vec<LiveAgent>,
 }
 
@@ -63,6 +65,9 @@ pub struct LiveAgent {
     pub provider: String,
     pub model: String,
     pub effort: Option<String>,
+    /// `light`, `standard` or `frontier` by the user's settings, which the app
+    /// looks up; `None` when the model is in no level.
+    pub level: Option<String>,
     pub state: AgentState,
     pub started_at: Option<Timestamp>,
     pub finished_at: Option<Timestamp>,
@@ -329,6 +334,7 @@ fn swarm_groups(tx: &Tx<'_>, now: Timestamp) -> Result<Vec<Group>, StoreError> {
                 provider: task.provider.clone(),
                 model: task.model.clone(),
                 effort: work.effort,
+                level: None,
                 state,
                 started_at: work.began,
                 finished_at: work.ended,
@@ -344,6 +350,7 @@ fn swarm_groups(tx: &Tx<'_>, now: Timestamp) -> Result<Vec<Group>, StoreError> {
             started_at: view.started_at,
             finished_at: view.finished_at,
             planned: agents.len(),
+            checking: swarm::checking(tx, view.id)?.filter(|_| view.finished_at.is_none()),
             agents,
         });
     }
@@ -444,6 +451,7 @@ fn run_groups(
             started_at: time(Some(began)).unwrap_or(now),
             finished_at: over,
             planned: agents.len(),
+            checking: None,
             agents,
         });
     }
@@ -494,6 +502,7 @@ fn run_agents(
             provider: origin_provider(&origin).unwrap_or_default().to_string(),
             model: r.get(2)?,
             effort: some_text(r.get(5)?),
+            level: None,
             state,
             started_at: began,
             finished_at: began.and(ended.or(closed)),

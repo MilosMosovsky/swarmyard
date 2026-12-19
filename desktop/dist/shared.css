@@ -107,6 +107,9 @@ button svg:not(.strength), .glyph {
   stroke-linejoin: round;
   fill: none;
 }
+.strength { flex: none; width: 16px; height: 16px; stroke: none; }
+.strength .on { fill: var(--accent); }
+.strength .off { fill: var(--track); }
 @keyframes spin { to { transform: rotate(360deg); } }
 .logo { display: block; width: 19px; height: 19px; flex: none; }
 @media (prefers-color-scheme: dark) {

@@ -21,6 +21,8 @@ const COMMANDS: &[&str] = &[
     "live_hide",
     "live_pointed",
     "live_open",
+    "live_drag",
+    "live_off",
     "setup_snapshot",
     "setup_close",
     "setup_open",

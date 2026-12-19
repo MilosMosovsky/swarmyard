@@ -48,11 +48,13 @@ pub(crate) struct Place<'a> {
     pub search_path: &'a str,
 }
 
-/// Runs one check after the other. `limit` is for all of them together.
+/// Runs one check after the other, telling `starts` the number of each from 1.
+/// `limit` is for all of them together.
 pub(crate) fn run(
     place: &Place<'_>,
     commands: &[String],
     limit: Duration,
+    starts: &dyn Fn(usize),
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Vec<Checked> {
     let until = Instant::now() + limit;
@@ -62,7 +64,7 @@ pub(crate) fn run(
         probe.stdout(Stdio::null()).stderr(Stdio::null());
         probe.status().is_ok_and(|status| status.success())
     });
-    let check = |command: &String| {
+    let check = |(i, command): (usize, &String)| {
         let left = until.saturating_duration_since(Instant::now());
         if stop() {
             return Checked::NotTested("the swarm was stopped".into());
@@ -71,11 +73,14 @@ pub(crate) fn run(
             return Checked::NotTested("the checks before it took too long".into());
         }
         match &sandbox {
-            Ok(sandbox) if works => sandbox.check(command, left, stop),
+            Ok(sandbox) if works => {
+                starts(i + 1);
+                sandbox.check(command, left, stop)
+            }
             _ => Checked::NotTested("this system has no sandbox for it".into()),
         }
     };
-    commands.iter().map(check).collect()
+    commands.iter().enumerate().map(check).collect()
 }
 
 struct Sandbox {
@@ -218,7 +223,7 @@ mod tests {
             temp: &temp,
             search_path: "/usr/bin:/bin",
         };
-        let checked = run(&place, &commands, limit, stop);
+        let checked = run(&place, &commands, limit, &|_| (), stop);
         assert!(!tmp.path().join("written").exists());
         checked
     }

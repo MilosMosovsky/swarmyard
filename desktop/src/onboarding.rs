@@ -13,12 +13,13 @@
 //! its own (`WORK`), never held while anything slow runs.
 
 use crate::swarm_view::{self, CliCheck};
-use crate::{live, popup, tray};
+use crate::{live, popup, refresh, tray};
 use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use swarmyard::config::{Config, PROVIDER_ORDER, TIERS};
 use swarmyard::config_edit::{self, ConfigEdit};
 use swarmyard::install::CliSync;
@@ -398,9 +399,41 @@ fn load() -> Result<(Config, BTreeMap<String, Reading>), String> {
     Ok((cfg, readings))
 }
 
-/// Everything the page shows. Reads the disk: not on the main thread.
-pub fn snapshot() -> Result<Snapshot, String> {
+/// When the plans were last asked for, so that nobody asks twice in a row.
+static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+const ASK_AGAIN: Duration = Duration::from_secs(60);
+
+/// Whether the plan of a provider that is used here was never read. Antigravity
+/// may not tell its plan.
+fn plans_missing(cfg: &Config, readings: &BTreeMap<String, Reading>) -> bool {
+    (PROVIDER_ORDER.iter())
+        .filter(|p| cfg.enabled(p))
+        .any(|p| match readings.get(*p) {
+            None => true,
+            Some(r) => *p != "antigravity" && r.plan.is_empty(),
+        })
+}
+
+/// `load`, after asking the providers when their plans are not known yet: on a new
+/// computer nothing was read so far. Others who need the same wait for it.
+fn load_with_plans() -> Result<(Config, BTreeMap<String, Reading>), String> {
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     let (cfg, readings) = load()?;
+    let again = asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN);
+    if !again || !plans_missing(&cfg, &readings) {
+        return Ok((cfg, readings));
+    }
+    if let Err(err) = refresh::collect_once() {
+        eprintln!("swarmyard-desktop: ask the providers for their plans: {err}");
+    }
+    *asked = Some(Instant::now());
+    load()
+}
+
+/// Everything the page shows. Reads the disk, and may ask the providers: not on
+/// the main thread.
+pub fn snapshot() -> Result<Snapshot, String> {
+    let (cfg, readings) = load_with_plans()?;
     let first = Store::open_read_only_or_empty(default_db_path())
         .map(|store| is_due(&store))
         .unwrap_or(false);
@@ -414,7 +447,7 @@ pub fn snapshot() -> Result<Snapshot, String> {
 
 /// Looks at the instructions. Up to a minute: not on the main thread.
 pub fn check() -> Result<Check, String> {
-    let (cfg, readings) = load()?;
+    let (cfg, readings) = load_with_plans()?;
     let found = instructions_check::find(&home()?, &cfg, &readings);
     let mut work = work();
     work.found.clone_from(&found.edits);
@@ -467,7 +500,7 @@ fn apply_instructions(wanted: &[usize]) -> Result<(), String> {
         return Ok(());
     }
     let edits: Vec<Edit> = todo.iter().map(|(_, e)| e.clone()).collect();
-    instructions_check::apply(&home()?, &edits)?;
+    instructions_check::apply(&home()?, &default_db_path(), &edits)?;
     work().applied.extend(todo.iter().map(|(i, _)| *i));
     Ok(())
 }
@@ -591,6 +624,20 @@ mod tests {
         assert_eq!(plan_name("antigravity", ""), "");
         // Only the provider's own name is dropped.
         assert_eq!(plan_name("codex", "claude_max"), "Claude max");
+    }
+
+    #[test]
+    fn plans_are_asked_for_until_they_are_known() {
+        let cfg = config();
+        let mut readings = BTreeMap::new();
+        assert!(plans_missing(&cfg, &readings));
+        for (name, plan) in [("claude", "max"), ("codex", "pro"), ("antigravity", "")] {
+            readings.insert(name.to_string(), reading(name, plan));
+        }
+        assert!(!plans_missing(&cfg, &readings));
+        // Read by a version that did not ask for the plan.
+        readings.insert("codex".to_string(), reading("codex", ""));
+        assert!(plans_missing(&cfg, &readings));
     }
 
     #[test]

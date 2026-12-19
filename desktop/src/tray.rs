@@ -21,7 +21,6 @@ use crate::summary::{self, View};
 use crate::swarm_view::{self, CliCheck, SwarmSnapshot};
 use crate::usage_view;
 use serde::Serialize;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -188,12 +187,6 @@ impl Tray {
             list.iter()
                 .any(|s| matches!(s.state, SwarmState::Running | SwarmState::Paused))
         })
-    }
-
-    /// What the user calls the models, by the name a plan uses.
-    fn model_names(&self) -> BTreeMap<String, String> {
-        let models = &self.reading.config.models;
-        (models.iter().map(|m| (m.id.clone(), m.name.clone()))).collect()
     }
 
     fn set_cli_check(&mut self, check: CliCheck) {
@@ -485,12 +478,12 @@ type LiveSource = ([Option<FileStamp>; 2], bool);
 /// Rereads who is at work when the database changed, and while the card has
 /// something to show, because a run also ends by the clock.
 fn follow_live(app: &AppHandle, seen: &mut Option<LiveSource>) {
-    let (names, enabled, busy) = {
+    let (config, enabled, busy) = {
         let mut tray = lock(app);
         let enabled = tray.reading.config.live_card.unwrap_or(false);
         live::sign(&mut tray.live, enabled);
         (
-            tray.model_names(),
+            tray.reading.config.clone(),
             enabled,
             !tray.live.now.groups.is_empty(),
         )
@@ -501,7 +494,7 @@ fn follow_live(app: &AppHandle, seen: &mut Option<LiveSource>) {
         return;
     }
     *seen = Some(source);
-    let now = live::load(&names);
+    let now = live::load(&config);
     on_main(app, move |app| live::update(app, now, enabled));
 }
 

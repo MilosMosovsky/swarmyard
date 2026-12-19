@@ -4,11 +4,13 @@
 //! the place under the menu bar, and shows the window when a group starts. It
 //! never takes the focus from what the user is doing.
 
+use crate::config_view::ConfigView;
+use crate::placement::Area;
 use crate::swarm_view::SetupCard;
 use crate::{placement, popup, tray};
 use jiff::Timestamp;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use swarmyard::live::{Group, GroupKind, Live};
 use swarmyard::store::{Store, default_db_path};
 use swarmyard::swarm::SwarmState;
@@ -24,6 +26,9 @@ const OPEN_SETUP_EVENT: &str = "open-setup";
 /// The event that takes the popup to one swarm.
 const OPEN_EVENT: &str = "open-swarm";
 
+/// A button that seems to stay down does not hold the card for longer.
+const LONGEST_DRAG: Duration = Duration::from_secs(60);
+
 type Size = (f64, f64);
 
 pub struct LiveState {
@@ -32,6 +37,8 @@ pub struct LiveState {
     pub setup: Option<SetupCard>,
     /// What the page asked for; until then there is nothing to see.
     size: Size,
+    /// Its top right corner when the user moved it.
+    corner: Option<(f64, f64)>,
     shown: bool,
     /// Kept while the card is on: swarms then send no system notification.
     on: Option<std::fs::File>,
@@ -43,6 +50,7 @@ impl LiveState {
             now: nothing(),
             setup: None,
             size: (1.0, 1.0),
+            corner: read_corner(&corner_file()),
             shown: false,
             on: None,
         }
@@ -95,19 +103,22 @@ pub fn database_files() -> [PathBuf; 2] {
     [db, wal.into()]
 }
 
-/// Reads who is at work, with the names the user gave the models. A database
-/// that cannot be read shows nobody: the popup is where errors are told.
-pub fn load(names: &BTreeMap<String, String>) -> Live {
-    load_at(&default_db_path(), names).unwrap_or_else(nothing)
+/// Reads who is at work, with the names and levels the user gave the models. A
+/// database that cannot be read shows nobody: the popup is where errors are told.
+pub fn load(config: &ConfigView) -> Live {
+    load_at(&default_db_path(), config).unwrap_or_else(nothing)
 }
 
-fn load_at(db: &Path, names: &BTreeMap<String, String>) -> Option<Live> {
+fn load_at(db: &Path, config: &ConfigView) -> Option<Live> {
     let store = Store::open_read_only_or_empty(db).ok()?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut live = swarmyard::live::load(&store, home.as_deref(), Timestamp::now()).ok()?;
     for agent in live.groups.iter_mut().flat_map(|g| &mut g.agents) {
-        if let Some(name) = names.get(&agent.model) {
-            agent.model.clone_from(name);
+        agent.level = config
+            .level_of(&agent.model, agent.effort.as_deref())
+            .map(str::to_string);
+        if let Some(model) = config.models.iter().find(|m| m.id == agent.model) {
+            agent.model.clone_from(&model.name);
         }
     }
     Some(live)
@@ -236,14 +247,16 @@ pub fn resize(app: &AppHandle, width: f64, height: f64) {
     }
 }
 
-/// Top right, under the menu bar of the main screen.
+/// Where the user put the card, else top right under the menu bar of the main screen.
 fn place(app: &AppHandle, window: &WebviewWindow) {
     let (screens, primary) = popup::screens(app);
-    let Some(screen) = screens.get(primary) else {
+    let (wanted, corner) = {
+        let live = &tray::lock(app).live;
+        (live.size, live.corner)
+    };
+    let Some(card) = placement::card(&screens, primary, corner, wanted) else {
         return;
     };
-    let wanted = tray::lock(app).live.size;
-    let card = placement::top_right(screen, wanted);
     let size = tauri::LogicalSize::new(card.w, card.h);
     let at = tauri::LogicalPosition::new(card.x, card.y);
     if let Err(err) = window.set_size(size).and_then(|()| window.set_position(at)) {
@@ -251,19 +264,90 @@ fn place(app: &AppHandle, window: &WebviewWindow) {
     }
 }
 
+/// The pointer in points: the system counts it in the scale of the main screen.
+fn pointer(app: &AppHandle) -> Option<tauri::LogicalPosition<f64>> {
+    let main = app.primary_monitor().ok()??.scale_factor();
+    Some(app.cursor_position().ok()?.to_logical(main))
+}
+
+fn area(window: &WebviewWindow) -> Option<Area> {
+    let scale = window.scale_factor().ok()?;
+    let at = window.outer_position().ok()?.to_logical::<f64>(scale);
+    let size = window.outer_size().ok()?.to_logical::<f64>(scale);
+    Some(Area {
+        x: at.x,
+        y: at.y,
+        w: size.width,
+        h: size.height,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn button_is_down() -> bool {
+    objc2_app_kit::NSEvent::pressedMouseButtons() & 1 == 1
+}
+
+#[cfg(not(target_os = "macos"))]
+fn button_is_down() -> bool {
+    false
+}
+
+/// Moves the card with the pointer until the button is let go, then remembers the
+/// place. The system's own way needs a window that can have the focus. Not on the
+/// main thread.
+pub fn drag(app: &AppHandle) {
+    let Some(window) = window(app) else { return };
+    let (Some(from), Some(start)) = (area(&window), pointer(app)) else {
+        return;
+    };
+    let until = Instant::now() + LONGEST_DRAG;
+    let mut last = start;
+    while button_is_down() && Instant::now() < until {
+        if let Some(at) = pointer(app)
+            && at != last
+        {
+            last = at;
+            let to = tauri::LogicalPosition::new(from.x + at.x - start.x, from.y + at.y - start.y);
+            let _ = window.set_position(to);
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    let (x, y) = (from.x + last.x - start.x, from.y + last.y - start.y);
+    let (screens, primary) = popup::screens(app);
+    let corner = placement::dropped(&screens, primary, Area { x, y, ..from });
+    tray::lock(app).live.corner = corner;
+    save_corner(&corner_file(), corner);
+    tray::on_main(app, move |app| place(app, &window));
+}
+
+fn corner_file() -> PathBuf {
+    default_db_path().with_file_name("card-place.json")
+}
+
+/// The top right corner of the card where the user left it.
+fn read_corner(file: &Path) -> Option<(f64, f64)> {
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+fn save_corner(file: &Path, corner: Option<(f64, f64)>) {
+    let res = match corner {
+        Some(corner) => std::fs::write(file, serde_json::json!(corner).to_string()),
+        None => match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    };
+    if let Err(err) = res {
+        eprintln!("swarmyard-desktop: remember the place of the live card: {err}");
+    }
+}
+
 /// Whether the pointer is over the card. Not knowing counts as no, so the card
 /// never stays open because of it.
 pub fn pointed(app: &AppHandle) -> bool {
     let over = || {
-        let window = window(app)?;
-        // The system counts the pointer in the scale of the main screen.
-        let main = app.primary_monitor().ok()??.scale_factor();
-        let at = app.cursor_position().ok()?.to_logical::<f64>(main);
-        let scale = window.scale_factor().ok()?;
-        let from = window.outer_position().ok()?.to_logical::<f64>(scale);
-        let size = window.outer_size().ok()?.to_logical::<f64>(scale);
-        let inside = |at: f64, from: f64, len: f64| (from..from + len).contains(&at);
-        Some(inside(at.x, from.x, size.width) && inside(at.y, from.y, size.height))
+        let (card, at) = (area(&window(app)?)?, pointer(app)?);
+        Some(card.contains(at.x, at.y))
     };
     over().unwrap_or(false)
 }
@@ -307,6 +391,7 @@ mod tests {
             started_at: Timestamp::UNIX_EPOCH,
             finished_at: None,
             planned: 1,
+            checking: None,
             agents: Vec::new(),
         }
     }
@@ -330,7 +415,19 @@ mod tests {
     #[test]
     fn a_missing_database_is_nobody_at_work() {
         let dir = std::env::temp_dir().join(format!("swarmyard-live-{}", std::process::id()));
-        let live = load_at(&dir.join("none.db"), &BTreeMap::new()).unwrap();
+        let live = load_at(&dir.join("none.db"), &ConfigView::default()).unwrap();
         assert!(live.groups.is_empty());
+    }
+
+    #[test]
+    fn the_place_of_the_card_is_kept() {
+        let file = std::env::temp_dir().join(format!("swarmyard-place-{}", std::process::id()));
+        for corner in [Some((900.5, 300.0)), Some((-20.0, 4.0)), None, None] {
+            save_corner(&file, corner);
+            assert_eq!(read_corner(&file), corner);
+        }
+        std::fs::write(&file, "what").unwrap();
+        assert_eq!(read_corner(&file), None);
+        std::fs::remove_file(file).unwrap();
     }
 }

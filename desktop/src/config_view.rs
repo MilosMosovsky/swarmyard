@@ -36,6 +36,18 @@ pub struct ConfigView {
     pub auto_update: Option<bool>,
 }
 
+impl ConfigView {
+    /// The level that gives a model this effort, else the first that has the model.
+    pub fn level_of(&self, model: &str, effort: Option<&str>) -> Option<&str> {
+        let with = |fits: &dyn Fn(&ModelEntry) -> bool| {
+            (self.levels.iter())
+                .find(|l| l.entries.iter().any(|e| e.model == model && fits(e)))
+                .map(|l| l.level.as_str())
+        };
+        with(&|e| Some(e.effort.as_str()) == effort).or_else(|| with(&|_| true))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProviderView {
     pub name: String,
@@ -715,6 +727,31 @@ mod tests {
             Some(Path::new("/Users/me")),
             Ok(cfg),
         )
+    }
+
+    #[test]
+    fn the_effort_decides_the_level_of_a_model_in_two() {
+        let entry = |model: &str, effort: &str| ModelEntry {
+            model: model.to_string(),
+            effort: effort.to_string(),
+        };
+        let level = |level: &str, entries| LevelView {
+            level: level.to_string(),
+            entries,
+        };
+        let v = ConfigView {
+            levels: vec![
+                level("light", vec![entry("small", "auto")]),
+                level("standard", vec![entry("both", "high")]),
+                level("frontier", vec![entry("both", "xhigh")]),
+            ],
+            ..ConfigView::default()
+        };
+        assert_eq!(v.level_of("small", Some("high")), Some("light"));
+        assert_eq!(v.level_of("both", Some("high")), Some("standard"));
+        assert_eq!(v.level_of("both", Some("xhigh")), Some("frontier"));
+        assert_eq!(v.level_of("both", None), Some("standard"));
+        assert_eq!(v.level_of("other", None), None);
     }
 
     #[test]

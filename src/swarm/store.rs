@@ -9,7 +9,7 @@ use crate::swarm::budget::{SwarmLimits, Usage};
 use crate::swarm::flow::NewTask;
 use crate::swarm::git::Snapshot;
 use jiff::{SignedDuration, Timestamp};
-use rusqlite::{Params, Row, params, types::Type};
+use rusqlite::{OptionalExtension, Params, Row, params, types::Type};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -608,6 +608,40 @@ pub(crate) fn set_process(tx: &Tx<'_>, task: i64, process: &ProcessId) -> Result
     let sql = "UPDATE swarm_tasks SET process_json = ?1 WHERE id = ?2";
     tx.conn().execute(sql, params![to_json(process)?, task])?;
     Ok(())
+}
+
+/// Which of the plan's checks runs now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Checking {
+    /// From 1.
+    pub number: usize,
+    pub total: usize,
+}
+
+pub(crate) fn set_checking(
+    tx: &Tx<'_>,
+    id: i64,
+    checking: Option<Checking>,
+) -> Result<(), StoreError> {
+    match checking {
+        Some(c) => tx.conn().execute(
+            "INSERT OR REPLACE INTO swarm_checks(run_id, number, total) VALUES (?1, ?2, ?3)",
+            params![id, c.number as i64, c.total as i64],
+        )?,
+        None => (tx.conn()).execute("DELETE FROM swarm_checks WHERE run_id = ?1", [id])?,
+    };
+    Ok(())
+}
+
+pub(crate) fn checking(tx: &Tx<'_>, id: i64) -> Result<Option<Checking>, StoreError> {
+    let sql = "SELECT number, total FROM swarm_checks WHERE run_id = ?1";
+    let row = |r: &rusqlite::Row<'_>| {
+        Ok(Checking {
+            number: r.get::<_, i64>(0)? as usize,
+            total: r.get::<_, i64>(1)? as usize,
+        })
+    };
+    Ok(tx.conn().query_row(sql, [id], row).optional()?)
 }
 
 /// Saves what a worker answered and changed, before that is merged.

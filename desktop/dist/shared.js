@@ -10,6 +10,9 @@ const hosts = {
   codex: { name: 'Codex', provider: 'codex' },
   agy: { name: 'Antigravity', provider: 'antigravity' },
 };
+// The levels of models, weakest first, and what the live card calls their models.
+const tiers = ['light', 'standard', 'frontier'];
+const roles = { light: 'Worker', standard: 'Mid', frontier: 'Frontier' };
 const finite = Number.isFinite;
 let now;
 
@@ -76,6 +79,14 @@ function providerLogo(name) {
   logo.alt = '';
   logo.src = name + '.svg';
   return logo;
+}
+
+// A level of models: the filled bars show its strength.
+function strength(tier) {
+  const node = svg('svg', { class: 'strength', viewBox: '0 0 16 16', 'aria-hidden': true });
+  tiers.forEach((each, i) => node.append(svg('rect', { x: 1 + i * 5, y: 10 - i * 4, width: 4,
+    height: 5 + i * 4, rx: 1, class: i <= tiers.indexOf(tier) ? 'on' : 'off' })));
+  return node;
 }
 
 const swarmStates = {

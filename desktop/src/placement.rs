@@ -31,7 +31,7 @@ impl Area {
         self.y + self.h
     }
 
-    fn contains(&self, x: f64, y: f64) -> bool {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
 }
@@ -77,6 +77,45 @@ pub fn top_right(screen: &Screen, (width, height): (f64, f64)) -> Area {
         w,
         h,
     }
+}
+
+/// How near to its own corner the card is dropped to go back there for good.
+const SNAP: f64 = 28.0;
+
+/// Where the card goes: it hangs from `corner`, its top right, on the screen that
+/// has it, and stays whole on it. Without a corner, or when that screen is gone,
+/// it hangs in the top right corner of the main screen.
+pub fn card(
+    screens: &[Screen],
+    primary: usize,
+    corner: Option<(f64, f64)>,
+    size: (f64, f64),
+) -> Option<Area> {
+    let put = corner.and_then(|(right, y)| {
+        // Just inside: the corner itself may be the edge of the next screen.
+        let screen = (screens.iter()).find(|s| s.bounds().contains(right - 1.0, y))?;
+        let work = screen.work();
+        let free = top_right(screen, size);
+        Some(Area {
+            x: (right - free.w).clamp(work.x, work.right() - free.w),
+            y: y.clamp(work.y, work.bottom() - free.h),
+            ..free
+        })
+    });
+    put.or_else(|| screens.get(primary).map(|s| top_right(s, size)))
+}
+
+/// The corner to remember for a card that was let go at `at`; `None` near its own.
+pub fn dropped(screens: &[Screen], primary: usize, at: Area) -> Option<(f64, f64)> {
+    // The screen under its middle has it, also when it hangs over an edge.
+    let middle = (at.x + at.w / 2.0, at.y + at.h / 2.0);
+    let on = (screens.iter()).position(|s| s.bounds().contains(middle.0, middle.1));
+    let on = on.unwrap_or(primary);
+    let work = screens.get(on)?.work();
+    let right = at.right().min(work.right()).max(work.x + at.w.min(work.w));
+    let y = at.y.min(work.bottom() - at.h.min(work.h)).max(work.y);
+    let home = on == primary && work.right() - right < SNAP && y - work.y < SNAP;
+    (!home).then_some((right, y))
 }
 
 fn logical(position: (f64, f64), size: (f64, f64), scale: f64) -> Area {
@@ -399,12 +438,52 @@ mod tests {
             work_size: (3024.0, 1890.0),
             scale: 2.0,
         };
-        let card = top_right(&screen, (360.0, 200.0));
+        let hung = top_right(&screen, (360.0, 200.0));
         assert_eq!(
-            (card.x, card.y, card.w, card.h),
+            (hung.x, hung.y, hung.w, hung.h),
             (1152.0, 37.0, 360.0, 200.0)
         );
         assert_eq!(top_right(&screen, (360.0, 2000.0)).h, 945.0);
+
+        // Put somewhere else it hangs from there, and grows to the left and down.
+        let put = |corner, size| {
+            let c = card(&[screen], 0, corner, size).unwrap();
+            (c.x, c.y, c.w, c.h)
+        };
+        assert_eq!(
+            put(Some((900.0, 300.0)), (160.0, 60.0)),
+            (740.0, 300.0, 160.0, 60.0)
+        );
+        assert_eq!(
+            put(Some((900.0, 300.0)), (360.0, 200.0)),
+            (540.0, 300.0, 360.0, 200.0)
+        );
+        // Near an edge it opens away from it.
+        assert_eq!(
+            put(Some((160.0, 920.0)), (360.0, 200.0)),
+            (0.0, 782.0, 360.0, 200.0)
+        );
+        // Its screen is gone.
+        assert_eq!(
+            put(Some((2500.0, 300.0)), (360.0, 200.0)),
+            (1152.0, 37.0, 360.0, 200.0)
+        );
+
+        let drop = |x, y| {
+            dropped(
+                &[screen],
+                0,
+                Area {
+                    x,
+                    y,
+                    w: 160.0,
+                    h: 60.0,
+                },
+            )
+        };
+        assert_eq!(drop(740.0, 300.0), Some((900.0, 300.0)));
+        assert_eq!(drop(1340.0, 50.0), None, "back in its corner");
+        assert_eq!(drop(-40.0, 960.0), Some((160.0, 922.0)), "kept whole");
         assert_eq!(sanitize_card(300.2, 99999.0), Some((301.0, MAX_CARD.1)));
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert_eq!(sanitize_card(bad, 10.0), None);

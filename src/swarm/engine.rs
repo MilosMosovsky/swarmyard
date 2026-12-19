@@ -230,7 +230,13 @@ impl<'a> Engine<'a> {
                 };
                 let limit = Duration::from_millis(self.limits.worker_deadline_ms);
                 let (store, id) = (&self.deps.store, self.held.id);
-                checks::run(&place, commands, limit, &|| {
+                // Only for the live card: never a reason not to check.
+                let starts = |number| {
+                    let total = commands.len();
+                    let now = Some(store::Checking { number, total });
+                    let _ = store.write_tx(|tx| store::set_checking(tx, id, now));
+                };
+                checks::run(&place, commands, limit, &starts, &|| {
                     let swarm = store.view(|tx| store::swarm(tx, id));
                     matches!(swarm, Ok(Some(s)) if s.stop_requested)
                 })
@@ -242,9 +248,10 @@ impl<'a> Engine<'a> {
         git::remove(&top);
         let _ = std::fs::remove_dir_all(&temp);
         let text = report::tested(commands, &checked);
-        self.deps
-            .store
-            .write_tx(|tx| store::update(tx, self.held.id, "tested = ?1", "1", &[&text]))?;
+        self.deps.store.write_tx(|tx| {
+            store::set_checking(tx, self.held.id, None)?;
+            store::update(tx, self.held.id, "tested = ?1", "1", &[&text])
+        })?;
         let failed = commands.iter().zip(&checked);
         Ok(failed
             .filter(|(_, c)| matches!(c, checks::Checked::Failed(_)))

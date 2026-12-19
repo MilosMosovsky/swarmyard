@@ -142,12 +142,15 @@ pub fn setup_snapshot(app: AppHandle) -> Option<SetupCard> {
     tray::lock(&app).live.setup.clone()
 }
 
-/// Puts the setup card aside: the same problem is not told again.
+/// Closes the setup card. With a key its problem is put aside and not told again
+/// by this version.
 #[tauri::command(async)]
-pub fn setup_close(app: AppHandle, key: String) {
+pub fn setup_close(app: AppHandle, key: Option<String>) {
     // First, so that the page may hide the window when this has answered.
     tray::lock(&app).live.setup = None;
-    swarm_view::close_setup(&key);
+    if let Some(key) = key {
+        swarm_view::close_setup(&key);
+    }
 }
 
 #[tauri::command]
@@ -212,6 +215,18 @@ pub fn live_hide(app: AppHandle) {
 #[tauri::command]
 pub fn live_open(app: AppHandle, id: i64, kind: GroupKind) {
     tray::on_main(&app, move |app| live::open(app, id, kind));
+}
+
+/// Moves the live card with the pointer. Answers when the button is let go.
+#[tauri::command(async)]
+pub fn live_drag(app: AppHandle) {
+    live::drag(&app);
+}
+
+/// Switches the live card off in the settings.
+#[tauri::command(async)]
+pub fn live_off(app: AppHandle) -> Result<(), String> {
+    edit_config(app, ConfigEdit::SetLiveCard { enabled: false })
 }
 
 /// The version of a newer app, if there is one. Also brings the command up to date.

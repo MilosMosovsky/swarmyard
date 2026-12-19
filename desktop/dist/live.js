@@ -82,7 +82,8 @@ async function runSetup() {
 }
 
 async function closeSetup() {
-  if (setup) await invoke('setup_close', { key: setup.key });
+  // What was set up is not put aside: it may go out of date again.
+  if (setup) await invoke('setup_close', { key: setup.clis.length ? setup.key : null });
   setup = null;
   setupStep = 'asked';
   refresh();
@@ -185,11 +186,11 @@ function leave() {
   expandedUntil = Date.now() + grace;
   refresh();
 }
-content.addEventListener('pointerleave', leave);
+content.addEventListener('pointerleave', () => { if (!moving) leave(); });
 
 // A window without focus is not always told that the pointer left it.
 async function checkPointer() {
-  if (hovering && !await pointed()) leave();
+  if (hovering && !moving && !await pointed()) leave();
 }
 
 function action(classes, click) {
@@ -207,10 +208,28 @@ function activity(items) {
   const running = items.reduce((sum, item) => sum + count(item.agents, 'running'), 0);
   if (items.every(item => item.state === 'paused')) return swarmStates.paused[2];
   if (running) return running + ' running';
+  const { checking } = items.find(item => item.checking) || {};
+  if (checking) return 'Testing, ' + checking.number + ' of ' + checking.total;
   if (items.some(item => item.waiting && item.agents.length)) return stepStates.waiting[2];
   const planned = items.length === 1 && !items[0].agents.length && items[0].planned;
   if (planned) return planned + ' planned';
   return items.some(item => item.agents.length) ? 'Finishing…' : 'Starting…';
+}
+
+// How many of those at work are of each level, strongest first.
+function levelCounts(items) {
+  const levels = items.flatMap(item => item.agents).filter(a => a.state === 'running').map(a => a.level);
+  const known = tiers.filter(tier => levels.includes(tier)).reverse();
+  if (!known.length) return [];
+  const counts = el('span', 'counts');
+  for (const tier of known) {
+    const number = levels.filter(level => level === tier).length;
+    const part = el('span', 'count');
+    part.title = number + ' ' + roles[tier];
+    part.append(strength(tier), String(number));
+    counts.append(part);
+  }
+  return [counts];
 }
 
 function pill(entries) {
@@ -221,7 +240,7 @@ function pill(entries) {
     button.append(summary(items), icon('down'));
     return button;
   }
-  button.append(paused ? icon('pause') : el('span', 'ring'), activity(items), icon('down'));
+  button.append(paused ? icon('pause') : el('span', 'ring'), activity(items), ...levelCounts(items), icon('down'));
   return button;
 }
 
@@ -240,14 +259,18 @@ function summary(items) {
 
 function agentRow(item, agent, open) {
   const row = action('agent', open);
-  const { provider, model, effort, state } = agent;
+  const { provider, model, effort, state, level } = agent;
   const [symbol, tone, name] = stepStates[state];
   const badge = el('span', 'badge ' + state + ' ' + tone);
   badge.title = name;
   badge.append(state === 'running' ? el('span', 'ring') : icon(state === 'failed' ? 'you' : symbol));
   const logo = providers.includes(provider) ? providerLogo(provider) : el('span', 'mark');
   const task = agent.title?.trim() || 'Agent';
-  const detail = [model || label(provider), label(effort)].filter(Boolean).join(' · ');
+  const called = model || label(provider);
+  const hard = effort ? label(effort) + ' effort' : '';
+  const using = el('span', 'model');
+  using.append(el('strong', '', called), hard && ' · ' + hard);
+  using.title = [called, hard].filter(Boolean).join(', ');
   const start = Date.parse(agent.started_at);
   const end = Date.parse(agent.finished_at || item.finished_at);
   const elapsed = timed(() => {
@@ -255,11 +278,13 @@ function agentRow(item, agent, open) {
     return span(Math.max(0, (finite(end) ? end : now) - start));
   });
   elapsed.dataset.period = [start, end].join('/');
+  const role = roles[level] ? [el('span', 'role', roles[level])] : [];
+  role[0]?.prepend(strength(level));
   row.dataset.key = JSON.stringify([item.kind, item.id, agent.id]);
   row.title = task;
-  row.setAttribute('aria-label', [task, label(provider), detail, name].join(', '));
+  row.setAttribute('aria-label', [task, label(provider), called, hard, roles[level], name].filter(Boolean).join(', '));
   row.append(group('provider', logo, badge),
-    group('copy', el('span', 'task', task), el('span', 'model', detail)), elapsed);
+    group('copy', el('span', 'task', task), using), group('facts', elapsed, ...role));
   return row;
 }
 
@@ -333,8 +358,54 @@ function sheet(entries, folded, ...before) {
     if (!projects.has(project)) projects.set(project, []);
     projects.get(project).push({ entry, limit: limits[i] });
   });
-  return group('face sheet', ...before, ...[...projects.values()].map(tasks => sectionFor(tasks, folded)));
+  return group('face sheet', ...before, ...[...projects.values()].map(tasks => sectionFor(tasks, folded)),
+    ...(folded || !entries.length ? [] : [turnOff()]));
 }
+
+// Two clicks, because only the settings bring the card back.
+let turningOff = false;
+function turnOff() {
+  const line = group('foot');
+  const set = on => { turningOff = on; refresh(); };
+  if (turningOff) {
+    line.append(el('span', '', 'You can turn it on again in Settings.'),
+      Object.assign(action('link', () => set(false)), { textContent: 'Keep' }),
+      Object.assign(action('link', () => { set(false); invoke('live_off'); }), { textContent: 'Turn off' }));
+  } else {
+    line.append(el('span', '', 'Drag to move'),
+      Object.assign(action('link', () => set(true)), { textContent: 'Turn off card' }));
+  }
+  return line;
+}
+
+// The host moves the window until the button is let go. Meanwhile the card
+// neither changes nor takes the release for a click.
+let moving = null;
+let pressed = null;
+let moved = false;
+content.addEventListener('pointerdown', event => {
+  moved = false;
+  pressed = event.button === 0 ? [event.screenX, event.screenY] : null;
+});
+content.addEventListener('pointermove', event => {
+  if (!pressed || !(event.buttons & 1)) return;
+  if (Math.hypot(event.screenX - pressed[0], event.screenY - pressed[1]) < 4) return;
+  pressed = null;
+  moved = true;
+  clearTimeout(hoverTimer);
+  document.body.classList.add('moving');
+  moving = invoke('live_drag').then(() => {
+    moving = null;
+    document.body.classList.remove('moving');
+  });
+});
+content.addEventListener('pointerup', () => { pressed = null; });
+content.addEventListener('click', event => {
+  if (!moved) return;
+  moved = false;
+  event.preventDefault();
+  event.stopPropagation();
+}, true);
 
 // One resize in flight at a time. While the window or card is moving,
 // keep only the latest requested view. Never hide over a newer arrival.
@@ -437,6 +508,7 @@ async function present(face) {
     while (pending !== undefined) {
       const current = pending;
       pending = undefined;
+      await moving;
       await change(current);
     }
   } finally {

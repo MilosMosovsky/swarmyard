@@ -345,16 +345,7 @@ async fn choose(
     let (dry, who, chooser_stopped) = match deps.store.view(|tx| {
         let mut in_p = plan_input(tx, cfg, cells, now)?;
         let state = pace::assess(&in_p);
-        let stopped = |c: &config::ChooserConfig| {
-            let quotas = cfg
-                .models
-                .values()
-                .find(|m| m.provider == c.provider && m.model_use == config::ModelUse::Tasks)
-                .map_or(&[][..], |m| &m.quotas);
-            state
-                .limit_reached(cfg, &c.provider, quotas, &c.cli_model_id)
-                .is_some()
-        };
+        let stopped = |c: &config::ChooserConfig| chooser::at_limit(cfg, &state, c);
         let who = chooser::resolved(cfg, &in_p.readings, |c| !stopped(c));
         let is_stopped = who.enabled && stopped(&who);
         in_p.exclude = exclude.clone();

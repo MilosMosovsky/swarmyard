@@ -123,7 +123,27 @@ header { position: relative; }
   text-overflow: ellipsis;
 }
 .task { line-height: 17px; font-weight: 530; }
-.model { color: var(--secondary); font-size: 11px; line-height: 15px; }
+.model { color: var(--secondary); font-size: 12px; line-height: 16px; }
+.model strong { color: var(--ink); font-weight: 620; }
+.facts { display: grid; justify-items: end; flex: none; }
+.facts .timed { line-height: 17px; }
+.role { display: flex; align-items: center; gap: 5px; color: var(--ink); font-size: 12px; line-height: 16px; font-weight: 550; }
+.role .strength, .count .strength { width: 12px; height: 12px; }
+.counts, .count { display: flex; align-items: center; }
+.counts { gap: 8px; font-weight: 500; color: var(--secondary); }
+.count { gap: 3px; }
+.foot {
+  display: flex;
+  align-items: center;
+  margin-top: 5px;
+  padding: 3px 3px 0 11px;
+  border-top: 1px solid var(--hairline);
+  font-size: 12px;
+  color: var(--secondary);
+}
+.foot span { margin-right: auto; white-space: normal; }
+.foot .link { height: 26px; font-size: 12px; color: var(--accent); }
+.moving, .moving button { cursor: grabbing; }
 .timed, .more { font-size: 12px; color: var(--secondary); flex: none; }
 .more { margin-left: 33px; font-weight: 500; color: var(--accent); }
 .pill {
