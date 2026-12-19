@@ -13,6 +13,8 @@ const hosts = {
 // The levels of models, weakest first, and what the app calls them.
 const tiers = ['light', 'standard', 'frontier'];
 const roles = { light: 'Worker', standard: 'Mid', frontier: 'Frontier' };
+// The bars that stand for a mode; Burn has its flame.
+const modeLevels = { occasional: 'light', power: 'standard', ultra: 'frontier' };
 const finite = Number.isFinite;
 let now;
 
@@ -59,6 +61,8 @@ const paths = {
   stop: 'M6 6h4v4H6zM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
   wait: 'M8 4.5V8l2.5 1.5M1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
   update: 'M8 11V5M5.5 7.5 8 5l2.5 2.5M1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
+  flame: 'M8 1.5c.4 2.6 4.2 4 4.2 8a4.2 4.2 0 0 1-8.4 0c0-1.7.8-2.9 1.8-3.8.1 1.2.6 1.8 1.2 2.1C6.7 5.5 6.9 3.3 8 1.5z',
+  save: 'M13.5 2.5C7 2.5 3 5 3 9.2c0 2.3 1.6 3.8 3.8 3.8 4.7 0 6.7-5 6.7-10.5zM2 14.5 8.5 7.5',
   you: 'M8 4.5V9M8 11.4v.1M1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
 };
 
@@ -154,6 +158,23 @@ function syncClock(timestamp) {
 
 function tick() {
   now = Date.now() + offset;
+}
+
+const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' });
+const weekday = new Intl.DateTimeFormat('en', { weekday: 'short' });
+const date = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' });
+
+function when(time) {
+  const day = new Date(time).toDateString() === new Date(now).toDateString() ? 'today'
+    : time - now < 6 * 86400000 ? weekday.format(time) : date.format(time);
+  return day + ' at ' + clock.format(time);
+}
+
+// Hours, never days, so that the limit and the reset can be compared at a glance.
+function inHours(ms) {
+  const minutes = Math.max(1, Math.round(ms / 60000));
+  if (minutes < 120) return minutes + ' min';
+  return Math.round(minutes / 60) + ' h';
 }
 
 function span(ms) {

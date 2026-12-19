@@ -492,6 +492,9 @@ pub struct Config {
     /// Providers whose CLI is not on this Mac, as of now. Never read from or written to the file.
     #[serde(skip)]
     missing: BTreeSet<String>,
+    /// A lower mode is on: each model thinks a step less.
+    #[serde(skip)]
+    think_less: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1026,6 +1029,7 @@ impl Config {
             advisor_legacy_off,
             advisor_legacy_no_last_resort,
             missing: BTreeSet::new(),
+            think_less: false,
         };
 
         cfg.apply_defaults();
@@ -1581,21 +1585,39 @@ impl Config {
         self.model_level(id)
     }
 
+    pub(crate) fn think_less(&mut self, less: bool) {
+        self.think_less = less;
+    }
+
+    /// The effort a step gets now: in a lower mode the next one down that the
+    /// model has, but no lower than medium.
+    fn effort_now(&self, model: &ModelConfig, usual: String) -> String {
+        if !self.think_less {
+            return usual;
+        }
+        let below = effort_rank("medium")..effort_rank(&usual);
+        (model.efforts.iter())
+            .filter(|e| below.contains(&effort_rank(e)))
+            .max_by_key(|e| effort_rank(e))
+            .cloned()
+            .unwrap_or(usual)
+    }
+
     fn resolve_cell_entries(&self, entries: &[Entry], difficulty: &str) -> Vec<Entry> {
         entries
             .iter()
             .map(|e| {
                 let (effort, level) = match self.models.get(&e.model) {
                     Some(m) => {
-                        let resolved = m.resolve_effort(&e.effort, difficulty);
+                        let usual = m.resolve_effort(&e.effort, difficulty);
                         let lvl = if e.level.is_empty() {
-                            self.model_level_for_effort(&e.model, &resolved)
+                            self.model_level_for_effort(&e.model, &usual)
                                 .unwrap_or_default()
                                 .to_string()
                         } else {
                             e.level.clone()
                         };
-                        (resolved, lvl)
+                        (self.effort_now(m, usual), lvl)
                     }
                     None => (e.effort.clone(), e.level.clone()),
                 };
@@ -1830,7 +1852,7 @@ impl Config {
                     model: le.model.clone(),
                     weight: if prioritize { PRIORITY_WEIGHT } else { weight },
                     prioritize,
-                    effort: m.resolve_effort(&le.effort, difficulty),
+                    effort: self.effort_now(m, m.resolve_effort(&le.effort, difficulty)),
                     level: tier.to_string(),
                 });
             }

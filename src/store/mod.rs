@@ -17,6 +17,7 @@ pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 pub const SWARM_SCHEMA_SQL: &str = include_str!("swarm.sql");
 pub const USAGE_SCHEMA_SQL: &str = include_str!("usage.sql");
 pub const LIVE_SCHEMA_SQL: &str = include_str!("live.sql");
+pub const STATE_SCHEMA_SQL: &str = include_str!("state.sql");
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(10_000);
 const MAX_READER_POOL: usize = 8;
@@ -564,7 +565,12 @@ fn check_version(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-const ADDED_SQL: [&str; 3] = [SWARM_SCHEMA_SQL, USAGE_SCHEMA_SQL, LIVE_SCHEMA_SQL];
+const ADDED_SQL: [&str; 4] = [
+    SWARM_SCHEMA_SQL,
+    USAGE_SCHEMA_SQL,
+    LIVE_SCHEMA_SQL,
+    STATE_SCHEMA_SQL,
+];
 
 /// The tables a script creates, so that no list of them can fall behind.
 fn table_names(sql: &str) -> impl Iterator<Item = &str> {

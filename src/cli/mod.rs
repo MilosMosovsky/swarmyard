@@ -66,6 +66,23 @@ pub struct CliEnv {
     pub missing: MissingSource,
 }
 
+fn mode_in(db: &Path, now: &Arc<dyn Fn() -> Timestamp + Send + Sync>) -> Option<String> {
+    let default = || resolve_default_db_path();
+    let db = if db.as_os_str().is_empty() {
+        default()
+    } else {
+        db.to_path_buf()
+    };
+    crate::modes::now_on(&db, now())
+}
+
+fn with_mode(own: Config, mode: Option<String>) -> Config {
+    match mode {
+        Some(mode) => crate::modes::applied(&own, &mode),
+        None => own,
+    }
+}
+
 impl CliEnv {
     pub fn new_default() -> Self {
         Self::with_io(
@@ -125,7 +142,12 @@ impl CliEnv {
         let adapters: Vec<&str> = self.readers.keys().map(String::as_str).collect();
         cfg.require_adapters(&adapters)
             .map_err(|e| CliError::Message(format!("config {}: {e}", path.display())))?;
-        Ok(cfg.with_missing((self.missing)()))
+        Ok(with_mode(cfg.with_missing((self.missing)()), self.mode()))
+    }
+
+    /// The mode that is on now, over the settings.
+    fn mode(&self) -> Option<String> {
+        mode_in(&self.db_path, &self.now)
     }
 
     /// The settings for a process that outlives an edit of the file, or a CLI being
@@ -144,19 +166,24 @@ impl CliEnv {
             Ok(cfg)
         });
         let missing = Arc::clone(&self.missing);
-        // The file's settings and the ones last made from them.
-        let last: Mutex<Option<(Arc<Config>, Arc<Config>)>> = Mutex::new(None);
+        let (db, now) = (self.db_path.clone(), Arc::clone(&self.now));
+        // The file's settings with the mode, and the ones last made from them.
+        type Made = (Arc<Config>, Option<String>, Arc<Config>);
+        let last: Mutex<Option<Made>> = Mutex::new(None);
         Arc::new(move || {
             let (file, missing) = (reloader.get()?, missing());
+            let mode = mode_in(&db, &now);
             let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((of, cfg)) = last.as_ref()
+            if let Some((of, with, cfg)) = last.as_ref()
                 && Arc::ptr_eq(of, &file)
+                && *with == mode
                 && *cfg.missing() == missing
             {
                 return Ok(Arc::clone(cfg));
             }
-            let cfg = Arc::new(Config::clone(&file).with_missing(missing));
-            *last = Some((file, Arc::clone(&cfg)));
+            let own = Config::clone(&file).with_missing(missing);
+            let cfg = Arc::new(with_mode(own, mode.clone()));
+            *last = Some((file, mode, Arc::clone(&cfg)));
             Ok(cfg)
         })
     }
@@ -778,6 +805,42 @@ mod tests {
 
         gone.lock().unwrap().clear();
         assert!(source().unwrap().enabled("codex"));
+        assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), yaml);
+    }
+
+    #[test]
+    fn a_mode_reaches_an_open_session_at_once_and_ends_by_the_clock() {
+        use crate::modes::{self, Active, By};
+        let (mut env, _out, _err) = test_cli_env("");
+        env.readers = CliEnv::new_default().readers;
+        let dir = tempfile::tempdir().unwrap();
+        env.config_path = dir.path().join("config.yaml");
+        env.db_path = dir.path().join("swarmyard.db");
+        let yaml = crate::config::DEFAULT_YAML;
+        std::fs::write(&env.config_path, yaml).unwrap();
+        let since: Timestamp = "2026-12-19T10:00:00Z".parse().unwrap();
+        let time = Arc::new(Mutex::new(since));
+        let shown = Arc::clone(&time);
+        env.now = Arc::new(move || *shown.lock().unwrap());
+
+        let source = env.config_source();
+        let own = source().unwrap();
+        let store = Store::open(&env.db_path).unwrap();
+        let until = since + jiff::SignedDuration::from_hours(1);
+        let burn = Active {
+            mode: modes::BURN.into(),
+            since,
+            until: Some(until),
+            by: By::User,
+        };
+        store.write_tx(|tx| modes::store(tx, Some(&burn))).unwrap();
+        let burning = source().unwrap();
+        assert_eq!(burning.swarm.limits.agents, 32);
+        assert_eq!(env.load_config().unwrap().swarm.limits.agents, 32);
+        assert!(Arc::ptr_eq(&burning, &source().unwrap()));
+
+        *time.lock().unwrap() = until;
+        assert_eq!(source().unwrap(), own);
         assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), yaml);
     }
 }

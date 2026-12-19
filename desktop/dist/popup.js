@@ -4,9 +4,6 @@ const main = $('main');
 const login = $('#login');
 const refresh = $('#refresh');
 const percent = new Intl.NumberFormat('en', { maximumFractionDigits: 0, roundingMode: 'halfEven' });
-const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' });
-const weekday = new Intl.DateTimeFormat('en', { weekday: 'short' });
-const date = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' });
 let snapshot;
 let view = 'pace';
 let requesting = false;
@@ -17,19 +14,6 @@ function providerName(name, tag = 'span', text = label(name)) {
   if (providers.includes(name)) node.append(providerLogo(name));
   node.append(el(tag, '', text));
   return node;
-}
-
-function when(time) {
-  const day = new Date(time).toDateString() === new Date(now).toDateString() ? 'today'
-    : time - now < 6 * 86400000 ? weekday.format(time) : date.format(time);
-  return day + ' at ' + clock.format(time);
-}
-
-// Hours, never days, so that the limit and the reset can be compared at a glance.
-function inHours(ms) {
-  const minutes = Math.max(1, Math.round(ms / 60000));
-  if (minutes < 120) return minutes + ' min';
-  return Math.round(minutes / 60) + ' h';
 }
 
 function ago(time) {
@@ -481,10 +465,12 @@ let shownPace;
 let shownConfig;
 let shownSwarm;
 
+const settingsShown = () => JSON.stringify([snapshot?.config, snapshot?.modes?.auto, snapshot?.modes?.warn]);
+
 function outdated() {
   if (view === 'pace') return snapshot !== shownPace;
   if (view === 'swarm') return JSON.stringify(snapshot?.swarm) !== shownSwarm;
-  return JSON.stringify(snapshot?.config) !== JSON.stringify(shownConfig);
+  return settingsShown() !== shownConfig;
 }
 
 function button(key, classes, text, click) {
@@ -780,6 +766,18 @@ function renderHome(config) {
     card.title = 'Shows who is at work, on top of other windows. Drag it anywhere.';
     card.prepend(el('span', 'identity', 'Floating card'));
     settings.append(card);
+  }
+  for (const [choice, name, title] of [
+    ['auto', 'Switch modes automatically', 'Saves when all your AI is likely to run out, and goes back when there is room. Never starts Burn.'],
+    ['warn', 'Tell me when the pace changes', 'A card when a provider is likely to run out, and when it lasts again.'],
+  ]) {
+    const on = snapshot.modes?.[choice];
+    if (typeof on !== 'boolean') continue;
+    const row = toggle('modes-' + choice, name, on, () => action('set_mode_choice', { choice, on: !on }));
+    row.className = 'line';
+    row.title = title;
+    row.prepend(el('span', 'identity', name));
+    settings.append(row);
   }
   if (chooser) {
     const current = chooser.options?.find(option => isChosen(chooser, option));
@@ -1518,7 +1516,7 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
       shownSwarm = JSON.stringify(snapshot.swarm);
       renderSwarm();
     } else {
-      shownConfig = snapshot.config;
+      shownConfig = settingsShown();
       renderConfig();
     }
     if (editPage()) showIssue();

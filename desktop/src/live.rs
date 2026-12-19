@@ -5,6 +5,7 @@
 //! never takes the focus from what the user is doing.
 
 use crate::config_view::ConfigView;
+use crate::mode_control::CardView;
 use crate::placement::Area;
 use crate::swarm_view::SetupCard;
 use crate::{placement, popup, tray};
@@ -24,6 +25,8 @@ const EVENT: &str = "live";
 const SETUP_EVENT: &str = "setup";
 /// The event that brings the question about a new model or takes it away.
 const OFFER_EVENT: &str = "offer";
+/// The event with the mode and the notices about the pace.
+const MODES_EVENT: &str = "modes";
 /// The event that takes the popup to the setup.
 const OPEN_SETUP_EVENT: &str = "open-setup";
 /// The event that takes the popup to one swarm.
@@ -40,6 +43,8 @@ pub struct LiveState {
     pub setup: Option<SetupCard>,
     /// A new model to say yes or no to. Told even when the live card is off.
     pub offer: Option<Offer>,
+    /// Burn is on or there is a notice. Told even when the live card is off.
+    modes: bool,
     /// What the page asked for; until then there is nothing to see.
     size: Size,
     /// Its top right corner when the user moved it.
@@ -55,6 +60,7 @@ impl LiveState {
             now: nothing(),
             setup: None,
             offer: None,
+            modes: false,
             size: (1.0, 1.0),
             corner: read_corner(&corner_file()),
             shown: false,
@@ -66,14 +72,14 @@ impl LiveState {
 impl LiveState {
     /// Whether something waits for an answer on the card.
     fn asks(&self) -> bool {
-        self.setup.is_some() || self.offer.is_some()
+        self.setup.is_some() || self.offer.is_some() || self.modes
     }
 }
 
-/// Whether the card is there only for the question about a new model.
+/// Whether the card is there only for questions that come again after a start.
 pub fn only_asks(app: &AppHandle) -> bool {
     let live = &tray::lock(app).live;
-    live.offer.is_some() && live.setup.is_none() && live.now.groups.is_empty()
+    live.asks() && live.setup.is_none() && live.now.groups.is_empty()
 }
 
 /// Switches the sign for running swarms on or off.
@@ -250,6 +256,29 @@ pub fn offer(app: &AppHandle, offer: Option<Offer>) {
     }
 }
 
+/// Takes the mode and the notices to the page. `news` brings the card up.
+pub fn modes(state: &mut LiveState, app: &AppHandle, card: CardView, news: bool) {
+    state.modes = card.asks();
+    if let Err(err) = app.emit_to(LABEL, MODES_EVENT, card) {
+        eprintln!("swarmyard-desktop: send the mode: {err}");
+    }
+    if !news {
+        return;
+    }
+    // Placing the window takes the tray, which the caller holds: from the main
+    // thread `on_main` would run at once and wait for itself.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        tray::on_main(&app, |app| {
+            let Some(window) = window(app) else { return };
+            place(app, &window);
+            if let Err(err) = window.show() {
+                eprintln!("swarmyard-desktop: show the mode: {err}");
+            }
+        });
+    });
+}
+
 /// Takes the cards that ask away when the welcome window opens.
 pub fn withdraw(app: &AppHandle) {
     let hide = {
@@ -258,8 +287,8 @@ pub fn withdraw(app: &AppHandle) {
             return;
         }
         (state.setup, state.offer) = (None, None);
-        // The card stays when a swarm still has it.
-        !state.shown
+        // The card stays when a swarm or a mode still has it.
+        !state.shown && !state.modes
     };
     let Some(window) = window(app) else { return };
     if let Err(err) = app.emit_to(LABEL, SETUP_EVENT, None::<SetupCard>) {
@@ -405,7 +434,7 @@ pub fn hide(app: &AppHandle) {
     {
         let state = &mut tray::lock(app).live;
         // Asked by a page that has not heard of the setup card yet.
-        if state.setup.is_some() {
+        if state.setup.is_some() || state.modes {
             return;
         }
         state.shown = false;

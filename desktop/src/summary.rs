@@ -197,6 +197,12 @@ pub fn assess(p: &ProviderStatus, forecasts: &[Forecast], now: Timestamp) -> Ass
     )
 }
 
+/// When the quota an assessment is about is full again.
+pub fn resets_at(p: &ProviderStatus, quota: &str) -> Option<Timestamp> {
+    let q = p.quotas.iter().find(|q| q.quota == quota)?;
+    Some(primary_account(q)?.resets_at)
+}
+
 /// Puts the providers that last first, then those likely to run out, those at
 /// their limit, and those with nothing to go by. Equal ones keep the order in
 /// which they get work, so the list follows the colours on the page.
