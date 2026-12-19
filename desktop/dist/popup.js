@@ -632,6 +632,10 @@ function renderHome(config) {
   const on = here.filter(p => p.enabled).length || 0;
   settings.append(setting('providers', 'Providers',
     !count ? 'None installed' : on === count ? 'All on' : on + ' of ' + count + ' on'));
+  // Opens its own window, so the mark is the one of "Open file".
+  const again = button('onboarding', 'line', '', () => action('onboarding_open'));
+  again.append(el('span', 'identity', 'Run setup again'), icon('edit'));
+  settings.append(again);
   content.append(settings, el('p', 'chat-hint said', 'You can also change settings in chat.'), fileRow(config));
 }
 

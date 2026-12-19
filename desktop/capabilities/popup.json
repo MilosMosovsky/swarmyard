@@ -19,6 +19,7 @@
     "allow-clear-usage",
     "allow-check-updates",
     "allow-install-update",
+    "allow-onboarding-open",
     "allow-quit",
     "core:event:allow-listen",
     "core:event:allow-unlisten"

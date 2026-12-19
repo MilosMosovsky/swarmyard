@@ -1,5 +1,6 @@
 /// Every command a page may call. Listing them makes each one need a permission,
-/// which `capabilities/popup.json` gives to the popup and `live.json` to the card.
+/// which `capabilities/popup.json` gives to the popup, `live.json` to the card and
+/// `onboarding.json` to the welcome window.
 const COMMANDS: &[&str] = &[
     "snapshot",
     "refresh",
@@ -23,6 +24,11 @@ const COMMANDS: &[&str] = &[
     "setup_snapshot",
     "setup_close",
     "setup_open",
+    "onboarding_snapshot",
+    "onboarding_check",
+    "onboarding_finish",
+    "onboarding_close",
+    "onboarding_open",
     "check_updates",
     "install_update",
     "quit",

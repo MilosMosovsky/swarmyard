@@ -1,0 +1,14 @@
+{
+  "identifier": "onboarding",
+  "description": "The welcome window: its own commands, listening for the event that opens it again, and dragging it by its title bar.",
+  "windows": ["onboarding"],
+  "permissions": [
+    "allow-onboarding-snapshot",
+    "allow-onboarding-check",
+    "allow-onboarding-finish",
+    "allow-onboarding-close",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging"
+  ]
+}

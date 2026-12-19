@@ -135,7 +135,7 @@ Swarmyard then keeps itself up to date from signed releases. You can turn that o
 ## Good to know
 
 - **It uses the CLIs you are signed in to.** There is no Swarmyard account and no server. What an agent reads goes to its provider, as it does when you use that CLI yourself.
-- **A swarm has limits:** 4 agents at a time, 20 in total, 2 hours, and 10% of each provider's week. Say "max 6 agents" to keep it smaller.
+- **A swarm has limits:** by default, 4 agents at a time, 20 in total, 2 hours, and 10% of each provider's week. Change these in setup or your config. Say "max 6 agents" to keep it smaller.
 - **Agents are fenced in.** They get a copy of the project without files that look like secrets, no environment variables of yours, and no web access outside research steps. A secret inside an ordinary file is still sent. [SECURITY.md](SECURITY.md) says what is covered and what is not.
 - **Models make mistakes.** Checked findings are better than unchecked ones, not certain.
 - **It is young.** Expect rough edges, and please [open an issue](https://github.com/MilosMosovsky/swarmyard/issues) when you hit one.

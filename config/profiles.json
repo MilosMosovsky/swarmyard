@@ -1,0 +1,83 @@
+[
+  {
+    "id": "occasional",
+    "name": "Occasional user",
+    "about": "You have one small plan.",
+    "limits": {
+      "at_once": 2,
+      "agents": 6,
+      "hours": 1,
+      "weekly_share": 5
+    },
+    "kinds": {
+      "mechanical": "light",
+      "triage": "light",
+      "exploration": "light",
+      "research": "standard",
+      "browser": "light",
+      "implementation": "standard",
+      "docs": "light",
+      "ui": "standard",
+      "animation": "standard",
+      "critique": "standard",
+      "review": "standard",
+      "architecture": "frontier",
+      "scientific": "standard",
+      "verification": "standard"
+    }
+  },
+  {
+    "id": "power",
+    "name": "Power user",
+    "about": "You have at least one large plan.",
+    "limits": {
+      "at_once": 4,
+      "agents": 14,
+      "hours": 2,
+      "weekly_share": 10
+    },
+    "kinds": {
+      "mechanical": "light",
+      "triage": "light",
+      "exploration": "light",
+      "research": "standard",
+      "browser": "standard",
+      "implementation": "standard",
+      "docs": "standard",
+      "ui": "standard",
+      "animation": "standard",
+      "critique": "standard",
+      "review": "frontier",
+      "architecture": "frontier",
+      "scientific": "standard",
+      "verification": "standard"
+    }
+  },
+  {
+    "id": "ultra",
+    "name": "Ultra user",
+    "about": "You have large plans at two or more providers.",
+    "limits": {
+      "at_once": 6,
+      "agents": 24,
+      "hours": 3,
+      "weekly_share": 15
+    },
+    "kinds": {
+      "mechanical": "light",
+      "triage": "light",
+      "exploration": "light",
+      "research": "standard",
+      "browser": "standard",
+      "implementation": "standard",
+      "docs": "standard",
+      "ui": "standard",
+      "animation": "standard",
+      "critique": "standard",
+      "review": "frontier",
+      "architecture": "frontier",
+      "scientific": "frontier",
+      "verification": "frontier"
+    }
+  }
+]

@@ -1,7 +1,7 @@
 //! What a swarm may spend: its fixed limits, and whether a provider may take a
 //! step now.
 
-use crate::config::Config;
+use crate::config::{Config, SwarmConfig};
 use crate::forecast::SAME_WINDOW;
 use crate::pace::{self, ProviderState};
 use crate::provider::claude::QUOTA_FIVE_HOUR;
@@ -12,9 +12,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_WORKERS: usize = 20;
-
-/// The limits of a swarm. Only `weekly_share` is a setting, and only the user's.
+/// The limits of a swarm, fixed at its start.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SwarmLimits {
     /// Workers at the same time.
@@ -32,13 +30,15 @@ pub struct SwarmLimits {
 
 impl SwarmLimits {
     /// `max_workers` is what the user allowed this swarm; it can only lower the limit.
-    pub fn new(weekly_share: f64, max_workers: Option<usize>) -> Self {
+    pub fn new(config: &SwarmConfig, max_workers: Option<usize>) -> Self {
         Self {
-            max_concurrent: 4,
-            max_total_workers: max_workers.unwrap_or(MAX_WORKERS).min(MAX_WORKERS),
-            max_awake_ms: 2 * 60 * 60 * 1000,
+            max_concurrent: config.limits.at_once,
+            max_total_workers: max_workers
+                .unwrap_or(config.limits.agents)
+                .min(config.limits.agents),
+            max_awake_ms: (config.limits.hours * 3_600_000.0).round() as i64,
             worker_deadline_ms: 30 * 60 * 1000,
-            weekly_share,
+            weekly_share: config.weekly_share,
             five_hour_limit_pct: 70.0,
         }
     }
@@ -221,6 +221,23 @@ pub(crate) fn estimate(cfg: &Config, step: &PlanStepSpec) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_can_only_lower_the_configured_worker_limit() {
+        let config = SwarmConfig {
+            limits: crate::config::SwarmLimitConfig {
+                at_once: 8,
+                agents: 24,
+                hours: 3.0,
+            },
+            weekly_share: 15.0,
+            ..Default::default()
+        };
+        assert_eq!(SwarmLimits::new(&config, None).max_total_workers, 24);
+        assert_eq!(SwarmLimits::new(&config, Some(40)).max_total_workers, 24);
+        assert_eq!(SwarmLimits::new(&config, Some(6)).max_total_workers, 6);
+    }
+
     use jiff::SignedDuration;
 
     #[test]
@@ -307,7 +324,7 @@ mod tests {
             let budget = Budget {
                 input: &input,
                 state: &pace::assess(&input),
-                limits: SwarmLimits::new(10.0, None),
+                limits: SwarmLimits::new(&SwarmConfig::default(), None),
                 usage: &Usage::new(),
                 spent: &BTreeMap::new(),
             };
@@ -353,7 +370,7 @@ mod tests {
         let budget = Budget {
             input: &input,
             state: &pace::assess(&input),
-            limits: SwarmLimits::new(10.0, None),
+            limits: SwarmLimits::new(&SwarmConfig::default(), None),
             usage: &Usage::new(),
             spent: &BTreeMap::new(),
         };

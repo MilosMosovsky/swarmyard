@@ -134,7 +134,7 @@ pub struct SwarmStartInput {
     pub include_untracked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "The most agents this swarm may start in total, retries included. Set it when the user names a number; it can only lower the fixed limit."
+        description = "The most agents this swarm may start in total, retries included. Set it when the user names a number; it can only lower the configured limit."
     )]
     pub max_workers: Option<usize>,
     #[serde(default)]

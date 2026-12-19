@@ -170,7 +170,12 @@ pub fn update(app: &AppHandle, live: Live, enabled: bool) {
 /// card up; later looks change or close the one that is there.
 pub fn setup(app: &AppHandle, card: Option<SetupCard>, start: bool) {
     let show = {
-        let state = &mut tray::lock(app).live;
+        let mut tray = tray::lock(app);
+        // The welcome window does this job while it is open or still to come.
+        if card.is_some() && tray.onboarding.holds_card() {
+            return;
+        }
+        let state = &mut tray.live;
         if state.setup == card || (state.setup.is_none() && !start) {
             return;
         }
@@ -186,6 +191,25 @@ pub fn setup(app: &AppHandle, card: Option<SetupCard>, start: bool) {
         if let Err(err) = window.show() {
             eprintln!("swarmyard-desktop: show the setup card: {err}");
         }
+    }
+}
+
+/// Takes the setup card away when the welcome window opens: it does the same job.
+pub fn withdraw_setup(app: &AppHandle) {
+    let hide = {
+        let state = &mut tray::lock(app).live;
+        if state.setup.take().is_none() {
+            return;
+        }
+        // The card stays when a swarm still has it.
+        !state.shown
+    };
+    let Some(window) = window(app) else { return };
+    if let Err(err) = app.emit_to(LABEL, SETUP_EVENT, None::<SetupCard>) {
+        eprintln!("swarmyard-desktop: take the setup card away: {err}");
+    }
+    if hide {
+        let _ = window.hide();
     }
 }
 

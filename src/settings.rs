@@ -158,6 +158,18 @@ pub fn describe(cfg: &Config) -> Vec<Setting> {
         ));
     }
     out.push(setting(
+        "Swarm: agents at once",
+        cfg.swarm.limits.at_once.to_string(),
+    ));
+    out.push(setting(
+        "Swarm: agents in total",
+        cfg.swarm.limits.agents.to_string(),
+    ));
+    out.push(setting(
+        "Swarm: hours awake",
+        cfg.swarm.limits.hours.to_string(),
+    ));
+    out.push(setting(
         "Swarm: share of each weekly quota",
         percent(cfg.swarm.weekly_share),
     ));
@@ -352,8 +364,18 @@ pub const CHANGES: &[ChangeKind] = &[
     },
     ChangeKind {
         op: "set_swarm_weekly_share",
-        does: "Set how much of each provider's weekly quota one swarm may use, in percent.",
-        example: r#"{"op":"set_swarm_weekly_share","weekly_share":15}"#,
+        does: "Set how much of each provider's weekly quota one swarm may use, in percent. Chat tools can only lower this share.",
+        example: r#"{"op":"set_swarm_weekly_share","weekly_share":5}"#,
+    },
+    ChangeKind {
+        op: "set_swarm_limits",
+        does: "Set how many agents may work at once (1 to 8), in total (1 to 40), and for how many hours awake (0.5 to 6). Chat tools can only lower these limits.",
+        example: r#"{"op":"set_swarm_limits","at_once":2,"agents":6,"hours":1}"#,
+    },
+    ChangeKind {
+        op: "apply_profile",
+        does: "Set the occasional, power or ultra profile, optionally adjusting its limits and task levels, and switch the model picker to automatic. Chat tools cannot raise swarm limits.",
+        example: r#"{"op":"apply_profile","profile":"occasional","limits":{"at_once":2,"agents":6,"hours":1,"weekly_share":5},"kinds":{"docs":"standard"}}"#,
     },
     ChangeKind {
         op: "set_advisors",

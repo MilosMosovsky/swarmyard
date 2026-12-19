@@ -15,7 +15,7 @@ When the user wants it cheap, keep the plan to kinds that start at the lowest le
 
 Do not use one for a single question, a small edit, or work you can finish faster yourself. If the user only asks what the word means, or the word is part of their subject (a Docker swarm, a file name), answer normally and start nothing. If they say to use Claude's own workflow or your own subagents, do that.
 
-Only one swarm runs at a time on this Mac, and only the user can change its limits: 4 workers at once, 20 in total, 2 hours, 10% of a provider's week. Never try to raise them.
+Only one swarm runs at a time on this Mac, and only the user can raise its limits. The defaults are 4 workers at once, 20 in total, 2 hours, and 10% of a provider's week. Use the actual limits in the config or returned by a dry run. Never try to raise them.
 
 ## The plan
 
@@ -30,7 +30,7 @@ Call `swarm_start` with:
 | `checks` | Commands workers may run, such as `cargo test`. Leave out when nothing needs running. |
 | `ignore_uncommitted` | Only for editing swarms: start from the last commit even though tracked files are dirty. |
 | `include_untracked` | Not for editing swarms: also give workers the files that are not in git yet. Without it they are left out, and the answer names them. Set it only when the user says so: new files may be private. |
-| `max_workers` | The most agents in total, retries included. Set it whenever the user names a number ("max 6 agents"). It can only lower the limit of 20. |
+| `max_workers` | The most agents in total, retries included. Set it whenever the user names a number ("max 6 agents"). It can only lower the configured total. |
 | `dry_run` | Check the plan and show what it would do, start nothing. |
 
 Each step:

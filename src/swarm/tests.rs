@@ -1212,3 +1212,82 @@ fn files_in_the_result_are_those_of_the_project() {
         "{text}"
     );
 }
+
+#[test]
+fn configured_limits_are_saved_before_the_engine_starts_and_survive_resume() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    {
+        let mut cfg = env.config.lock().unwrap();
+        cfg.swarm.limits = crate::config::SwarmLimitConfig {
+            at_once: 1,
+            agents: 3,
+            hours: 0.5,
+        };
+        cfg.swarm.weekly_share = 8.0;
+    }
+    let mut request = env.request(vec![step("a"), after("b", &["a"])]);
+    request.max_workers = Some(2);
+    let started = start(&env.deps(), request, Starter::default()).unwrap();
+    let id = started.swarm_id.unwrap();
+    let limits = started.limits;
+    assert_eq!(limits.max_concurrent, 1);
+    assert_eq!(limits.max_total_workers, 2);
+    assert_eq!(limits.max_awake_ms, 1_800_000);
+    assert_eq!(limits.weekly_share, 8.0);
+    *env.config.lock().unwrap() = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+
+    let (by_user, awake) = (env.deps(), Arc::clone(&env.awake));
+    env.on(move |_, _| {
+        awake.fetch_add(31 * 60 * 1000, SeqCst);
+        control(&by_user, id, Action::Stop).unwrap();
+        Fake::EndsAtStop(WorkerEnd::Done {
+            text: "ok".into(),
+            structured: None,
+        })
+    });
+    assert_eq!(finish(&env, id).state, SwarmState::Stopped);
+    control(&env.deps(), id, Action::Resume).unwrap();
+    let view = finish(&env, id);
+    assert_eq!((view.state, env.started().len()), (SwarmState::Failed, 1));
+    assert!(view.why.contains("0.5-hour"), "{}", view.why);
+    let stored = env.store.view(|tx| store::swarm(tx, id)).unwrap().unwrap();
+    assert_eq!(stored.limits(None), limits);
+    let report = result_text(&env.deps(), id).unwrap().unwrap();
+    assert!(report.contains("Workers: 1 of at most 2"), "{report}");
+}
+
+#[test]
+fn legacy_swarms_retain_the_original_default_limits() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    env.config.lock().unwrap().swarm.weekly_share = 7.0;
+    let id = env.begin(vec![step("a")]);
+    // An older writer can still create swarms in a database with the new table.
+    env.store
+        .write_tx::<_, _, crate::store::StoreError>(|tx| {
+            tx.conn()
+                .execute("DELETE FROM swarm_limits WHERE run_id = ?1", [id])?;
+            Ok(())
+        })
+        .unwrap();
+    let read = |db: &Store| {
+        db.view(|tx| store::swarm(tx, id))
+            .unwrap()
+            .unwrap()
+            .limits(Some(9))
+    };
+    let limits = read(&env.store);
+    assert_eq!(limits.max_concurrent, 4);
+    assert_eq!(limits.max_total_workers, 9);
+    assert_eq!(limits.max_awake_ms, 7_200_000);
+    assert_eq!(limits.weekly_share, 7.0);
+
+    // Reading a database from before the additive table existed also works.
+    env.store
+        .write_tx::<_, _, crate::store::StoreError>(|tx| {
+            tx.conn().execute("DROP TABLE swarm_limits", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let old = Store::open_read_only(env.store.path()).unwrap();
+    assert_eq!(read(&old), limits);
+}
