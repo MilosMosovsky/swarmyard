@@ -215,13 +215,18 @@ impl Runner {
             }),
             Err(e) => Err(e),
         };
-        let (result, _outcome, res_err) = agy_result(&stream);
+        let (result, outcome, res_err) = agy_result(&stream);
         if let Some(mut raw) = result {
             raw.push(b'\n');
             let _ = self.stdout.write_all(&raw);
         }
         child_err?;
-        res_err
+        res_err?;
+        match outcome.no_answer() {
+            // Without a refusal, its edits may say enough.
+            Some(why) if outcome.was_refused() => Err(RunnerError::Invalid(format!("agy {why}"))),
+            _ => Ok(()),
+        }
     }
 }
 

@@ -77,7 +77,7 @@ An agent that starts its own subagents does not need a swarm. It asks `plan` whi
    |---|---|
    | Claude Code | Servers and tools in `permissions.allow`, such as `mcp__context7` or `mcp__linear__get_issue`, from your own settings and from a project you trust. Your `ask` and `deny` rules count too. Servers from plugins and claude.ai connectors are not included. |
    | Codex | The servers in `config.toml`: tools marked read-only, and those you set to `approve`. Apps and plugins are not included. |
-   | Antigravity | Servers named in `permissions.allow`, such as `mcp(linear/get_issue)`. If you allow only some tools of a server, a call to another one ends the run. |
+   | Antigravity | Servers named in `permissions.allow`, such as `mcp(linear/get_issue)`. If you allow only some tools of a server, a call to another one ends the run, and `exec` reports a failure if there is no answer. |
 
    A server can act outside your computer, also when the worker itself is read-only. `--no-mcp` leaves only Swarmyard's own. Workers of a [swarm](swarms.md) never get your servers.
 3. **Coordinate**: Agents exchange findings with `post` and `inbox`. Unread messages are also delivered at tool boundaries as `<swarmyard-messages>` blocks.

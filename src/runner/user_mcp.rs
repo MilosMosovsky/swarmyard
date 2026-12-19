@@ -18,14 +18,35 @@ use std::time::{Duration, SystemTime};
 pub(crate) const CODEX_USER_CONFIG: &[&str] = &[
     "-c",
     "notify=[]",
-    // Without their trust the user's hooks do not run. Ours is added later.
-    "-c",
-    "hooks.state={}",
     "-c",
     "sandbox_workspace_write.network_access=false",
     "-c",
     "sandbox_workspace_write.writable_roots=[]",
 ];
+
+/// The hooks the user has trusted in Codex, for a launch that takes it back.
+pub(crate) fn codex_hooks(codex_home: &Path) -> Result<Vec<String>, RunnerError> {
+    let path = codex_home.join("config.toml");
+    let fail = |why: String| {
+        RunnerError::Invalid(format!(
+            "read {}: {why} (--no-mcp runs without it)",
+            path.display()
+        ))
+    };
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(fail(e.to_string())),
+    };
+    let config: toml::Table = raw
+        .parse()
+        .map_err(|e: toml::de::Error| fail(e.message().into()))?;
+    let state = config.get("hooks").and_then(|hooks| hooks.get("state"));
+    let state = state.and_then(|state| state.as_table());
+    Ok(state
+        .map(|s| s.keys().cloned().collect())
+        .unwrap_or_default())
+}
 
 const FILES: &str = "mcp-";
 

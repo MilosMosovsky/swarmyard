@@ -26,11 +26,19 @@ pub(crate) fn codex_hook_override(binary: &Path) -> String {
 
 /// The mailbox for one Codex session: its server and, when the hook is
 /// trusted, the hook that delivers messages. The second value says whether it is.
+/// `untrusted` are hooks of the user that must not run.
 pub(crate) fn codex_mailbox(
     binary: &Path,
     trust_path: &Path,
+    untrusted: &[String],
 ) -> Result<(Vec<String>, bool), RunnerError> {
     let mut args = Vec::new();
+    let off = r#"{enabled=false,trusted_hash=""}"#;
+    let mut state: Vec<String> = untrusted
+        .iter()
+        .filter(|key| *key != TRUST_KEY)
+        .map(|key| format!("{}={off}", toml_quote(key)))
+        .collect();
     let mut set = |value: String| args.extend(["-c".to_string(), value]);
     let trusted = match fs::read(trust_path) {
         Err(e) if e.kind() == ErrorKind::NotFound => false,
@@ -47,14 +55,18 @@ pub(crate) fn codex_mailbox(
                 )));
             }
             set(codex_hook_override(binary));
-            set(format!(
-                "hooks.state={{{}={{trusted_hash={}}}}}",
+            state.push(format!(
+                "{}={{trusted_hash={}}}",
                 toml_quote(TRUST_KEY),
                 toml_quote(hash)
             ));
             true
         }
     };
+    // Codex adds these to the user's own, so one left out would stay trusted.
+    if !state.is_empty() {
+        set(format!("hooks.state={{{}}}", state.join(",")));
+    }
     set(format!(
         "mcp_servers.swarmyard.command={}",
         toml_quote(&binary.to_string_lossy())
@@ -71,8 +83,11 @@ pub(crate) fn codex_mailbox(
 }
 
 impl Runner {
-    pub(crate) fn codex_overrides(&mut self) -> Result<Vec<String>, RunnerError> {
-        let (args, trusted) = codex_mailbox(&self.binary, &self.trust_path())?;
+    pub(crate) fn codex_overrides(
+        &mut self,
+        untrusted: &[String],
+    ) -> Result<Vec<String>, RunnerError> {
+        let (args, trusted) = codex_mailbox(&self.binary, &self.trust_path(), untrusted)?;
         if !trusted {
             let _ = writeln!(
                 self.stderr,

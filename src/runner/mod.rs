@@ -367,7 +367,19 @@ impl Runner {
                 self.child(token, None, cli, &worker)
             }
             "codex" => {
-                let overrides = self.codex_overrides()?;
+                let hooks = if self.user_mcp {
+                    let home = std::env::var_os("CODEX_HOME")
+                        .filter(|dir| !dir.is_empty())
+                        .map(PathBuf::from);
+                    let home = home.map_or_else(
+                        || Ok(lockdown::home_dir()?.join(".codex")),
+                        Ok::<_, RunnerError>,
+                    )?;
+                    user_mcp::codex_hooks(&home)?
+                } else {
+                    Vec::new()
+                };
+                let overrides = self.codex_overrides(&hooks)?;
                 let dir = args::last_value(&worker, &["-C", "--cd"]).unwrap_or(".");
                 self.add_instructions(&PathBuf::from(dir))?;
                 if self.user_mcp {
@@ -864,6 +876,14 @@ mod tests {
         )
         .unwrap();
 
+        guard.remove_env("CODEX_HOME");
+        fs::create_dir(home.join(".codex")).unwrap();
+        fs::write(
+            home.join(".codex/config.toml"),
+            "[hooks.state.\"a.json:stop:0:0\"]\ntrusted_hash = \"sha256:a\"\n",
+        )
+        .unwrap();
+
         for user_mcp in [true, false] {
             let launch = |origin: &str, cli: &str, args: &[String]| {
                 let (mut r, _tmp, _out, _diag) = test_runner();
@@ -895,7 +915,7 @@ mod tests {
             assert_eq!(has("--ignore-user-config"), !user_mcp);
             for kept in [
                 "notify=[]",
-                "hooks.state={}",
+                r#"hooks.state={"a.json:stop:0:0"={enabled=false,trusted_hash=""}}"#,
                 "sandbox_workspace_write.network_access=false",
                 "sandbox_workspace_write.writable_roots=[]",
             ] {
@@ -1069,6 +1089,24 @@ mod tests {
             let base = checkout.file_name().unwrap().to_string_lossy().into_owned();
             assert_eq!(list.contains(&base), !success, "worktree list = {list}");
         }
+    }
+
+    #[test]
+    fn an_empty_agy_answer_after_a_refusal_is_a_failure() {
+        let mut guard = ProcessGuard::acquire();
+        let (mut r, _tmp, out, _diag) = test_runner();
+        let _repo = test_repo(&mut guard);
+        r.exec = Arc::new(|_, _, stdout, _| {
+            writeln!(
+                stdout,
+                r#"{{"event":"result","result":{{"status":"SUCCESS","response":"","denied_actions":[{{"action":"mcp"}}]}}}}"#
+            )?;
+            Ok(ok_status())
+        });
+        let agent = worker_agent(8, "1", "google", "neon-high", "gemini-4-neon-high");
+        let err = r.run("token", &agent, "agy", &[]).unwrap_err().to_string();
+        assert!(err.contains("after it was refused: mcp"), "{err}");
+        assert!(out.to_string_lossy().contains("denied_actions"));
     }
 
     #[test]

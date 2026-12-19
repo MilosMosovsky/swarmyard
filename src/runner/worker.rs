@@ -435,7 +435,7 @@ impl CliWorkers {
         }
         let state = self.db_path.parent().unwrap_or(Path::new("."));
         // Without the trusted hook, messages wait until the worker asks for them.
-        let (mailbox, _trusted) = codex_mailbox(&self.binary, &state.join(TRUST_FILE))?;
+        let (mailbox, _trusted) = codex_mailbox(&self.binary, &state.join(TRUST_FILE), &[])?;
         args.extend(mailbox);
         args.extend([
             "-c".into(),
@@ -948,21 +948,10 @@ fn agy_answer(checked: bool, event: Option<Value>) -> Answer {
         return Err(Some("did not say in which permission mode it runs".into()));
     }
     let structured = Some(event["result"]["structured_output"].take()).filter(|v| !v.is_null());
-    // agy calls it a success when it gave up because it was refused a tool. Its
-    // own explanation recommends to switch off all protection.
-    if outcome.response.trim().is_empty() && structured.is_none() {
-        let refused: Vec<&str> = event["result"]["denied_actions"]
-            .as_array()
-            .map(|list| list.iter().filter_map(|d| d["action"].as_str()).collect())
-            .unwrap_or_default();
-        return Err(Some(if refused.is_empty() {
-            "gave no answer".into()
-        } else {
-            format!(
-                "gave no answer after it was refused: {}",
-                refused.join(", ")
-            )
-        }));
+    if structured.is_none()
+        && let Some(why) = outcome.no_answer()
+    {
+        return Err(Some(why));
     }
     Ok((outcome.response, structured))
 }
