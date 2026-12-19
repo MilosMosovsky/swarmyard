@@ -59,7 +59,9 @@ footer button { min-height: 32px; padding: 0 14px; font-size: 13px; }
 #announce { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
 /* Type */
-h1 { font-size: 26px; font-weight: 680; line-height: 1.15; letter-spacing: -.6px; outline: none; }
+h1 { font-size: 26px; font-weight: 680; line-height: 1.15; letter-spacing: -.6px; }
+/* It has the focus only so that a screen reader starts there. */
+h1:focus-visible { outline: none; }
 .hero h1 { font-size: 36px; font-weight: 700; letter-spacing: -1.1px; }
 .hero .mark { display: block; width: 42px; height: 42px; margin: 0 0 14px -3px; }
 .lead { max-width: 480px; margin-top: 8px; font-size: 15px; color: var(--secondary); }

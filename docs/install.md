@@ -31,7 +31,7 @@ Turn it off in the app under **Settings**, **Automatic updates**, or with `app: 
 
 ## Connect your CLIs
 
-The app opens by itself the first time and shows the coding agents it found. Choose **Set up**; click an agent first to see every change in plain words. If you only installed the app, this also downloads the signed `swarmyard` command to `~/.local/bin`. In a terminal:
+The first time, the app opens **Welcome to Swarmyard**: your plans, a check of your global instructions, a profile that fits, and the setup to confirm. You can do the same by hand. Choose **Set up**; click an agent first to see every change in plain words. If you only installed the app, this also downloads the signed `swarmyard` command to `~/.local/bin`. In a terminal:
 
 ```sh
 swarmyard sync --check      # what is missing, changes nothing

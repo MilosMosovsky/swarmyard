@@ -6,6 +6,10 @@
 
 ### Added
 
+- **Welcome to Swarmyard:** a window that sets everything up the first time the app starts, and once for everybody who updates. It shows your plans, has your cheapest model look for global instructions that get in the way and offers small changes, suggests a profile, and shows the whole setup to adjust before anything is saved. Open it again with **Run setup again** in Config.
+- **Profiles:** Occasional, Power and Ultra set how many agents a swarm may use, for how long, how much of your week, and which jobs get the strongest models. The limits are in the config now, under `swarm.limits`.
+- **The floating card says which model is at work:** the level (Worker, Mid or Frontier), the model and the effort of every agent. While the result is tested, it says which check runs.
+- **Move the floating card** by dragging it; it stays where you put it. Turn it off on the card itself or in Config.
 - **Pause a swarm:** running agents finish, nothing new starts, and it waits until you resume it. In the app, with `swarmyard swarm pause <id>`, or by asking your agent (`swarm_control`).
 - **Write to work in progress** with `swarm_message` or `swarmyard swarm message`: to every agent, to one step, or to the session that started it, also from another session. `swarm_list` shows what is at work. What workers write to the starter now reaches that session and is in `swarm_wait`.
 - **Saved swarms:** keep the plan of a swarm under a name and start it again later, in any project and from any of the three CLIs (`swarm_saved`, or `swarmyard swarm save`, `saved` and `run`). Each is a JSON file in `~/.config/swarmyard/swarms`.
@@ -14,12 +18,14 @@
 
 ### Changed
 
+- The app calls the levels of models Worker, Mid and Frontier. In the config file they are still `light`, `standard` and `frontier`.
 - **Nothing to edit by hand:** Set up now adds its line to an existing `CLAUDE.md` or `GEMINI.md`, and its section to an existing `AGENTS.md`, instead of asking you to. The rest of the file stays, a backup is kept, and removing Swarmyard takes it out again.
 - **Pacer AI picks its own model:** by default it is the cheapest one of the installed provider where you have the biggest plan, such as Haiku with Claude Max. Before, it was always Gemini, and off without Antigravity or without a `chooser` in the config. A config file that still has the old default changes to this a week after the update; any other choice stays. Choosing Automatic yourself before that needs your open sessions restarted.
 - Swarms name cheaper kinds of work: the skill now says what each kind costs, and steps that only find or list things go to light models. The example plan for an audit sent them to the strongest ones.
 
 ### Fixed
 
+- A swarm step that was to change files but changed none is named in the result.
 - Claude Code could start no subagents for the rest of a turn in which it had compacted the conversation: the hook did not see that `plan` had been called.
 - The app no longer says that new work goes elsewhere because the 5-hour window is used a little fast. That was never so: only a 5-hour window at its limit stops new work.
 - Codex plans with a monthly limit, and limits that nobody has used yet, are read. Before, they showed "no account was measured". If a limit is still unknown, the message now says what Codex sent.

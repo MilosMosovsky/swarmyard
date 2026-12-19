@@ -92,7 +92,7 @@ When no provider has room, the swarm pauses, says why and when it goes on, and t
 
 ## Watching and stopping
 
-The live card shows every worker as it joins. The app's **Swarm** page has the steps, the models, and buttons to pause and stop. In a terminal:
+The floating card shows every worker as it joins, with its level, model and effort. Drag it where you want it, or turn it off at its bottom or in Config. The app's **Swarm** page has the steps, the models, and buttons to pause and stop. In a terminal:
 
 ```sh
 swarmyard swarm list

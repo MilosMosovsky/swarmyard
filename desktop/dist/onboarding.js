@@ -3,11 +3,10 @@
 // The onboarding window: three pages and an end. Everything the user chose is
 // kept in the variables below, so a page can be drawn again at any time.
 
-const tierNames = { light: 'Light', standard: 'Standard', frontier: 'Strongest' };
 const taglines = {
   light: 'Cheap and fast',
   standard: 'Everyday work',
-  frontier: 'The hardest jobs. Config calls this level Frontier.',
+  frontier: 'The hardest jobs',
 };
 const planNames = { claude: 'Claude', codex: 'ChatGPT', antigravity: 'Gemini' };
 const jobNames = {
@@ -274,7 +273,7 @@ function profileOption(each) {
   const words = group('grow', name, el('p', 'small', isSuggested ? suggestedReason() : each.about),
     el('p', 'plain', count(at_once, 'agent works', 'agents work') + ' at once, ' + total +
       ' in total. One swarm uses at most ' + weekly_share + '% of your week.'));
-  if (strongest.length) words.append(el('p', 'small', 'Strongest models for: ' + list(strongest).toLowerCase() + '.'));
+  if (strongest.length) words.append(el('p', 'small', 'Frontier models for: ' + list(strongest).toLowerCase() + '.'));
   const option = el('label', 'option');
   option.append(radio, words);
   return option;
@@ -327,7 +326,7 @@ function limitRow(row) {
 function tierRow(tier) {
   const models = (snapshot.levels?.[tier] || []).filter(Boolean);
   return group('row tier', strength(tier), group('grow',
-    group('tier-name', el('strong', '', tierNames[tier]), el('span', 'small', taglines[tier])),
+    group('tier-name', el('strong', '', roles[tier]), el('span', 'small', taglines[tier])),
     el('p', '', models.join(', ') || 'No models yet')));
 }
 
@@ -337,7 +336,7 @@ function jobRow(kind) {
   const row = group('job', name);
   let spoken = jobName(kind);
   if (differs('kinds', kind)) {
-    const usual = tierNames[profile().kinds[kind]];
+    const usual = roles[profile().kinds[kind]];
     name.append(fromProfile(usual));
     spoken += ', changed, ' + profile().name + ': ' + usual;
   }
@@ -349,9 +348,9 @@ function jobRow(kind) {
       render();
     });
     radio.name = 'job-' + kind;
-    radio.setAttribute('aria-label', tierNames[tier]);
+    radio.setAttribute('aria-label', roles[tier]);
     const cell = el('label');
-    cell.title = tierNames[tier];
+    cell.title = roles[tier];
     cell.append(radio);
     row.append(cell);
   }
@@ -359,7 +358,7 @@ function jobRow(kind) {
 }
 
 function jobsTable() {
-  const head = group('job job-head', el('span'), ...tiers.map(tier => el('span', '', tierNames[tier])));
+  const head = group('job job-head', el('span'), ...tiers.map(tier => el('span', '', roles[tier])));
   head.setAttribute('aria-hidden', 'true'); // each choice says its own level
   // Strongest first, in the profile's order: a row stays put when it changes.
   const { kinds } = profile();
