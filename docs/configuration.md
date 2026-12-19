@@ -73,6 +73,16 @@ Two things cannot be done this way, on purpose: turning on paid usage, and putti
 
 New releases are installed by themselves. `app: {auto_update: false}` in the config turns that off; see [Updates](install.md#updates).
 
+## New models
+
+Each release brings the newest models in its default config. Your own config does not change by itself. When a release has a better model for a place in your config, the app shows a card with the places it would change:
+
+- **Switch** puts the new model there. Effort, order, weights and stars stay. The old model is removed when nothing uses it any more. One undo in Config takes all of it back.
+- **No, keep mine** changes nothing, and you are not asked about that model again.
+- Closing the card asks you again when the app starts the next time.
+
+The card comes only when the provider is in use and its CLI offers the model to you. You can also ask your agent; the change is called `adopt_model`. What replaces what is in [`config/model-updates.json`](../config/model-updates.json). The choice of models uses benchmarks by [Artificial Analysis](https://artificialanalysis.ai/).
+
 ## Usage records
 
 Swarmyard keeps a short record of every MCP tool call: the tool, which CLI called it, the project folder, whether it worked, how long it took, and for `plan` the kind, difficulty, model and provider of each step. It never keeps what you asked, prompts, messages, tokens or error texts, and it stays in the local database. Records older than 90 days are deleted when `swarmyard collect` runs. A record that cannot be written never makes a tool call fail or wait.

@@ -1,6 +1,6 @@
 {
   "identifier": "live",
-  "description": "The live card: its own commands, setting up the coding agents, and listening for the live event.",
+  "description": "The live card: its own commands, setting up the coding agents, the answer about a new model, and listening for the live event.",
   "windows": ["live"],
   "permissions": [
     "allow-live-snapshot",
@@ -13,6 +13,9 @@
     "allow-setup-snapshot",
     "allow-setup-close",
     "allow-setup-open",
+    "allow-offer-snapshot",
+    "allow-offer-accept",
+    "allow-offer-close",
     "allow-sync-clis",
     "core:event:allow-listen",
     "core:event:allow-unlisten"

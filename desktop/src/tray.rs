@@ -14,6 +14,7 @@ use crate::config_view::{self, ConfigView};
 use crate::live::{self, LiveState};
 #[cfg(target_os = "macos")]
 use crate::menubar;
+use crate::model_offer;
 use crate::onboarding::{self, OnboardingState};
 use crate::popup::{self, PopupState};
 use crate::refresh;
@@ -444,6 +445,7 @@ fn poll(app: AppHandle) {
                 if let Some(check) = &clis {
                     tell_setup(&app, check);
                 }
+                model_offer::look(&app);
                 update(&app, move |tray| {
                     if tray.epoch == epoch {
                         tray.reading = reading;

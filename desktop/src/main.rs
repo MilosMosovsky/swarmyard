@@ -7,6 +7,7 @@ mod glyph;
 mod live;
 #[cfg(target_os = "macos")]
 mod menubar;
+mod model_offer;
 mod onboarding;
 mod placement;
 mod popup;
@@ -56,6 +57,9 @@ fn main() {
             commands::setup_snapshot,
             commands::setup_close,
             commands::setup_open,
+            commands::offer_snapshot,
+            commands::offer_accept,
+            commands::offer_close,
             commands::onboarding_snapshot,
             commands::onboarding_check,
             commands::onboarding_finish,

@@ -12,6 +12,7 @@ use jiff::Timestamp;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use swarmyard::live::{Group, GroupKind, Live};
+use swarmyard::model_updates::Offer;
 use swarmyard::store::{Store, default_db_path};
 use swarmyard::swarm::SwarmState;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -21,6 +22,8 @@ pub const LABEL: &str = "live";
 const EVENT: &str = "live";
 /// The event that brings the setup card or takes it away.
 const SETUP_EVENT: &str = "setup";
+/// The event that brings the question about a new model or takes it away.
+const OFFER_EVENT: &str = "offer";
 /// The event that takes the popup to the setup.
 const OPEN_SETUP_EVENT: &str = "open-setup";
 /// The event that takes the popup to one swarm.
@@ -35,6 +38,8 @@ pub struct LiveState {
     pub now: Live,
     /// A coding agent that is not set up. Told even when the live card is off.
     pub setup: Option<SetupCard>,
+    /// A new model to say yes or no to. Told even when the live card is off.
+    pub offer: Option<Offer>,
     /// What the page asked for; until then there is nothing to see.
     size: Size,
     /// Its top right corner when the user moved it.
@@ -49,12 +54,26 @@ impl LiveState {
         Self {
             now: nothing(),
             setup: None,
+            offer: None,
             size: (1.0, 1.0),
             corner: read_corner(&corner_file()),
             shown: false,
             on: None,
         }
     }
+}
+
+impl LiveState {
+    /// Whether something waits for an answer on the card.
+    fn asks(&self) -> bool {
+        self.setup.is_some() || self.offer.is_some()
+    }
+}
+
+/// Whether the card is there only for the question about a new model.
+pub fn only_asks(app: &AppHandle) -> bool {
+    let live = &tray::lock(app).live;
+    live.offer.is_some() && live.setup.is_none() && live.now.groups.is_empty()
 }
 
 /// Switches the sign for running swarms on or off.
@@ -145,10 +164,7 @@ pub fn update(app: &AppHandle, live: Live, enabled: bool) {
         if !enabled {
             // Forget what was known: switched on again, the card shows at once.
             state.now = nothing();
-            (
-                false,
-                std::mem::take(&mut state.shown) && state.setup.is_none(),
-            )
+            (false, std::mem::take(&mut state.shown) && !state.asks())
         } else {
             let show = starts(&state.now.groups, &live.groups);
             if !show && state.now.groups == live.groups {
@@ -205,19 +221,52 @@ pub fn setup(app: &AppHandle, card: Option<SetupCard>, start: bool) {
     }
 }
 
-/// Takes the setup card away when the welcome window opens: it does the same job.
-pub fn withdraw_setup(app: &AppHandle) {
-    let hide = {
-        let state = &mut tray::lock(app).live;
-        if state.setup.take().is_none() {
+/// Brings the question about a new model, or takes it away when it is settled.
+/// The page shows it after the setup card.
+pub fn offer(app: &AppHandle, offer: Option<Offer>) {
+    let show = {
+        let mut tray = tray::lock(app);
+        // One thing at a time: it comes when the welcome window is closed.
+        if offer.is_some() && tray.onboarding.holds_card() {
             return;
         }
+        let state = &mut tray.live;
+        if state.offer == offer {
+            return;
+        }
+        let new = state.offer.is_none();
+        state.offer.clone_from(&offer);
+        new && offer.is_some()
+    };
+    let Some(window) = window(app) else { return };
+    if let Err(err) = app.emit_to(LABEL, OFFER_EVENT, offer) {
+        eprintln!("swarmyard-desktop: send the new model: {err}");
+    }
+    if show {
+        place(app, &window);
+        if let Err(err) = window.show() {
+            eprintln!("swarmyard-desktop: show the new model: {err}");
+        }
+    }
+}
+
+/// Takes the cards that ask away when the welcome window opens.
+pub fn withdraw(app: &AppHandle) {
+    let hide = {
+        let state = &mut tray::lock(app).live;
+        if !state.asks() {
+            return;
+        }
+        (state.setup, state.offer) = (None, None);
         // The card stays when a swarm still has it.
         !state.shown
     };
     let Some(window) = window(app) else { return };
     if let Err(err) = app.emit_to(LABEL, SETUP_EVENT, None::<SetupCard>) {
         eprintln!("swarmyard-desktop: take the setup card away: {err}");
+    }
+    if let Err(err) = app.emit_to(LABEL, OFFER_EVENT, None::<Offer>) {
+        eprintln!("swarmyard-desktop: take the new model away: {err}");
     }
     if hide {
         let _ = window.hide();

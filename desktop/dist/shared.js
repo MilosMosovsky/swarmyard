@@ -76,6 +76,34 @@ function label(value) {
   return value.charAt(0).toUpperCase() + value.slice(1).replaceAll('_', ' ');
 }
 
+const taskNames = {
+  mechanical: ['Mechanical edits', 'Renames, formatting'],
+  triage: ['Triage', 'Summaries, sorting logs'],
+  exploration: ['Exploration', 'Code search, test runs'],
+  research: ['Research', 'Find and compare sources'],
+  browser: ['Browser', 'Interact with websites'],
+  implementation: ['Implementation', 'Features, fixes, tests'],
+  docs: ['Documentation', 'Guides, articles, translations'],
+  data: ['Data', 'Queries, spreadsheets, charts'],
+  ui: ['Interface design', 'Layout and visual polish'],
+  review: ['Code review', 'Find defects in changes'],
+  architecture: ['Architecture', 'System design, refactoring'],
+  scientific: ['Scientific work', 'Calculations, statistics'],
+  verification: ['Verification', 'Fact checks'],
+  animation: ['Animation', 'Motion and transitions'],
+  critique: ['Visual review', 'Critique a design'],
+  image: ['Images', 'Make or edit pictures'],
+};
+
+function words(key) {
+  const text = (key || '').replaceAll('-', ' ').replace(/\bxhigh$/, 'x-high');
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function taskName(key) {
+  return Object.hasOwn(taskNames, key) ? taskNames[key][0] : words(key);
+}
+
 function providerLogo(name) {
   const logo = el('img', 'logo');
   logo.alt = '';

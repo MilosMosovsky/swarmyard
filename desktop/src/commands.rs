@@ -2,6 +2,7 @@
 //! and allowed in `capabilities/`, for the popup or for the live card.
 
 use crate::live;
+use crate::model_offer;
 use crate::onboarding;
 use crate::popup;
 use crate::swarm_view::{self, SetupCard};
@@ -12,6 +13,7 @@ use std::collections::BTreeMap;
 use swarmyard::config_edit::{self, ConfigEdit};
 use swarmyard::instructions_check::Check;
 use swarmyard::live::{GroupKind, Live};
+use swarmyard::model_updates::Offer;
 use swarmyard::profiles::Limits;
 use tauri::AppHandle;
 
@@ -156,6 +158,24 @@ pub fn setup_close(app: AppHandle, key: Option<String>) {
 #[tauri::command]
 pub fn setup_open(app: AppHandle) {
     tray::on_main(&app, live::open_setup);
+}
+
+#[tauri::command]
+pub fn offer_snapshot(app: AppHandle) -> Option<Offer> {
+    tray::lock(&app).live.offer.clone()
+}
+
+/// Puts the new model in the config, in the places the card showed.
+#[tauri::command(async)]
+pub fn offer_accept(app: AppHandle, id: String) -> Result<(), String> {
+    model_offer::accept(&app, &id)
+}
+
+/// Closes the card about a new model. `for_good` is a no; else it comes back
+/// when the app starts again.
+#[tauri::command(async)]
+pub fn offer_close(app: AppHandle, id: String, for_good: bool) {
+    model_offer::close(&app, &id, for_good);
 }
 
 /// What the welcome window shows.

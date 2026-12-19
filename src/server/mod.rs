@@ -3283,8 +3283,9 @@ mod tests {
         let cs = connect(env.server(ToolMode::Full)).await;
         let got: AdvisorResult =
             call_ok(&cs, "advise", serde_json::to_value(advisor_req()).unwrap()).await;
-        assert!(
-            got.model == "carbon" || got.model == "hydrogen",
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        assert_eq!(
+            cfg.models[&got.model].provider, "antigravity",
             "chose {:?} after Claude became unavailable",
             got.model
         );
