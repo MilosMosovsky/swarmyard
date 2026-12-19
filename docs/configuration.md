@@ -14,7 +14,7 @@ swarmyard config > ~/.config/swarmyard/config.yaml
 ## Routing table
 
 - **`models`**: each model once, with its `name`, `provider`, `cli_model_id`, the `efforts` it supports, the `quotas` it counts against (default `[weekly]`) and its `use`: `tasks` (the default) or `on_request`, which `plan` never proposes for a step.
-- **`levels`**: three lists, `light`, `standard` and `frontier`, of `{model, effort}`. `auto` follows the difficulty of the step. A model can be in several levels with different efforts.
+- **`levels`**: three lists, `light`, `standard` and `frontier`, of `{model, effort}`. `auto` follows the difficulty of the step: `low` is medium effort, `medium` is high, `ultrahard` is x-high. A model with a `usual_effort` works at that instead, and one higher on an `ultrahard` step; Opus has `medium`. A model can be in several levels with different efforts.
 - **`kinds`**: the lowest level for each kind of task. Every level from there up can be used, and lower ones are preferred while they are under pace. An `ultrahard` step always uses `frontier`.
 - **`cells`**: your own list of models for one kind, or for one kind at one difficulty.
 - **`descriptions`**: what each kind is for, up to 500 characters. Agents and the chooser read them.

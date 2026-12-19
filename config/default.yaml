@@ -6,7 +6,8 @@
 #
 # Three capability levels (`light`, `standard`, `frontier`) list `{model, effort}`
 # entries (`auto` follows the step's difficulty, or a fixed effort the model
-# supports). A task kind names its minimum level under `kinds`; every level at
+# supports). With a `usual_effort` the model works at that effort on `auto`, and
+# one higher only on an `ultrahard` step. A task kind names its minimum level under `kinds`; every level at
 # or above it is eligible, and an `ultrahard` step uses `frontier`. Optional
 # per-task model lists can be pinned under `cells`.
 #
@@ -28,7 +29,7 @@ providers:
 models:
   haiku:    {name: Haiku 5.5,         provider: claude,      cli_model_id: haiku,             efforts: [low, medium, high, xhigh, max], quotas: [weekly]}
   sonnet:   {name: Sonnet 5.5,        provider: claude,      cli_model_id: sonnet,            efforts: [low, medium, high, xhigh, max], quotas: [weekly]}
-  opus:     {name: Opus 5.5,          provider: claude,      cli_model_id: opus,              efforts: [low, medium, high, xhigh, max], quotas: [weekly]}
+  opus:     {name: Opus 5.5,          provider: claude,      cli_model_id: opus,              efforts: [low, medium, high, xhigh, max], usual_effort: medium, quotas: [weekly]}
   fable:    {name: Fable 5.2,         provider: claude,      cli_model_id: fable,             efforts: [low, medium, high, xhigh, max], quotas: [weekly, fable], use: on_request}
   luna:     {name: GPT-6 Luna,        provider: codex,       cli_model_id: gpt-6-luna,        efforts: [low, medium, high, xhigh],      quotas: [weekly]}
   sol:      {name: GPT-6.2 Sol,       provider: codex,       cli_model_id: gpt-6.2-sol,       efforts: [low, medium, high, xhigh],      quotas: [weekly]}

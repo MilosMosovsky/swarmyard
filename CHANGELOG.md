@@ -18,6 +18,7 @@
 
 ### Changed
 
+- **Opus works at medium effort** unless your agent marks a step as `ultrahard`, which gets high. Before, ordinary steps ran at high and ultrahard ones at x-high. Set `usual_effort: high` on the model to have more. Efforts you fixed yourself stay.
 - The app calls the levels of models Worker, Mid and Frontier. In the config file they are still `light`, `standard` and `frontier`.
 - **Nothing to edit by hand:** Set up now adds its line to an existing `CLAUDE.md` or `GEMINI.md`, and its section to an existing `AGENTS.md`, instead of asking you to. The rest of the file stays, a backup is kept, and removing Swarmyard takes it out again.
 - **Pacer AI picks its own model:** by default it is the cheapest one of the installed provider where you have the biggest plan, such as Haiku with Claude Max. Before, it was always Gemini, and off without Antigravity or without a `chooser` in the config. A config file that still has the old default changes to this a week after the update; any other choice stays. Choosing Automatic yourself before that needs your open sessions restarted.

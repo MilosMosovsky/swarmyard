@@ -133,6 +133,10 @@ pub struct ModelConfig {
     pub wrapper: String,
     #[serde(default)]
     pub efforts: Vec<String>,
+    /// What `auto` means for this model, save that an `ultrahard` step gets the
+    /// next higher one. Empty: the difficulty alone decides.
+    #[serde(default)]
+    pub usual_effort: String,
     #[serde(default)]
     pub quotas: Vec<String>,
     #[serde(rename = "use", default)]
@@ -156,7 +160,13 @@ impl ModelConfig {
         if !entry_effort.is_empty() && entry_effort != EFFORT_AUTO {
             return entry_effort.to_string();
         }
-        let target = difficulty_effort(difficulty);
+        let target = match effort_rank(&self.usual_effort) {
+            usual if usual < KNOWN_EFFORTS.len() => {
+                let up = usize::from(difficulty == "ultrahard");
+                KNOWN_EFFORTS[(usual + up).min(KNOWN_EFFORTS.len() - 1)]
+            }
+            _ => difficulty_effort(difficulty),
+        };
         if self.efforts.iter().any(|e| e == target) {
             return target.to_string();
         }
@@ -474,6 +484,8 @@ struct RawModelConfig {
     #[serde(default)]
     efforts: Option<Vec<String>>,
     #[serde(default)]
+    usual_effort: Option<String>,
+    #[serde(default)]
     quotas: Vec<String>,
     #[serde(rename = "use", default)]
     model_use: Option<ModelUse>,
@@ -644,6 +656,20 @@ pub fn split_agy_effort_suffix(cli_model_id: &str) -> Option<(&str, &'static str
         }
     }
     None
+}
+
+/// The usual effort the shipped config gives a CLI model; empty when it gives none.
+fn builtin_usual_effort(provider: &str, cli_model_id: &str) -> String {
+    // Not a `Config`: that is made with this.
+    static BUILTIN: std::sync::OnceLock<RawConfig> = std::sync::OnceLock::new();
+    BUILTIN
+        .get_or_init(|| serde_yaml_ng::from_str(DEFAULT_YAML).unwrap_or_default())
+        .models
+        .values()
+        .flatten()
+        .find(|m| m.provider == provider && m.cli_model_id == cli_model_id)
+        .and_then(|m| m.usual_effort.clone())
+        .unwrap_or_default()
 }
 
 /// The efforts the shipped config lists for a CLI model; empty when it has none.
@@ -854,9 +880,21 @@ impl Config {
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| default_model_name(&id));
 
+            // A file from before this setting, or without it, follows the shipped one.
+            let usual_effort = rm
+                .usual_effort
+                .unwrap_or_else(|| builtin_usual_effort(&rm.provider, &cli_model_id));
+            if !usual_effort.is_empty() && !efforts.contains(&usual_effort) && !efforts.is_empty() {
+                errs.push(format!(
+                    "model {id:?}: usual_effort {usual_effort:?} must be one of {}",
+                    efforts.join(", ")
+                ));
+            }
+
             models.insert(
                 id,
                 ModelConfig {
+                    usual_effort,
                     name,
                     provider: rm.provider,
                     cli_model_id,
@@ -2357,6 +2395,38 @@ cells:
         format!("{} {}", c.key, parts.join(" "))
     }
 
+    /// The one model of the shipped config with a usual effort.
+    fn opus_effort(difficulty: &str) -> String {
+        let high = difficulty == "ultrahard";
+        if high { "high" } else { "medium" }.to_string()
+    }
+
+    #[test]
+    fn a_usual_effort_rises_only_for_the_hardest_steps() {
+        let cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        for diff in DIFFICULTIES {
+            let opus = &cfg.models["opus"];
+            assert_eq!(opus.resolve_effort("auto", diff), opus_effort(diff));
+            // What the user fixed stays.
+            assert_eq!(opus.resolve_effort("xhigh", diff), "xhigh");
+            let sonnet = &cfg.models["sonnet"];
+            assert_eq!(sonnet.resolve_effort("auto", diff), difficulty_effort(diff));
+        }
+        let with = |usual: &str| {
+            let yaml = DEFAULT_YAML.replace("usual_effort: medium", usual);
+            Config::from_yaml(&yaml, "test")
+        };
+        let high = with("usual_effort: high").unwrap();
+        assert_eq!(high.models["opus"].resolve_effort("auto", "medium"), "high");
+        assert_eq!(
+            high.models["opus"].resolve_effort("auto", "ultrahard"),
+            "xhigh"
+        );
+        let off = with("usual_effort: ''").unwrap();
+        assert_eq!(off.models["opus"].resolve_effort("auto", "medium"), "high");
+        assert!(with("usual_effort: huge").is_err());
+    }
+
     #[test]
     fn kind_tier_expands_to_every_model_at_or_above_it() {
         let dir = TempDir::new().unwrap();
@@ -2368,11 +2438,11 @@ cells:
             ),
             (
                 ("exploration", "ultrahard"),
-                "exploration/ultrahard astra:50:xhigh carbon:50:high opus:50:xhigh",
+                "exploration/ultrahard astra:50:xhigh carbon:50:high opus:50:high",
             ),
             (
                 ("review", "medium"),
-                "review/medium astra:50:high carbon:50:high opus:50:high",
+                "review/medium astra:50:high carbon:50:high opus:50:medium",
             ),
             (("ui", "medium"), "ui/medium astra:50:high"),
             (
@@ -2873,7 +2943,9 @@ kinds:
                 if pos < lo {
                     continue;
                 }
-                let eff = if fixed.is_empty() {
+                let eff = if id == "opus" {
+                    opus_effort(diff)
+                } else if fixed.is_empty() {
                     auto_eff.clone()
                 } else {
                     fixed.to_string()
@@ -3013,7 +3085,7 @@ kinds:
                     ));
                 }
                 if caller_origin != "anthropic" {
-                    want.push(("opus".into(), "opus".into(), 50, auto_eff.clone()));
+                    want.push(("opus".into(), "opus".into(), 50, opus_effort(diff)));
                     if diff == "ultrahard" {
                         want.push(("fable".into(), "fable".into(), 1, "xhigh".into()));
                     }

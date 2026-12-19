@@ -937,6 +937,7 @@ fn plan_add_model(
         cli_model_id: cli_model_id.clone(),
         wrapper: crate::config::default_wrapper(provider).to_string(),
         efforts: efforts.clone(),
+        usual_effort: String::new(),
         quotas: quotas.clone(),
         model_use,
     };
@@ -1210,6 +1211,7 @@ fn plan_edit_model(
                 .unwrap_or_else(|| current.cli_model_id.clone()),
             wrapper: current.wrapper.clone(),
             efforts: effective_efforts.to_vec(),
+            usual_effort: current.usual_effort.clone(),
             quotas: current.quotas.clone(),
             model_use: next_use.unwrap_or(current.model_use),
         };
