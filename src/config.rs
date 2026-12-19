@@ -119,6 +119,10 @@ pub struct ModelEntry {
     pub model: String,
     #[serde(default = "default_auto_effort")]
     pub effort: String,
+    /// Goes before the others of its list, also ahead of pace, until its quota
+    /// is used up. Several share the work by pace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prioritize: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,9 +263,14 @@ pub struct Entry {
     pub weight: i32,
     #[serde(default)]
     pub effort: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prioritize: bool,
     #[serde(skip)]
     pub level: String,
 }
+
+/// The weight of a prioritized model while it is chosen: above all others.
+pub const PRIORITY_WEIGHT: i32 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -508,6 +517,8 @@ struct RawCellEntry {
     weight: Option<i32>,
     #[serde(default)]
     effort: String,
+    #[serde(default)]
+    prioritize: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -858,6 +869,7 @@ impl Config {
                             levels.get_mut(t).expect("tier exists").push(ModelEntry {
                                 model: id.clone(),
                                 effort: legacy_entry_effort,
+                                prioritize: false,
                             });
                         }
                     }
@@ -925,6 +937,7 @@ impl Config {
                                 model: e.model,
                                 weight: e.weight.unwrap_or_else(|| default_pin_weight(idx)),
                                 effort: e.effort,
+                                prioritize: e.prioritize,
                                 level: String::new(),
                             })
                             .collect();
@@ -1571,8 +1584,13 @@ impl Config {
                 };
                 Entry {
                     model: e.model.clone(),
-                    weight: e.weight,
+                    weight: if e.prioritize {
+                        PRIORITY_WEIGHT
+                    } else {
+                        e.weight
+                    },
                     effort,
+                    prioritize: e.prioritize,
                     level,
                 }
             })
@@ -1713,9 +1731,13 @@ impl Config {
                     } else {
                         EFFORT_AUTO.to_string()
                     },
+                    prioritize: false,
                 })
                 .collect()
         };
+        for entry in &mut deduped {
+            entry.prioritize = false; // it is about tasks
+        }
         (deduped, last_resort)
     }
 
@@ -1745,6 +1767,7 @@ impl Config {
                 model: e.model.clone(),
                 weight: TIER_WEIGHTS[0],
                 effort,
+                prioritize: false,
                 level,
             });
         }
@@ -1758,6 +1781,7 @@ impl Config {
                     model: e.model.clone(),
                     weight: LAST_RESORT_WEIGHT,
                     effort: effort.clone(),
+                    prioritize: false,
                     level: self
                         .model_level_for_effort(&e.model, &effort)
                         .unwrap_or(ULTRAHARD_TIER)
@@ -1782,9 +1806,13 @@ impl Config {
                 if m.model_use != ModelUse::Tasks {
                     continue;
                 }
+                // Only in the level that was asked for: a stronger one that steps
+                // in does so by pace.
+                let prioritize = le.prioritize && offset == 0;
                 out.push(Entry {
                     model: le.model.clone(),
-                    weight,
+                    weight: if prioritize { PRIORITY_WEIGHT } else { weight },
+                    prioritize,
                     effort: m.resolve_effort(&le.effort, difficulty),
                     level: tier.to_string(),
                 });
@@ -3311,6 +3339,7 @@ kinds: {docs: light}
             .map(|(id, _)| id.clone())
             .unwrap();
         let only = Entry {
+            prioritize: false,
             model: codex,
             weight: 50,
             effort: "high".to_string(),

@@ -190,24 +190,32 @@ struct Pin {
     model: String,
     weight: i32,
     effort: String,
+    prioritize: bool,
+}
+
+/// The last key of a list entry; left out when it is off.
+fn priority_flow(on: bool) -> &'static str {
+    if on { ", prioritize: true" } else { "" }
 }
 
 impl Pin {
     fn flow(&self) -> String {
         format!(
-            "{{model: {}, weight: {}, effort: {}}}",
+            "{{model: {}, weight: {}, effort: {}{}}}",
             scalar(&self.model),
             self.weight,
-            scalar(&self.effort)
+            scalar(&self.effort),
+            priority_flow(self.prioritize)
         )
     }
 }
 
 fn entry_flow(e: &ModelEntry) -> String {
     format!(
-        "{{model: {}, effort: {}}}",
+        "{{model: {}, effort: {}{}}}",
         scalar(&e.model),
-        scalar(&e.effort)
+        scalar(&e.effort),
+        priority_flow(e.prioritize)
     )
 }
 
@@ -692,6 +700,7 @@ fn migrate_joined_models(cfg: &Config, raw: &Value) -> Vec<Plan> {
                         model: e.model.clone(),
                         weight: e.weight,
                         effort: e.effort.clone(),
+                        prioritize: e.prioritize,
                     })
                     .collect();
                 plans.push(Plan {
@@ -792,6 +801,7 @@ fn plan_set_level(cfg: &Config, raw: &Value, level: &str, entries: &[ModelEntry]
         validated.push(ModelEntry {
             model: e.model.clone(),
             effort,
+            prioritize: e.prioritize,
         });
     }
     let mut plans = migrate_legacy_levels(cfg, raw);
@@ -990,6 +1000,7 @@ fn plan_add_model(
             .map(|p| ModelEntry {
                 model: id.clone(),
                 effort: p.effort.clone(),
+                prioritize: false,
             })
             .collect();
         if added.is_empty() {
@@ -1153,6 +1164,7 @@ fn plan_edit_model(
                         ModelEntry {
                             model: e.model.clone(),
                             effort,
+                            prioritize: e.prioritize,
                         }
                     })
                     .filter(|e| seen.insert((e.model.clone(), e.effort.clone())))
@@ -1180,6 +1192,7 @@ fn plan_edit_model(
                             } else {
                                 e.effort.clone()
                             },
+                            prioritize: e.prioritize,
                         })
                         .collect();
                     plans.push(Plan {
@@ -1207,6 +1220,7 @@ fn plan_edit_model(
                             } else {
                                 e.effort.clone()
                             },
+                            prioritize: e.prioritize,
                         })
                         .collect();
                     plans.push(Plan {
@@ -1304,6 +1318,7 @@ fn append_task_and_level_removal_plans(cfg: &Config, model_id: &str, plans: &mut
                         model: e.model.clone(),
                         weight: pin_weight(idx),
                         effort: e.effort.clone(),
+                        prioritize: e.prioritize,
                     })
                     .collect();
                 plans.push(Plan {
@@ -1416,6 +1431,7 @@ fn plan_set_advisors(
             out.push(ModelEntry {
                 model: e.model.clone(),
                 effort,
+                prioritize: false,
             });
         }
         Ok(out)
@@ -1580,6 +1596,7 @@ fn validate_pins(cfg: &Config, models: &[ModelEntry]) -> R<Vec<Pin>> {
             model: pm.model.clone(),
             weight: pin_weight(i),
             effort,
+            prioritize: pm.prioritize,
         });
     }
     Ok(pins)
@@ -2789,6 +2806,7 @@ fn pin_of_node(node: &Node) -> Option<Pin> {
         model: get("model")?,
         weight: get("weight")?.parse().ok()?,
         effort: get("effort")?,
+        prioritize: get("prioritize").is_some_and(|on| on == "true"),
     })
 }
 
@@ -2796,9 +2814,6 @@ fn entry_of_node(node: &Node) -> Option<ModelEntry> {
     let Kind::Map(m) = &node.kind else {
         return None;
     };
-    if m.entries.len() != 2 {
-        return None;
-    }
     let get = |k: &str| -> Option<String> {
         match &m.entries.iter().find(|e| e.key == k)?.value.kind {
             Kind::Scalar(s) => Some(s.clone()),
@@ -2808,6 +2823,7 @@ fn entry_of_node(node: &Node) -> Option<ModelEntry> {
     Some(ModelEntry {
         model: get("model")?,
         effort: get("effort")?,
+        prioritize: get("prioritize").is_some_and(|on| on == "true"),
     })
 }
 
@@ -2818,17 +2834,16 @@ fn pin_of_value(v: &Value) -> Option<Pin> {
         model: get("model")?.as_str()?.to_string(),
         weight: i32::try_from(get("weight")?.as_i64()?).ok()?,
         effort: get("effort")?.as_str()?.to_string(),
+        prioritize: get("prioritize").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
 fn entry_of_value(v: &Value) -> Option<ModelEntry> {
     let m = v.as_mapping()?;
-    if m.len() != 2 {
-        return None;
-    }
     Some(ModelEntry {
         model: m.get("model")?.as_str()?.to_string(),
         effort: m.get("effort")?.as_str()?.to_string(),
+        prioritize: (m.get("prioritize").and_then(Value::as_bool)).unwrap_or(false),
     })
 }
 
@@ -2872,6 +2887,9 @@ fn apply_expected(v: &mut Value, plan: &Plan) -> R<()> {
                         mp.insert("model".into(), p.model.clone().into());
                         mp.insert("weight".into(), i64::from(p.weight).into());
                         mp.insert("effort".into(), p.effort.clone().into());
+                        if p.prioritize {
+                            mp.insert("prioritize".into(), true.into());
+                        }
                         Value::Mapping(mp)
                     }
                 })
@@ -2894,6 +2912,9 @@ fn apply_expected(v: &mut Value, plan: &Plan) -> R<()> {
                         let mut mp = Mapping::new();
                         mp.insert("model".into(), e.model.clone().into());
                         mp.insert("effort".into(), e.effort.clone().into());
+                        if e.prioritize {
+                            mp.insert("prioritize".into(), true.into());
+                        }
                         Value::Mapping(mp)
                     }
                 })

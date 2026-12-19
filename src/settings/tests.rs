@@ -123,6 +123,7 @@ fn advisor_view_matches_contract_i_automatic_and_explicit_lists() {
     cfg.advisor.automatic = false;
     cfg.advisor.who = AdvisorWho::AnyOtherModel;
     cfg.advisor.normal = vec![ModelEntry {
+        prioritize: false,
         model: "sonnet".into(),
         effort: "high".into(),
     }];

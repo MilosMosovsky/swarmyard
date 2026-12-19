@@ -48,6 +48,7 @@ const paths = {
   down: 'M3 6l5 5 5-5',
   choose: 'M5 6l3-3 3 3M5 10l3 3 3-3',
   add: 'M3 8h10M8 3v10',
+  star: 'M8 2l1.8 3.8 4.2.6-3 2.9.7 4.2L8 11.5l-3.7 2 .7-4.2-3-2.9 4.2-.6z',
   remove: 'M3 8h10',
   list: 'M2 3.5h.01M6 3.5h8M2 8h.01M6 8h8M2 12.5h.01M6 12.5h8',
   trash: 'M2 4h12M6 4V2h4v2M4 4l.7 10h6.6L12 4M7 7v4M9 7v4',

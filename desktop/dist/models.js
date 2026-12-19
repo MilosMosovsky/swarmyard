@@ -8,7 +8,7 @@ function editorConfig(config) {
   if (!config || config.error) return config;
   const items = rows => (rows || []).filter(Boolean);
   const entries = rows => items(rows).filter(e => e.model)
-    .map(e => ({ model: e.model, effort: e.effort || 'auto' }));
+    .map(e => ({ model: e.model, effort: e.effort || 'auto', ...(e.prioritize && { prioritize: true }) }));
   return {
     ...config,
     providers: items(config.providers),
@@ -164,6 +164,8 @@ function entryRow(config, slot, entries, pick, index, available) {
   if (!picking && ordered) row.append(el('span', 'ordinal', place + 1));
   const identity = modelIdentity(model);
   row.append(identity);
+  const tasks = page.page !== 'advisor'; // who is asked for advice has no such choice
+  if (pick.prioritize && tasks) identity.querySelector('.identity').append(el('span', 'first', 'Prioritized'));
   const key = action => picking ? action + '-pick-' + pick.model : rowKey(slot, pick, action);
   const effort = pick.effort || 'auto';
   const values = available || availableEfforts(model, entries.filter((_, i) => i !== index));
@@ -174,7 +176,7 @@ function entryRow(config, slot, entries, pick, index, available) {
         at.efforts.set(model.id, value);
         menu.title = effortName(value);
       } else {
-        const updated = { model: pick.model, effort: value };
+        const updated = { ...pick, effort: value };
         changeList(config, slot, entries.map((p, i) => i === index ? updated : p), rowKey(slot, updated));
       }
     });
@@ -187,6 +189,17 @@ function entryRow(config, slot, entries, pick, index, available) {
       changeList(config, slot, [...entries, entry], model.efforts?.length ? rowKey(slot, entry) : 'add-' + slot);
     }));
     return row;
+  }
+  if (tasks) {
+    const on = !!pick.prioritize;
+    const first = rowAction(key('first'), 'star', 'Prioritize ' + name, () => {
+      const updated = { model: pick.model, effort: pick.effort };
+      if (!on) updated.prioritize = true;
+      changeList(config, slot, entries.map((p, i) => i === index ? updated : p), key('first'));
+    });
+    first.title = on ? 'Prioritized. Click to choose by pace again' : 'Prioritize: use it even ahead of pace';
+    first.setAttribute('aria-pressed', String(on));
+    row.append(first);
   }
   const rest = entries.filter((_, i) => i !== index);
   if (ordered && visible.length > 1) {
@@ -223,6 +236,7 @@ function entryRow(config, slot, entries, pick, index, available) {
 }
 
 const autoHint = 'Auto matches effort to the difficulty of the task.';
+const firstHint = 'The star prioritizes a model: it goes first even when it’s used too fast, until its quota is used up.';
 
 function listEditor(config, slot, title, head) {
   const entries = entriesFor(config, at, slot);
@@ -238,6 +252,7 @@ function listEditor(config, slot, title, head) {
     if (shown(config, entry)) box.append(entryRow(config, slot, entries, entry, i));
   }
   if (entries.length && !entries.some(e => shown(config, e))) box.append(hint('None of the models chosen here are installed on this Mac.'));
+  if (at.page !== 'advisor' && entries.some(e => shown(config, e))) box.append(hint(firstHint));
   if (!title) {
     if (!head) {
       add.classList.add('more');

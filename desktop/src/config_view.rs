@@ -331,6 +331,7 @@ fn from_config(path: String, cfg: &Config) -> ConfigView {
                         .map(|e| ModelEntry {
                             model: e.model.clone(),
                             effort: e.effort.clone(),
+                            prioritize: e.prioritize,
                         })
                         .collect(),
                 })
@@ -732,6 +733,7 @@ mod tests {
     #[test]
     fn the_effort_decides_the_level_of_a_model_in_two() {
         let entry = |model: &str, effort: &str| ModelEntry {
+            prioritize: false,
             model: model.to_string(),
             effort: effort.to_string(),
         };
@@ -912,6 +914,7 @@ advisor:
         assert_eq!(
             cv.advisor.normal,
             vec![ModelEntry {
+                prioritize: false,
                 model: "fast".into(),
                 effort: "high".into()
             }]
@@ -919,6 +922,7 @@ advisor:
         assert_eq!(
             cv.advisor.last_resort,
             vec![ModelEntry {
+                prioritize: false,
                 model: "deep".into(),
                 effort: "xhigh".into()
             }]

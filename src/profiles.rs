@@ -61,6 +61,7 @@ pub fn missing_own_models(cfg: &Config) -> Vec<OwnModels> {
         Some(ModelEntry {
             model: same.0.clone(),
             effort: entry.effort.clone(),
+            prioritize: entry.prioritize,
         })
     };
     (SHIPPED.cells.iter())
@@ -89,6 +90,7 @@ pub fn with_own_models(cfg: &Config) -> Config {
                 model: m.model,
                 weight,
                 effort: m.effort,
+                prioritize: m.prioritize,
                 level: String::new(),
             })
             .collect();

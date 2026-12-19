@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::ConfigReloader;
+use crate::config::PRIORITY_WEIGHT;
 use std::sync::Arc;
 
 /// Hand-written, block style, with comments, a null provider, a block-style model.
@@ -1116,6 +1117,7 @@ fn pin_edit(models: &[(&str, &str)]) -> ConfigEdit {
         models: models
             .iter()
             .map(|(m, e)| PinModel {
+                prioritize: false,
                 model: m.to_string(),
                 effort: e.to_string(),
             })
@@ -1686,6 +1688,52 @@ fn a_profile_preserves_custom_settings_and_has_one_undo() {
     undo(&f.path).unwrap();
     assert_eq!(f.text(), source);
     assert!(!can_undo(&f.path));
+}
+
+#[test]
+fn a_priority_is_written_kept_and_taken_back() {
+    let on = |cfg: &Config, level: &str| -> Vec<String> {
+        (cfg.levels[level].iter())
+            .filter(|e| e.prioritize)
+            .map(|e| e.model.clone())
+            .collect()
+    };
+    let level = |extra: &str| {
+        format!(
+            r#"{{"op":"set_level","level":"light","entries":[{{"model":"haiku","effort":"auto"}},{{"model":"luna","effort":"auto"{extra}}},{{"model":"neon","effort":"medium"}}]}}"#
+        )
+    };
+    let f = fixture(DEFAULT_YAML);
+    f.edit(&level(r#","prioritize":true"#)).unwrap();
+    assert!(
+        f.text()
+            .contains("- {model: luna, effort: auto, prioritize: true}")
+    );
+    assert_eq!(on(&f.cfg(), "light"), ["luna"]);
+    // Other edits leave it, on a line of any style.
+    let odd = f.text().replace(
+        "- {model: luna, effort: auto, prioritize: true}",
+        "- model: luna  # mine\n      effort: auto\n      prioritize: true",
+    );
+    let g = fixture(&odd);
+    g.edit(r#"{"op":"apply_profile","profile":"power"}"#)
+        .unwrap();
+    g.edit(r#"{"op":"set_level","level":"light","entries":[{"model":"haiku","effort":"low"},{"model":"luna","effort":"auto","prioritize":true},{"model":"neon","effort":"medium"}]}"#).unwrap();
+    assert!(g.text().contains("# mine") && on(&g.cfg(), "light") == ["luna"]);
+    g.edit(&level("")).unwrap();
+    assert!(on(&g.cfg(), "light").is_empty());
+    f.edit(&level("")).unwrap();
+    assert!(on(&f.cfg(), "light").is_empty());
+
+    // In a job's own list, which keeps its order.
+    f.edit(r#"{"op":"set_pins","kind":"critique","difficulty":"default","models":[{"model":"astra","effort":"auto"},{"model":"opus","effort":"auto","prioritize":true}]}"#).unwrap();
+    let list = &f.cfg().cells["critique"]["default"];
+    assert_eq!(
+        (list[0].model.as_str(), list[0].prioritize),
+        ("astra", false)
+    );
+    assert_eq!((list[1].model.as_str(), list[1].prioritize), ("opus", true));
+    assert_eq!(pins(&f.cfg(), "critique", "low")[1].1, PRIORITY_WEIGHT);
 }
 
 #[test]

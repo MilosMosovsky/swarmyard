@@ -1,6 +1,6 @@
 //! Routing cell resolution and step-by-step model selection.
 
-use crate::config::{Cell, Config, ConfigError, Entry};
+use crate::config::{Cell, Config, ConfigError, Entry, PRIORITY_WEIGHT};
 use crate::pace::{Assessment, Choice, Input, ProviderState, Use, assess};
 use jiff::Timestamp;
 use schemars::JsonSchema;
@@ -94,6 +94,8 @@ struct ModelState {
     ahead: f64,
     speed: f64,
     depleted: bool,
+    /// Nothing but the reserve is left.
+    spent: bool,
     free_at: Option<Timestamp>,
     /// At a provider limit: running it would need paid usage.
     limit: bool,
@@ -102,8 +104,14 @@ struct ModelState {
 }
 
 impl ModelState {
-    fn eligible(&self) -> bool {
-        self.state == ProviderState::Fresh && !self.depleted && !self.limit
+    /// A prioritized model need not keep to the pace, only to its quota.
+    fn eligible(&self, entry: &Entry) -> bool {
+        let ahead = if entry.prioritize {
+            self.spent
+        } else {
+            self.depleted
+        };
+        self.state == ProviderState::Fresh && !ahead && !self.limit
     }
 }
 
@@ -116,6 +124,7 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
                 ahead: 0.0,
                 speed: 0.0,
                 depleted: false,
+                spent: false,
                 free_at: None,
                 limit: false,
                 why: as_state
@@ -132,6 +141,7 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
                 ahead: 0.0,
                 speed: 0.0,
                 depleted: false,
+                spent: false,
                 free_at: None,
                 limit: false,
                 why: as_state
@@ -150,6 +160,7 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
         ahead: f64::NEG_INFINITY,
         speed: f64::INFINITY,
         depleted: false,
+        spent: false,
         free_at: None,
         limit: false,
         why: String::new(),
@@ -182,6 +193,7 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
                 ahead: 0.0,
                 speed: 0.0,
                 depleted: false,
+                spent: false,
                 free_at: None,
                 limit: false,
                 why: format!("no {quota} reading"),
@@ -194,6 +206,7 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
                 ahead: 0.0,
                 speed: 0.0,
                 depleted: false,
+                spent: false,
                 free_at: None,
                 limit: false,
                 why: format!("no {quota} reading"),
@@ -202,6 +215,7 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
         }
         st.ahead = st.ahead.max(q.ahead);
         st.speed = st.speed.min(q.speed);
+        st.spent |= q.spent();
         if q.depleted() {
             st.depleted = true;
             if let Some(t) = q.free_at(as_state.now)
@@ -311,7 +325,7 @@ pub fn plan_cells(input: &Input<'_>, steps: &[Step], cells: &[Cell]) -> Result<O
 fn options(cfg: &Config, as_state: &Assessment, cell: &Cell) -> Vec<ModelOption> {
     let mut band = 0;
     for e in &cell.entries {
-        if e.weight > band && eval_model(as_state, cfg, &e.model).eligible() {
+        if e.weight > band && eval_model(as_state, cfg, &e.model).eligible(e) {
             band = e.weight;
         }
     }
@@ -319,7 +333,7 @@ fn options(cfg: &Config, as_state: &Assessment, cell: &Cell) -> Vec<ModelOption>
     let mut max_speed = f64::NEG_INFINITY;
     for e in &cell.entries {
         let st = eval_model(as_state, cfg, &e.model);
-        if e.weight != band || !st.eligible() {
+        if e.weight != band || !st.eligible(e) {
             continue;
         }
         if st.speed > max_speed {
@@ -501,12 +515,21 @@ fn pick(
     for w in weights_desc(&known) {
         let band = with_weight(&known, w);
         if let Some(chosen) = next_eligible(&band, &states, cursor) {
-            let mut reason = format!(
-                "{}: {} (band {w})",
-                chosen.model,
-                pace_note(states[&chosen.model].speed, states[&chosen.model].ahead)
-            );
-            if w != top {
+            let st = &states[&chosen.model];
+            let place = if chosen.prioritize {
+                "prioritized".to_string()
+            } else {
+                format!("band {w}")
+            };
+            let pace = if chosen.prioritize && st.depleted {
+                format!("{:.1} points ahead of pace", st.ahead)
+            } else {
+                pace_note(st.speed, st.ahead)
+            };
+            let mut reason = format!("{}: {pace} ({place})", chosen.model);
+            if top == PRIORITY_WEIGHT && !chosen.prioritize {
+                reason.push_str("; nothing but the reserve is left for the prioritized one");
+            } else if w != top {
                 reason.push_str("; higher bands ahead of pace");
             }
             let mut a = empty_assignment();
@@ -567,7 +590,7 @@ fn next_eligible<'a>(
 ) -> Option<&'a Entry> {
     let max_speed = band
         .iter()
-        .filter(|e| states[&e.model].eligible())
+        .filter(|e| states[&e.model].eligible(e))
         .map(|e| states[&e.model].speed)
         .reduce(f64::max)?;
     let mut start = 0;
@@ -579,7 +602,7 @@ fn next_eligible<'a>(
     for k in 0..band.len() {
         let e = band[(start + k) % band.len()];
         let st = &states[&e.model];
-        if st.eligible() && in_speed_tie(st.speed, max_speed) {
+        if st.eligible(e) && in_speed_tie(st.speed, max_speed) {
             return Some(e);
         }
     }
@@ -901,18 +924,21 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
                 "default".to_string(),
                 vec![
                     Entry {
+                        prioritize: false,
                         model: "sol".to_string(),
                         weight: 50,
                         effort: "high".to_string(),
                         level: String::new(),
                     },
                     Entry {
+                        prioritize: false,
                         model: "neon".to_string(),
                         weight: 50,
                         effort: "high".to_string(),
                         level: String::new(),
                     },
                     Entry {
+                        prioritize: false,
                         model: "sonnet".to_string(),
                         weight: 20,
                         effort: "high".to_string(),
@@ -931,6 +957,74 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
         let out = plan(&input, &steps("solonly", "low", 3)).unwrap();
         let picked: Vec<&str> = out.assignments.iter().map(|a| a.model.as_str()).collect();
         assert_eq!(picked, vec!["sol", "sol", "sonnet"]);
+    }
+
+    #[test]
+    fn a_prioritized_model_goes_first_until_its_quota_is_used_up() {
+        let mut cfg = load_cfg();
+        let entry = |model: &str, weight, prioritize| Entry {
+            model: model.to_string(),
+            weight,
+            effort: "high".to_string(),
+            prioritize,
+            level: String::new(),
+        };
+        // `sol` comes second, and at half the week it is ahead of pace or not.
+        let picked = |cfg: &Config, used: f64| {
+            let input = world(
+                cfg,
+                vec![
+                    ok_reading("codex", vec![win("weekly", "", used, 0.5)]),
+                    ok_reading("claude", vec![win("weekly", "1", 10.0, 0.5)]),
+                ],
+            );
+            let out = plan(&input, &steps("own", "low", 1)).unwrap();
+            assert_eq!(out.options[0].len(), 1, "{:?}", out.options);
+            let a = out.assignments[0].clone();
+            assert!(a.warning.is_empty() && !a.fallback, "{a:?}");
+            (a.model, a.reason)
+        };
+        let with = |cfg: &mut Config, first: bool| {
+            let list = vec![entry("sonnet", 50, false), entry("sol", 20, first)];
+            let by = BTreeMap::from([("default".to_string(), list)]);
+            cfg.cells.insert("own".to_string(), by);
+        };
+        with(&mut cfg, false);
+        assert_eq!(picked(&cfg, 10.0).0, "sonnet");
+        with(&mut cfg, true);
+        assert_eq!(picked(&cfg, 10.0).0, "sol");
+        let (model, reason) = picked(&cfg, 80.0);
+        assert_eq!(model, "sol");
+        assert!(
+            reason.contains("points ahead of pace (prioritized)"),
+            "{reason}"
+        );
+        // At the limit, and at the reserve before it, the next one steps in.
+        assert_eq!(picked(&cfg, 96.0).0, "sonnet");
+        cfg.providers.get_mut("codex").unwrap().reserve = Some(25.0);
+        let (model, reason) = picked(&cfg, 80.0);
+        assert_eq!(model, "sonnet");
+        assert!(reason.contains("the reserve is left"), "{reason}");
+    }
+
+    #[test]
+    fn a_priority_counts_only_in_the_level_that_was_asked_for() {
+        let mut cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let list = cfg.levels.get_mut("frontier").unwrap();
+        list.iter_mut()
+            .find(|e| e.model == "opus")
+            .unwrap()
+            .prioritize = true;
+        let first = |kind: &str| {
+            let cell = cfg.cell(kind, "medium").unwrap();
+            (cell.entries.iter())
+                .filter(|e| e.prioritize)
+                .map(|e| e.model.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(first("review"), ["opus"]);
+        assert!(first("implementation").is_empty() && first("triage").is_empty());
+        assert_eq!(first("critique"), ["astra"]);
     }
 
     #[test]
@@ -1569,12 +1663,14 @@ kinds: {review: frontier}
                 "default".to_string(),
                 vec![
                     Entry {
+                        prioritize: false,
                         model: "fable".to_string(),
                         weight: 50,
                         effort: "high".to_string(),
                         level: String::new(),
                     },
                     Entry {
+                        prioritize: false,
                         model: "sol".to_string(),
                         weight: 50,
                         effort: "high".to_string(),

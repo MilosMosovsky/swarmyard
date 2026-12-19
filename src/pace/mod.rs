@@ -102,6 +102,13 @@ impl QuotaPace {
         self.known && self.ahead > self.slack
     }
 
+    /// Whether all that may be used is used: the rest is the reserve.
+    pub fn spent(&self) -> bool {
+        (self.accounts.iter())
+            .filter(|a| a.pooled)
+            .all(|a| a.used + self.pending >= self.target)
+    }
+
     /// When a quota that is at its limit resets. With several accounts in the pool
     /// nobody knows which one a step will use, so one full account is enough.
     pub fn stopped_until(&self) -> Option<Timestamp> {

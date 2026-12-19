@@ -18,7 +18,8 @@
 
 ### Changed
 
-- **Design work goes to GPT-6.3 Astra** by default: interface design, animation and visual review, with Opus when Astra is out of quota, ahead of pace or not installed. The profiles set this too, unless you chose models for these jobs yourself.
+- **Design work goes to GPT-6.3 Astra** by default: interface design, animation and visual review, with Opus when Astra is out of quota or not installed. The profiles set this too, unless you chose models for these jobs yourself.
+- **Prioritize a model** with the star beside it, in any level or in a task's own list. It goes first even when it is ahead of pace, until its quota is used up; the reserve stays yours. Several starred models share the work. Astra has the star for design work; take it off to choose by pace.
 - **New job: images.** Making and editing pictures goes to Codex, then to Gemini. Claude never gets it, as it cannot make images.
 - **Opus works at medium effort** unless your agent marks a step as `ultrahard`, which gets high. Before, ordinary steps ran at high and ultrahard ones at x-high. Set `usual_effort: high` on the model to have more. Efforts you fixed yourself stay.
 - The app calls the levels of models Worker, Mid and Frontier. In the config file they are still `light`, `standard` and `frontier`.

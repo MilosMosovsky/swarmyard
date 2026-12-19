@@ -440,9 +440,20 @@ function words(key) {
 
 // Keep summaries short even when the editor holds dozens of entries.
 function order(config, picks, joiner = ', then ') {
+  // Prioritized ones go first, whatever their place.
+  picks = [...picks].sort((a, b) => !!b.prioritize - !!a.prioritize);
   const names = picks.slice(0, 2).map(p => entryName(config, p));
   if (picks.length > 2) names.push(picks.length - 2 + ' more');
   return names.join(joiner);
+}
+
+// What the prioritized models of a list do, or ''.
+function prioritized(config, picks) {
+  const names = picks.filter(p => p.prioritize && canWork(config, p))
+    .map(p => findModel(config, p.model).name || p.model);
+  if (!names.length) return '';
+  return names.length === 1 ? names[0] + ' goes first, even when it’s used too fast, until its quota is used up.'
+    : list(names) + ' go first and share the work, even when used too fast, until their quota is used up.';
 }
 
 function levelRule(config, tier) {
@@ -452,6 +463,8 @@ function levelRule(config, tier) {
     ? 'Without a Frontier model, Frontier tasks and ultrahard jobs can’t run unless they have their own list.'
     : 'No model can take these tasks. Add one here or at a stronger level.';
   if (first !== tier) return label(first) + ' takes these tasks until ' + label(tier) + ' has a model in use.';
+  const leads = prioritized(config, levelEntries(config, tier));
+  if (leads) return leads + ' Then pace decides.' + (next ? ' If all are used too fast, ' + label(next) + ' steps in.' : '');
   return 'Models with some to spare go first.' + (next ? ' If all are used too fast, ' + label(next) + ' steps in.' : '');
 }
 
@@ -459,6 +472,8 @@ function listRule(config, picks) {
   const active = picks.filter(p => canWork(config, p));
   if (!active.length) return 'No model in this list can work now. Turn on a provider or add another model.';
   if (active.length === 1) return 'Only ' + entryName(config, active[0]) + ' does this, even when it’s used too fast.';
+  const first = prioritized(config, active);
+  if (first) return first + ' Then the others are tried in order.';
   return 'Models are tried in order. If all are used too fast, the one closest to on track does it.';
 }
 

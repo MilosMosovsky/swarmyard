@@ -412,15 +412,18 @@ kinds:
         cfg.advisor.automatic = false;
         cfg.advisor.normal = vec![
             ModelEntry {
+                prioritize: false,
                 model: "carbon".into(),
                 effort: "auto".into(),
             },
             ModelEntry {
+                prioritize: false,
                 model: "sonnet".into(),
                 effort: "high".into(),
             },
         ];
         cfg.advisor.last_resort = vec![ModelEntry {
+            prioritize: false,
             model: "fable".into(),
             effort: "auto".into(),
         }];

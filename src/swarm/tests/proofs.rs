@@ -273,6 +273,7 @@ fn a_step_that_must_wait_does_not_hold_up_the_others() {
             std::collections::BTreeMap::from([(
                 "default".into(),
                 vec![crate::config::Entry {
+                    prioritize: false,
                     model: codex_model,
                     weight: 50,
                     effort: "high".into(),

@@ -31,6 +31,11 @@ pub struct Difference {
     pub new: String,
 }
 
+fn entry_words(model: &str, effort: &str, prioritize: bool) -> String {
+    let first = if prioritize { ", prioritized" } else { "" };
+    format!("{model} ({effort}{first})")
+}
+
 fn setting(what: impl Into<String>, value: impl Into<String>) -> Setting {
     Setting {
         what: what.into(),
@@ -85,7 +90,7 @@ fn format_entries(entries: &[ModelEntry]) -> String {
     } else {
         entries
             .iter()
-            .map(|e| format!("{} ({})", e.model, e.effort))
+            .map(|e| entry_words(&e.model, &e.effort, e.prioritize))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -141,7 +146,7 @@ pub fn describe(cfg: &Config) -> Vec<Setting> {
         for (difficulty, entries) in cfg.cells.get(&kind).into_iter().flatten() {
             let models: Vec<String> = by_preference(entries)
                 .iter()
-                .map(|e| format!("{} ({})", e.model, e.effort))
+                .map(|e| entry_words(&e.model, &e.effort, e.prioritize))
                 .collect();
             out.push(setting(
                 format!("Task {kind}: pinned models ({difficulty})"),

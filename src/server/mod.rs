@@ -2404,12 +2404,14 @@ mod tests {
                 DEFAULT_DIFFICULTY.to_string(),
                 vec![
                     Entry {
+                        prioritize: false,
                         model: "sonnet".to_string(),
                         weight: 50,
                         effort: "high".to_string(),
                         level: String::new(),
                     },
                     Entry {
+                        prioritize: false,
                         model: "opus".to_string(),
                         weight: 50,
                         effort: "high".to_string(),
@@ -2460,12 +2462,14 @@ mod tests {
                 DEFAULT_DIFFICULTY.to_string(),
                 vec![
                     Entry {
+                        prioritize: false,
                         model: "sol".to_string(),
                         weight: 50,
                         effort: "high".to_string(),
                         level: String::new(),
                     },
                     Entry {
+                        prioritize: false,
                         model: "opus".to_string(),
                         weight: 20,
                         effort: "high".to_string(),
@@ -2621,6 +2625,7 @@ mod tests {
                 BTreeMap::from([(
                     DEFAULT_DIFFICULTY.to_string(),
                     vec![Entry {
+                        prioritize: false,
                         model: id.to_string(),
                         weight: 50,
                         effort: "high".to_string(),

@@ -91,15 +91,17 @@ descriptions:
   verification: high-consequence factual checks
 
 # Jobs with models of their own, in order: the next one steps in only when those
-# before it are out of quota, ahead of pace or not installed. Claude cannot make
+# before it are out of quota, ahead of pace or not installed. A model with
+# `prioritize: true`, here or under `levels`, goes before the others of its list
+# also when it is ahead of pace, until its quota is used up. Claude cannot make
 # pictures, so nothing else stands in for `image`.
 cells:
   ui:
-    default: [{model: astra, effort: auto}, {model: opus, effort: auto}]
+    default: [{model: astra, effort: auto, prioritize: true}, {model: opus, effort: auto}]
   animation:
-    default: [{model: astra, effort: auto}, {model: opus, effort: auto}]
+    default: [{model: astra, effort: auto, prioritize: true}, {model: opus, effort: auto}]
   critique:
-    default: [{model: astra, effort: auto}, {model: opus, effort: auto}]
+    default: [{model: astra, effort: auto, prioritize: true}, {model: opus, effort: auto}]
   image:
     default: [{model: sol, effort: medium}, {model: hydrogen, effort: high}]
 
