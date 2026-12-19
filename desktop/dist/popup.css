@@ -54,8 +54,6 @@ nav button[aria-pressed="true"], nav button[aria-pressed="true"]:hover {
 main { min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
 #content { display: flow-root; padding: 0 17px; }
 section { padding: 15px 0; }
-.together { padding: 11px 0; border-bottom: 1px solid var(--hairline); }
-.together strong { font-weight: 620; }
 section + section { border-top: 1px solid var(--hairline); }
 .row { justify-content: space-between; gap: 6px; }
 .name { gap: 7px; min-width: 0; }
@@ -72,39 +70,257 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
 .warm { --tone: var(--warning); --fill: var(--warning); }
 .hot { --tone: var(--danger); --fill: var(--danger); }
 .dim { --tone: var(--secondary); --fill: var(--switch); }
-.forecast { font-size: 14px; font-weight: 580; line-height: 1.35; letter-spacing: -.2px; white-space: nowrap; }
-.forecast small { margin-left: 6px; font-size: 12px; font-weight: 400; letter-spacing: 0; color: var(--secondary); }
+/* The banner: how long all providers together last, under the sky of the hour. */
+.scenery { position: absolute; width: 0; height: 0; }
+.f-far { fill: var(--far); }
+.f-front { fill: var(--front); }
+.f-haze { fill: var(--haze); }
+.f-middle { fill: var(--middle); }
+.f-near { fill: var(--near); }
+.f-stars { fill: var(--stars); }
+.f-sun { fill: var(--sun); }
+.f-water { fill: var(--water); }
+.s-contour { stroke: var(--contour); }
+.s-sky-ink { stroke: var(--sky-ink); }
+.s-stars { stroke: var(--stars); }
+.s-sun { stroke: var(--sun); }
+.grain { mix-blend-mode: soft-light; }
+.sky {
+  --sky-start: #d6eafa;
+  --sky-mid: #cce5fb;
+  --sky-end: #f4dfc6;
+  --sky-ink: #142e49;
+  --sky-sub: #174878;
+  --sun: #fff7d9;
+  --haze: #ffdb9f;
+  --stars: #fff;
+  --far: #aecce1;
+  --middle: #8bb3d2;
+  --near: #6897bf;
+  --front: #4879a6;
+  --water: #d5e9f4;
+  --contour: #f3f9ff;
+}
+.sky.day {
+  --sky-start: #dbeefc;
+  --sky-mid: #d2eafb;
+  --sky-end: #a8d1ef;
+  --sun: #fffdf0;
+  --haze: #fff1ce;
+  --far: #a9cce2;
+  --middle: #87b2d2;
+  --near: #6597be;
+  --front: #4779a3;
+}
+.sky.dusk {
+  --sky-start: #e3eaf3;
+  --sky-mid: #d8e2ee;
+  --sky-end: #edb48e;
+  --sky-ink: #20344c;
+  --sky-sub: #304d6c;
+  --sun: #fff3cf;
+  --haze: #ffae72;
+  --far: #b9b9bd;
+  --middle: #919fae;
+  --near: #70869f;
+  --front: #506b89;
+  --water: #f3ddcb;
+}
+.sky.night {
+  --sky-start: #d6e3f1;
+  --sky-mid: #c4d6eb;
+  --sky-end: #58799c;
+  --sky-ink: #182f4b;
+  --sky-sub: #223c5b;
+  --sun: #f6f9ff;
+  --haze: #8eadd3;
+  --far: #89a2bc;
+  --middle: #637f9e;
+  --near: #456283;
+  --front: #304d6e;
+  --water: #a4b9d1;
+}
+@media (prefers-color-scheme: dark) {
+  .sky {
+    --sky-start: #253f62;
+    --sky-mid: #355777;
+    --sky-end: #829ab0;
+    --sky-ink: #f7fbff;
+    --sky-sub: #d6ebff;
+    --sun: #ffdaaa;
+    --haze: #ffc58c;
+    --stars: #e1f1ff;
+    --far: #7897b2;
+    --middle: #527796;
+    --near: #365b7b;
+    --front: #23415f;
+    --water: #9abacc;
+    --contour: #c3d9ee;
+  }
+  .sky.day {
+    --sky-start: #25466b;
+    --sky-mid: #315978;
+    --sky-end: #709dbd;
+    --sun: #ffedc5;
+    --haze: #ffdfa8;
+    --far: #8dafc6;
+    --middle: #648ca9;
+    --near: #436e90;
+    --front: #2b5276;
+    --sky-ink: #f7fbff;
+    --sky-sub: #d6ebff;
+    --stars: #e1f1ff;
+    --water: #9abacc;
+    --contour: #c3d9ee;
+  }
+  .sky.dusk {
+    --sky-start: #293d56;
+    --sky-mid: #354c65;
+    --sky-end: #9a7f75;
+    --sky-sub: #d9e8f7;
+    --sun: #ffcc98;
+    --haze: #ffb579;
+    --far: #8a8f9e;
+    --middle: #626f83;
+    --near: #425773;
+    --front: #283e58;
+    --water: #a3afbf;
+    --sky-ink: #f7fbff;
+    --stars: #e1f1ff;
+    --contour: #c3d9ee;
+  }
+  .sky.night {
+    --sky-start: #1e3049;
+    --sky-mid: #243e5c;
+    --sky-end: #395570;
+    --sky-sub: #c9dff5;
+    --sun: #e4efff;
+    --haze: #799ac0;
+    --far: #466789;
+    --middle: #344f70;
+    --near: #273f5b;
+    --front: #182f47;
+    --water: #7793b2;
+    --sky-ink: #f7fbff;
+    --stars: #e1f1ff;
+    --contour: #c3d9ee;
+  }
+}
+.sky {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  height: 62px;
+  margin: 12px -5px 2px;
+  padding-left: 13px;
+  border-radius: 12px;
+  color: var(--sky-ink);
+  background: linear-gradient(104deg, var(--sky-start), var(--sky-mid) 62%, var(--sky-end));
+  box-shadow: inset 0 0 0 1px #ffffff17;
+  white-space: nowrap;
+}
+.sky strong { font-size: 15px; line-height: 19px; font-weight: 680; letter-spacing: -.42px; }
+.sky span { color: var(--sky-sub); font-size: 12px; line-height: 16px; font-weight: 600; letter-spacing: -.1px; }
+.sky strong { display: flex; align-items: center; gap: 5px; }
+.sky .glyph { width: 15px; height: 15px; }
+.sky.short strong { font-size: 14px; letter-spacing: -.35px; }
+.landscape {
+  position: absolute;
+  z-index: -1;
+  right: 0;
+  bottom: 0;
+  width: 150px;
+  height: 62px;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 38%);
+  mask-image: linear-gradient(90deg, transparent, #000 38%);
+}
+.sky.short .landscape { width: 112px; }
 
-/* A provider in two lines and a bar. The row is one button. */
-.usage, .activity { padding: 3px 0; }
+/* A provider: name and use, the bar, and what comes of it. The row is one button. */
+.usage, .activity { padding: 2px 0; }
 .usage h2 { font: inherit; letter-spacing: 0; }
 .provider {
   display: block;
-  width: calc(100% + 16px);
+  width: calc(100% + 18px);
   height: auto;
-  margin: 0 -8px;
-  padding: 8px;
+  margin: 0 -9px;
+  padding: 9px;
+  border-radius: 11px;
   text-align: left;
   font-weight: 400;
 }
-.provider.row { display: flex; }
-.provider .title { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
-.provider .read { margin-right: auto; }
-.provider strong { font-size: 13px; font-weight: 580; }
-.provider .glyph { flex: none; width: 12px; color: var(--secondary); }
-.provider .row + .row { margin-top: 4px; align-items: baseline; }
-.provider .bar { width: 100%; height: 14px; margin-top: 4px; stroke: none; }
+.provider.row { display: flex; padding-block: 8px; }
 .provider:focus-visible { outline-offset: -2px; }
-.resets { font-size: 12px; color: var(--secondary); white-space: nowrap; }
+.provider .logo { width: 18px; height: 18px; }
+.provider .title { font-size: 14px; font-weight: 680; letter-spacing: -.35px; }
+.provider .read { margin-right: auto; }
+.provider strong { font-size: 13px; font-weight: 650; letter-spacing: -.2px; }
+.provider .glyph { flex: none; width: 12px; color: var(--secondary); }
+.provider .bar { width: 100%; height: 14px; margin: 5px 0; stroke: none; }
+.forecast {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
+  letter-spacing: -.2px;
+  white-space: nowrap;
+}
+.provider .forecast { flex: 1; color: var(--tone); }
+.provider .forecast .glyph { width: 14px; height: 14px; color: inherit; }
+.provider .forecast .seal { width: 16px; height: 16px; stroke: none; }
+.seal circle { fill: var(--tone); }
+.seal path { stroke: var(--surface); stroke-width: 1.8; }
+.pill, .forecast small {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 630;
+  line-height: 20px;
+  letter-spacing: -.1px;
+  color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 12%, transparent);
+}
+.forecast small { margin-left: auto; }
+.failed { --tone: var(--warning); }
+.resets { min-width: 86px; text-align: right; font-size: 11.5px; color: var(--secondary); white-space: nowrap; }
+.resets b { color: var(--ink); font-weight: 610; }
 .usage > .alert, .usage > .advice { margin: 2px 0 8px; }
 .usage > .note { margin: 0 0 8px; }
 .usage > .name { padding: 8px 0; }
-.details { padding: 2px 0 8px; }
-.details .extra:first-child { margin-top: 2px; }
-.details .account { margin: 0 0 2px; }
-.details > .numbers { margin-top: 0; gap: 3px 12px; }
-.details > .numbers .legend { margin: 0; }
-.details > .numbers .read { margin-left: auto; }
+
+/* The last day in steps of two hours. What lies above the level is too fast to last. */
+.provider .spark { flex: none; width: 64px; height: 18px; margin-right: 4px; stroke: none; }
+.chart .use { fill: var(--calm); }
+.chart .over { fill: var(--tone); }
+.chart .none { fill: var(--calm); opacity: .7; }
+.chart .level { fill: none; stroke: var(--ink); stroke-width: 1.2; stroke-dasharray: 3 3; }
+.chart { --calm: #7893ae; display: block; overflow: visible; }
+@media (prefers-color-scheme: dark) { .chart { --calm: #8299b2; } }
+.history { padding: 10px 12px 9px; border-radius: 12px; background: var(--chrome); }
+.history .chart { width: 100%; height: 72px; margin: 8px 0 3px; }
+.history strong { font-weight: 620; font-size: 12px; }
+.history strong + strong { color: var(--tone); }
+.history .axis { font-size: 10.5px; color: var(--secondary); }
+.history .key { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--hairline); font-size: 11px; color: var(--secondary); justify-content: flex-start; }
+.history .key svg { width: 20px; height: 8px; }
+.history .key b { margin-left: auto; color: var(--ink); font-weight: 600; }
+
+/* Moves in without fading: an animation that is held up must not hide anything. */
+.details { padding: 0 0 9px; }
+.details.opening { animation: reveal .16s ease-out; }
+@keyframes reveal { from { transform: translateY(-5px); } }
+@media (prefers-reduced-motion: reduce) { .details.opening { animation: none; } }
+.details .account { margin: 0 0 4px; }
+.details > .numbers { margin: 0 0 8px; }
+.details > .numbers .legend { margin: 0 auto; }
+.details > .numbers .legend:first-child { margin-left: 0; }
 .alarm { color: var(--tone); }
 .risk { color: var(--warning); }
 .muted { color: var(--secondary); }
@@ -142,23 +358,11 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
 }
 .note + .note { margin-top: 5px; }
 .pause { color: var(--warning); }
-.extra {
-  background: var(--chrome);
-  border-radius: 9px;
-  margin-top: 11px;
-  padding: 9px 11px;
-}
-.extra .forecast {
-  font-size: 13px;
-  line-height: 1.35;
-  letter-spacing: -.1px;
-  margin: 0;
-  font-weight: 500;
-}
+.extra { padding: 12px 0 2px; }
+.extra .forecast { font-weight: 560; line-height: 1.35; }
 .extra .summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
 .summary .forecast { color: var(--secondary); font-size: 12px; font-weight: 400; }
 .extra .bar { margin-top: 5px; height: 12px; }
-.extra .marker, .extra .notch { stroke: var(--chrome); }
 .extra .numbers { margin-top: 1px; }
 .extra .verdict { font-size: 11px; }
 .extra h3, .account { font-weight: 600; font-size: 12px; }
@@ -466,7 +670,7 @@ select:enabled:hover, input:enabled:hover, textarea:enabled:hover { border-color
 .call-count { display: block; font-size: 13px; font-weight: 560; margin: 2px 0 5px; }
 .call-count span { font-weight: 450; }
 .assignments { margin-top: 8px; }
-.activity .call-count { margin: 0; font-size: 12px; }
+.activity .call-count { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; }
 .tasks, .tools {
   width: 100%;
   border-collapse: collapse;

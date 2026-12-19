@@ -27,6 +27,11 @@ pub struct Together {
     pub ahead: f64,
     /// The first time when every provider is used up.
     pub gap: Option<Gap>,
+    /// How long everything left lasts at today's rate of all providers, without
+    /// counting any reset. `None` when nothing is being used.
+    pub hours_left: Option<f64>,
+    /// When the first provider is full again.
+    pub next_reset: Timestamp,
     /// The providers counted, by product name.
     pub providers: Vec<String>,
 }
@@ -85,8 +90,16 @@ pub fn together(status: &StatusResult, forecasts: &[Forecast]) -> Option<Togethe
             .ok()
             .and_then(|d| status.now.checked_add(d).ok())
     };
+    let left: f64 = tanks.iter().map(|t| t.left).sum();
+    let rate: f64 = tanks.iter().map(|t| t.rate).sum();
+    let next_reset = tanks
+        .iter()
+        .map(|t| t.refill_in)
+        .fold(f64::INFINITY, f64::min);
     Some(Together {
         ahead: ahead / tanks.len() as f64,
+        hours_left: (rate > TINY).then(|| left / rate * 24.0),
+        next_reset: at(next_reset)?,
         gap: first_gap(tanks).and_then(|(from, until)| {
             Some(Gap {
                 from: at(from)?,
@@ -235,6 +248,7 @@ mod tests {
                 pct_per_day: rate,
                 hits_limit_at: None,
                 projected_pct_at_reset: 0.0,
+                recent: vec![],
             })
             .collect();
         let status = StatusResult {
@@ -264,6 +278,25 @@ mod tests {
         assert!((t.ahead + 10.0).abs() < 1e-9);
         assert_eq!(t.gap, None);
         assert_eq!(t.providers.len(), 2);
+    }
+
+    #[test]
+    fn what_is_left_lasts_this_long_at_the_rate_of_all() {
+        // 42 + 64 + 37 points left, 62 used per day.
+        let (s, f) = world(&[
+            ("antigravity", 58.0, 69.0, 52, 24.0),
+            ("claude", 36.0, 44.0, 85, 29.0),
+            ("codex", 63.0, 64.0, 61, 9.0),
+        ]);
+        let t = together(&s, &f).unwrap();
+        assert!((t.hours_left.unwrap() - 143.0 / 62.0 * 24.0).abs() < 1e-9);
+        assert_eq!(t.next_reset, hours(52));
+
+        let (s, f) = world(&[
+            ("claude", 5.0, 40.0, 96, 0.0),
+            ("codex", 9.0, 50.0, 72, 0.0),
+        ]);
+        assert_eq!(together(&s, &f).unwrap().hours_left, None);
     }
 
     #[test]

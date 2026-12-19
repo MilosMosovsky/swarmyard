@@ -18,6 +18,9 @@ const MIN_ELAPSED_FRACTION: f64 = 2.0 / 168.0;
 /// exact. It is about 3 hours of a week.
 const CLOSE_TO_RESET: i32 = 50;
 const DAY_SECS: f64 = 86_400.0;
+/// The last day in steps of two hours.
+const STEPS: usize = 12;
+const STEP_SECS: f64 = DAY_SECS / STEPS as f64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Basis {
@@ -37,6 +40,9 @@ pub struct Forecast {
     /// `None` when the window resets first.
     pub hits_limit_at: Option<Timestamp>,
     pub projected_pct_at_reset: f64,
+    /// Points used in each two hours of the day before the last reading, the
+    /// newest last. `None` where there are no readings to tell.
+    pub recent: Vec<Option<f64>>,
 }
 
 /// Forecasts for the quotas in `status`, from the readings in `history` (any order).
@@ -151,7 +157,49 @@ fn forecast_account(
         } else {
             used
         },
+        recent: recent_use(provider, quota, &a.account, history, t0),
     })
+}
+
+/// Use between two readings is spread evenly over the time between them. Unlike the
+/// rate, this goes back past a reset: what was used before it was used that day too.
+fn recent_use(
+    provider: &str,
+    quota: &str,
+    account: &str,
+    history: &[Reading],
+    end: Timestamp,
+) -> Vec<Option<f64>> {
+    let mut windows: Vec<_> = history
+        .iter()
+        .filter(|r| r.provider == provider)
+        .flat_map(|r| &r.windows)
+        .filter(|w| w.ok && w.quota == quota && w.account == account && w.read_at <= end)
+        .collect();
+    windows.sort_by_key(|w| w.read_at);
+    windows.dedup_by_key(|w| w.read_at);
+    let before_end = |t: Timestamp| end.duration_since(t).as_secs_f64();
+    let mut steps = vec![None; STEPS];
+    for pair in windows.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let same = b.resets_at.duration_since(a.resets_at).abs() <= SAME_WINDOW;
+        let gained = if !same && b.used_pct < a.used_pct {
+            b.used_pct
+        } else if same {
+            (b.used_pct - a.used_pct).max(0.0)
+        } else {
+            0.0
+        };
+        let (from, to) = (before_end(a.read_at), before_end(b.read_at));
+        for (i, step) in steps.iter_mut().rev().enumerate() {
+            let newest = i as f64 * STEP_SECS;
+            let overlap = from.min(newest + STEP_SECS) - to.max(newest);
+            if overlap > 0.0 {
+                *step.get_or_insert(0.0) += gained * overlap / (from - to);
+            }
+        }
+    }
+    steps
 }
 
 #[cfg(test)]
@@ -478,10 +526,40 @@ mod tests {
             pct_per_day: 1.5,
             hits_limit_at: None,
             projected_pct_at_reset: 10.0,
+            recent: vec![None, Some(0.5)],
         };
         let v = serde_json::to_value(&f).unwrap();
         assert_eq!(v["basis"], "last_24h");
         assert!(v["hits_limit_at"].is_null());
+        assert_eq!(v["recent"], serde_json::json!([null, 0.5]));
+    }
+
+    #[test]
+    fn the_last_day_in_steps_of_two_hours() {
+        let h = series(&[
+            ("2026-12-18T04:00:00Z", 30.0),
+            ("2026-12-18T08:00:00Z", 34.0), // over two steps
+            ("2026-12-18T10:00:00Z", 34.0), // none is not the same as unknown
+            ("2026-12-18T11:00:00Z", 37.0),
+            ("2026-12-18T12:00:00Z", 40.0),
+        ]);
+        let f = one(&status(NOW, &[("", 40.0, RESET)]), &h);
+        let mut want = vec![None; 8];
+        want.extend([Some(2.0), Some(2.0), Some(0.0), Some(6.0)]);
+        assert_eq!(f.recent, want);
+    }
+
+    #[test]
+    fn use_before_a_reset_counts_in_the_last_day() {
+        let old = "2026-12-18T07:00:00Z";
+        let h = vec![
+            reading(NOW, vec![win("", 90.0, "2026-12-18T04:00:00Z", old)]),
+            reading(NOW, vec![win("", 95.0, "2026-12-18T06:00:00Z", old)]),
+            reading(NOW, vec![win("", 3.0, "2026-12-18T08:00:00Z", RESET)]),
+            reading(NOW, vec![win("", 4.0, "2026-12-18T12:00:00Z", RESET)]),
+        ];
+        let f = one(&status(NOW, &[("", 4.0, RESET)]), &h);
+        assert_eq!(f.recent[8..], [Some(5.0), Some(3.0), Some(0.5), Some(0.5)]);
     }
 
     #[test]

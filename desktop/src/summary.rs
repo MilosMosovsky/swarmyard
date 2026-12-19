@@ -526,6 +526,7 @@ pub(crate) mod fixtures {
             pct_per_day: 10.0,
             hits_limit_at: hits.map(ts),
             projected_pct_at_reset: 100.0,
+            recent: vec![],
         }
     }
 

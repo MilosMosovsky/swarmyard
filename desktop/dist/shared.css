@@ -1,21 +1,21 @@
 :root {
   color-scheme: light dark;
-  --surface: #fafbfe;
-  --chrome: #f0f3f9;
-  --ink: #19202d;
-  --secondary: #505a6c;
-  --hairline: #dce1ea;
+  --surface: #fbfcfe;
+  --chrome: #f0f4fa;
+  --ink: #182436;
+  --secondary: #506076;
+  --hairline: #dbe1ea;
   --edge: #00000032;
   --highlight: #ffffffb3;
   --hover: #1118230e;
   --selected-ink: #fff;
   --tint: #e3edff;
-  --track: #dce2ed;
-  --warning: #a04308;
-  --danger: #972622;
+  --track: #dbe4ee;
+  --warning: #923e05;
+  --danger: #aa2930;
   --alert: #fff0ed;
-  --accent: #1555bc;
-  --switch: #747e91;
+  --accent: #145db8;
+  --switch: #6f7f95;
   font: 13px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
   color: var(--ink);
@@ -24,22 +24,22 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --surface: #1b1e25;
-    --chrome: #232730;
-    --ink: #f4f5f6;
-    --secondary: #b3bdce;
-    --hairline: #353c49;
+    --surface: #19222f;
+    --chrome: #202b3a;
+    --ink: #f4f7fc;
+    --secondary: #b9c5d5;
+    --hairline: #313c4b;
     --edge: #ffffff2e;
     --highlight: #ffffff0f;
     --hover: #ffffff12;
-    --selected-ink: #101e34;
-    --tint: #263952;
-    --track: #404957;
-    --warning: #ffb16e;
-    --danger: #ffb0ac;
-    --alert: #432b2c;
-    --accent: #84bcff;
-    --switch: #697388;
+    --selected-ink: #102942;
+    --tint: #263c58;
+    --track: #3b4b60;
+    --warning: #ffba76;
+    --danger: #ff9e99;
+    --alert: #432b32;
+    --accent: #91caff;
+    --switch: #64758c;
   }
 }
 

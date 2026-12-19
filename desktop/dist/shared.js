@@ -43,6 +43,7 @@ const paths = {
   credit: 'M2 6a6.2 6.2 0 1 1 .6 5M2 2.5V6h3.5M8 5.5v5M5.5 8h5',
   edit: 'M3 13 13 3M5 3h8v8',
   next: 'M6 3l5 5-5 5',
+  pulse: 'M1.5 8h3l2-5 3 10 2-5h3',
   back: 'M10 3 5 8l5 5',
   up: 'M3 10l5-5 5 5',
   down: 'M3 6l5 5 5-5',

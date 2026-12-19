@@ -4,7 +4,9 @@
 
 ### Changed
 
-- **A compact Usage page**, about half as tall. Each provider is one row: whether it lasts, when the limit and the reset come, and how much is used. Click it for the rest. A further limit in trouble, such as the 5-hour one, shows without a click. Activity is one line that opens its page.
+- **A new Usage page**, less than half as tall and with a new look. Each provider is one row: whether it lasts, when the limit and the reset come, how much is used, and a small chart of the last 24 hours. Click it for the rest. A further limit in trouble, such as the 5-hour one, shows without a click. Activity is one line that opens its page.
+- **How long all your AI lasts, in hours:** "55 h left · next reset in 52 h" counts what is left of all providers at the rate of the last 24 hours. The sky behind it follows your clock, from sunrise to moonlight.
+- **The last 24 hours as a chart**, one bar for every two hours. A line marks the use that would just last until the reset, so you see when you went too fast.
 - **One colour per provider.** The menu bar, the headline, the bar and the words beside it now come from one verdict: blue when the quota should last until its reset, orange when it likely runs out before, red when that is within a day or it is used up. "To spare" no longer stands beside "Limit likely": when the last day was too fast to last, it says "Faster lately".
 - **The providers that last come first** on the Usage page, then the ones likely to run out, then those at their limit. The order follows each new reading. Which provider gets the next piece of work has not changed.
 - **Hours instead of days:** "Limit likely Mon at 08:49, in 47 h" and "Resets in 52 h" can be compared at a glance.

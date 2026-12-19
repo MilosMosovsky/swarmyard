@@ -87,7 +87,8 @@ function forecast(account, estimate) {
     text = 'Should last until reset';
     tone = '';
   }
-  const node = el('span', 'forecast ' + tone, text);
+  const node = el('span', 'forecast ' + tone);
+  node.append(el('span', '', text));
   if (finite(limit) && limit > now && tone === 'alarm' && account.used_pct < 100) {
     node.append(el('small', '', 'in ' + inHours(limit - now)));
   }
@@ -111,6 +112,59 @@ function meter(used) {
   node.append(svg('rect', { ...track, class: 'track', width: '100%' }));
   if (finite(used)) node.append(svg('rect', { ...track, class: 'fill', width: point(used) }));
   return node;
+}
+
+// What the last day used, every two hours. Heights share one scale over all
+// providers, so that a tall bar means the same everywhere.
+function useChart(estimate, level, size) {
+  const { width, height, gap } = size;
+  const steps = estimate.recent;
+  const every = (snapshot.forecasts || []).filter(f => mainQuotas.has(f.provider + '/' + f.quota)).flatMap(f => f.recent || []);
+  const top = Math.max(3, level || 0, ...every.map(n => n ?? 0), ...steps.map(n => n ?? 0));
+  const node = svg('svg', { class: 'chart', viewBox: `0 0 ${width} ${height}`, 'aria-hidden': true });
+  const y = n => n / top * (height - 2);
+  const step = (width + gap) / steps.length;
+  const rect = (kind, i, from, to) => node.append(svg('rect', { class: kind, x: i * step,
+    y: height - to, width: step - gap, height: to - from, rx: Math.min(size.rx, (to - from) / 2) }));
+  steps.forEach((used, i) => {
+    if (used === null) return;
+    if (used < .05) return rect('none', i, 0, 1);
+    const line = finite(level) ? y(level) : 0;
+    // Too small to split: the whole step takes the colour.
+    if (!size.line) return rect(y(used) > line + .5 ? 'over' : 'use', i, 0, Math.max(1.5, y(used)));
+    if (line) rect('use', i, 0, Math.max(1.5, Math.min(y(used), line)));
+    if (y(used) > line + .5) rect('over', i, line ? line + 1.5 : 0, Math.max(y(used), line + 2.5));
+  });
+  if (size.line && level > 0) {
+    node.append(svg('path', { class: 'level', d: `M0 ${height - y(level)}H${width}` }));
+  }
+  return node;
+}
+
+const tiny = { width: 64, height: 18, gap: 1.5, rx: 1 };
+const large = { width: 302, height: 72, gap: 8, rx: 2.5, line: true };
+
+// The use every two hours that just lasts until the reset.
+function lastingUse(account) {
+  const hours = (Date.parse(account?.resets_at) - now) / 3600000;
+  return hours > 2 && account.used_pct < 100 ? (100 - account.used_pct) / hours * 2 : null;
+}
+
+const hasHistory = estimate => estimate?.recent?.filter(n => n !== null).length > 1;
+
+function history(estimate, account) {
+  const used = estimate.recent.reduce((sum, n) => sum + (n ?? 0), 0);
+  const level = lastingUse(account);
+  const box = group('history',
+    group('row', el('strong', '', 'Last 24 hours'), el('strong', '', percent.format(used) + '% used')),
+    useChart(estimate, level, large),
+    group('row axis', el('span', '', '24 h ago'), el('span', '', '12 h ago'), el('span', '', 'Now')));
+  if (level) {
+    const line = svg('svg', { class: 'chart', viewBox: '0 0 20 8', 'aria-hidden': true });
+    line.append(svg('path', { class: 'level', d: 'M0 4H20' }));
+    box.append(group('row key', line, el('span', '', 'Lasts until reset'), el('b', '', level.toFixed(1) + '% every 2 h')));
+  }
+  return box;
 }
 
 // A fixed 0–100 scale, with a separate cursor for today's target.
@@ -140,7 +194,8 @@ function evenUse({ line_pct: target }) {
 function resets(account) {
   const reset = Date.parse(account?.resets_at);
   if (!finite(reset)) return '';
-  const countdown = el('span', 'resets', reset > now ? 'Resets in ' + inHours(reset - now) : 'Reset due');
+  const countdown = el('span', 'resets', reset > now ? 'Resets in ' : 'Reset due');
+  if (reset > now) countdown.append(el('b', '', inHours(reset - now)));
   countdown.title = 'Reset ' + date.format(reset) + ' at ' + clock.format(reset);
   return countdown;
 }
@@ -195,7 +250,7 @@ function furtherLimit(provider, quota, account, primary) {
   const projected = estimate?.projected_pct_at_reset;
   if (estimate?.hits_limit_at === null && finite(projected) && projected < 99.5 &&
       Date.parse(account?.resets_at) > now && account.used_pct < 100) {
-    outlook.textContent = '≈' + percent.format(projected) + '% at reset';
+    outlook.firstChild.textContent = '≈' + percent.format(projected) + '% at reset';
     box.append(group('row', group('summary', heading, outlook), verdict(judged)));
   } else {
     box.append(group('row', heading, verdict(judged)), outlook);
@@ -238,20 +293,40 @@ function orderedQuotas(provider) {
   return [...(provider.quotas || [])].sort((a, b) => rank(a) - rank(b));
 }
 
+// The sign beside the forecast: it tells the cases apart without their colour.
+function sign(heat, account) {
+  if (heat === 'fine') {
+    const seal = svg('svg', { class: 'glyph seal', viewBox: '0 0 16 16', 'aria-hidden': true });
+    seal.append(svg('circle', { cx: 8, cy: 8, r: 7.2 }), svg('path', { d: 'M4.8 8.2l2.2 2.2 4.2-4.6' }));
+    return seal;
+  }
+  return icon(account?.used_pct >= 100 ? 'pause' : 'wait');
+}
+
+// The quotas in the closed rows. Their charts share one scale.
+let mainQuotas = new Set();
+
 // Which providers the user opened or closed. A provider on its own starts open.
 const opened = new Map();
 
 // The whole row opens the provider. What it says has to be enough without opening it.
-function providerRow(provider, quota, account, open) {
+function providerRow(provider, quota, account, open, heat) {
   const key = 'provider-' + provider.provider;
   const head = button(key, 'provider', '', () => {
     opened.set(provider.provider, !open);
     render(key);
+    document.getElementById(key + '-details')?.classList.toggle('opening', !open);
   });
   head.setAttribute('aria-expanded', String(open));
   if (open) head.setAttribute('aria-controls', key + '-details');
-  const outlook = forecast(account, estimateOf(provider, quota, account));
+  const estimate = estimateOf(provider, quota, account);
+  const outlook = forecast(account, estimate);
   const reset = resets(account);
+  let spark = '';
+  if (!open && heat !== 'dim' && hasHistory(estimate)) {
+    spark = useChart(estimate, lastingUse(account), tiny);
+    spark.classList.add('spark');
+  }
   const line = (...parts) => {
     const row = el('span', 'row');
     row.append(...parts);
@@ -259,9 +334,10 @@ function providerRow(provider, quota, account, open) {
   };
   head.append(
     line(providerLogo(provider.provider), el('span', 'title', label(provider.provider)),
-      el('span', 'read', quotaName(quota)), el('strong', '', usedText(account)), icon(open ? 'up' : 'down')),
-    line(outlook, reset),
-    bar(account?.used_pct, account?.line_pct));
+      el('span', 'read', quotaName(quota)), spark, el('strong', '', usedText(account)), icon(open ? 'up' : 'down')),
+    bar(account?.used_pct, account?.line_pct),
+    line(outlook, reset));
+  outlook.prepend(sign(heat, account));
   head.setAttribute('aria-label', [label(provider.provider), quotaName(quota), usedText(account),
     outlook.textContent.replace(/(?<!^)in (?=\d)/, ', in '), reset && reset.textContent]
     .filter(Boolean).join(', ').replace(/(\d) h\b/g, '$1 hours'));
@@ -278,7 +354,7 @@ function providerSection(provider, alone) {
   const open = opened.get(provider.provider) ?? alone;
   const section = el('section', 'usage ' + judged.heat);
   if (quota) {
-    section.append(providerRow(provider, quota, account, open));
+    section.append(providerRow(provider, quota, account, open, judged.heat));
   } else {
     const name = providerName(provider.provider, 'h2');
     name.append(reading(provider.reading_taken_at));
@@ -297,7 +373,9 @@ function providerSection(provider, alone) {
   if (open && quota) {
     const names = accountName(provider, account);
     if (names.length) details.append(el('p', 'account', names.join(' · ')));
-    details.append(group('row numbers', account ? evenUse(account) : '', verdict(judged), reading(provider.reading_taken_at)));
+    const estimate = estimateOf(provider, quota, account);
+    details.append(group('row numbers', judged.trend === 'on_track' ? '' : verdict(judged), account ? evenUse(account) : '', reading(provider.reading_taken_at)));
+    if (hasHistory(estimate)) details.append(history(estimate, account));
   }
   // A further limit in trouble shows by itself: the main one can look fine beside it.
   for (const [index, each] of quotas.entries()) {
@@ -313,22 +391,47 @@ function providerSection(provider, alone) {
   return section;
 }
 
-// One line for all providers: is there a time when none of them is left?
-function allTogether({ ahead, gap, providers }) {
+// The sky at the user's own time of day. The sun rises in the morning, crosses
+// the sky and sets in the evening; at night the moon takes its place.
+const dayParts = [
+  // From which hour, for how long, the way of its light, and how high it arches.
+  { name: 'dawn', start: 5, hours: 5, from: [-8, 12], to: [6, -10], arch: 0 },
+  { name: 'day', start: 10, hours: 6, from: [-30, 5], to: [28, 5], arch: 7 },
+  { name: 'dusk', start: 16, hours: 4, from: [-2, -18], to: [10, 8], arch: 0 },
+  { name: 'night', start: 20, hours: 9, from: [-34, 6], to: [24, 6], arch: 8 },
+];
+
+function sky() {
+  const local = new Date(now);
+  const hour = local.getHours() + local.getMinutes() / 60;
+  const { name, start, hours, from, to, arch } = dayParts.findLast(part => hour >= part.start) || dayParts.at(-1);
+  const done = (hour - start + 24) % 24 / hours;
+  const [x, y] = from.map((n, i) => n + (to[i] - n) * done);
+  const scene = svg('svg', { class: 'landscape', viewBox: '0 0 164 62', preserveAspectRatio: 'xMaxYMid slice', 'aria-hidden': true });
+  const draw = (id, more = {}) => scene.append(svg('use', { href: '#' + id, ...more }));
+  draw(name + '-sky');
+  draw(name + '-light', { transform: `translate(${x.toFixed(1)} ${(y - arch * Math.sin(Math.PI * done)).toFixed(1)})` });
+  draw('hills');
+  if (name === 'night') draw('night-windows');
+  return { name, scene };
+}
+
+// All providers together: is there a time when none of them is left?
+function allTogether({ hours_left: hours, next_reset, gap, providers }) {
   const from = Date.parse(gap?.from);
   const until = Date.parse(gap?.until);
   if (until <= now) return null;
-  const node = group('row together ' + (gap ? 'warm' : 'fine'));
-  if (gap) {
-    const out = from <= now;
-    node.append(el('strong', 'risk', out ? 'No AI left right now' : 'No AI left from ' + when(from)),
-      el('span', 'read', 'Back ' + when(until)));
-  } else {
-    node.append(el('strong', '', 'Enough AI at this rate'),
-      verdict({ trend: ahead <= -.5 ? 'to_spare' : 'on_track', off: ahead }));
-  }
-  node.title = providers.join(', ') + ' together, at the rate you use them now. When one runs out, its work '
-    + 'moves to the others until it resets. Every plan counts as equally large.';
+  const reset = Date.parse(next_reset) - now;
+  const left = !finite(hours) || hours > 336 ? 'More than 2 weeks left' : inHours(hours * 3600000) + ' left';
+  const [symbol, title, text] = gap && from <= now ? ['pause', 'No AI left right now', 'Back ' + when(until)]
+    : gap ? ['wait', 'No AI left from ' + when(from), 'In ' + inHours(from - now) + ' · back ' + when(until)]
+    : [null, 'Enough AI at this rate', left + (reset > 0 ? ' · next reset in ' + inHours(reset) : '')];
+  const { name, scene } = sky();
+  const heading = el('strong', '', title);
+  if (symbol) heading.prepend(icon(symbol));
+  const node = group('sky ' + name + (gap ? ' short' : ''), scene, heading, el('span', '', text));
+  node.title = 'What is left of ' + providers.join(', ') + ' together, at the rate of the last 24 hours. When one '
+    + 'runs out, its work moves to the others until it resets. Every plan counts as equally large.';
   return node;
 }
 
@@ -347,6 +450,7 @@ function renderPace() {
     : 'No readings yet. Refresh to check usage.'));
   const all = visible.length > 1 && snapshot.together && allTogether(snapshot.together);
   if (all) content.append(all);
+  mainQuotas = new Set(visible.map(p => p.provider + '/' + orderedQuotas(p)[0]?.quota));
   for (const provider of visible) content.append(providerSection(provider, visible.length === 1));
   if (usage) content.append(activityPreview(usage));
 }
@@ -1126,7 +1230,7 @@ function activityTotal(usage) {
   const calls = usage.calls ?? sum('calls');
   const failed = usage.failed ?? sum('failed');
   const total = el('span', 'call-count', calls + (calls === 1 ? ' call' : ' calls'));
-  total.append(el('span', failed ? 'risk' : 'muted', ' · ' + failed + ' failed'));
+  if (failed) total.append(' ', el('span', 'pill failed', failed + ' failed'));
   return total;
 }
 
@@ -1151,7 +1255,7 @@ function activityPreview(usage) {
     render('title', 0);
   });
   const counts = records && activityTotal(usage);
-  open.append(el('span', 'title', 'Activity'),
+  open.append(icon('pulse'), el('span', 'title', 'Activity'),
     el('span', 'read', records ? period : usage.error ? 'Records unavailable'
       : usage.enabled === false ? 'Recording off' : 'None in the ' + period.toLowerCase()),
     counts || '', icon('next'));
