@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.6
 
 ### Added
 
@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- A model name in Config was cut off although there was room for it.
 - A session that was open during an update could not read newer settings, and its agent could "repair" the config by removing them. It now says that the session has to be restarted and that the file is fine. This works from this version on.
 
 ## 0.2.5

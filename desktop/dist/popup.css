@@ -527,6 +527,8 @@ h3, h4 { margin: 0; font-size: 13px; font-weight: 600; }
 .lineup > span:not(:only-child) { max-width: calc(50% - 6px); }
 /* Leave room for the count beside the last pair, even with long names. */
 .lineup:has(> .muted) > span:nth-child(n+3) { max-width: calc(50% - 40px); }
+/* Alone on its line. */
+.lineup > span:nth-child(odd):last-child { max-width: 100%; }
 .lineup .muted { font-size: 10.5px; }
 .lineup > .muted { margin-left: auto; }
 .short-name, .lineup span .muted { overflow: hidden; text-overflow: ellipsis; }

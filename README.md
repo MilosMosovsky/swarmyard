@@ -48,7 +48,7 @@ Renaming files should not cost you your best model, and a security review should
 
 ```mermaid
 flowchart LR
-  T["Task<br>kind + difficulty"] --> L["Level<br>light, standard, frontier"]
+  T["Task<br>kind + difficulty"] --> L["Level<br>Worker, Mid, Frontier"]
   L --> M["Models of that level<br>from every provider"]
   M --> U["What is left of each<br>subscription right now"]
   U --> P["Model + effort"]
@@ -57,9 +57,9 @@ flowchart LR
 
 | The task | Starts at | Picks from, by default |
 |---|---|---|
-| Rename, format, search code, read logs | light | Haiku, GPT-6 Luna, Gemini Neon |
-| Build a feature, fix a bug, write docs, research | standard | Sonnet, GPT-6.2 Sol, Gemini Neon and Helium |
-| Review code, design a system, check facts, anything very hard | frontier | Opus, GPT-6.3 Astra, Gemini Neon and Helium |
+| Rename, format, search code, read logs | Worker | Haiku, GPT-6 Luna, Gemini Neon |
+| Build a feature, fix a bug, write docs, research | Mid | Sonnet, GPT-6.2 Sol, Gemini Neon and Helium |
+| Review code, design a system, check facts, anything very hard | Frontier | Opus, GPT-6.3 Astra, Gemini Neon and Helium |
 
 It adapts as you work. The provider with the most to spare gets the next step, and one that is used too fast gets a rest. Each pick counts at once, so a batch of steps spreads out instead of landing on one provider. When a level has no room, a stronger one can step in.
 
@@ -69,7 +69,7 @@ The router works without a swarm too. Whenever your agent starts subagents of it
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/levels-dark.webp">
-  <img align="right" alt="The Config page: light, standard and frontier levels with their models, and the level each kind of task starts at" src="assets/readme/levels-light.webp" width="330">
+  <img align="right" alt="The Config page: the levels Worker, Mid and Frontier with their models, and the level each kind of task starts at" src="assets/readme/levels-light.webp" width="330">
 </picture>
 
 Change the levels, pin models to a task, or add a task of your own in the app. Or say it in a chat:
@@ -99,14 +99,16 @@ A card opens when agents join, folds into a small pill after a few seconds, and 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/pace-dark.webp">
-  <img align="right" alt="The Usage page: enough AI at this rate, then each provider with its usage and reset" src="assets/readme/pace-light.webp" width="330">
+  <img align="right" alt="The Usage page: how long all your AI lasts, a switch for the mode, then each provider with its usage, its reset and the last 24 hours" src="assets/readme/pace-light.webp" width="330">
 </picture>
 
 Every subscription has its own weekly limit and its own reset. The app puts them in the menu bar and answers two questions.
 
 **Will I be left without AI?** The top line adds up all providers at the rate you use them now. When one runs out its work moves to the others, so it tells you when *none* would be left, and when the first one is back.
 
-**Which one is at risk?** Each provider shows what is used, where even use would be today, and when the limit is likely to hit.
+**Which one is at risk?** Each provider shows what is used, where even use would be today, and when the limit is likely to hit. A card tells you when that changes.
+
+**What can you do about it?** [Switch the mode](docs/configuration.md#modes). A lower one saves until the next reset, and the app suggests it in time. Burn is for when you have plenty left: stronger models and bigger swarms for a few hours, then it ends by itself.
 
 **No surprise bills.** At 95% of a limit a provider gets no more work. Extra usage and credits stay untouched unless you allow them.
 
