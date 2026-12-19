@@ -188,7 +188,7 @@ function offerSection() {
   const running = offerStep === 'running';
   const header = el('header');
   header.append(group('goal', providerLogo(offer.provider), group('copy',
-    el('span', 'title', done ? offer.name + ' is in use' : offer.known ? 'A better pick: ' + offer.name : offer.company + ' released ' + offer.name))));
+    el('span', 'title', done ? offer.name + ' is in use' : offer.known ? 'Suggested switch: ' + offer.name : offer.company + ' released ' + offer.name))));
   if (!running) {
     const close = action('close', () => closeOffer(false));
     close.setAttribute('aria-label', done ? 'Close' : 'Ask me later');

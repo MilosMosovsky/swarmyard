@@ -1050,10 +1050,10 @@ mod tests {
             is("claude", "haiku")
         );
         let small = [("claude", "pro"), ("antigravity", "ultra")];
-        let neon = is("antigravity", "gemini-4-neon-low");
-        assert_eq!(pick(&cfg, &small), neon);
+        let helium = is("antigravity", "gemini-helium-low");
+        assert_eq!(pick(&cfg, &small), helium);
         // A provider that could not be read comes last, whatever its plan.
-        assert_eq!(pick(&cfg, &[("antigravity", "")]), neon);
+        assert_eq!(pick(&cfg, &[("antigravity", "")]), helium);
 
         let refused = resolved(&cfg, &readings(&[max, ("antigravity", "")]), |one| {
             one.provider != "claude"
@@ -1065,7 +1065,7 @@ mod tests {
         let mut named = cfg.clone();
         named.chooser.provider = "antigravity".to_string();
         named.chooser.cli_model_id = "gemini-4-neon-low".to_string();
-        assert_eq!(pick(&named, &[max]), neon);
+        assert_eq!(pick(&named, &[max]), is("antigravity", "gemini-4-neon-low"));
         let gone = named.with_missing(["antigravity".to_string()].into());
         assert_eq!(pick(&gone, &[max]), is("claude", "haiku"));
     }

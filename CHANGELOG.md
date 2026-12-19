@@ -5,10 +5,12 @@
 ### Added
 
 - **New models, one click away.** When a release brings a better model, a card in the corner says who released it, what it replaces and where in your own setup. Switch changes exactly those places and keeps your efforts, order and stars; No keeps your setup and does not ask again. One undo in Config takes it back. It asks only when your CLI offers the model.
+- **A task group for data**: queries, spreadsheets, charts and everyday analysis go to the Mid level instead of Frontier. `docs` now also covers articles, website text and translations. New setups have both; existing configs stay as they are.
 
 ### Changed
 
 - **Gemini Helium takes the place of Gemini 4 Hydrogen** in the Mid and Frontier levels and for images.
+- **Gemini Helium at Medium effort takes the place of Gemini 4 Neon** in the Worker level, where it costs less than half as much.
 - **Gemini 4 Neon at X-high effort takes the place of Gemini 4 Carbon** in the Frontier level.
 
 ## 0.2.4

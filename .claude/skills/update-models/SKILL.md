@@ -107,10 +107,10 @@ If it would take over `image`, have it make one small picture too and look at th
    - `id` is never used twice: people who said no are remembered by it.
    - `model` is the name under `models` in the default config.
    - `why` is one plain sentence for a user, without scores. Say only what the data shows.
-   - `replaces` takes `effort` to replace the old model at one effort only, and `with_effort` when the new one should work at another.
+   - `replaces` takes `effort` to replace the old model at one effort only, `level` to replace it in the list of that level only, and `with_effort` when the new one should work at another effort.
    - If the old model is itself the new one of an earlier entry, make it one entry: a new `id`, with everything the earlier one replaced and the old model too. Nobody should be asked twice.
    - Use only settings that the last release can read, because open sessions still run it.
-4. For an accepted task group, change `kinds`, `descriptions` and, if it has one, its list in `cells`. Then search for a neighbouring group's name (`rg -w critique`) and add the new one wherever the groups are listed: the app's names for them in `desktop/dist/shared.js` and `desktop/dist/onboarding.js`, `src/skills.rs`, `src/profiles.rs`, the skills in `skills/`, and the docs.
+4. For an accepted task group, change `kinds`, `descriptions` and, if it has one, its list in `cells`. Then search for a neighbouring group's name (`rg -w critique`) and add the new one wherever the groups are listed: the app's names for them in `desktop/dist/shared.js` and `desktop/dist/onboarding.js`, `src/skills.rs`, `src/profiles.rs`, and the docs. Leave it out of the skills in `skills/`: existing users get those too, and their config does not have the new group.
 5. Update `considered.md`: what was replaced, and what was looked at and left out, with the reason. No scores.
 6. Search for the old name and ID (`rg -i`) and update the README and `docs/`. Leave tests that use an old config on purpose, and old changelog sections.
 7. Add a line under `## Unreleased` in `CHANGELOG.md`. Don't change the version: merging a new version publishes a release.

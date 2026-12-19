@@ -29,6 +29,8 @@ pub struct ModelUpdate {
 pub struct Replaces {
     pub cli_model_id: String,
     pub effort: Option<String>,
+    /// Only in the list of this level; without it in every list.
+    pub level: Option<String>,
     /// The effort of the new model; without it the effort stays.
     pub with_effort: Option<String>,
 }
@@ -88,13 +90,22 @@ impl ModelUpdate {
     }
 
     /// The effort the new model gets in place of this entry, if it replaces it.
-    pub(crate) fn instead(&self, cfg: &Config, model: &str, effort: &str) -> Option<String> {
+    /// `level` is the level whose list the entry is in, if it is in one.
+    pub(crate) fn instead(
+        &self,
+        cfg: &Config,
+        level: Option<&str>,
+        model: &str,
+        effort: &str,
+    ) -> Option<String> {
         let old = cfg.models.get(model)?;
         if old.provider != self.new_model().provider || old.model_use != ModelUse::Tasks {
             return None;
         }
         let by = self.replaces.iter().find(|r| {
-            r.cli_model_id == old.cli_model_id && r.effort.as_deref().is_none_or(|e| e == effort)
+            r.cli_model_id == old.cli_model_id
+                && r.effort.as_deref().is_none_or(|e| e == effort)
+                && (r.level.is_none() || r.level.as_deref() == level)
         })?;
         Some(by.with_effort.clone().unwrap_or_else(|| effort.to_string()))
     }
@@ -103,7 +114,8 @@ impl ModelUpdate {
     pub fn changes(&self, cfg: &Config) -> Vec<Change> {
         let mut out = Vec::new();
         let mut look = |list, name: &str, difficulty: Option<&str>, model: &str, effort: &str| {
-            if let Some(new_effort) = self.instead(cfg, model, effort) {
+            let level = (list == "level").then_some(name);
+            if let Some(new_effort) = self.instead(cfg, level, model, effort) {
                 out.push(Change {
                     list,
                     name: name.to_string(),

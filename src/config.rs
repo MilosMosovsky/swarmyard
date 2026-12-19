@@ -2389,6 +2389,7 @@ cells:
             "review",
             "architecture",
             "docs",
+            "data",
             "scientific",
             "verification",
         ] {

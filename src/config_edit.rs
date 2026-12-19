@@ -1434,7 +1434,9 @@ fn plan_replace(cfg: &Config, raw: &Value, update: &ModelUpdate) -> R<Vec<Plan>>
             update.new_model().name
         ));
     };
-    let swap = |e: &ModelEntry| match update.instead(cfg, &e.model, &e.effort) {
+    let swap = |level: Option<&str>, e: &ModelEntry| match update
+        .instead(cfg, level, &e.model, &e.effort)
+    {
         Some(effort) => ModelEntry {
             model: id.clone(),
             effort,
@@ -1446,7 +1448,7 @@ fn plan_replace(cfg: &Config, raw: &Value, update: &ModelUpdate) -> R<Vec<Plan>>
     for &tier in TIERS {
         let old = cfg.levels.get(tier).map_or(&[][..], Vec::as_slice);
         let mut new: Vec<ModelEntry> = Vec::new();
-        for e in old.iter().map(swap) {
+        for e in old.iter().map(|e| swap(Some(tier), e)) {
             match new
                 .iter_mut()
                 .find(|n| (&n.model, &n.effort) == (&e.model, &e.effort))
@@ -1462,7 +1464,8 @@ fn plan_replace(cfg: &Config, raw: &Value, update: &ModelUpdate) -> R<Vec<Plan>>
     }
     for (kind, by) in &cfg.cells {
         for (difficulty, entries) in by {
-            let replaced = |e: &crate::config::Entry| update.instead(cfg, &e.model, &e.effort);
+            let replaced =
+                |e: &crate::config::Entry| update.instead(cfg, None, &e.model, &e.effort);
             if !entries.iter().any(|e| replaced(e).is_some()) {
                 continue;
             }
@@ -1490,7 +1493,7 @@ fn plan_replace(cfg: &Config, raw: &Value, update: &ModelUpdate) -> R<Vec<Plan>>
             ("normal", &cfg.advisor.normal),
             ("last_resort", &cfg.advisor.last_resort),
         ] {
-            let new: Vec<_> = (list.iter().map(swap))
+            let new: Vec<_> = (list.iter().map(|e| swap(None, e)))
                 .filter(|e| seen.insert(e.model.clone()))
                 .collect();
             if new != *list {

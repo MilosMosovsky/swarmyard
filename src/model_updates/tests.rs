@@ -82,6 +82,9 @@ fn the_shipped_config_has_nothing_left_to_update() {
                 m.provider == new.provider && m.cli_model_id == r.cli_model_id && r.effort.is_none()
             });
             assert!(target.is_none(), "{} replaces another update", update.id);
+            if let Some(level) = &r.level {
+                assert!(TIERS.contains(&level.as_str()), "{}", update.id);
+            }
             if let Some(effort) = &r.with_effort {
                 assert!(new.efforts.contains(effort), "{}", update.id);
             }
@@ -215,4 +218,27 @@ fn try_the_updates_on_a_copy() {
             println!("{}: {} -> {}", d.what, d.old, d.new);
         }
     }
+}
+
+#[test]
+fn an_update_for_one_level_leaves_the_same_model_elsewhere_alone() {
+    let medium = "{model: neon, effort: medium}";
+    let text = BEFORE.replace("  standard:\n", &format!("  standard:\n    - {medium}\n"));
+    assert_ne!(text, BEFORE);
+    let f = File::new(&text);
+    let offer = (offers(&f.cfg()).into_iter())
+        .find(|o| o.id == "gemini-helium-light")
+        .unwrap();
+    let places: Vec<_> = (offer.changes.iter())
+        .map(|c| (c.list, c.name.as_str()))
+        .collect();
+    assert_eq!(places, [("level", "light")]);
+    f.adopt(&offer.id);
+    let cfg = f.cfg();
+    let has = |level: &str, cli: &str| {
+        (cfg.levels[level].iter())
+            .any(|e| e.effort == "medium" && cfg.models[&e.model].cli_model_id == cli)
+    };
+    assert!(has("light", "gemini-helium") && !has("light", "gemini-4-neon"));
+    assert!(has("standard", "gemini-4-neon"));
 }
