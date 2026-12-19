@@ -297,6 +297,7 @@ const taskNames = {
   verification: ['Verification', 'Fact checks'],
   animation: ['Animation', 'Motion and transitions'],
   critique: ['Visual review', 'Critique a design'],
+  image: ['Images', 'Make or edit pictures'],
 };
 
 // The open page with everything open on it, and the pages behind it. Keeping

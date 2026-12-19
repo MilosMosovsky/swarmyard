@@ -38,7 +38,7 @@ const EVENT: &str = "onboarding";
 /// What the store remembers: this version of the onboarding was shown or done.
 const KEY: &str = "onboarding:1";
 const WIDTH: f64 = 640.0;
-const HEIGHT: f64 = 690.0;
+const HEIGHT: f64 = 740.0;
 const MIN_WIDTH: f64 = 520.0;
 const MIN_HEIGHT: f64 = 440.0;
 
@@ -288,8 +288,41 @@ pub struct Snapshot {
     pub profiles: &'static [Profile],
     pub current: Current,
     pub levels: BTreeMap<&'static str, Vec<String>>,
+    /// The jobs with models of their own once Finish is done, first choice first.
+    /// Empty: no installed app can do the job.
+    pub own: BTreeMap<String, Vec<OwnModel>>,
     pub picker: Option<Picker>,
     pub clis: Vec<CliSync>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OwnModel {
+    name: String,
+    provider: String,
+}
+
+fn own_models(cfg: &Config) -> BTreeMap<String, Vec<OwnModel>> {
+    let cfg = profiles::with_own_models(cfg);
+    let names = |kind: &String| {
+        let mut entries = match cfg.cell(kind, "medium") {
+            Ok(cell) if cell.stand_in => return None, // its level decides after all
+            Ok(cell) => cell.entries,
+            Err(_) => Vec::new(),
+        };
+        entries.sort_by_key(|e| std::cmp::Reverse(e.weight));
+        let models = (entries.iter())
+            .filter_map(|e| cfg.models.get(&e.model))
+            .map(|m| OwnModel {
+                name: m.name.clone(),
+                provider: m.provider.clone(),
+            })
+            .collect();
+        Some((kind.clone(), models))
+    };
+    (cfg.cells.iter())
+        .filter(|(_, by)| by.contains_key("medium") || by.contains_key("default"))
+        .filter_map(|(kind, _)| names(kind))
+        .collect()
 }
 
 /// A plan as the provider stores it (`default_claude_max_20x`, `pro`) in words.
@@ -370,6 +403,7 @@ fn snapshot_of(
             kinds: current.kinds,
         },
         levels: levels_of(cfg),
+        own: own_models(cfg),
         picker: instructions_check::picker(cfg, readings).map(|(who, label)| Picker {
             provider: who.provider,
             cli_model_id: who.cli_model_id,

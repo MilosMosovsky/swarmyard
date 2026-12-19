@@ -1,6 +1,8 @@
 //! Built-in setup choices and the suggestion based on installed subscriptions.
 
-use crate::config::Config;
+use crate::config::{
+    Config, DEFAULT_DIFFICULTY, DEFAULT_YAML, Entry, IMAGE_KIND, ModelEntry, ModelUse,
+};
 use crate::provider::{Reading, plan_size};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,69 @@ pub fn all() -> &'static [Profile] {
             .expect("valid built-in profiles")
     });
     &PROFILES
+}
+
+/// A job that every profile gives to certain models, as `cfg` is to get it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnModels {
+    pub kind: String,
+    /// For a job `cfg` does not know yet.
+    pub description: String,
+    pub models: Vec<ModelEntry>,
+}
+
+/// The shipped jobs with models of their own that `cfg` has no models for yet.
+/// What the user chose stays. Without the first choice a job follows its level,
+/// save for images, which need one of their models.
+pub fn missing_own_models(cfg: &Config) -> Vec<OwnModels> {
+    static SHIPPED: LazyLock<Config> = LazyLock::new(|| {
+        Config::from_yaml(DEFAULT_YAML, "built-in default config").expect("valid built-in config")
+    });
+    let theirs = |entry: &Entry| {
+        let model = &SHIPPED.models[&entry.model];
+        let same = cfg.models.iter().find(|(_, m)| {
+            m.provider == model.provider
+                && m.cli_model_id == model.cli_model_id
+                && m.model_use == ModelUse::Tasks
+        })?;
+        Some(ModelEntry {
+            model: same.0.clone(),
+            effort: entry.effort.clone(),
+        })
+    };
+    (SHIPPED.cells.iter())
+        .filter(|(kind, _)| cfg.cells.get(*kind).is_none_or(BTreeMap::is_empty))
+        .filter_map(|(kind, by)| {
+            let models: Vec<_> = by[DEFAULT_DIFFICULTY].iter().map(theirs).collect();
+            if kind != IMAGE_KIND {
+                models.first()?.as_ref()?;
+            }
+            let models: Vec<_> = models.into_iter().flatten().collect();
+            (!models.is_empty()).then(|| OwnModels {
+                kind: kind.clone(),
+                description: SHIPPED.descriptions.get(kind).cloned().unwrap_or_default(),
+                models,
+            })
+        })
+        .collect()
+}
+
+/// `cfg` with the models a profile adds, to show what it will do.
+pub fn with_own_models(cfg: &Config) -> Config {
+    let mut cfg = cfg.clone();
+    for own in missing_own_models(&cfg) {
+        let entries = (own.models.into_iter().zip([50, 20]))
+            .map(|(m, weight)| Entry {
+                model: m.model,
+                weight,
+                effort: m.effort,
+                level: String::new(),
+            })
+            .collect();
+        let by = BTreeMap::from([(DEFAULT_DIFFICULTY.to_string(), entries)]);
+        cfg.cells.insert(own.kind, by);
+    }
+    cfg
 }
 
 /// Only installed and enabled providers count toward the suggestion.
@@ -69,7 +134,6 @@ pub fn of_config(cfg: &Config) -> Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::DEFAULT_YAML;
     use crate::provider::ReadingStatus;
 
     #[test]

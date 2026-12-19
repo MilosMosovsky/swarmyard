@@ -1689,6 +1689,52 @@ fn a_profile_preserves_custom_settings_and_has_one_undo() {
 }
 
 #[test]
+fn a_profile_gives_design_and_images_their_models() {
+    let names = |cfg: &Config, kind: &str| {
+        (pins(cfg, kind, "medium").iter())
+            .map(|p| p.0.clone())
+            .collect::<Vec<_>>()
+    };
+    let apply = r#"{"op":"apply_profile","profile":"power"}"#;
+    // A config from before these lists and the image job.
+    let start = DEFAULT_YAML.find("\ncells:\n").unwrap();
+    let end = start + DEFAULT_YAML[start..].find("\nchooser:\n").unwrap();
+    let old = format!("{}{}", &DEFAULT_YAML[..start], &DEFAULT_YAML[end..])
+        .lines()
+        .filter(|line| !line.starts_with("  image:"))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    let f = fixture(&old);
+    assert!(f.cfg().cells.is_empty() && !f.cfg().kinds.contains_key("image"));
+    f.edit(apply).unwrap();
+    for kind in ["ui", "animation", "critique"] {
+        assert_eq!(names(&f.cfg(), kind), ["astra", "opus"], "{kind}");
+    }
+    assert_eq!(names(&f.cfg(), "image"), ["sol", "hydrogen"]);
+    assert_eq!(f.cfg().kinds["image"], "standard");
+    assert!(crate::profiles::missing_own_models(&f.cfg()).is_empty());
+    let once = f.text();
+    f.edit(apply).unwrap();
+    assert_eq!(f.text(), once);
+    // Without Astra design follows its level; images go to who can make them.
+    let f = fixture(FLOW);
+    f.edit(apply).unwrap();
+    assert_eq!(names(&f.cfg(), "image"), ["sol"]);
+    assert_eq!(f.cfg().cells.len(), 2);
+}
+
+#[test]
+#[ignore = "a check by hand: SWARMYARD_TRY=<a copy of a config>"]
+fn try_a_profile_on_a_copy() {
+    let text = std::fs::read_to_string(std::env::var("SWARMYARD_TRY").unwrap()).unwrap();
+    let f = fixture(&text);
+    f.edit(r#"{"op":"apply_profile","profile":"ultra"}"#)
+        .unwrap();
+    println!("{:#?}", f.cfg().cells);
+    println!("{}", f.text());
+}
+
+#[test]
 fn chat_tools_cannot_raise_swarm_limits_through_a_profile() {
     let f = fixture(DEFAULT_YAML);
     for edit in [

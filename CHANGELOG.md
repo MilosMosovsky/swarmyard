@@ -18,6 +18,8 @@
 
 ### Changed
 
+- **Design work goes to GPT-6.3 Astra** by default: interface design, animation and visual review, with Opus when Astra is out of quota, ahead of pace or not installed. The profiles set this too, unless you chose models for these jobs yourself.
+- **New job: images.** Making and editing pictures goes to Codex, then to Gemini. Claude never gets it, as it cannot make images.
 - **Opus works at medium effort** unless your agent marks a step as `ultrahard`, which gets high. Before, ordinary steps ran at high and ultrahard ones at x-high. Set `usual_effort: high` on the model to have more. Efforts you fixed yourself stay.
 - The app calls the levels of models Worker, Mid and Frontier. In the config file they are still `light`, `standard` and `frontier`.
 - **Nothing to edit by hand:** Set up now adds its line to an existing `CLAUDE.md` or `GEMINI.md`, and its section to an existing `AGENTS.md`, instead of asking you to. The rest of the file stays, a backup is kept, and removing Swarmyard takes it out again.

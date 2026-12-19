@@ -212,6 +212,9 @@ impl ModelConfig {
     }
 }
 
+/// The one job only some models can do, so no other stands in for them.
+pub const IMAGE_KIND: &str = "image";
+
 pub fn difficulty_effort(difficulty: &str) -> &'static str {
     match difficulty {
         "low" => "medium",
@@ -1589,6 +1592,12 @@ impl Config {
         cell.entries.retain(here);
         if !cell.entries.is_empty() {
             return Ok(cell);
+        }
+        if kind == IMAGE_KIND {
+            return Err(ConfigError::Message(
+                "no model here can make images: that needs Codex or Antigravity, and neither is installed on this Mac"
+                    .to_string(),
+            ));
         }
         let wanted = match self.kinds.get(kind) {
             Some(tier) if difficulty != "ultrahard" => tier.as_str(),
@@ -3267,6 +3276,11 @@ kinds: {docs: light}
             let cfg = gone(names);
             for kind in cfg.kind_names() {
                 for difficulty in DIFFICULTIES {
+                    if kind == IMAGE_KIND && names.len() == 2 && !names.contains(&"claude") {
+                        let err = cfg.cell(&kind, difficulty).unwrap_err().to_string();
+                        assert!(err.contains("Codex or Antigravity"), "{err}");
+                        continue;
+                    }
                     let cell = cfg.cell(&kind, difficulty).unwrap();
                     assert!(!cell.entries.is_empty(), "{kind}/{difficulty}");
                     assert!(

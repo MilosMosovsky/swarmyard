@@ -16,6 +16,7 @@ const jobNames = {
   review: 'Code review',
   scientific: 'Scientific work',
   critique: 'Visual review',
+  image: 'Images',
 };
 const limitRows = [
   { key: 'at_once', name: 'Agents at work at once', min: 1, max: 8, step: 1, text: String },
@@ -174,6 +175,12 @@ function unfolding(key, parts, inside) {
   return isOpen ? group('', head, inside()) : head;
 }
 
+function logoMark() {
+  const mark = el('span', 'mark');
+  mark.setAttribute('aria-hidden', 'true');
+  return mark;
+}
+
 function announce(text) {
   $('#announce').textContent = text;
 }
@@ -239,10 +246,8 @@ function checkResult() {
 }
 
 function welcomePage() {
-  const mark = el('span', 'mark');
-  mark.setAttribute('aria-hidden', 'true');
   return [
-    group('hero', mark, heading('Welcome to Swarmyard'),
+    group('hero', logoMark(), heading('Welcome to Swarmyard'),
       el('p', 'lead', 'Your Claude, ChatGPT and Gemini plans work as one team, and each job goes to the right model.')),
     plansSection(),
     section('Your instructions for coding agents', ...checkResult()),
@@ -278,11 +283,37 @@ function profileCard(each, index) {
   return card;
 }
 
+// The models a job has of its own, whatever its level; undefined when it has none.
+function ownModels(kind) {
+  return snapshot.own?.[kind];
+}
+
+function nextModels(models) {
+  return models.length > 1 ? 'then ' + list(models.slice(1).map(m => m.name)) : '';
+}
+
+// The jobs with models of their own, those with the same ones in one row.
+function jobsByModel() {
+  const rows = new Map();
+  for (const kind of Object.keys(profile().kinds)) {
+    const models = ownModels(kind);
+    if (!models) continue;
+    const key = models.map(m => m.name).join();
+    if (!rows.has(key)) rows.set(key, { models, jobs: [] });
+    rows.get(key).jobs.push(jobName(kind));
+  }
+  return [...rows.values()].map(({ models, jobs }) => group('row tier',
+    models.length ? providerLogo(models[0].provider) : icon('you'),
+    group('grow', group('tier-name', el('strong', '', models[0]?.name || 'Not possible yet'),
+      el('span', 'small', models.length ? nextModels(models) : 'Needs Codex or Antigravity')),
+    el('p', '', list(jobs.sort())))));
+}
+
 // Which jobs the chosen profile gives to each level, strongest first.
 function jobsByLevel() {
   const { kinds } = profile();
   return [...tiers].reverse().map(tier => {
-    const jobs = Object.keys(kinds).filter(kind => kinds[kind] === tier).map(jobName).sort();
+    const jobs = Object.keys(kinds).filter(kind => kinds[kind] === tier && !ownModels(kind)).map(jobName).sort();
     const models = (snapshot.levels?.[tier] || []).filter(Boolean);
     return group('row tier', strength(tier), group('grow',
       group('tier-name', el('strong', '', roles[tier]), el('span', 'small', models.join(', ') || 'No models yet')),
@@ -298,7 +329,7 @@ function profilePage() {
     heading('How much should it do?'),
     el('p', 'lead', suggestedReason()),
     cards,
-    section('Who does what', group('rows', ...jobsByLevel())),
+    section('Who does what', group('rows', ...jobsByLevel(), ...jobsByModel())),
   ];
 }
 
@@ -345,6 +376,11 @@ function tierRow(tier) {
 function jobRow(kind) {
   const level = valueOf('kinds', kind);
   const name = group('grow', el('span', '', jobName(kind)));
+  const own = ownModels(kind);
+  if (own) {
+    return group('job own', name, el('span', 'small',
+      own.length ? [own[0].name, nextModels(own)].filter(Boolean).join(', ') : 'Needs Codex or Antigravity'));
+  }
   const row = group('job', name);
   let spoken = jobName(kind);
   if (differs('kinds', kind)) {
@@ -375,7 +411,7 @@ function jobsTable() {
   // Strongest first, in the profile's order: a row stays put when it changes.
   const { kinds } = profile();
   const order = Object.keys(kinds).filter(kind => tiers.includes(kinds[kind])).sort((a, b) =>
-    tiers.indexOf(kinds[b]) - tiers.indexOf(kinds[a]) || jobName(a).localeCompare(jobName(b), 'en'));
+    !!ownModels(a) - !!ownModels(b) || tiers.indexOf(kinds[b]) - tiers.indexOf(kinds[a]) || jobName(a).localeCompare(jobName(b), 'en'));
   return group('jobs', head, ...order.map(jobRow));
 }
 
@@ -438,7 +474,7 @@ function setupPage() {
     section('Levels of models', group('rows', ...tiers.map(tierRow)),
       el('p', 'hint', who ? who + ' picks a model for each job from these levels.' : 'Each job gets a model from these levels.')),
     section('Which job gets which level', jobsTable(),
-      el('p', 'hint', 'A job rated very hard always gets the strongest level.')),
+      el('p', 'hint', 'A very hard job always gets the strongest level, unless it has models of its own.')),
     section('What will be set up', group('rows', ...there.map(agentRow), instructionsRow()),
       el('p', 'hint', there.length ? 'Swarmyard adds itself to the settings of these apps and keeps a backup.'
         : 'No coding agent was found on this Mac. Your choices are saved, and you can run setup again later.')),
@@ -447,26 +483,57 @@ function setupPage() {
 
 // --- The end
 
+const examples = [
+  'Review this project for bugs, just swarm it',
+  'Find the slowest pages and fix them, just swarm it',
+  'Write the missing tests, just swarm it',
+];
+let copied = -1; // the example last copied
+
+// The old way to copy: it needs no permission and says whether it worked.
+function copy(text) {
+  const box = el('textarea', 'copying');
+  box.value = text;
+  document.body.append(box);
+  box.select();
+  const worked = document.execCommand('copy');
+  box.remove();
+  return worked;
+}
+
+function exampleRow(text, index) {
+  const row = button('example-' + index, 'row press', '', () => {
+    copied = copy(text) ? index : -1;
+    announce(copied < 0 ? 'It could not be copied.' : 'Copied.');
+    render('example-' + index);
+  });
+  row.append(el('span', 'grow said', text), copied === index ? status(['check', 'good', 'Copied']) : el('span', 'value', 'Copy'));
+  return row;
+}
+
 function donePage() {
   const there = agents();
   const ready = there.filter(c => c.state === 'ready');
   const open = there.filter(c => c.state !== 'ready');
-  const parts = [group('hero', heading(!there.length ? 'Your choices are saved' : open.length ? 'Almost ready' : 'Swarmyard is ready'))];
+  const parts = [group('hero', logoMark(), heading(!there.length ? 'Your choices are saved' : open.length ? 'Almost ready' : 'Swarmyard is ready'))];
   if (!there.length) {
     parts[0].append(el('p', 'lead', 'Install ' + list(Object.values(hosts).map(h => h.name), 'or') +
       ', then choose “Run setup again” in Swarmyard’s settings.'));
     return parts;
   }
   if (ready.length) {
-    parts[0].append(el('p', 'lead', 'Close your open ' + list(ready.map(agentName)) +
-      ' sessions and start them again. Then end a request with “just swarm it”.'));
-    parts.push(section('For example', el('p', 'example', 'Find the slowest pages of this site and fix them, just swarm it')));
+    parts[0].append(el('p', 'lead', 'Restart the sessions you have open, so they notice it.'));
   }
-  if (open.length) {
-    parts.push(section('Still needs you', group('rows', ...open.map(cli => group('row',
-      ...(hosts[cli.cli] ? [providerLogo(hosts[cli.cli].provider)] : []),
-      group('grow', el('span', '', agentName(cli)),
-        el('span', 'small said', cli.reason || 'Open Swarmyard to see what is missing.')))))));
+  parts.push(section('Your apps', group('rows', ...there.map(cli => {
+    const isReady = cli.state === 'ready';
+    const name = group('grow', el('span', '', agentName(cli)));
+    if (!isReady) name.append(el('span', 'small said', cli.reason || 'Open Swarmyard to see what is missing.'));
+    return group('row', ...(hosts[cli.cli] ? [providerLogo(hosts[cli.cli].provider)] : []), name,
+      status(isReady ? ['check', 'good', 'Ready'] : ['you', 'attention', 'Needs you']));
+  }))));
+  if (ready.length) {
+    parts.push(section('Try one in your project', group('rows', ...examples.map(exampleRow)),
+      el('p', 'hint', '“Just swarm it” at the end starts a swarm. Watch it in the floating card or from the menu bar.')));
   }
   return parts;
 }

@@ -521,6 +521,23 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
                     )?);
                 }
             }
+            for own in crate::profiles::missing_own_models(cfg) {
+                let edit = if names.contains(&own.kind) {
+                    ConfigEdit::SetPins {
+                        kind: own.kind,
+                        difficulty: DEFAULT_DIFFICULTY.to_string(),
+                        models: own.models,
+                    }
+                } else {
+                    ConfigEdit::AddKind {
+                        tier: profile.kinds.get(&own.kind).cloned(),
+                        kind: own.kind,
+                        description: own.description,
+                        models: own.models,
+                    }
+                };
+                plans.extend(plan(&edit, cfg, raw)?);
+            }
             Ok(plans)
         }
         ConfigEdit::SetAdvisors {
