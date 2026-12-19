@@ -428,8 +428,8 @@ function allTogether({ hours_left: hours, next_reset, gap, providers }) {
   return node;
 }
 
-// The mode: what new agents and swarms may use for now. The house marks the one
-// the user's own settings are closest to. Burn first asks for how long.
+// The mode: what new agents and swarms may use for now, with the bars it has in
+// the welcome window. Burn first asks for how long.
 let choosingBurn = false;
 
 function modePicker({ all, home, active }) {
@@ -438,7 +438,7 @@ function modePicker({ all, home, active }) {
   const own = all.find(mode => mode.id === home)?.name;
   const choose = open => { choosingBurn = open; render('mode-burn'); };
   const start = minutes => { choosingBurn = false; action('set_mode', { mode: 'burn', minutes }); };
-  const bar = group('mode-options', ...all.map(({ id, name, about }) => {
+  const bar = group('mode-options', ...all.map(({ id, name, about }, index) => {
     const option = button('mode-' + id, 'mode', name, () => {
       if (id === 'burn') return left || choose(!choosingBurn);
       choosingBurn = false;
@@ -448,8 +448,7 @@ function modePicker({ all, home, active }) {
     option.classList.toggle('burn', id === 'burn');
     option.setAttribute('aria-pressed', String(id === on));
     option.title = id === home ? 'Closest to your own settings' : about;
-    if (id === home) option.prepend(icon('home'));
-    if (id === 'burn') option.prepend(flame());
+    option.prepend(id === 'burn' ? flame() : strength(tiers[index]));
     return option;
   }));
   bar.setAttribute('role', 'group');
