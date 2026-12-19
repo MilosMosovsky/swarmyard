@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Switch modes on the Usage page:** Occasional, Power, Ultra or Burn, for now. A mode lies over your own settings and never changes them; the house marks the one they are closest to. Open sessions follow at once, without a restart. A swarm that is already running keeps its limits.
+- **Switch modes on the Usage page:** Occasional, Power, Ultra or Burn, for now. A mode lies over your own settings and never changes them; the house marks the one they are closest to. Open sessions follow at once; one opened before this update needs a restart first. A swarm that is already running keeps its limits.
 - **Burn**, for when a reset is near or you are about to be away: most jobs start one level higher, and a swarm may use 8 agents at once, 32 in total, for 4 hours. You choose how long, 48 hours at most, and it ends by itself. While it is on, the floating card shows it with the time left, also when you turned the card off for agents. Only you can start it.
 - **Suggestions that follow your pace.** When all your AI is likely to run out before a reset, a card suggests the next lower mode. When there is room again, it suggests going back. When your plans allow more than your settings use, it says so.
 - **Switch modes automatically**, in Config and off by default. The app then saves and goes back by itself, and each time a card says so, with Undo. It never goes above your own settings and never starts Burn.

@@ -77,7 +77,7 @@ function flame() {
   return node;
 }
 
-const burnText = 'Stronger models, bigger swarms, faster use.';
+const burnText = 'Stronger models, bigger swarms. Uses limits faster.';
 
 // The milliseconds Burn still has, or 0.
 function burnLeft(modes) {
