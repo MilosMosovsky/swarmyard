@@ -1,8 +1,8 @@
 [
   {
     "id": "occasional",
-    "name": "Occasional user",
-    "about": "You have one small plan.",
+    "name": "Occasional",
+    "about": "One small plan",
     "limits": {
       "at_once": 2,
       "agents": 6,
@@ -28,8 +28,8 @@
   },
   {
     "id": "power",
-    "name": "Power user",
-    "about": "You have at least one large plan.",
+    "name": "Power",
+    "about": "One large plan",
     "limits": {
       "at_once": 4,
       "agents": 14,
@@ -55,8 +55,8 @@
   },
   {
     "id": "ultra",
-    "name": "Ultra user",
-    "about": "You have large plans at two or more providers.",
+    "name": "Ultra",
+    "about": "Large plans at two or more providers",
     "limits": {
       "at_once": 6,
       "agents": 24,

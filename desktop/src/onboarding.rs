@@ -38,7 +38,7 @@ const EVENT: &str = "onboarding";
 /// What the store remembers: this version of the onboarding was shown or done.
 const KEY: &str = "onboarding:1";
 const WIDTH: f64 = 640.0;
-const HEIGHT: f64 = 600.0;
+const HEIGHT: f64 = 690.0;
 const MIN_WIDTH: f64 = 520.0;
 const MIN_HEIGHT: f64 = 440.0;
 

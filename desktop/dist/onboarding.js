@@ -255,38 +255,50 @@ function suggestedReason() {
   const there = installed();
   const large = there.filter(p => p.size >= 2);
   const from = large.length ? large : there;
-  return from.length ? 'Fits what you have: ' + list(from.map(planOf)) + '.' : 'A careful start until a plan is found.';
+  const name = snapshot.profiles.find(p => p.id === snapshot.suggested)?.name;
+  return from.length ? name + ' fits what you have: ' + list(from.map(planOf)) + '.' : 'A careful start until a plan is found.';
 }
 
-function profileOption(each) {
-  const { at_once, agents: total, weekly_share } = each.limits;
-  const isSuggested = each.id === snapshot.suggested;
+// The profiles come smallest first, as the levels do, so they share the bars.
+function profileCard(each, index) {
+  const { at_once, agents: total, hours, weekly_share } = each.limits;
   const radio = input('radio', 'profile-' + each.id, each.id === chosen, () => {
     chosen = each.id;
     picked = true;
     render();
   });
   radio.name = 'profile';
-  const name = group('option-name', el('strong', '', each.name));
-  if (isSuggested) name.append(el('span', 'tag', 'Suggested'));
-  const strongest = Object.keys(each.kinds).filter(kind => each.kinds[kind] === 'frontier').map(jobName).sort();
-  const words = group('grow', name, el('p', 'small', isSuggested ? suggestedReason() : each.about),
-    el('p', 'plain', count(at_once, 'agent works', 'agents work') + ' at once, ' + total +
-      ' in total. One swarm uses at most ' + weekly_share + '% of your week.'));
-  if (strongest.length) words.append(el('p', 'small', 'Frontier models for: ' + list(strongest).toLowerCase() + '.'));
-  const option = el('label', 'option');
-  option.append(radio, words);
-  return option;
+  const fact = (value, text) => group('fact', el('strong', '', value), el('span', '', text));
+  const card = el('label', 'card');
+  const top = group('card-top', strength(tiers[index]));
+  if (each.id === snapshot.suggested) top.append(el('span', 'tag', 'Suggested'));
+  card.append(radio, top, el('strong', 'card-name', each.name), el('p', 'small', each.about),
+    group('facts', fact(String(at_once), at_once === 1 ? 'agent at once' : 'agents at once'), fact(String(total), 'in one swarm'),
+      fact(hoursText(hours), 'at most'), fact(weekly_share + '%', 'of your week')));
+  return card;
+}
+
+// Which jobs the chosen profile gives to each level, strongest first.
+function jobsByLevel() {
+  const { kinds } = profile();
+  return [...tiers].reverse().map(tier => {
+    const jobs = Object.keys(kinds).filter(kind => kinds[kind] === tier).map(jobName).sort();
+    const models = (snapshot.levels?.[tier] || []).filter(Boolean);
+    return group('row tier', strength(tier), group('grow',
+      group('tier-name', el('strong', '', roles[tier]), el('span', 'small', models.join(', ') || 'No models yet')),
+      el('p', '', jobs.length ? list(jobs) : 'Nothing')));
+  });
 }
 
 function profilePage() {
-  const options = group('options', ...snapshot.profiles.map(profileOption));
-  options.setAttribute('role', 'radiogroup');
-  options.setAttribute('aria-label', 'Profile');
+  const cards = group('cards', ...snapshot.profiles.map(profileCard));
+  cards.setAttribute('role', 'radiogroup');
+  cards.setAttribute('aria-label', 'Profile');
   return [
     heading('How much should it do?'),
-    el('p', 'lead', 'A swarm is several agents working on one request. Choose how big yours may get. You can adjust the details next.'),
-    options,
+    el('p', 'lead', suggestedReason()),
+    cards,
+    section('Who does what', group('rows', ...jobsByLevel())),
   ];
 }
 
