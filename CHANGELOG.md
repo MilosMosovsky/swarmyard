@@ -4,8 +4,9 @@
 
 ### Changed
 
+- **A compact Usage page**, about half as tall. Each provider is one row: whether it lasts, when the limit and the reset come, and how much is used. Click it for the rest. A further limit in trouble, such as the 5-hour one, shows without a click. Activity is one line that opens its page.
 - **One colour per provider.** The menu bar, the headline, the bar and the words beside it now come from one verdict: blue when the quota should last until its reset, orange when it likely runs out before, red when that is within a day or it is used up. "To spare" no longer stands beside "Limit likely": when the last day was too fast to last, it says "Faster lately".
-- **Hours instead of days:** "Limit likely Mon at 08:49, in 47 hours" and "Resets in 52 hours" can be compared at a glance.
+- **Hours instead of days:** "Limit likely Mon at 08:49, in 47 h" and "Resets in 52 h" can be compared at a glance.
 
 ### Fixed
 

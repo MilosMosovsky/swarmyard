@@ -29,7 +29,7 @@ function when(time) {
 function inHours(ms) {
   const minutes = Math.max(1, Math.round(ms / 60000));
   if (minutes < 120) return minutes + ' min';
-  return Math.round(minutes / 60) + ' hours';
+  return Math.round(minutes / 60) + ' h';
 }
 
 function ago(time) {
@@ -87,7 +87,7 @@ function forecast(account, estimate) {
     text = 'Should last until reset';
     tone = '';
   }
-  const node = el('p', 'forecast ' + tone, text);
+  const node = el('span', 'forecast ' + tone, text);
   if (finite(limit) && limit > now && tone === 'alarm' && account.used_pct < 100) {
     node.append(el('small', '', 'in ' + inHours(limit - now)));
   }
@@ -128,23 +128,21 @@ function bar(used, target) {
 
 const quotaName = quota => quota.monthly ? 'Monthly' : label(quota.quota);
 
-function numbers(account, name) {
-  const { used_pct: used, line_pct: target, resets_at } = account;
-  const reset = Date.parse(resets_at);
-  const row = group('row numbers');
-  if (name) row.append(el('span', '', name));
-  row.append(el('strong', '', finite(used) ? percent.format(used) + '% used' : 'Usage unknown'));
-  if (finite(target)) {
-    const even = el('span', 'legend', 'On track: ' + percent.format(target) + '%');
-    even.title = 'Used evenly until the reset, ' + percent.format(target) + '% would be gone by now';
-    row.append(even);
-  }
-  if (finite(reset)) {
-    const countdown = el('span', '', reset > now ? 'Resets in ' + inHours(reset - now) : 'Reset due');
-    countdown.title = 'Reset ' + date.format(reset) + ' at ' + clock.format(reset);
-    row.append(countdown);
-  }
-  return row;
+const usedText = account => finite(account?.used_pct) ? percent.format(account.used_pct) + '% used' : 'Usage unknown';
+
+function evenUse({ line_pct: target }) {
+  if (!finite(target)) return '';
+  const even = el('span', 'legend', 'On track: ' + percent.format(target) + '%');
+  even.title = 'Used evenly until the reset, ' + percent.format(target) + '% would be gone by now';
+  return even;
+}
+
+function resets(account) {
+  const reset = Date.parse(account?.resets_at);
+  if (!finite(reset)) return '';
+  const countdown = el('span', 'resets', reset > now ? 'Resets in ' + inHours(reset - now) : 'Reset due');
+  countdown.title = 'Reset ' + date.format(reset) + ' at ' + clock.format(reset);
+  return countdown;
 }
 
 function note(symbol, text) {
@@ -157,68 +155,81 @@ function accountOrder(a, b) {
   return Number(!!a.stale) - Number(!!b.stale) || a.ahead - b.ahead;
 }
 
-function showAccount(section, provider, quota, account, first, primary) {
-  const judged = verdictOf(provider, quota, account);
-  const key = account?.account || '';
-  const box = first ? section : group('extra ' + judged.heat);
-  const parts = [];
-  if (!first && primary) parts.push(quotaName(quota));
-  if (key) parts.push(key);
-  if (account?.inactive) parts.push('Inactive');
-  else if (key) parts.push('Active');
-  if (account?.stale && provider.state !== 'stale') parts.push('Stale');
-  const estimate = snapshot.forecasts?.find(f =>
-    f.provider === provider.provider && f.quota === quota.quota && (f.account || '') === key);
-  const outlook = forecast(account, estimate);
-  if (first) {
-    if (parts.length) box.append(el('p', 'account', parts.join(' · ')));
-    box.append(outlook);
-  } else {
-    const heading = el('h3', '', parts.join(' · ') || label(quota.quota));
-    const projected = estimate?.projected_pct_at_reset;
-    if (estimate?.hits_limit_at === null && finite(projected) && projected < 99.5 &&
-        Date.parse(account?.resets_at) > now && account.used_pct < 100) {
-      outlook.textContent = '≈' + percent.format(projected) + '% at reset';
-      box.append(group('row', group('summary', heading, outlook), verdict(judged)));
-    } else {
-      box.append(group('row', heading, verdict(judged)), outlook);
-    }
-    section.append(box);
-  }
-  if (account) {
-    box.append(bar(account.used_pct, account.line_pct), numbers(account, first ? quotaName(quota) : ''));
-  }
-  const stopped = Date.parse(quota.stopped_until);
-  if (first && stopped > now) {
-    box.append(note('pause', 'At its limit · Not used until ' + when(stopped)));
-  } else if (primary && quota.depleted) {
-    const free = Date.parse(quota.free_at);
-    if (!finite(free) || free > now) {
-      box.append(note('pause', finite(free) ? 'New work goes elsewhere until ' + when(free) : 'New work goes elsewhere for now'));
-    }
-  }
+function accountsOf(quota) {
+  const accounts = [...(quota?.accounts || [])].sort(accountOrder);
+  return accounts.length ? accounts : [null];
 }
 
-function credits(section, provider) {
+function estimateOf(provider, quota, account) {
+  return snapshot.forecasts?.find(f => f.provider === provider.provider
+    && f.quota === quota?.quota && (f.account || '') === (account?.account || ''));
+}
+
+function accountName(provider, account) {
+  const parts = [];
+  if (account?.account) parts.push(account.account);
+  if (account?.inactive) parts.push('Inactive');
+  else if (account?.account) parts.push('Active');
+  if (account?.stale && provider.state !== 'stale') parts.push('Stale');
+  return parts;
+}
+
+// Why new work stays away from a quota. It shows whether or not the provider is open.
+function held(quota, main) {
+  const stopped = Date.parse(quota?.stopped_until);
+  if (main && stopped > now) return note('pause', 'At its limit · Not used until ' + when(stopped));
+  if (!quota?.depleted) return null;
+  const free = Date.parse(quota.free_at);
+  if (free <= now) return null;
+  return note('pause', finite(free) ? 'New work goes elsewhere until ' + when(free) : 'New work goes elsewhere for now');
+}
+
+// A further limit of a provider, or the same limit of another account.
+function furtherLimit(provider, quota, account, primary) {
+  const judged = verdictOf(provider, quota, account);
+  const estimate = estimateOf(provider, quota, account);
+  const outlook = forecast(account, estimate);
+  const box = group('extra ' + judged.heat);
+  const parts = [...(primary ? [quotaName(quota)] : []), ...accountName(provider, account)];
+  const heading = el('h3', '', parts.join(' · ') || label(quota.quota));
+  const projected = estimate?.projected_pct_at_reset;
+  if (estimate?.hits_limit_at === null && finite(projected) && projected < 99.5 &&
+      Date.parse(account?.resets_at) > now && account.used_pct < 100) {
+    outlook.textContent = '≈' + percent.format(projected) + '% at reset';
+    box.append(group('row', group('summary', heading, outlook), verdict(judged)));
+  } else {
+    box.append(group('row', heading, verdict(judged)), outlook);
+  }
+  if (account) {
+    box.append(bar(account.used_pct, account.line_pct),
+      group('row numbers', el('strong', '', usedText(account)), evenUse(account), resets(account)));
+  }
+  const pause = primary && held(quota);
+  if (pause) box.append(pause);
+  return box;
+}
+
+function credits(provider) {
   const available = (provider.credits || [])
     .filter(c => c.status === 'available' && Date.parse(c.expires_at) > now)
     .sort((a, b) => Date.parse(a.expires_at) - Date.parse(b.expires_at));
   const n = provider.credits?.length ? available.length : provider.available_credits;
-  if (n > 0) {
-    let text = n === 1 ? '1 reset credit' : n + ' reset credits';
-    if (available.length) {
-      text += (n === 1 ? ' · Expires in ' : ' · First expires in ') + span(Date.parse(available[0].expires_at) - now);
-    }
-    section.append(note('credit', text));
+  if (!(n > 0)) return '';
+  let text = n === 1 ? '1 reset credit' : n + ' reset credits';
+  if (available.length) {
+    text += (n === 1 ? ' · Expires in ' : ' · First expires in ') + span(Date.parse(available[0].expires_at) - now);
   }
-  for (const advice of snapshot.status.reset_advice || []) {
-    if (advice.provider !== provider.provider) continue;
+  return note('credit', text);
+}
+
+function resetAdvice(provider) {
+  return (snapshot.status.reset_advice || []).filter(a => a.provider === provider.provider).map(advice => {
     const block = group('advice', el('strong', '', 'Reset advice'), el('p', '', advice.message));
     if (advice.command && !advice.message?.includes(advice.command)) {
       block.append(el('p', '', advice.command));
     }
-    section.append(block);
-  }
+    return block;
+  });
 }
 
 function orderedQuotas(provider) {
@@ -227,25 +238,78 @@ function orderedQuotas(provider) {
   return [...(provider.quotas || [])].sort((a, b) => rank(a) - rank(b));
 }
 
-function providerSection(provider) {
-  const quotas = orderedQuotas(provider);
-  const judged = verdictOf(provider, quotas[0], [...(quotas[0]?.accounts || [])].sort(accountOrder)[0]);
-  const section = el('section', judged.heat);
-  const name = providerName(provider.provider, 'h2');
-  name.append(reading(provider.reading_taken_at));
-  section.append(group('row', name, verdict(judged)));
+// Which providers the user opened or closed. A provider on its own starts open.
+const opened = new Map();
 
+// The whole row opens the provider. What it says has to be enough without opening it.
+function providerRow(provider, quota, account, open) {
+  const key = 'provider-' + provider.provider;
+  const head = button(key, 'provider', '', () => {
+    opened.set(provider.provider, !open);
+    render(key);
+  });
+  head.setAttribute('aria-expanded', String(open));
+  if (open) head.setAttribute('aria-controls', key + '-details');
+  const outlook = forecast(account, estimateOf(provider, quota, account));
+  const reset = resets(account);
+  const line = (...parts) => {
+    const row = el('span', 'row');
+    row.append(...parts);
+    return row;
+  };
+  head.append(
+    line(providerLogo(provider.provider), el('span', 'title', label(provider.provider)),
+      el('span', 'read', quotaName(quota)), el('strong', '', usedText(account)), icon(open ? 'up' : 'down')),
+    line(outlook, reset),
+    open ? bar(account?.used_pct, account?.line_pct) : meter(account?.used_pct));
+  head.setAttribute('aria-label', [label(provider.provider), quotaName(quota), usedText(account),
+    outlook.textContent.replace(/(?<!^)in (?=\d)/, ', in '), reset && reset.textContent]
+    .filter(Boolean).join(', ').replace(/(\d) h\b/g, '$1 hours'));
+  const heading = el('h2');
+  heading.append(head);
+  return heading;
+}
+
+function providerSection(provider, alone) {
+  const quotas = orderedQuotas(provider);
+  const [quota] = quotas;
+  const [account] = accountsOf(quota);
+  const judged = verdictOf(provider, quota, account);
+  const open = opened.get(provider.provider) ?? alone;
+  const section = el('section', 'usage ' + judged.heat);
+  if (quota) {
+    section.append(providerRow(provider, quota, account, open));
+  } else {
+    const name = providerName(provider.provider, 'h2');
+    name.append(reading(provider.reading_taken_at));
+    section.append(name);
+    if (provider.state === 'fresh') section.append(el('p', 'note', 'No usage data yet'));
+  }
   if (provider.state !== 'fresh' || provider.reason) {
     const state = provider.state === 'stale' ? 'Stale reading' : 'Reading failed';
     section.append(el('p', 'alert', state + (provider.reason ? ' · ' + provider.reason : '')));
   }
-  if (!quotas.length && provider.state === 'fresh') section.append(el('p', 'note', 'No usage data yet'));
-  for (const [index, quota] of quotas.entries()) {
-    const accounts = [...(quota.accounts || [])].sort(accountOrder);
-    if (!accounts.length) accounts.push(null);
-    accounts.forEach((account, i) => showAccount(section, provider, quota, account, !index && !i, !i));
+  const pause = held(quota, true);
+  if (pause) section.append(pause);
+
+  const details = group('details');
+  details.id = 'provider-' + provider.provider + '-details';
+  if (open && quota) {
+    const names = accountName(provider, account);
+    if (names.length) details.append(el('p', 'account', names.join(' · ')));
+    details.append(group('row numbers', account ? evenUse(account) : '', verdict(judged), reading(provider.reading_taken_at)));
   }
-  credits(section, provider);
+  // A further limit in trouble shows by itself: the main one can look fine beside it.
+  for (const [index, each] of quotas.entries()) {
+    accountsOf(each).forEach((other, i) => {
+      if (!index && !i) return;
+      const trouble = !other?.inactive && ['warm', 'hot'].includes(verdictOf(provider, each, other).heat);
+      if (open || trouble || (!i && held(each))) details.append(furtherLimit(provider, each, other, !i));
+    });
+  }
+  if (open || !quota) details.append(credits(provider));
+  details.append(...resetAdvice(provider));
+  if (details.childElementCount) section.append(details);
   return section;
 }
 
@@ -281,9 +345,9 @@ function renderPace() {
   if (!visible.length && !error) content.append(el('p', 'empty', none
     ? 'Install Claude Code, Codex or Antigravity. It shows up here by itself.'
     : 'No readings yet. Refresh to check usage.'));
-  const all = snapshot.together && allTogether(snapshot.together);
+  const all = visible.length > 1 && snapshot.together && allTogether(snapshot.together);
   if (all) content.append(all);
-  for (const provider of visible) content.append(providerSection(provider));
+  for (const provider of visible) content.append(providerSection(provider, visible.length === 1));
   if (usage) content.append(activityPreview(usage));
 }
 
@@ -1055,37 +1119,43 @@ function hasRecords(usage) {
   return usage.calls || usage.tools?.length || usage.picks?.length;
 }
 
-function activityCounts(box, usage, limit) {
+function activityTotal(usage) {
+  const tools = (usage.tools || []).filter(Boolean);
+  if (!usage.calls && !tools.length) return null;
+  const sum = key => tools.reduce((total, item) => total + (item[key] ?? 0), 0);
+  const calls = usage.calls ?? sum('calls');
+  const failed = usage.failed ?? sum('failed');
+  const total = el('span', 'call-count', calls + (calls === 1 ? ' call' : ' calls'));
+  total.append(el('span', failed ? 'risk' : 'muted', ' · ' + failed + ' failed'));
+  return total;
+}
+
+function activityCounts(box, usage) {
   // Each list ranks individual rows, including each task/model combination.
   const tools = (usage.tools || []).filter(Boolean).sort((a, b) => b.calls - a.calls);
   const picks = (usage.picks || []).filter(Boolean).sort((a, b) => b.count - a.count);
-  if (usage.calls || tools.length) {
-    const calls = usage.calls ?? tools.reduce((total, item) => total + item.calls, 0);
-    const failed = usage.failed ?? tools.reduce((total, item) => total + (item.failed ?? 0), 0);
-    const total = el('p', 'call-count', calls + (calls === 1 ? ' tool call' : ' tool calls'));
-    total.append(el('span', failed ? 'risk' : 'muted', ' · ' + failed + ' failed'));
-    box.append(total);
-  }
+  const total = activityTotal(usage);
+  if (total) box.append(total);
   if (tools.length) box.append(activityTable('tools', 'Tool calls',
-    ['Tool', 'Calls', 'Failed'], tools.slice(0, limit), toolActivity));
+    ['Tool', 'Calls', 'Failed'], tools, toolActivity));
   if (picks.length) box.append(group('list assignments', activityTable('tasks', 'Work by task and model',
-    ['Task', 'Model', 'Times'], picks.slice(0, limit), taskActivity)));
+    ['Task', 'Model', 'Times'], picks, taskActivity)));
 }
 
 function activityPreview(usage) {
   const box = el('section', 'activity');
   const records = hasRecords(usage);
-  const open = button('activity', 'link', records ? 'See all' : 'Manage', () => {
+  const period = activityPeriod(usage);
+  const open = button('activity', 'provider row', '', () => {
     activity = { top: main.scrollTop };
     render('title', 0);
   });
-  open.setAttribute('aria-label', open.textContent + ' activity');
-  open.append(icon('next'));
-  const period = activityPeriod(usage);
-  const caption = records ? period : usage.error ? 'Records unavailable'
-    : usage.enabled === false ? 'Recording off' : 'None in the ' + period.toLowerCase();
-  box.append(group('row', el('h2', '', 'Activity'), el('span', 'caption', caption), open));
-  if (records) activityCounts(box, usage, 3);
+  const counts = records && activityTotal(usage);
+  open.append(el('span', 'title', 'Activity'),
+    el('span', 'read', records ? period : usage.error ? 'Records unavailable'
+      : usage.enabled === false ? 'Recording off' : 'None in the ' + period.toLowerCase()),
+    counts || '', icon('next'));
+  box.append(open);
   return box;
 }
 
