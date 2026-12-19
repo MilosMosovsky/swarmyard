@@ -1,11 +1,13 @@
-//! What a worker never gets, for `swarmyard exec` and for swarms alike: the
-//! user's other MCP servers, agents of its own, the user's hooks and settings,
-//! and commands outside the CLI's sandbox.
+//! What a worker never gets, for `swarmyard exec` and for swarms alike: agents of
+//! its own, the user's hooks and settings, and commands outside the CLI's sandbox.
+//! A swarm's worker does not get the user's other MCP servers either; for `exec`,
+//! [`user_mcp`](super::user_mcp) adds those the user has allowed.
 //!
 //! Started plainly, each CLI hands a worker everything the user has set up,
 //! such as sending mail or placing orders. So nothing here relies on defaults.
 
 use crate::runner::reach::CLAUDE_SIGN_IN;
+use crate::runner::user_mcp::ClaudeServers;
 use crate::runner::{RunnerError, hook_command};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -33,7 +35,11 @@ pub(crate) fn is_claude_worker_tool(name: &str) -> bool {
 /// agents unless `--tools` leaves them out. The caller adds that list.
 /// `commands` is for a worker that runs some: the files they can reach, when
 /// that is not left to Claude.
-pub(crate) fn claude_lock(binary: &Path, commands: Option<Option<Value>>) -> Vec<String> {
+pub(crate) fn claude_lock(
+    binary: &Path,
+    commands: Option<Option<Value>>,
+    user: Option<&ClaudeServers>,
+) -> Vec<String> {
     let servers = json!({
         "mcpServers": {
             "swarmyard": { "command": binary.to_string_lossy(), "args": ["serve"] }
@@ -65,20 +71,26 @@ pub(crate) fn claude_lock(binary: &Path, commands: Option<Option<Value>>) -> Vec
             settings["sandbox"]["filesystem"] = files;
         }
     }
-    vec![
+    let mut lock = vec![
         "--restricted".into(),
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
         servers.to_string(),
-        "--settings".into(),
-        settings.to_string(),
-    ]
+    ];
+    if let Some(user) = user {
+        settings["permissions"] = user.permissions.clone();
+        lock.push(user.file().to_string_lossy().into());
+    }
+    lock.extend(["--settings".into(), settings.to_string()]);
+    lock
 }
 
-/// What commands can reach is not here: each caller must choose it.
+/// Also keeps a trusted project's own MCP servers from starting.
+pub(crate) const CODEX_NO_CONFIG: &str = "--ignore-user-config";
+
+/// What commands can reach is not here, nor whether the user's config is read:
+/// each caller must choose it.
 pub(crate) const CODEX_LOCK: &[&str] = &[
-    // Also keeps a trusted project's own MCP servers from starting.
-    "--ignore-user-config",
     // Saved rules may allow commands outside the sandbox.
     "--ignore-rules",
     "-c",
@@ -141,22 +153,31 @@ pub(crate) const AGY_PROJECT_DIRS: &[&str] = &[".agents", "_agents", ".agent", "
 /// The files it reads as instructions. No setting keeps it from that.
 pub(crate) const AGY_INSTRUCTIONS: &[&str] = &["AGENTS.md", "GEMINI.md"];
 
-/// agy's rules that refuse every MCP server except ours. It knows no "all
-/// others", so each one is named, with and without the name of its plugin.
-pub(crate) fn agy_other_servers(home: &Path, project: &Path) -> Result<Vec<String>, RunnerError> {
+/// agy's rules that refuse every MCP server except ours and the `allowed` ones. It
+/// knows no "all others", so each one is named, with and without the name of its
+/// plugin.
+pub(crate) fn agy_other_servers(
+    home: &Path,
+    project: &Path,
+    allowed: &[String],
+) -> Result<Vec<String>, RunnerError> {
+    let is_allowed = |name: &String| allowed.contains(name);
     let mut roots = vec![home.join(".gemini/config")];
     roots.extend(AGY_PROJECT_DIRS.iter().map(|dir| project.join(dir)));
     let mut servers = BTreeSet::new();
     for root in roots {
-        servers.extend(agy_servers(&root.join("mcp_config.json"))?);
+        let named = agy_servers(&root.join("mcp_config.json"))?;
+        servers.extend(named.into_iter().filter(|name| !is_allowed(name)));
         let Ok(plugins) = fs::read_dir(root.join("plugins")) else {
             continue;
         };
         for plugin in plugins.flatten() {
             let name = plugin.file_name().to_string_lossy().into_owned();
             for server in agy_servers(&plugin.path().join("mcp_config.json"))? {
-                servers.insert(format!("{name}_{server}"));
-                servers.insert(server);
+                let names = [format!("{name}_{server}"), server];
+                if !names.iter().any(is_allowed) {
+                    servers.extend(names);
+                }
             }
         }
     }
@@ -243,7 +264,7 @@ mod tests {
     #[test]
     fn claude_commands_run_only_in_the_sandbox() {
         let settings = |commands| -> Value {
-            let lock = claude_lock(Path::new("/opt/pace yard"), commands);
+            let lock = claude_lock(Path::new("/opt/pace yard"), commands, None);
             assert_eq!(lock[..2], ["--restricted", "--strict-mcp-config"]);
             let servers: Value = serde_json::from_str(&lock[3]).unwrap();
             assert_eq!(servers["mcpServers"].as_object().unwrap().len(), 1);
@@ -279,7 +300,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         };
-        let deny = || agy_other_servers(home.path(), project.path());
+        let deny = || agy_other_servers(home.path(), project.path(), &[]);
         assert!(deny().unwrap().is_empty());
 
         let config = home.path().join(".gemini/config");
@@ -310,6 +331,12 @@ mod tests {
                 "mcp(pay/*)",
                 "mcp(shop_pay/*)"
             ]
+        );
+
+        let some = ["mail", "shop_pay"].map(String::from);
+        assert_eq!(
+            agy_other_servers(home.path(), project.path(), &some).unwrap(),
+            ["mcp(local/*)"]
         );
 
         write(config.join("mcp_config.json"), "");

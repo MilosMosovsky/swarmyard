@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Workers started with `swarmyard exec` get your own MCP servers.** Nobody can approve a call there, so your own rules in each CLI decide, and what would have to ask is refused. Claude and Antigravity get the servers your `allow` rules name. Codex gets the servers in its config and runs the tools that are marked read-only or that you approved. `swarmyard exec --no-mcp` leaves them out as before. Swarms still never get them.
+
 ## 0.2.6
 
 ### Added

@@ -8,6 +8,7 @@ pub mod codex;
 pub(crate) mod instructions;
 mod lockdown;
 pub(crate) mod reach;
+mod user_mcp;
 pub mod worker;
 
 pub use advisor::codex_advisor_available;
@@ -17,6 +18,7 @@ use crate::config::{Config, ConfigError};
 use crate::hub::Agent;
 use crate::pace::Assignment;
 use crate::provider::codex::CodexError;
+use crate::runner::user_mcp::{CODEX_USER_CONFIG, ClaudeHome};
 use regex::Regex;
 use std::fs;
 use std::future::Future;
@@ -92,6 +94,8 @@ pub type CommandExec = Arc<
 
 pub struct Runner {
     pub supervised: bool,
+    /// Whether a worker gets the user's own MCP servers, as far as they allow it.
+    pub user_mcp: bool,
     pub binary: PathBuf,
     pub db_path: PathBuf,
     pub config_path: PathBuf,
@@ -345,9 +349,19 @@ impl Runner {
                 worker.push("mcp__swarmyard".into());
                 let runs_commands = args::last_value(&worker, &["--tools"])
                     .is_some_and(|tools| tools.split(',').any(|t| t == "Bash"));
+                let servers = if self.user_mcp {
+                    let home = ClaudeHome::new(
+                        &lockdown::home_dir()?,
+                        std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+                    );
+                    user_mcp::claude_servers(&home, Path::new("."), &self.state_dir())?
+                } else {
+                    None
+                };
                 worker.extend(lockdown::claude_lock(
                     &self.binary,
                     runs_commands.then_some(None),
+                    servers.as_ref(),
                 ));
                 self.add_instructions(Path::new("."))?;
                 self.child(token, None, cli, &worker)
@@ -356,6 +370,11 @@ impl Runner {
                 let overrides = self.codex_overrides()?;
                 let dir = args::last_value(&worker, &["-C", "--cd"]).unwrap_or(".");
                 self.add_instructions(&PathBuf::from(dir))?;
+                if self.user_mcp {
+                    worker.extend(CODEX_USER_CONFIG.iter().map(|s| (*s).to_string()));
+                } else {
+                    worker.push(lockdown::CODEX_NO_CONFIG.into());
+                }
                 worker.extend(overrides);
                 worker.push("-".into());
                 self.child(token, None, cli, &worker)
@@ -684,6 +703,7 @@ mod tests {
         let diag = SharedBuf::new();
         let r = Runner {
             supervised: false,
+            user_mcp: false,
             binary: PathBuf::from("/opt/bin/swarmyard"),
             db_path: tmp.path().join("swarmyard.db"),
             config_path: tmp.path().join("routing.yaml"),
@@ -827,6 +847,61 @@ mod tests {
                     "warning = {warn:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_worker_gets_the_users_servers_unless_told_otherwise() {
+        let mut guard = ProcessGuard::acquire();
+        guard.remove_env("CLAUDE_CONFIG_DIR");
+        let repo = test_repo(&mut guard);
+        let home = repo.path().join(".git/test-home");
+        fs::create_dir(home.join(".claude")).unwrap();
+        fs::write(home.join(".claude.json"), r#"{"mcpServers":{"docs":{}}}"#).unwrap();
+        fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"permissions":{"allow":["mcp__docs"]}}"#,
+        )
+        .unwrap();
+
+        for user_mcp in [true, false] {
+            let launch = |origin: &str, cli: &str, args: &[String]| {
+                let (mut r, _tmp, _out, _diag) = test_runner();
+                r.user_mcp = user_mcp;
+                let seen = Arc::new(Mutex::new((Vec::new(), None)));
+                let keep = Arc::clone(&seen);
+                r.exec = Arc::new(move |spec, _, _, _| {
+                    let file = spec.args.iter().find(|a| a.ends_with("/servers.json"));
+                    let servers = file.map(|f| fs::read_to_string(f).unwrap());
+                    *keep.lock().unwrap() = (spec.args, servers);
+                    Ok(ok_status())
+                });
+                let agent = worker_agent(1, "1", origin, "m", "m-1");
+                r.run("token", &agent, cli, args).unwrap();
+                let left = fs::read_dir(r.state_dir()).unwrap().count();
+                assert_eq!(left, 0, "left a file behind");
+                seen.lock().unwrap().clone()
+            };
+
+            let (args, servers) = launch("anthropic", "claude", &[]);
+            assert_eq!(servers.is_some_and(|s| s.contains("docs")), user_mcp);
+            let allowed = args.iter().any(|a| a.contains(r#""allow":["mcp__docs"]"#));
+            assert_eq!(allowed, user_mcp);
+            assert!(args.iter().any(|a| a == "--restricted"));
+            assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+
+            let (args, _) = launch("openai", "codex", &["exec".into()]);
+            let has = |want: &str| args.iter().any(|a| a == want);
+            assert_eq!(has("--ignore-user-config"), !user_mcp);
+            for kept in [
+                "notify=[]",
+                "hooks.state={}",
+                "sandbox_workspace_write.network_access=false",
+                "sandbox_workspace_write.writable_roots=[]",
+            ] {
+                assert_eq!(has(kept), user_mcp, "{kept}");
+            }
+            assert!(has("--ignore-rules") && has(r#"approval_policy="never""#));
         }
     }
 

@@ -12,7 +12,8 @@ use crate::runner::codex::{TRUST_FILE, codex_mailbox};
 use crate::runner::instructions::Instructions;
 use crate::runner::lockdown::{
     AGY_LOCK, AGY_PERMISSION_MODE, CLAUDE_EDIT_TOOLS, CLAUDE_READ_TOOLS, CLAUDE_WEB_TOOLS,
-    CODEX_LOCK, agy_confined_settings, agy_other_servers, agy_refused_tools, claude_lock, home_dir,
+    CODEX_LOCK, CODEX_NO_CONFIG, agy_confined_settings, agy_other_servers, agy_refused_tools,
+    claude_lock, home_dir,
 };
 use crate::runner::reach::{Reach, environment};
 use crate::runner::{RunnerError, TempDir};
@@ -358,7 +359,7 @@ impl CliWorkers {
             let reach = Reach::new(&[&spec.top], &[&spec.dir, scratch], git_folder(spec))?;
             Some(Some(reach.claude()?))
         };
-        args.extend(claude_lock(&self.binary, files));
+        args.extend(claude_lock(&self.binary, files, None));
 
         let mut expected: Vec<String> = tools.iter().map(|t| (*t).to_string()).collect();
         // Claude's own tool for handing in an answer that follows a schema.
@@ -408,6 +409,7 @@ impl CliWorkers {
         ]
         .map(String::from)
         .to_vec();
+        args.push(CODEX_NO_CONFIG.into());
         args.extend(CODEX_LOCK.iter().map(|s| (*s).to_string()));
         args.extend(reach.codex());
         // Its commands cannot read the user's home folder, so they get one that
@@ -452,7 +454,7 @@ impl CliWorkers {
     fn agy(&self, spec: &WorkerSpec) -> Result<(Vec<String>, Reader), RunnerError> {
         let refused = agy_refused_tools(spec.web);
         configure_agy(&self.binary, &spec.dir, &refused)?;
-        let mut deny = agy_other_servers(&home_dir()?, &spec.dir)?;
+        let mut deny = agy_other_servers(&home_dir()?, &spec.dir, &[])?;
         deny.extend(mailbox_rules(&other_tools()));
         // Its sandbox does not keep writes inside the worktree, so it may not
         // write at all. A refusal wins over anything the user has allowed.

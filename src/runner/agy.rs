@@ -8,6 +8,7 @@ use crate::runner::lockdown::{
     AGY_AGENT_TOOLS, AGY_INSTRUCTIONS, AGY_PROJECT_DIRS, agy_other_servers, agy_settings,
     exec_env_removals, home_dir,
 };
+use crate::runner::user_mcp::AgyRules;
 use crate::runner::{CommandSpec, Runner, RunnerError, hook_command};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, DirBuilder, OpenOptions};
@@ -135,7 +136,15 @@ impl Runner {
 
         let mut keep = false;
         let result = (|| -> Result<(), RunnerError> {
-            let deny = agy_other_servers(&home_dir()?, &dir)?;
+            let home = home_dir()?;
+            let user = if self.user_mcp {
+                AgyRules::of_user(&home)?
+            } else {
+                AgyRules::default()
+            };
+            let mut deny = agy_other_servers(&home, &dir, &user.servers())?;
+            allow.extend(user.allow);
+            deny.extend(user.deny);
             let installed = configure_agy(&self.binary, &dir, AGY_AGENT_TOOLS)
                 .map_err(|e| RunnerError::Invalid(format!("configure agy worktree: {e}")))?;
             let base = tree.text(&["rev-parse", "HEAD"])?;
