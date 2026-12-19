@@ -107,8 +107,8 @@ Show the maintainer the changes in a few lines. Push the branch and open the pul
 
 In its text:
 
-- a table with each change: place, old model, new model, and the figures that decided it, with the version of the index;
-- "Benchmarks by [Artificial Analysis](https://artificialanalysis.ai/)", and links to the makers' pages;
+- each change in a sentence: place, old model, new model, and why; at most one or two figures for it, with the version of the index;
+- "Source: [Artificial Analysis](https://artificialanalysis.ai/)", and links to the makers' pages;
 - what was looked at and left out, what was tried, and what is not certain.
 
-Quote only the figures that decided something, not the whole table. Nothing private goes in: no keys, account names, plans or local paths.
+The [data terms](https://artificialanalysiscdn.com/legal/ProDataPlatformTerms.pdf) allow short citations with the source, but no scores in a table or a data file, and none inside the app. So never commit what `models.sh scores` prints. Nothing private goes in: no keys, account names, plans or local paths.
