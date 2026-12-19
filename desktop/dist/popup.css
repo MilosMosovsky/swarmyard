@@ -308,9 +308,14 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
 .history strong { font-weight: 620; font-size: 12px; }
 .history strong + strong { color: var(--tone); }
 .history .axis { font-size: 10.5px; color: var(--secondary); }
-.history .key { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--hairline); font-size: 11px; color: var(--secondary); justify-content: flex-start; }
-.history .key svg { width: 20px; height: 8px; }
-.history .key b { margin-left: auto; color: var(--ink); font-weight: 600; }
+.history .read { font-size: inherit; }
+.history .key { gap: 7px; margin-top: 5px; font-size: 11.5px; line-height: 16px; color: var(--secondary); justify-content: flex-start; }
+.history .axis + .key { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--hairline); }
+.history .key .chart { flex: none; width: 20px; height: 8px; margin: 0; }
+.mark-key { flex: none; width: 2.5px; height: 12px; margin: 0 8.75px; border-radius: 2px; background: var(--ink); }
+.history .value { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.history .value b { color: var(--ink); font-weight: 600; }
+.history .value .verdict { font-size: inherit; }
 
 /* Moves in without fading: an animation that is held up must not hide anything. */
 .details { padding: 0 0 9px; }
@@ -318,9 +323,6 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
 @keyframes reveal { from { transform: translateY(-5px); } }
 @media (prefers-reduced-motion: reduce) { .details.opening { animation: none; } }
 .details .account { margin: 0 0 4px; }
-.details > .numbers { margin: 0 0 8px; }
-.details > .numbers .legend { margin: 0 auto; }
-.details > .numbers .legend:first-child { margin-left: 0; }
 .alarm { color: var(--tone); }
 .risk { color: var(--warning); }
 .muted { color: var(--secondary); }

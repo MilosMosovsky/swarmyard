@@ -152,17 +152,28 @@ function lastingUse(account) {
 
 const hasHistory = estimate => estimate?.recent?.filter(n => n !== null).length > 1;
 
-function history(estimate, account) {
-  const used = estimate.recent.reduce((sum, n) => sum + (n ?? 0), 0);
+// What the marks on the bar and in the chart stand for, and how the use compares.
+function detailBox(estimate, account, judged, takenAt) {
+  const box = group('history');
+  const key = (symbol, name, ...value) => box.append(group('row key', symbol, el('span', '', name), group('value', ...value)));
   const level = lastingUse(account);
-  const box = group('history',
-    group('row', el('strong', '', 'Last 24 hours'), el('strong', '', percent.format(used) + '% used')),
-    useChart(estimate, level, large),
-    group('row axis', el('span', '', '24 h ago'), el('span', '', '12 h ago'), el('span', '', 'Now')));
-  if (level) {
-    const line = svg('svg', { class: 'chart', viewBox: '0 0 20 8', 'aria-hidden': true });
-    line.append(svg('path', { class: 'level', d: 'M0 4H20' }));
-    box.append(group('row key', line, el('span', '', 'Lasts until reset'), el('b', '', level.toFixed(1) + '% every 2 h')));
+  if (hasHistory(estimate)) {
+    const used = estimate.recent.reduce((sum, n) => sum + (n ?? 0), 0);
+    box.append(
+      group('row', el('strong', '', 'Last 24 hours'), el('strong', '', percent.format(used) + '% used')),
+      useChart(estimate, level, large),
+      group('row axis', el('span', '', '24 h ago'), el('span', '', '12 h ago'), reading(takenAt)));
+    if (level) {
+      const line = svg('svg', { class: 'chart', viewBox: '0 0 20 8', 'aria-hidden': true });
+      line.append(svg('path', { class: 'level', d: 'M0 4H20' }));
+      key(line, 'Lasts until reset', el('b', '', level.toFixed(1) + '% every 2 h'));
+    }
+  } else {
+    key('', 'Last read', reading(takenAt));
+  }
+  if (finite(account?.line_pct)) {
+    const mark = el('span', 'mark-key');
+    key(mark, 'On track', judged.trend === 'on_track' ? '' : verdict(judged), el('b', '', percent.format(account.line_pct) + '%'));
   }
   return box;
 }
@@ -373,9 +384,7 @@ function providerSection(provider, alone) {
   if (open && quota) {
     const names = accountName(provider, account);
     if (names.length) details.append(el('p', 'account', names.join(' · ')));
-    const estimate = estimateOf(provider, quota, account);
-    details.append(group('row numbers', judged.trend === 'on_track' ? '' : verdict(judged), account ? evenUse(account) : '', reading(provider.reading_taken_at)));
-    if (hasHistory(estimate)) details.append(history(estimate, account));
+    details.append(detailBox(estimateOf(provider, quota, account), account, judged, provider.reading_taken_at));
   }
   // A further limit in trouble shows by itself: the main one can look fine beside it.
   for (const [index, each] of quotas.entries()) {
