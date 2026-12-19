@@ -261,7 +261,7 @@ function providerRow(provider, quota, account, open) {
     line(providerLogo(provider.provider), el('span', 'title', label(provider.provider)),
       el('span', 'read', quotaName(quota)), el('strong', '', usedText(account)), icon(open ? 'up' : 'down')),
     line(outlook, reset),
-    open ? bar(account?.used_pct, account?.line_pct) : meter(account?.used_pct));
+    bar(account?.used_pct, account?.line_pct));
   head.setAttribute('aria-label', [label(provider.provider), quotaName(quota), usedText(account),
     outlook.textContent.replace(/(?<!^)in (?=\d)/, ', in '), reset && reset.textContent]
     .filter(Boolean).join(', ').replace(/(\d) h\b/g, '$1 hours'));
