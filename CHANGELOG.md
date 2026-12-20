@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Workers run as you set up each CLI.** Workers of a swarm and of `swarmyard exec` used to run in a sandbox of Swarmyard's: no network for commands, the web only in research steps, none of your environment variables, MCP servers or hooks, and Antigravity only reading. Now Claude Code, Codex and Antigravity start with your own settings, permission mode, sandbox, MCP servers, hooks and environment, as a subagent you start yourself would. Workers can use the web, install packages and call your servers, whatever your setup allows them without asking. Swarmyard still gives each its own copy of the project without secret-looking files, adds its own server and hook, keeps agents and swarms of their own away, and leaves out API keys that would bill an account. The plan's checks run as plain commands with your environment. **If you relied on the old fence, set it up in each CLI**: a sandbox, a permission mode that asks, or `--no-mcp` for `exec`. In Claude's `default` mode a worker cannot edit, because nobody is there to approve it.
+
 ## 0.2.9
 
 ### Added

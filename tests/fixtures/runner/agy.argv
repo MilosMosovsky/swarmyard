@@ -1,7 +1,6 @@
 agy
 --model
 gemini-4-neon-high
---sandbox
 --no-server
 --input-format
 stream-json
@@ -9,4 +8,4 @@ stream-json
 stream-json
 -p=
 --settings
-{"allowNonWorkspaceAccess":false,"permissions":{"allow":["mcp(swarmyard_swarmyard/join)","mcp(swarmyard_swarmyard/post)","mcp(swarmyard_swarmyard/inbox)","mcp(swarmyard_swarmyard/run_close)","mcp(swarmyard/join)","mcp(swarmyard/post)","mcp(swarmyard/inbox)","mcp(swarmyard/run_close)"],"deny":[]}}
+{"permissions":{"allow":["mcp(swarmyard_swarmyard/join)","mcp(swarmyard_swarmyard/post)","mcp(swarmyard_swarmyard/inbox)","mcp(swarmyard_swarmyard/run_close)","mcp(swarmyard/join)","mcp(swarmyard/post)","mcp(swarmyard/inbox)","mcp(swarmyard/run_close)"],"deny":[]}}

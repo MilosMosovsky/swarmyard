@@ -110,7 +110,7 @@ For a large job that several models should work on in parallel, or when the user
      `swarmyard exec -- claude --effort <effort> [options]`.
    - `codex-wrapper`: from any coordinator, run
      `swarmyard exec -- codex exec -c model_reasoning_effort=<effort> [options]`.
-     It is read-only unless you add `-s workspace-write`.
+     It uses your Codex config, sandbox included, unless you add `-s <mode>`.
    - `agy-wrapper`: from any coordinator, run `swarmyard exec -- agy [options]`
      (`gemini-*` model IDs only).
 4. For `swarmyard exec`, supply the step token on the first line of stdin and

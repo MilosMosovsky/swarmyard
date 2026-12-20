@@ -343,8 +343,8 @@ mod tests {
             "arg=".into(),
             "arg=--allowedTools".into(),
             "arg=mcp__swarmyard".into(),
-            "arg=--restricted".into(),
-            "arg=--strict-mcp-config".into(),
+            "arg=--disallowedTools".into(),
+            "arg=Task".into(),
         ]
         .join("\n");
 
