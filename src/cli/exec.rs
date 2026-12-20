@@ -1,6 +1,6 @@
 //! `swarmyard exec` and `swarmyard install-codex-trust` commands.
 
-use crate::cli::{CliEnv, parse_common_flags};
+use crate::cli::{CliEnv, Flag, parse_common_flags, parse_flags};
 use crate::hub::{Agent, Hub};
 use crate::runner::RunnerError;
 use crate::store::Store;
@@ -28,20 +28,20 @@ where
     let valid_cli = split
         .and_then(|idx| args.get(idx + 1))
         .is_some_and(|cli| matches!(cli.as_str(), "claude" | "codex" | "agy"));
-    let parsed_ok = match split {
+    let flags = match split {
         Some(idx) if valid_cli => {
-            matches!(parse_common_flags(env, &args[..idx], false), Ok(pos) if pos.is_empty())
+            parse_flags(env, &args[..idx], false, &[Flag::Bool("no-mcp")]).ok()
         }
-        _ => false,
+        _ => None,
     };
-    if !parsed_ok {
+    let Some((_, flags)) = flags.filter(|(pos, _)| pos.is_empty()) else {
         let _ = writeln!(
             env.stderr,
-            "usage: {} exec [flags] -- <claude|codex|agy> [options] (stdin: token line, then prompt)",
+            "usage: {} exec [--no-mcp] [flags] -- <claude|codex|agy> [options] (stdin: token line, then prompt)",
             crate::APP_NAME
         );
         return 2;
-    }
+    };
     let split = split.expect("checked above");
     let cli = &args[split + 1];
     let worker_args = &args[split + 2..];
@@ -64,6 +64,7 @@ where
         }
     };
     runner.stdin = Box::new(input);
+    runner.user_mcp = !flags.contains_key("no-mcp");
 
     let agent = match resolve_token(&runner.db_path, &token) {
         Ok(a) => a,

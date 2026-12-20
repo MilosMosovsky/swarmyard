@@ -65,7 +65,8 @@ fn claude_tools(list: &str, or_mailbox: bool) -> Result<Vec<&str>, RunnerError> 
         {
             return Err(RunnerError::Invalid(
                 "a Claude worker can get Read, Grep, Glob, Edit, Write, NotebookEdit, Bash, \
-                 WebFetch and WebSearch; it has no agents and no MCP server but Swarmyard's"
+                 WebFetch and WebSearch; it has no agents, and for \
+                 other MCP servers your own Claude rules count"
                     .into(),
             ));
         }
@@ -342,10 +343,9 @@ mod tests {
     }
 
     #[test]
-    fn a_codex_worker_has_no_agents_and_not_the_users_config() {
+    fn a_codex_worker_has_no_agents() {
         let got = worker_args("codex", "gpt-6.2-sol", &s(&["exec"])).unwrap();
         let has = |pair: [&str; 2]| got.windows(2).any(|w| w == pair);
-        assert!(got.iter().any(|a| a == "--ignore-user-config"));
         assert!(got.iter().any(|a| a == "--ignore-rules"));
         assert!(has(["-c", "agents.enabled=false"]));
         assert!(has(["--disable", "multi_agent_v2"]));

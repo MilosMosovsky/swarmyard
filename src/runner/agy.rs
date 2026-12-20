@@ -8,6 +8,7 @@ use crate::runner::lockdown::{
     AGY_AGENT_TOOLS, AGY_INSTRUCTIONS, AGY_PROJECT_DIRS, agy_other_servers, agy_settings,
     exec_env_removals, home_dir,
 };
+use crate::runner::user_mcp::AgyRules;
 use crate::runner::{CommandSpec, Runner, RunnerError, hook_command};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, DirBuilder, OpenOptions};
@@ -135,7 +136,14 @@ impl Runner {
 
         let mut keep = false;
         let result = (|| -> Result<(), RunnerError> {
-            let deny = agy_other_servers(&home_dir()?, &dir)?;
+            let home = home_dir()?;
+            let deny = if self.user_mcp {
+                let user = AgyRules::of_user(&home)?;
+                allow.extend(user.allow);
+                user.deny
+            } else {
+                agy_other_servers(&home, &dir)?
+            };
             let installed = configure_agy(&self.binary, &dir, AGY_AGENT_TOOLS)
                 .map_err(|e| RunnerError::Invalid(format!("configure agy worktree: {e}")))?;
             let base = tree.text(&["rev-parse", "HEAD"])?;
@@ -206,13 +214,18 @@ impl Runner {
             }),
             Err(e) => Err(e),
         };
-        let (result, _outcome, res_err) = agy_result(&stream);
+        let (result, outcome, res_err) = agy_result(&stream);
         if let Some(mut raw) = result {
             raw.push(b'\n');
             let _ = self.stdout.write_all(&raw);
         }
         child_err?;
-        res_err
+        res_err?;
+        match outcome.no_answer() {
+            // Without a refusal, its edits may say enough.
+            Some(why) if outcome.was_refused() => Err(RunnerError::Invalid(format!("agy {why}"))),
+            _ => Ok(()),
+        }
     }
 }
 

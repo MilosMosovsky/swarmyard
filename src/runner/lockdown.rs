@@ -1,11 +1,13 @@
-//! What a worker never gets, for `swarmyard exec` and for swarms alike: the
-//! user's other MCP servers, agents of its own, the user's hooks and settings,
-//! and commands outside the CLI's sandbox.
+//! What a worker never gets, for `swarmyard exec` and for swarms alike: agents of
+//! its own, the user's hooks and settings, and commands outside the CLI's sandbox.
+//! A swarm's worker does not get the user's other MCP servers either; for `exec`,
+//! [`user_mcp`](super::user_mcp) adds them, with the user's own rules.
 //!
 //! Started plainly, each CLI hands a worker everything the user has set up,
 //! such as sending mail or placing orders. So nothing here relies on defaults.
 
 use crate::runner::reach::CLAUDE_SIGN_IN;
+use crate::runner::user_mcp::ClaudeServers;
 use crate::runner::{RunnerError, hook_command};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -33,7 +35,11 @@ pub(crate) fn is_claude_worker_tool(name: &str) -> bool {
 /// agents unless `--tools` leaves them out. The caller adds that list.
 /// `commands` is for a worker that runs some: the files they can reach, when
 /// that is not left to Claude.
-pub(crate) fn claude_lock(binary: &Path, commands: Option<Option<Value>>) -> Vec<String> {
+pub(crate) fn claude_lock(
+    binary: &Path,
+    commands: Option<Option<Value>>,
+    user: Option<&ClaudeServers>,
+) -> Vec<String> {
     let servers = json!({
         "mcpServers": {
             "swarmyard": { "command": binary.to_string_lossy(), "args": ["serve"] }
@@ -65,20 +71,28 @@ pub(crate) fn claude_lock(binary: &Path, commands: Option<Option<Value>>) -> Vec
             settings["sandbox"]["filesystem"] = files;
         }
     }
-    vec![
+    let mut lock = vec![
         "--restricted".into(),
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
         servers.to_string(),
-        "--settings".into(),
-        settings.to_string(),
-    ]
+    ];
+    if let Some(user) = user {
+        for (key, value) in &user.settings {
+            settings[key] = value.clone();
+        }
+        lock.push(user.file().to_string_lossy().into());
+    }
+    lock.extend(["--settings".into(), settings.to_string()]);
+    lock
 }
 
-/// What commands can reach is not here: each caller must choose it.
+/// Also keeps a trusted project's own MCP servers from starting.
+pub(crate) const CODEX_NO_CONFIG: &str = "--ignore-user-config";
+
+/// What commands can reach is not here, nor whether the user's config is read:
+/// each caller must choose it.
 pub(crate) const CODEX_LOCK: &[&str] = &[
-    // Also keeps a trusted project's own MCP servers from starting.
-    "--ignore-user-config",
     // Saved rules may allow commands outside the sandbox.
     "--ignore-rules",
     "-c",
@@ -243,7 +257,7 @@ mod tests {
     #[test]
     fn claude_commands_run_only_in_the_sandbox() {
         let settings = |commands| -> Value {
-            let lock = claude_lock(Path::new("/opt/pace yard"), commands);
+            let lock = claude_lock(Path::new("/opt/pace yard"), commands, None);
             assert_eq!(lock[..2], ["--restricted", "--strict-mcp-config"]);
             let servers: Value = serde_json::from_str(&lock[3]).unwrap();
             assert_eq!(servers["mcpServers"].as_object().unwrap().len(), 1);

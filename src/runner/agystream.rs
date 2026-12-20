@@ -47,6 +47,38 @@ pub(crate) struct AgyOutcome {
     pub response: String,
     #[serde(default)]
     pub error: String,
+    #[serde(default)]
+    denied_actions: Vec<Denied>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Denied {
+    #[serde(default)]
+    action: String,
+}
+
+impl AgyOutcome {
+    pub(crate) fn was_refused(&self) -> bool {
+        !self.denied_actions.is_empty()
+    }
+
+    /// Why there is no answer. agy calls it a success when it gave up because it
+    /// was refused a tool. Its own explanation recommends to switch off all
+    /// protection.
+    pub(crate) fn no_answer(&self) -> Option<String> {
+        if !self.response.trim().is_empty() {
+            return None;
+        }
+        let refused: Vec<&str> = self.denied_actions.iter().map(|d| &*d.action).collect();
+        Some(if refused.is_empty() {
+            "gave no answer".into()
+        } else {
+            format!(
+                "gave no answer after it was refused: {}",
+                refused.join(", ")
+            )
+        })
+    }
 }
 
 #[derive(Deserialize)]

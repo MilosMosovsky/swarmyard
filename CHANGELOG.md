@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.7
+
+### Changed
+
+- **Workers started with `swarmyard exec` get your own MCP servers**, and your own settings in each CLI decide what they may call. If those never ask, neither does a worker. `swarmyard exec --no-mcp` leaves the servers out as before. Swarms still never get them.
+- An Antigravity worker that stopped without an answer because a tool was refused now counts as failed.
+
 ## 0.2.6
 
 ### Added

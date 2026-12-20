@@ -503,6 +503,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let r = Runner {
             supervised: false,
+            user_mcp: false,
             binary: PathBuf::from("/path with space/swarmyard"),
             db_path: tmp.path().join("swarmyard.db"),
             config_path: tmp.path().join("routing.yaml"),

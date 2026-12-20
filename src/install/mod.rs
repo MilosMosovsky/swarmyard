@@ -356,6 +356,7 @@ pub(crate) fn with_real_adapters<T>(
 fn real_runner(bin: &Path, db_path: &Path) -> Runner {
     Runner {
         supervised: false,
+        user_mcp: false,
         binary: bin.to_path_buf(),
         db_path: db_path.to_path_buf(),
         config_path: PathBuf::new(),

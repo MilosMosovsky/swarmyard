@@ -12,7 +12,8 @@ use crate::runner::codex::{TRUST_FILE, codex_mailbox};
 use crate::runner::instructions::Instructions;
 use crate::runner::lockdown::{
     AGY_LOCK, AGY_PERMISSION_MODE, CLAUDE_EDIT_TOOLS, CLAUDE_READ_TOOLS, CLAUDE_WEB_TOOLS,
-    CODEX_LOCK, agy_confined_settings, agy_other_servers, agy_refused_tools, claude_lock, home_dir,
+    CODEX_LOCK, CODEX_NO_CONFIG, agy_confined_settings, agy_other_servers, agy_refused_tools,
+    claude_lock, home_dir,
 };
 use crate::runner::reach::{Reach, environment};
 use crate::runner::{RunnerError, TempDir};
@@ -358,7 +359,7 @@ impl CliWorkers {
             let reach = Reach::new(&[&spec.top], &[&spec.dir, scratch], git_folder(spec))?;
             Some(Some(reach.claude()?))
         };
-        args.extend(claude_lock(&self.binary, files));
+        args.extend(claude_lock(&self.binary, files, None));
 
         let mut expected: Vec<String> = tools.iter().map(|t| (*t).to_string()).collect();
         // Claude's own tool for handing in an answer that follows a schema.
@@ -408,6 +409,7 @@ impl CliWorkers {
         ]
         .map(String::from)
         .to_vec();
+        args.push(CODEX_NO_CONFIG.into());
         args.extend(CODEX_LOCK.iter().map(|s| (*s).to_string()));
         args.extend(reach.codex());
         // Its commands cannot read the user's home folder, so they get one that
@@ -433,7 +435,7 @@ impl CliWorkers {
         }
         let state = self.db_path.parent().unwrap_or(Path::new("."));
         // Without the trusted hook, messages wait until the worker asks for them.
-        let (mailbox, _trusted) = codex_mailbox(&self.binary, &state.join(TRUST_FILE))?;
+        let (mailbox, _trusted) = codex_mailbox(&self.binary, &state.join(TRUST_FILE), &[])?;
         args.extend(mailbox);
         args.extend([
             "-c".into(),
@@ -946,21 +948,10 @@ fn agy_answer(checked: bool, event: Option<Value>) -> Answer {
         return Err(Some("did not say in which permission mode it runs".into()));
     }
     let structured = Some(event["result"]["structured_output"].take()).filter(|v| !v.is_null());
-    // agy calls it a success when it gave up because it was refused a tool. Its
-    // own explanation recommends to switch off all protection.
-    if outcome.response.trim().is_empty() && structured.is_none() {
-        let refused: Vec<&str> = event["result"]["denied_actions"]
-            .as_array()
-            .map(|list| list.iter().filter_map(|d| d["action"].as_str()).collect())
-            .unwrap_or_default();
-        return Err(Some(if refused.is_empty() {
-            "gave no answer".into()
-        } else {
-            format!(
-                "gave no answer after it was refused: {}",
-                refused.join(", ")
-            )
-        }));
+    if structured.is_none()
+        && let Some(why) = outcome.no_answer()
+    {
+        return Err(Some(why));
     }
     Ok((outcome.response, structured))
 }

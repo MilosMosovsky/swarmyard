@@ -261,6 +261,7 @@ impl CliEnv {
 
         Ok(Runner {
             supervised: false,
+            user_mcp: false,
             binary,
             db_path,
             config_path,

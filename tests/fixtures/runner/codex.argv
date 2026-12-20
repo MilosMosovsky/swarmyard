@@ -6,7 +6,6 @@ gpt-6.2-sol
 model_provider="openai"
 -s
 read-only
---ignore-user-config
 --ignore-rules
 -c
 agents.enabled=false
@@ -20,6 +19,7 @@ features.plugins=false
 approval_policy="never"
 -c
 project_doc_max_bytes=0
+--ignore-user-config
 -c
 hooks.PostToolUse=[{matcher=".*",hooks=[{type="command",command="/opt/bin/swarmyard hook codex"}]}]
 -c
