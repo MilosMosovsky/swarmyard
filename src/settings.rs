@@ -374,7 +374,7 @@ pub const CHANGES: &[ChangeKind] = &[
     },
     ChangeKind {
         op: "set_swarm_limits",
-        does: "Set how many agents may work at once (1 to 8), in total (1 to 40), and for how many hours awake (0.5 to 6). Chat tools can only lower these limits.",
+        does: "Set how many agents may work at once in all swarms together (1 to 8), and how many in total (1 to 40) and for how many hours awake (0.5 to 6) in each swarm. Chat tools can only lower these limits.",
         example: r#"{"op":"set_swarm_limits","at_once":2,"agents":6,"hours":1}"#,
     },
     ChangeKind {

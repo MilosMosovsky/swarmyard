@@ -44,7 +44,9 @@ function accept(data) {
     const agents = sent.agents.filter(agent => agent.state !== 'waiting');
     const item = { ...sent, agents, waiting: sent.agents.length - agents.length };
     // The same task of the same project keeps its place, however often it is started.
-    const key = JSON.stringify([item.kind, item.project, item.name]);
+    let key = JSON.stringify([item.kind, item.project, item.name]);
+    // Two at once can share a name.
+    if (next.has(key)) key += item.id;
     const old = entries.get(key);
     // Closed means this start of it; the next one shows again.
     const entry = { key, item, closed: old?.closed && old.item.id === item.id, expires: old?.expires };

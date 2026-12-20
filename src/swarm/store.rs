@@ -13,6 +13,7 @@ use rusqlite::{OptionalExtension, Params, Row, params, types::Type};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -417,9 +418,113 @@ pub(crate) fn insert(
     Ok(())
 }
 
-/// Only one swarm runs on this Mac.
-pub(crate) fn running(tx: &Tx<'_>) -> Result<Option<i64>, StoreError> {
-    Ok(swarms(tx, "state = 'running'", [])?.first().map(|s| s.id))
+pub(crate) fn any_running(tx: &Tx<'_>) -> Result<bool, StoreError> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM swarms WHERE state = 'running')";
+    Ok(tx.conn().query_row(sql, [], |r| r.get(0))?)
+}
+
+pub(crate) fn running_with(
+    tx: &Tx<'_>,
+    project: &Path,
+    plan_json: &str,
+) -> Result<Option<i64>, StoreError> {
+    let same = "state = 'running' AND stop_requested = 0 AND project = ?1 AND plan_json = ?2";
+    let found = swarms(tx, same, [&*project.to_string_lossy(), plan_json])?;
+    Ok(found.first().map(|s| s.id))
+}
+
+/// Who waits for an agent says so again within this time, or no longer counts.
+const STILL_WAITS_MS: i64 = 15_000;
+
+/// How many of the `wants` agents swarm `id` may start now. All swarms of this
+/// Mac share the `at_once` agents: the next one goes to the swarm with the
+/// fewest at work, and among those to the one that has waited longest.
+pub(crate) fn places(
+    tx: &Tx<'_>,
+    id: i64,
+    at_once: usize,
+    wants: usize,
+    now: Timestamp,
+) -> Result<usize, StoreError> {
+    struct Waits {
+        id: i64,
+        at_work: usize,
+        since: i64,
+        wants: usize,
+    }
+    let now = now.as_millisecond();
+    let sql = "SELECT s.run_id, \
+                 (SELECT COUNT(*) FROM swarm_tasks t \
+                  WHERE t.run_id = s.run_id AND t.state = 'running'), \
+                 q.since, COALESCE(q.wants, 0) \
+               FROM swarms s LEFT JOIN swarm_queue q \
+                 ON q.run_id = s.run_id AND q.seen > ?1 \
+               WHERE s.state = 'running'";
+    let mut stmt = tx.conn().prepare_cached(sql)?;
+    let rows = stmt.query_map([now - STILL_WAITS_MS], |r| {
+        Ok(Waits {
+            id: r.get(0)?,
+            at_work: r.get::<_, i64>(1)? as usize,
+            since: r.get::<_, Option<i64>>(2)?.unwrap_or(now),
+            wants: r.get::<_, i64>(3)? as usize,
+        })
+    })?;
+    let mut all = rows.collect::<Result<Vec<_>, _>>()?;
+    for s in all.iter_mut().filter(|s| s.id == id) {
+        s.wants = wants;
+    }
+    let at_work: usize = all.iter().map(|s| s.at_work).sum();
+    let mut mine = 0;
+    for _ in at_work..at_once {
+        let waiting = all.iter_mut().filter(|s| s.wants > 0);
+        let Some(next) = waiting.min_by_key(|s| (s.at_work, s.since, s.id)) else {
+            break;
+        };
+        next.wants -= 1;
+        next.at_work += 1;
+        mine += usize::from(next.id == id);
+    }
+    Ok(mine)
+}
+
+/// Says that swarm `id` could start `wants` more agents than it may. With
+/// `got_some` it waits from now on, behind the others.
+pub(crate) fn queue(
+    tx: &Tx<'_>,
+    id: i64,
+    wants: usize,
+    got_some: bool,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let now = now.as_millisecond();
+    if wants == 0 {
+        (tx.conn()).execute("DELETE FROM swarm_queue WHERE run_id = ?1", [id])?;
+        return Ok(());
+    }
+    tx.conn().execute(
+        "INSERT INTO swarm_queue(run_id, wants, since, seen) VALUES (?1, ?2, ?3, ?3) \
+         ON CONFLICT(run_id) DO UPDATE SET wants = ?2, seen = ?3, \
+           since = CASE WHEN ?4 OR seen <= ?5 THEN ?3 ELSE since END",
+        params![id, wants as i64, now, got_some, now - STILL_WAITS_MS],
+    )?;
+    Ok(())
+}
+
+/// What other swarms are expected to have used of each provider while `swarm`
+/// ran. One that began earlier counts in full, as nobody knows how much of it
+/// was before.
+pub(crate) fn spent_by_others(
+    tx: &Tx<'_>,
+    swarm: &Swarm,
+) -> Result<BTreeMap<String, f64>, StoreError> {
+    let meanwhile = "run_id != ?1 AND (state = 'running' OR started_at >= ?2 OR finished_at >= ?2)";
+    let mut spent = BTreeMap::new();
+    for other in swarms(tx, meanwhile, [swarm.id, swarm.started_at.as_millisecond()])? {
+        for (provider, share) in other.spent {
+            *spent.entry(provider).or_default() += share;
+        }
+    }
+    Ok(spent)
 }
 
 /// One update of a swarm, on `condition`. Says whether it happened.
@@ -484,18 +589,16 @@ pub(crate) fn go_on(tx: &Tx<'_>, id: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Takes the one place for a running swarm, if it is free. What the swarm has
-/// used so far still counts.
+/// Lets a swarm go on. What it has used so far still counts.
 pub(crate) fn resume(tx: &Tx<'_>, id: i64, by_user: Option<Timestamp>) -> Result<bool, HubError> {
-    let free = "(state = 'stopped' OR state = 'paused' AND stop_requested = 0) \
-                AND NOT EXISTS (SELECT 1 FROM swarms WHERE state = 'running')";
+    let rests = "state = 'stopped' OR state = 'paused' AND stop_requested = 0";
     // The user starts the count of failed starts and of hours anew.
     let set = "state = 'running', why = '', resume_at = NULL, change = change + 1, \
                starts = CASE WHEN ?1 IS NULL THEN starts ELSE 0 END, tested = '', \
                progress_at = COALESCE(?1, progress_at), \
                stop_requested = 0, result_path = '', result_md = '', \
                finished_at = NULL, delivered_at = NULL, opened_at = NULL";
-    let resumed = update(tx, id, set, free, &[&by_user.map(|t| t.as_millisecond())])?;
+    let resumed = update(tx, id, set, rests, &[&by_user.map(|t| t.as_millisecond())])?;
     if resumed {
         forget_pause(tx, id)?;
         hub::reopen_run_tx(tx, id)?;

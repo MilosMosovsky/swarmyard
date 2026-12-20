@@ -22,8 +22,8 @@ pub use answer::{Item, Judgement, Verdict};
 pub use budget::SwarmLimits;
 pub use engine::run_engine;
 pub use plan::{PlanStepSpec, RepeatSpec, RepeatUntil, ReturnType, StartRequest};
+pub(crate) use store::any_running;
 pub(crate) use store::checking;
-pub(crate) use store::running;
 pub use store::{Checking, FinishedNotice, SwarmState, SwarmView, TaskState, TaskView, name_of};
 
 use crate::advice::Notifier;
@@ -52,7 +52,7 @@ const LOOK_EVERY: Duration = Duration::from_millis(200);
 pub enum SwarmError {
     #[error("there is no swarm {0}")]
     NotFound(i64),
-    #[error("swarm {0} is running; wait for it or stop it first")]
+    #[error("swarm {0} is doing exactly this already; wait for it or stop it first")]
     AlreadyRunning(i64),
     #[error("{0}")]
     Invalid(String),
@@ -194,8 +194,9 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
     let plan_json =
         serde_json::to_string(request).map_err(|e| SwarmError::Invalid(e.to_string()))?;
     let (held, token) = deps.store.write_tx(|tx| {
-        if let Some(other) = store::running(tx)? {
-            return Err(SwarmError::AlreadyRunning(other));
+        // Most likely the same call, sent twice.
+        if let Some(same) = store::running_with(tx, &request.workspace, &plan_json)? {
+            return Err(SwarmError::AlreadyRunning(same));
         }
         let lead = Participant::default();
         let run = hub::create_run_for_workspace_tx(tx, now, &request.workspace, &lead, &[])?;
@@ -354,10 +355,7 @@ fn resume(deps: &SwarmDeps, id: i64) -> Result<(), SwarmError> {
         }
         (SwarmState::Paused | SwarmState::Stopped, Some(held)) => {
             let now = (deps.now)();
-            let resumed = deps.store.write_tx(|tx| match store::running(tx)? {
-                Some(other) => Err(SwarmError::AlreadyRunning(other)),
-                None => Ok(store::resume(tx, id, Some(now))?),
-            })?;
+            let resumed = deps.store.write_tx(|tx| store::resume(tx, id, Some(now)))?;
             if !resumed {
                 held.may_go_on()?; // The user wants it stopped.
                 return no("is stopping; try again in a moment");

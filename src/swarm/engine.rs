@@ -35,12 +35,21 @@ const READ_USAGE_EVERY: SignedDuration = SignedDuration::from_mins(10);
 /// When nobody knows when a provider is free again.
 const LOOK_AGAIN: SignedDuration = SignedDuration::from_mins(30);
 const CHOOSE_AGAIN: Duration = Duration::from_secs(30);
+/// How often a swarm that waits for an agent looks what it could start.
+const QUEUE_AGAIN: Duration = Duration::from_secs(3);
 
 enum Turn {
     /// Something changed, so look again.
     Again,
     /// Nothing can start. Empty when no task is held up.
     Nothing(Vec<Blocked>),
+    /// Something could start, but the agents of this Mac are all taken.
+    Full,
+}
+
+enum Refusal {
+    Full,
+    Because(String),
 }
 
 /// One worker for one task.
@@ -73,7 +82,9 @@ struct Engine<'a> {
     active: Vec<Active>,
     /// After a refusal, so that the chooser is not asked at every turn.
     choose_again: Instant,
+    queue_again: Instant,
     usage: Usage,
+    others: BTreeMap<String, f64>,
     usage_read_at: Timestamp,
     awake_ms: i64,
     clock_ms: i64,
@@ -141,6 +152,8 @@ impl<'a> Engine<'a> {
                 .build()?,
             active: Vec::new(),
             choose_again: Instant::now(),
+            queue_again: Instant::now(),
+            others: BTreeMap::new(),
             usage: swarm.usage,
             usage_read_at: (deps.now)(),
             awake_ms: swarm.awake_ms,
@@ -183,6 +196,12 @@ impl<'a> Engine<'a> {
             }
             match self.start_waiting(&swarm, &tasks)? {
                 Turn::Again => {}
+                Turn::Full if self.active.is_empty() => {
+                    std::thread::sleep(TURN);
+                    // Only the time in which it can work counts.
+                    self.clock_ms = (self.deps.awake_ms)();
+                }
+                Turn::Full => self.look_at_workers()?,
                 Turn::Nothing(_) if !self.active.is_empty() => self.look_at_workers()?,
                 Turn::Nothing(blocked) if blocked.is_empty() => {
                     let (state, mut why) = report::outcome(&self.plan, &tasks);
@@ -317,6 +336,7 @@ impl<'a> Engine<'a> {
             limits: self.limits,
             usage: &self.usage,
             spent,
+            others: &self.others,
         }
     }
 
@@ -349,12 +369,18 @@ impl<'a> Engine<'a> {
         if !cut.is_empty() {
             return self.give_up(&cut);
         }
-        let places = self.limits.max_concurrent.saturating_sub(self.active.len());
         let refused = !self.active.is_empty() && Instant::now() < self.choose_again;
-        if places == 0 || refused {
+        if refused || waiting().next().is_none() {
             return Ok(Turn::Nothing(Vec::new()));
         }
+        let (at_once, now) = (self.cfg.swarm.limits.at_once, (self.deps.now)());
+        let places = (self.deps.store)
+            .view(|tx| store::places(tx, swarm.id, at_once, waiting().count(), now))?;
+        if places == 0 && Instant::now() < self.queue_again {
+            return Ok(Turn::Full);
+        }
 
+        self.others = (self.deps.store).view(|tx| store::spent_by_others(tx, swarm))?;
         let input = self.input()?;
         let state = pace::assess(&input);
         let budget = self.budget(&input, &state, &swarm.spent);
@@ -362,6 +388,7 @@ impl<'a> Engine<'a> {
         // Tasks for the same providers, so the chooser is asked once for all.
         let mut group: Vec<&Task> = Vec::new();
         let mut group_uses = BTreeSet::new();
+        let mut could_start = 0;
         for task in waiting() {
             match budget.options(self.plan.step(&task.step)) {
                 Options::Never(why) => cut.push((task, why)),
@@ -371,9 +398,12 @@ impl<'a> Engine<'a> {
                     if group.is_empty() {
                         group_uses.clone_from(&uses);
                     }
-                    let room = planned(task) || extra > 0;
-                    if uses == group_uses && group.len() < places && room {
-                        extra -= usize::from(!planned(task));
+                    if !planned(task) && extra == 0 {
+                        continue;
+                    }
+                    extra -= usize::from(!planned(task));
+                    could_start += 1;
+                    if uses == group_uses && group.len() < places {
                         group.push(task);
                     }
                 }
@@ -383,13 +413,18 @@ impl<'a> Engine<'a> {
             return self.give_up(&cut);
         }
         if group.is_empty() {
-            return Ok(Turn::Nothing(blocked));
+            self.queue_again = Instant::now() + QUEUE_AGAIN;
+            (self.deps.store).write_tx(|tx| store::queue(tx, swarm.id, could_start, false, now))?;
+            return Ok(match could_start {
+                0 => Turn::Nothing(blocked),
+                _ => Turn::Full,
+            });
         }
-        let mut chosen = self.assign(swarm, &group, &group_uses);
-        if chosen.is_err() && group.len() > 1 {
+        let mut chosen = self.assign(swarm, &group, &group_uses, could_start);
+        if matches!(chosen, Err(Refusal::Because(_))) && group.len() > 1 {
             // Together they may cost more than is left.
             group.truncate(1);
-            chosen = self.assign(swarm, &group, &group_uses);
+            chosen = self.assign(swarm, &group, &group_uses, could_start);
         }
         match chosen {
             Ok(chosen) => {
@@ -398,7 +433,8 @@ impl<'a> Engine<'a> {
                 }
                 Ok(Turn::Again)
             }
-            Err(why) => {
+            Err(Refusal::Full) => Ok(Turn::Full),
+            Err(Refusal::Because(why)) => {
                 self.choose_again = Instant::now() + CHOOSE_AGAIN;
                 Ok(Turn::Nothing(vec![(None, foreign::reason(&why))]))
             }
@@ -452,13 +488,15 @@ impl<'a> Engine<'a> {
     }
 
     /// Chooses a model for each task from the providers in `uses` and saves the
-    /// attempts, all or none.
+    /// attempts, all or none. `could_start` is how many it would start if no other
+    /// swarm needed agents.
     fn assign(
         &self,
         swarm: &Swarm,
         tasks: &[&Task],
         uses: &BTreeSet<String>,
-    ) -> Result<Vec<(Assignment, String)>, String> {
+        could_start: usize,
+    ) -> Result<Vec<(Assignment, String)>, Refusal> {
         let steps: Vec<Step> = (tasks.iter())
             .map(|t| self.plan.step(&t.step))
             .map(|s| Step {
@@ -466,7 +504,7 @@ impl<'a> Engine<'a> {
                 difficulty: s.difficulty.clone(),
             })
             .collect();
-        let cells = pace::cells(&self.cfg, &steps).map_err(|e| e.to_string())?;
+        let cells = pace::cells(&self.cfg, &steps).map_err(|e| Refusal::Because(e.to_string()))?;
         let exclude = self
             .cfg
             .providers
@@ -485,6 +523,8 @@ impl<'a> Engine<'a> {
         };
         let refuse = |why: String| Err(ServerError::Message(why));
         let mut chosen = Vec::new();
+        let mut full = false;
+        let at_once = self.cfg.swarm.limits.at_once;
         let assigned = assign_with_exclude(
             &deps,
             &self.cfg,
@@ -496,6 +536,13 @@ impl<'a> Engine<'a> {
                 if store::swarm(tx, swarm.id)?.is_none_or(|s| s.stop_requested) {
                     return refuse("the user stopped it".into());
                 }
+                // Another swarm may have been faster.
+                let now = (self.deps.now)();
+                full = store::places(tx, swarm.id, at_once, could_start, now)? < tasks.len();
+                if full {
+                    return refuse("all agents are at work".into());
+                }
+                store::queue(tx, swarm.id, could_start - tasks.len(), true, now)?;
                 let state = pace::assess(input);
                 let mut spent = swarm.spent.clone();
                 for (task, model) in tasks.iter().zip(out.assignments) {
@@ -526,8 +573,11 @@ impl<'a> Engine<'a> {
                 Ok(())
             },
         );
-        self.runtime.block_on(assigned).map_err(|e| e.to_string())?;
-        Ok(chosen)
+        match self.runtime.block_on(assigned) {
+            Ok(_) => Ok(chosen),
+            Err(_) if full => Err(Refusal::Full),
+            Err(e) => Err(Refusal::Because(e.to_string())),
+        }
     }
 
     /// Each attempt has a folder of its own.

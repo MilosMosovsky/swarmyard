@@ -56,6 +56,14 @@ CREATE TABLE IF NOT EXISTS swarm_pauses (
   run_id INTEGER PRIMARY KEY REFERENCES swarms(run_id)
 );
 
+-- Swarms with steps that could start, but every agent of this Mac is at work.
+CREATE TABLE IF NOT EXISTS swarm_queue (
+  run_id INTEGER PRIMARY KEY REFERENCES swarms(run_id),
+  wants  INTEGER NOT NULL,                       -- agents it could start now
+  since  INTEGER NOT NULL,                       -- it got one, or began to wait
+  seen   INTEGER NOT NULL                        -- its engine still waits
+);
+
 -- Effective limits at start, absent for swarms created by older versions.
 CREATE TABLE IF NOT EXISTS swarm_limits (
   run_id           INTEGER PRIMARY KEY REFERENCES swarms(run_id) ON DELETE CASCADE,

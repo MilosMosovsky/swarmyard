@@ -58,8 +58,8 @@ fn due(env: &mut CliEnv) -> bool {
     let Ok((cfg, store)) = env.open() else {
         return false;
     };
-    // The engine of a swarm starts its workers from this file.
-    let idle = matches!(store.view(crate::swarm::running), Ok(None));
+    // An engine starts its workers from this file.
+    let idle = matches!(store.view(crate::swarm::any_running), Ok(false));
     cfg.app.auto_update
         && idle
         && matches!(

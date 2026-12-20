@@ -19,7 +19,7 @@ swarmyard config > ~/.config/swarmyard/config.yaml
 - **`cells`**: your own list of models for one kind, or for one kind at one difficulty. The first model gets the work; the next one steps in when it is out of quota, ahead of pace or not installed. With `prioritize: true`, here or under `levels`, a model goes before the others of its list even when it is ahead of pace, until its quota is used up (the reserve is kept). In a level it counts for the tasks that start at that level. Several prioritized models share the work by pace. By default design work (`ui`, `animation`, `critique`) has Astra (prioritized), then Opus, and `image` has Sol, then Gemini.
 - **`descriptions`**: what each kind is for, up to 500 characters. Agents and the chooser read them.
 - **`advisor`**: who gives second opinions: `enabled`, `who` (`other_company` or `any_other_model`), and the lists `normal` and `last_resort`. Without lists, all frontier models are asked, and `on_request` models only as a last resort.
-- **`swarm`**: `weekly_share`, the part of each provider's week one swarm may use (default `10`), `limits` (defaults: `at_once: 4`, `agents: 20`, `hours: 2`), and `keywords`, your own words that start a swarm (`add`) and built-in ones you do not want (`off`).
+- **`swarm`**: `weekly_share`, the part of each provider's week one swarm may use (default `10`), `limits` (defaults: `at_once: 4` for all swarms together, `agents: 20` and `hours: 2` for each), and `keywords`, your own words that start a swarm (`add`) and built-in ones you do not want (`off`).
 - **`app`**: `live_card`, whether the floating card appears when agents start (default `true`).
 - **`usage`** — Optional `enabled` switch (default true) for the usage records described under [Usage records](#usage-records).
 - **`chooser`** — AI tie-breaker, on by default, that picks among models within `0.10` of the highest needed speed (skipped when only one model qualifies). With `provider: auto`, the default, it is the cheapest model of the installed provider where you have the biggest plan (Claude Max: Haiku, ChatGPT Pro: Luna); equal plans go Claude, Codex, Antigravity, and a provider at its limit is passed over. The same happens when the CLI of the named provider is not installed. Or name a `provider` and `cli_model_id` yourself: `antigravity` (`gemini-*` models only), `claude` or `codex`. It never uses premium advisor models, and falls back to rule order if disabled or on failure.
@@ -103,7 +103,7 @@ A mode is a profile that is on for now. You switch it on the app's **Usage** pag
 |---|---|
 | Lower than yours | Takes levels and swarm limits down to those of the mode. Each model works one effort step lower, but not below medium |
 | Higher than yours | Takes levels and swarm limits up to those of the mode |
-| Burn | Starts most jobs one level higher. A swarm may use 8 agents at once, 32 in total, 4 hours and 25% of a provider's week. Lasts as long as you choose, 48 hours at most |
+| Burn | Starts most jobs one level higher. Swarms may use 8 agents at once, and each 32 in total, 4 hours and 25% of a provider's week. Lasts as long as you choose, 48 hours at most |
 
 Models you chose for one kind of job stay in every mode. A swarm keeps the limits it started with. Modes change the work Swarmyard hands out, not the model you are chatting with.
 
