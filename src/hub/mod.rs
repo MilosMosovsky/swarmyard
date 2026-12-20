@@ -364,6 +364,11 @@ pub(crate) fn require_open_run(tx: &Tx<'_>, run_id: i64) -> Result<(), HubError>
     Ok(())
 }
 
+/// Second opinions for all agents of one run.
+pub(crate) const ADVICE_PER_RUN: i64 = 10;
+/// Second opinions in an hour for all sessions on this computer that are in no run.
+pub(crate) const ADVICE_PER_HOUR: i64 = 60;
+
 /// Checks advisor admission limits under an enqueue write lock.
 pub fn check_advisor_limit(
     tx: &Tx<'_>,
@@ -386,10 +391,10 @@ pub fn check_advisor_limit(
         if left <= 0 {
             return Err(HubError::RunLimit);
         }
-        if count >= 4 {
-            return Err(HubError::AdvisorLimit(
-                "advisor limit: 4 jobs per run".to_string(),
-            ));
+        if count >= ADVICE_PER_RUN {
+            return Err(HubError::AdvisorLimit(format!(
+                "advisor limit: {ADVICE_PER_RUN} jobs per run"
+            )));
         }
     } else {
         let cutoff = now.as_millisecond() - 3_600_000;
@@ -401,10 +406,10 @@ pub fn check_advisor_limit(
                 |row| row.get(0),
             )
             .map_err(StoreError::from)?;
-        if count >= 10 {
-            return Err(HubError::AdvisorLimit(
-                "advisor limit: 10 jobs per hour outside a run".to_string(),
-            ));
+        if count >= ADVICE_PER_HOUR {
+            return Err(HubError::AdvisorLimit(format!(
+                "advisor limit: {ADVICE_PER_HOUR} jobs per hour outside a run"
+            )));
         }
     }
     Ok(())

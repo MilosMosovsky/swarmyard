@@ -28,7 +28,8 @@ The skill [`update-models`](.claude/skills/update-models/SKILL.md) looks for new
 ## Releases
 
 1. Set the version in the workspace's `Cargo.toml`, and give it a section in `CHANGELOG.md`, which becomes the release notes.
-2. Push it to main. The release workflow sees a version that is not published yet, runs all checks, builds, signs, checks the signatures, publishes and creates the tag `vX.Y.Z`. Installed copies update themselves from it.
+2. If `config/default.yaml` changed, copy it to `tests/fixtures/configs/v<version>.yaml`. Never change or remove the older ones: the tests load the config of every release, because users have those files.
+3. Push it to main. The release workflow sees a version that is not published yet, runs all checks, builds, signs, checks the signatures, publishes and creates the tag `vX.Y.Z`. Installed copies update themselves from it.
 
 A push that keeps the version publishes nothing. If a release fails, push the fix: the version is still unpublished, so it tries again.
 

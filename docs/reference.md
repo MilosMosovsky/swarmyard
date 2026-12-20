@@ -19,7 +19,7 @@ Tool visibility depends on process environment variables:
 | `post` | Yes | Yes | No | Send a message to a step, `coord`, or `all` |
 | `inbox` | Yes | Yes | No | Read messages after `after_id`, optionally waiting up to 50 seconds |
 | `run_close` | Yes | Yes | No | Close a run with `coordinator_token` and return unread counts per step |
-| `advise` | Yes | Yes | No | Request a tool-less second opinion from a cross-origin frontier model |
+| `advise` | Yes | Yes | No | Ask the advisor: a second opinion from a strong model of another company, without tools |
 | `advice` | Yes | Yes | No | Read an advisor job by `job_id`, optionally waiting up to 50 seconds |
 | `config_show` | Yes | No | No | Show the routing settings in plain words with the allowed values (your own session only) |
 | `config_change` | Yes | No | No | Make one change to the config file, undoably; never paid usage or a premium model in a task (your own session only) |

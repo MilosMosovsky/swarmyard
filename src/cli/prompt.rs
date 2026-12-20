@@ -1,12 +1,14 @@
 //! `swarmyard prompt <claude|codex|agy>`: the prompt hook of each CLI.
 //!
 //! When the user's message holds a trigger word it adds one short note, and it
-//! notes which session the user spoke in, so a finished swarm is reported there.
+//! notes which session the user spoke in, so a finished swarm is reported there,
+//! and which models they named, so an agent can use one only when they did.
 //! It never starts anything, never blocks or changes the prompt, does nothing inside workers, and answers `{}` on every doubt. It reads no
 //! database, falls back to built-in keywords on any config error, and finishes
 //! in a few milliseconds.
 
 use crate::cli::CliEnv;
+use crate::config::Config;
 use crate::session::{self, Session};
 use crate::trigger::{self, Hit, Host, Keywords, Options, Strength};
 use jiff::Timestamp;
@@ -54,6 +56,8 @@ pub(crate) struct Context {
     pub state_dir: Option<PathBuf>,
     pub claude_config_dir: Option<PathBuf>,
     pub keywords: Keywords,
+    /// `None` when there is no config or it is broken: no model is known then.
+    pub config: Option<Config>,
 }
 
 impl Context {
@@ -70,6 +74,8 @@ impl Context {
             state_dir: session::state_dir(get_env),
             claude_config_dir,
             keywords: trigger::keywords_from_env(&|k| get_env(k)),
+            config: crate::config::path_from_env(&|k| get_env(k))
+                .and_then(|path| Config::load(&path).ok()),
         }
     }
 }
@@ -93,7 +99,11 @@ pub(crate) fn respond(host: Host, raw: &[u8], ctx: &Context) -> Option<String> {
     };
     if let (Some(state), Some(folder)) = (&ctx.state_dir, &seen.project) {
         // Without it the notice of a finished swarm only goes to the desktop.
-        let _ = session::spoke(state, &session, folder, Timestamp::now().as_millisecond());
+        let named = (ctx.config.as_ref())
+            .map(|cfg| cfg.models_named_in(&seen.prompt))
+            .unwrap_or_default();
+        let now = Timestamp::now().as_millisecond();
+        let _ = session::spoke(state, &session, folder, now, named);
     }
     let hit = trigger::find_with(&seen.prompt, &options)?;
     Some(render(host, &note(&hit)))
@@ -470,5 +480,24 @@ mod tests {
             &[(crate::CONFIG_ENV, &cfg_str)],
         );
         assert!(note_of(&out).contains("\"swarm\""));
+    }
+
+    #[test]
+    fn it_notes_the_models_the_user_named_and_not_the_message() {
+        let rig = rig();
+        let config = rig.dir.path().join("config.yaml");
+        std::fs::write(&config, crate::config::DEFAULT_YAML).unwrap();
+        let extra = [("SWARMYARD_CONFIG", config.to_str().unwrap())];
+        let input = claude_input(&rig, "have opus fix the secret door");
+        let (code, out) = call(&rig, "claude", &input, &extra);
+        assert_eq!((code, out.trim()), (0, "{}"));
+        let cfg = Config::load(&config).unwrap();
+        let ask = |model: &str| {
+            let asked = [model].into_iter();
+            let host = Some(Host::Claude);
+            session::ensure_named(Some(&rig.state), &cfg, host, Some(&rig.project), asked)
+        };
+        ask("opus").unwrap();
+        assert!(ask("astra").is_err());
     }
 }

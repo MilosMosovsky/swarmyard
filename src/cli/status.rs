@@ -63,6 +63,9 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
         Err(code) => return code,
     };
 
+    if let Some(note) = env.load_config().ok().and_then(|cfg| cfg.unknown_note()) {
+        let _ = writeln!(env.stderr, "{note}");
+    }
     let res = match load_status_with_env(env) {
         Ok(r) => r,
         Err(e) => {

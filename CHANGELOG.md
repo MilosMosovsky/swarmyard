@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.9
+
+### Added
+
+- **One advisor for Claude Code, Codex and Antigravity.** When an agent is not confident, is about to do something that is hard to undo, or has failed at the same fix twice, it asks a strong model of another company with `advise`. The instructions that Set up writes for every CLI now say when and how, and so does the server when a session connects; before, only a skill did, and agents rarely read it. Workers of a swarm can ask too. A run may ask 10 times, and all other sessions together 60 times an hour.
+- **Ask for a model by name.** Say "use Opus for this" and your agent passes it as `model` (and `effort`) of a step, in `plan` and in a swarm. It goes ahead of the pace, until its quota is used up; then you are told, and no other model takes its place. Swarmyard refuses it when you did not name that model in a message of the session; for this the prompt hook keeps the names of the models, never your words.
+
+### Fixed
+
+- **A config file from a newer version no longer stops Swarmyard.** Settings it does not know are ignored and named in `plan`, `status` and `config_show`, and a change that would remove them is refused. A misspelled `enabled`, `reserve`, `use`, `auto_update` or `weekly_share` is still an error, so that nothing you switched off stays on. So is a value this version does not know in a setting it does.
+- A config file of an older form is written in the current form when the server starts, a week after this version first ran, so that old sessions can end. The old file stays beside it as `config.yaml.old-form`.
+- Claude could not ask for advice with its own model ID, such as `claude-opus-5-5`: only `opus` was known. Now any Claude, GPT or Gemini model can ask, also one your config does not list.
+
 ## 0.2.8
 
 ### Changed

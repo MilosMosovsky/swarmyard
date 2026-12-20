@@ -11,7 +11,8 @@ pub(crate) const INSTRUCTIONS_TOOL: &str = "instructions";
 
 /// Sent to every client when it connects, so it has to be short.
 pub(crate) const ON_CONNECT: &str = "Swarmyard picks the model for each step of delegated work and runs swarms: plans that many agents of Claude Code, Codex and Antigravity work through in the background. \
-     If nothing in your context explains \"Swarmyard run dispatch\" and there is no `swarm` skill, its setup is missing: call the `instructions` tool before you use `plan`, start a subagent or start a swarm.";
+     If nothing in your context explains \"Swarmyard run dispatch\" and there is no `swarm` skill, its setup is missing: call the `instructions` tool before you use `plan`, start a subagent or start a swarm. \
+     When you are not confident and a wrong answer would cost real work, before a step that is hard to undo, or when the same fix failed twice, ask for a second opinion with the `advise` tool, with your own model ID as caller_model; `advice` returns the answer.";
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct InstructionsInput {}
@@ -29,6 +30,8 @@ pub struct SetupProblem {
 pub struct InstructionsResult {
     /// How to dispatch the steps of a `plan` yourself.
     pub dispatch: String,
+    /// When and how to ask for a second opinion.
+    pub advisor: String,
     /// How to write, start and follow a swarm.
     pub swarm: String,
     /// What is missing or broken in the setup; empty when all is in place.
@@ -40,6 +43,7 @@ pub struct InstructionsResult {
 pub(crate) fn instructions(setup_problems: Vec<SetupProblem>) -> InstructionsResult {
     InstructionsResult {
         dispatch: skills::dispatch_section().to_string(),
+        advisor: skills::advisor_section().to_string(),
         swarm: skills::swarm_skill().to_string(),
         tell_the_user: if setup_problems.is_empty() {
             String::new()

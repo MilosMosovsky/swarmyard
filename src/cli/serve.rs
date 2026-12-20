@@ -104,7 +104,7 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
 
     // This process stays while updates replace the program.
     crate::outdated::watch();
-    let (_cfg, store) = match env.open() {
+    let (cfg, store) = match env.open() {
         Ok(pair) => pair,
         Err(err) => {
             let _ = writeln!(env.stderr, "{err}");
@@ -112,10 +112,14 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
         }
     };
 
+    if let Some(note) = cfg.unknown_note() {
+        let _ = writeln!(env.stderr, "{note}");
+    }
     let mut deps = env.server_deps(env.config_source(), store.clone());
     deps.mode = mode;
     let mut server = build_server(deps, VERSION).with_usage(UsageLog::background(store.clone()));
     if mode == ToolMode::Full {
+        crate::config_edit::upgrade_form(&env.config_file(), &store, jiff::Timestamp::now());
         crate::config_edit::adopt_automatic_chooser(
             &env.config_file(),
             &store,

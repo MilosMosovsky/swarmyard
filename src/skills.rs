@@ -32,6 +32,13 @@ pub fn dispatch_section() -> &'static str {
     }
 }
 
+/// When and how to ask for a second opinion, for any session and any CLI.
+pub fn advisor_section() -> &'static str {
+    (SWARMYARD_SKILL.split_once("## Ask for a second opinion\n"))
+        .and_then(|(_, rest)| rest.split_once("\n## "))
+        .map_or("", |(section, _)| section.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,6 +58,14 @@ mod tests {
             !dispatch.contains("swarm_") && !dispatch.contains("a swarm"),
             "the shared instructions block carries only the manual dispatch steps"
         );
+    }
+
+    #[test]
+    fn the_advisor_section_stands_on_its_own() {
+        let text = advisor_section();
+        assert!(text.starts_with("`advise` is the advisor for every session"));
+        assert!(text.contains("caller_model") && text.contains("`advice("));
+        assert!(!text.contains("\n## "));
     }
 
     #[test]
@@ -100,6 +115,8 @@ mod tests {
             "id",
             "kind",
             "difficulty",
+            "model",
+            "effort",
             "prompt",
             "returns",
             "after",

@@ -221,6 +221,8 @@ impl CliEnv {
             self.config_path.clone()
         };
 
+        let state_dir = db_path.parent().map(std::path::Path::to_path_buf);
+
         server::Deps {
             codex_advisor_available: Some(Arc::new(|| {
                 Box::pin(async {
@@ -237,6 +239,7 @@ impl CliEnv {
                 advisor::start_advisor_process(&db_path, &config_path, job_id)
             })),
             mode,
+            state_dir,
         }
     }
 

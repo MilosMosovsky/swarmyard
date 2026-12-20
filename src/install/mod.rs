@@ -1736,8 +1736,9 @@ pub(crate) fn write_new(
 fn merge_dispatch(before: Option<&[u8]>) -> Vec<u8> {
     // A delimited section lets upgrades preserve the surrounding routing rules.
     let section = format!(
-        "{DISPATCH_START}\n{DISPATCH_HEADING}\n\n{}\n{DISPATCH_END}",
-        skills::dispatch_section()
+        "{DISPATCH_START}\n{DISPATCH_HEADING}\n\n{}\n\n### Second opinion from the advisor\n\n{}\n{DISPATCH_END}",
+        skills::dispatch_section(),
+        skills::advisor_section()
     );
     let mut text = before
         .map(|b| String::from_utf8_lossy(b).into_owned())

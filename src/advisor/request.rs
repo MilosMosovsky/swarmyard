@@ -41,12 +41,14 @@ pub struct Request {
     pub token: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(
-        description = "caller model outside a run or for a coordinator without an assignment"
+        description = "your own full model ID, which starts with claude-, gpt- or gemini-; not needed with a worker token"
     )]
     pub caller_model: String,
     pub question: String,
+    #[schemars(description = "what you think so far and why, and what makes you unsure")]
     pub rationale: String,
-    #[schemars(description = "workspace files to snapshot")]
+    #[serde(default)]
+    #[schemars(description = "workspace files the advisor should see; it can open nothing itself")]
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(description = "subdirectory of the server workspace when outside a run")]
@@ -203,6 +205,7 @@ pub(crate) async fn prepare_with(
         step: Step {
             kind: "advise".to_string(),
             difficulty: req.difficulty,
+            ..Step::default()
         },
         agent,
         question: req.question,
@@ -226,17 +229,26 @@ pub(crate) fn candidate_cell_with(
     if !cfg.advisor.enabled {
         return Err(AdvisorError::Switched(ADVISOR_OFF));
     }
-    let Some((caller_id, caller)) = cfg.model_called(model) else {
+    // Any model may ask, also one the config does not list.
+    let listed = cfg.model_called(model);
+    let Some(provider) = (listed.map(|(_, m)| m.provider.as_str()))
+        .or_else(|| crate::config::provider_of_model_id(model))
+    else {
         return Err(AdvisorError::InvalidRequest(format!(
-            "unknown caller model {model:?}"
+            "unknown caller model {model:?}: pass your own full model ID, which starts with claude-, gpt- or gemini-"
         )));
+    };
+    let caller_id = listed.map_or(model, |(id, _)| id.as_str());
+    let caller_origin = match listed {
+        Some((_, m)) => ops.model_origin(m),
+        None => crate::config::provider_origin(provider),
     };
     let resolved_origin: String = if !origin.is_empty() {
         origin.to_string()
-    } else if let Some(o) = ops.model_origin(caller) {
+    } else if let Some(o) = caller_origin {
         o.to_string()
     } else if cfg.advisor.who == AdvisorWho::AnyOtherModel {
-        caller.provider.clone()
+        provider.to_string()
     } else {
         return Err(AdvisorError::InvalidRequest(format!(
             "unknown origin for caller {model:?}"
@@ -244,8 +256,10 @@ pub(crate) fn candidate_cell_with(
     };
 
     let same_as_caller = |id: &str, m: &ModelConfig| -> bool {
-        id == caller_id.as_str()
-            || (m.provider == caller.provider && m.cli_model_id == caller.cli_model_id)
+        id == caller_id
+            || listed.is_some_and(|(_, caller)| {
+                m.provider == caller.provider && m.cli_model_id == caller.cli_model_id
+            })
     };
     let company_allows = |m: &ModelConfig| -> bool {
         match cfg.advisor.who {
@@ -465,6 +479,30 @@ kinds:
         assert!(matches!(
             cell_of(&plain, "opus", "low"),
             Err(AdvisorError::NoAdvisor)
+        ));
+    }
+
+    #[test]
+    fn a_model_that_no_config_lists_may_ask_too() {
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let ask = |model: &str| candidate_cell_with(&cfg, model, "", "medium", &FakeConfigOps);
+        for (model, own) in [
+            ("claude-novel-9", "claude"),
+            ("gpt-9-novel", "codex"),
+            ("gemini-9-novel", "antigravity"),
+        ] {
+            let cell = ask(model).unwrap();
+            assert!(!cell.entries.is_empty(), "{model}");
+            assert!(
+                cell.entries
+                    .iter()
+                    .all(|e| cfg.models[&e.model].provider != own),
+                "{model}"
+            );
+        }
+        assert!(matches!(
+            ask("novel-9"),
+            Err(AdvisorError::InvalidRequest(_))
         ));
     }
 }

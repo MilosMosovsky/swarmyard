@@ -1805,3 +1805,78 @@ fn chat_tools_cannot_raise_swarm_limits_through_a_profile() {
     .unwrap();
     assert_eq!(f.cfg().swarm.limits.agents, 6);
 }
+
+const FIRST_RELEASE: &str = include_str!("../../tests/fixtures/configs/v0.1.0.yaml");
+
+#[test]
+fn an_older_form_is_rewritten_once_and_means_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, FIRST_RELEASE).unwrap();
+    let before = Config::load(&path).unwrap();
+
+    let old = try_upgrade_form(&path).unwrap().expect("an older form");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), FIRST_RELEASE);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let raw: Value = serde_yaml_ng::from_str(&text).unwrap();
+    assert!(raw.get("levels").is_some());
+    assert!(raw["models"]["opus"].get("tier").is_none());
+    let after = Config::load(&path).unwrap();
+    assert_eq!(before.models, after.models);
+    assert_eq!(before.levels, after.levels);
+    assert_eq!(before.cells, after.cells);
+
+    assert_eq!(try_upgrade_form(&path).unwrap(), None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
+#[test]
+fn todays_form_and_a_missing_file_are_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    assert_eq!(try_upgrade_form(&path).unwrap(), None);
+    assert!(!path.exists());
+    std::fs::write(&path, DEFAULT_YAML).unwrap();
+    assert_eq!(try_upgrade_form(&path).unwrap(), None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_YAML);
+}
+
+#[test]
+fn an_edit_keeps_settings_of_a_newer_version_or_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let newer = format!("{DEFAULT_YAML}\nshiny: {{new: true}}\n");
+    std::fs::write(&path, &newer).unwrap();
+    let off = ConfigEdit::SetAdvisorEnabled { enabled: false };
+    apply(&path, &off).unwrap();
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("shiny: {new: true}")
+    );
+
+    let model = DEFAULT_YAML.replacen("cli_model_id: haiku,", "cli_model_id: haiku, shiny: 1,", 1);
+    assert_ne!(model, DEFAULT_YAML);
+    std::fs::write(&path, &model).unwrap();
+    let gone = ConfigEdit::RemoveModel {
+        model: "haiku".into(),
+    };
+    let err = apply(&path, &gone).unwrap_err();
+    assert!(err.contains("models.haiku.shiny"), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), model);
+}
+
+#[test]
+fn an_older_form_waits_until_old_sessions_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, FIRST_RELEASE).unwrap();
+    let store = Store::open_memory().unwrap();
+    let start: Timestamp = "2026-12-20T10:00:00Z".parse().unwrap();
+    let unchanged = || std::fs::read_to_string(&path).unwrap() == FIRST_RELEASE;
+    upgrade_form(&path, &store, start);
+    upgrade_form(&path, &store, start + SignedDuration::from_hours(6 * 24));
+    assert!(unchanged());
+    upgrade_form(&path, &store, start + SignedDuration::from_hours(7 * 24));
+    assert!(!unchanged());
+}

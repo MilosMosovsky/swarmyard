@@ -38,7 +38,7 @@ End any request with "just swarm it" and it becomes a swarm. If you say "nuke it
 }
 ```
 
-The plan says what kind of work each step is, never which model does it. That is decided when the step starts, from what is left of each subscription at that moment.
+The plan says what kind of work each step is, not which model does it, unless you named one for this work. Otherwise that is decided when the step starts, from what is left of each subscription at that moment.
 
 | Building block | What it does |
 |---|---|
