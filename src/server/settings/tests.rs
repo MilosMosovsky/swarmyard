@@ -586,6 +586,7 @@ async fn the_real_backend_records_from_its_own_connection_and_names_the_cli() {
         chooser: None,
         start_advisor: None,
         mode: ToolMode::Full,
+        state_dir: None,
     };
     let log = UsageLog::background(store.clone());
     let server = build_server(deps, "test")

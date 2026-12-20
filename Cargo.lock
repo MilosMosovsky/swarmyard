@@ -3688,6 +3688,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4007,7 +4017,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swarmyard"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "base64 0.23.1",
  "cap-std",
@@ -4024,6 +4034,7 @@ dependencies = [
  "schemars 1.2.3",
  "semver",
  "serde",
+ "serde_ignored",
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.11.3",
@@ -4037,7 +4048,7 @@ dependencies = [
 
 [[package]]
 name = "swarmyard-desktop"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "block2",
  "jiff 0.2.46",

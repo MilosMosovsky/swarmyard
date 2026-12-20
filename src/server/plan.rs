@@ -9,11 +9,12 @@ use crate::provider::claude::QUOTA_FIVE_HOUR;
 use crate::provider::{Credit, Reading};
 use crate::server::{Deps, ServerError};
 use crate::store::{Pending, StoreError, Tx};
+use crate::trigger::Host;
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(extend("required" = ["project", "name", "steps"]))]
@@ -90,6 +91,9 @@ pub struct PlanResult {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub coordinator_token: String,
     pub chosen_by: String,
+    /// Settings in the config file that have no effect, for the user to know.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_note: String,
 }
 
 fn is_zero_i64(v: &i64) -> bool {
@@ -163,6 +167,30 @@ pub struct StatusResult {
     pub reset_advice: Vec<Advice>,
 }
 
+/// Refuses a plan that names a model the user did not name.
+pub(crate) fn ensure_named(
+    deps: &Deps,
+    host: Option<Host>,
+    input: &PlanInput,
+) -> Result<(), ServerError> {
+    let asked: Vec<&str> = (input.steps.iter())
+        .map(|s| s.step.model.as_str())
+        .filter(|m| !m.is_empty())
+        .collect();
+    if asked.is_empty() {
+        return Ok(());
+    }
+    let project = Some(Path::new(&input.project)).filter(|p| p.is_absolute());
+    crate::session::ensure_named(
+        deps.state_dir.as_deref(),
+        &*(deps.config)()?,
+        host,
+        project,
+        asked.into_iter(),
+    )
+    .map_err(ServerError::Message)
+}
+
 pub async fn plan(deps: &Deps, input: PlanInput) -> Result<PlanResult, ServerError> {
     if input.steps.is_empty() {
         return Err(ServerError::Message(
@@ -181,6 +209,7 @@ pub async fn plan(deps: &Deps, input: PlanInput) -> Result<PlanResult, ServerErr
         run_id: 0,
         coordinator_token: String::new(),
         chosen_by: String::new(),
+        config_note: cfg.unknown_note().unwrap_or_default(),
     };
 
     assign(deps, &cfg, &steps, &cells, |tx, in_p, out, chosen_by| {
@@ -654,6 +683,7 @@ mod tests {
             }),
             start_advisor: None,
             mode: ToolMode::Full,
+            state_dir: None,
         }
     }
 
@@ -714,6 +744,7 @@ mod tests {
             plan_only(vec![Step {
                 kind: "implementation".to_string(),
                 difficulty: "medium".to_string(),
+                ..Step::default()
             }]),
         )
         .await
@@ -736,6 +767,7 @@ mod tests {
                 Step {
                     kind: "implementation".to_string(),
                     difficulty: "medium".to_string(),
+                    ..Step::default()
                 };
                 3
             ]),
@@ -770,6 +802,7 @@ mod tests {
                 Step {
                     kind: "implementation".to_string(),
                     difficulty: "medium".to_string(),
+                    ..Step::default()
                 };
                 2
             ]),
@@ -882,6 +915,7 @@ mod tests {
                 plan_only(vec![Step {
                     kind: "implementation".to_string(),
                     difficulty: "medium".to_string(),
+                    ..Step::default()
                 }]),
             )
             .await;

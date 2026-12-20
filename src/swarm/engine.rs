@@ -502,6 +502,8 @@ impl<'a> Engine<'a> {
             .map(|s| Step {
                 kind: s.kind.clone(),
                 difficulty: s.difficulty.clone(),
+                model: s.model.clone(),
+                effort: s.effort.clone(),
             })
             .collect();
         let cells = pace::cells(&self.cfg, &steps).map_err(|e| Refusal::Because(e.to_string()))?;
@@ -520,6 +522,7 @@ impl<'a> Engine<'a> {
             chooser: self.deps.chooser.clone(),
             start_advisor: None,
             mode: ToolMode::Full,
+            state_dir: None,
         };
         let refuse = |why: String| Err(ServerError::Message(why));
         let mut chosen = Vec::new();

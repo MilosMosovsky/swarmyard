@@ -1,0 +1,150 @@
+# Swarmyard routing table.
+#
+# Models are listed once under `models`, each with its display name, provider,
+# CLI model ID, supported effort levels, quotas, and `use` (`tasks` by default,
+# or `on_request` for models never proposed for regular task steps).
+#
+# Three capability levels (`light`, `standard`, `frontier`) list `{model, effort}`
+# entries (`auto` follows the step's difficulty, or a fixed effort the model
+# supports). With a `usual_effort` the model works at that effort on `auto`, and
+# one higher only on an `ultrahard` step. A task kind names its minimum level under `kinds`; every level at
+# or above it is eligible, and an `ultrahard` step uses `frontier`. Optional
+# per-task model lists can be pinned under `cells`.
+#
+# Antigravity (agy) runs Gemini models only; the config stores the base Gemini
+# model ID and swarmyard appends `-<effort>` when dispatching.
+
+providers:
+  claude:
+    reserve: 10          # percent of the weekly quota kept for interactive sessions
+    # At 95% of a weekly, 5-hour or model limit a provider gets no more steps, so
+    # extra usage or credits are never spent. To allow paid usage, set per provider:
+    # allow_paid_usage: true
+    # Optional list of Claude Code accounts (each with its own CLAUDE_CONFIG_DIR login).
+    # When empty or omitted, swarmyard reads the default ~/.claude login.
+    accounts: []
+  codex: {}
+  antigravity: {}        # agy CLI, Gemini models only
+
+models:
+  haiku:    {name: Haiku 5.5,         provider: claude,      cli_model_id: haiku,             efforts: [low, medium, high, xhigh, max], quotas: [weekly]}
+  sonnet:   {name: Sonnet 5.5,        provider: claude,      cli_model_id: sonnet,            efforts: [low, medium, high, xhigh, max], quotas: [weekly]}
+  opus:     {name: Opus 5.5,          provider: claude,      cli_model_id: opus,              efforts: [low, medium, high, xhigh, max], usual_effort: medium, quotas: [weekly]}
+  fable:    {name: Fable 5.2,         provider: claude,      cli_model_id: fable,             efforts: [low, medium, high, xhigh, max], quotas: [weekly, fable], use: on_request}
+  luna:     {name: GPT-6 Luna,        provider: codex,       cli_model_id: gpt-6-luna,        efforts: [low, medium, high, xhigh],      quotas: [weekly]}
+  sol:      {name: GPT-6.2 Sol,       provider: codex,       cli_model_id: gpt-6.2-sol,       efforts: [low, medium, high, xhigh],      quotas: [weekly]}
+  astra:    {name: GPT-6.3 Astra,     provider: codex,       cli_model_id: gpt-6.3-astra,     efforts: [low, medium, high, xhigh],      quotas: [weekly]}
+  neon:     {name: Gemini 4 Neon,     provider: antigravity, cli_model_id: gemini-4-neon,     efforts: [low, medium, high, xhigh],      quotas: [gemini]}
+  helium:   {name: Gemini Helium,     provider: antigravity, cli_model_id: gemini-helium,     efforts: [low, medium, high, xhigh],      quotas: [gemini]}
+
+levels:
+  light:
+    - {model: haiku, effort: auto}
+    - {model: luna,  effort: auto}
+    - {model: helium, effort: medium}
+  standard:
+    - {model: sonnet,   effort: auto}
+    - {model: sol,      effort: auto}
+    - {model: neon,     effort: high}
+    - {model: helium,   effort: high}
+  frontier:
+    - {model: opus,     effort: auto}
+    - {model: astra,    effort: auto}
+    - {model: neon,     effort: xhigh}
+    - {model: helium,   effort: xhigh}
+
+# Minimum level per task kind.
+kinds:
+  mechanical: light
+  triage: light
+  exploration: light
+  research: standard
+  browser: standard
+  implementation: standard
+  docs: standard
+  data: standard
+  ui: standard
+  animation: standard
+  critique: standard
+  image: standard
+  review: frontier
+  architecture: frontier
+  scientific: frontier
+  verification: frontier
+
+# What each task kind is for; coding agents and the chooser read these.
+descriptions:
+  mechanical: edits, renames, formatting, file moves, boilerplate
+  triage: summarizing, classifying, extracting, log/diff triage, lookups
+  exploration: code search, test runs, collecting data from tools and APIs
+  research: web/market research that judges and ranks what it finds
+  browser: browser / computer-use steps
+  implementation: features, fixes, tests
+  docs: docs, specs, reports from established decisions; articles, website text, translations
+  data: queries, spreadsheets, charts, everyday data analysis
+  ui: UI/UX design, layouts, and visual polish
+  animation: animation, motion, and transitions
+  critique: screenshot or visual design critique, UI/UX review
+  image: making or editing pictures, icons and illustrations
+  review: code review for bugs, regressions, and standards
+  architecture: system design, complex refactors, hard debugging
+  scientific: numerical computing, statistics, research-grade data analysis
+  verification: high-consequence factual checks
+
+# Jobs with models of their own, in order: the next one steps in only when those
+# before it are out of quota, ahead of pace or not installed. A model with
+# `prioritize: true`, here or under `levels`, goes before the others of its list
+# also when it is ahead of pace, until its quota is used up. Claude cannot make
+# pictures, so nothing else stands in for `image`.
+cells:
+  ui:
+    default: [{model: astra, effort: auto, prioritize: true}, {model: opus, effort: auto}]
+  animation:
+    default: [{model: astra, effort: auto, prioritize: true}, {model: opus, effort: auto}]
+  critique:
+    default: [{model: astra, effort: auto, prioritize: true}, {model: opus, effort: auto}]
+  image:
+    default: [{model: sol, effort: medium}, {model: helium, effort: high}]
+
+# An AI picks among the models pacing found under pace, rotating subscriptions.
+# Its pick is checked: anything outside that set falls back to the rules.
+# `auto` uses the cheapest model of the installed provider where you have the
+# biggest plan. Or name one: provider: claude, cli_model_id: haiku.
+chooser:
+  enabled: true
+  provider: auto
+  timeout_seconds: 45
+
+# Points a quota may run ahead of its pace line and still be used. Without it a
+# week that has just started looks "ahead" after its first few steps.
+pace_slack: 2
+
+# Percent of a weekly quota one step is assumed to use until the next snapshot.
+pending_estimates:
+  low: 0.2
+  medium: 0.5
+  ultrahard: 1.5
+
+reset_advice:
+  usage_threshold: 95       # advise a free reset only at or above this usage
+  min_hours_to_reset: 12    # ...and only when the natural reset is further away than this
+  expiry_warning_hours: 48  # warn about a credit expiring within this many hours
+
+# Second opinions (the advise tool). Without `normal` or `last_resort` lists,
+# selection is automatic (all frontier models, plus `on_request` models as last
+# resort on ultrahard questions when every normal advisor is ahead of pace).
+#
+# advisor:
+#   enabled: true
+#   who: other_company     # or any_other_model
+#   normal:
+#     - {model: opus, effort: auto}
+#   last_resort:
+#     - {model: fable, effort: auto}
+#
+# Records of which tools were called, how often, and which models plan chose.
+# They never hold prompts, arguments, messages, tokens or error texts, stay
+# on this machine, and are deleted after 90 days.
+#
+# usage:
+#   enabled: true

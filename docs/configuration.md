@@ -25,6 +25,13 @@ swarmyard config > ~/.config/swarmyard/config.yaml
 - **`chooser`** — AI tie-breaker, on by default, that picks among models within `0.10` of the highest needed speed (skipped when only one model qualifies). With `provider: auto`, the default, it is the cheapest model of the installed provider where you have the biggest plan (Claude Max: Haiku, ChatGPT Pro: Luna); equal plans go Claude, Codex, Antigravity, and a provider at its limit is passed over. The same happens when the CLI of the named provider is not installed. Or name a `provider` and `cli_model_id` yourself: `antigravity` (`gemini-*` models only), `claude` or `codex`. It never uses premium advisor models, and falls back to rule order if disabled or on failure.
 - **Pacing and reset thresholds** — `pace_slack` (default `2`), `pending_estimates` (`low: 0.2`, `medium: 0.5`, `ultrahard: 1.5`), `providers.claude.reserve` (default `10`), `stale_minutes` (default `75`), and `reset_advice` (`usage_threshold`, `min_hours_to_reset`, `expiry_warning_hours`).
 
+## Files of other versions
+
+- **Older:** every form since 0.1.0 is read. A week after a version first ran, its server writes an older form in the current one, so that old sessions can end first, and keeps the old file as `config.yaml.old-form`.
+- **Newer, or misspelled:** settings this version does not know are ignored and named in `plan`, `swarmyard status` and `config_show`. A misspelled `enabled`, `reserve`, `use`, `auto_update` or `weekly_share` is an error, and so is an unknown value of a known setting.
+
+New settings must therefore be optional, leaving one out must be safe, and a setting must not get a new kind of value: older versions would refuse the file. There is no version number in the file, because versions up to 0.2.8 refuse every setting they do not know.
+
 ## How pacing works
 
 For each quota, `swarmyard` checks two numbers:
@@ -67,7 +74,7 @@ To keep using a provider past its limit, set `allow_paid_usage: true` under it i
 
 Your own Claude Code, Codex or Antigravity session can read and change the routing settings for you, so you can say "use Gemini for documentation", "keep 20% of Claude for me" or "never use Codex this week". It does this with four tools that only your own session can call: `config_show` lists the settings in plain words with the values that are allowed, `config_change` makes one change, `config_undo` takes back the last change, and `usage` shows what was called. Every change goes through the same editor as the menu bar app, keeps your comments, reports what it was and what it is now, and can be undone.
 
-Two things cannot be done this way, on purpose: turning on paid usage, and putting a premium model such as `fable` into a task. Edit the config file yourself for those. Workers, advisors and swarm tasks never see these tools.
+Two things cannot be done this way, on purpose: turning on paid usage, and putting a premium model such as `fable` into a task for good. Edit the config file yourself for those. For one piece of work you can name any model: "use Fable for this". An agent can then ask for it, and Swarmyard refuses that if you did not name it in the session. Workers, advisors and swarm tasks never see these tools.
 
 ## Updates
 

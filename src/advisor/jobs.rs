@@ -521,6 +521,7 @@ mod tests {
             step: Step {
                 kind: "advise".to_string(),
                 difficulty: "medium".to_string(),
+                ..Step::default()
             },
             agent,
             question: "Which option?".to_string(),

@@ -70,7 +70,6 @@ impl ConfigError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ClaudeAccount {
     #[serde(default)]
     pub name: String,
@@ -79,7 +78,6 @@ pub struct ClaudeAccount {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -231,6 +229,15 @@ impl ModelConfig {
     }
 }
 
+/// Whether `asked` is a full Claude ID (`claude-<family>-5-5`, also with `[1m]`) of
+/// the family that the CLI calls `alias`.
+fn is_full_claude_id(asked: &str, alias: &str) -> bool {
+    !alias.is_empty()
+        && (asked.strip_prefix("claude-"))
+            .and_then(|rest| rest.strip_prefix(alias))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '[']))
+}
+
 /// The one job only some models can do, so no other stands in for them.
 pub const IMAGE_KIND: &str = "image";
 
@@ -251,7 +258,7 @@ fn effort_rank(effort: &str) -> usize {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ChooserConfig {
     pub enabled: bool,
     pub provider: String,
@@ -288,7 +295,6 @@ pub struct Entry {
 pub const PRIORITY_WEIGHT: i32 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct ResetAdviceConfig {
     #[serde(default)]
     pub usage_threshold: f64,
@@ -307,7 +313,6 @@ pub struct Cell {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct SwarmKeywordsConfig {
     #[serde(default)]
     pub add: Vec<String>,
@@ -317,7 +322,7 @@ pub struct SwarmKeywordsConfig {
 
 /// Limits the user sets for newly started swarms.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SwarmLimitConfig {
     pub at_once: usize,
     pub agents: usize,
@@ -335,7 +340,6 @@ impl Default for SwarmLimitConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SwarmConfig {
     #[serde(default = "default_swarm_weekly_share")]
     pub weekly_share: f64,
@@ -421,7 +425,6 @@ impl Default for AdvisorConfig {
 /// Usage records (`usage:`): what the user's own tool calls were, never what
 /// they said.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UsageConfig {
     #[serde(default = "yes")]
     pub enabled: bool,
@@ -435,7 +438,6 @@ impl Default for UsageConfig {
 
 /// The menu bar app (`app:`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AppConfig {
     /// Show a small card while agents are at work.
     #[serde(default = "yes")]
@@ -495,13 +497,78 @@ pub struct Config {
     /// A lower mode is on: each model thinks a step less.
     #[serde(skip)]
     think_less: bool,
+    /// Settings in the file that this version does not know.
+    #[serde(skip)]
+    unknown: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
-// Raw YAML decoding: the one place that also reads the older file form.
+// Raw YAML decoding: the one place that also reads the older file form. None of
+// these types may have `deny_unknown_fields`: a file written by a newer version
+// has to stay readable (see `Config::unknown_settings`).
+
+/// `ModelEntry` as the file has it. That one is strict, for what a tool sends.
+#[derive(Debug, Deserialize)]
+struct RawModelEntry {
+    model: String,
+    #[serde(default = "default_auto_effort")]
+    effort: String,
+    #[serde(default)]
+    prioritize: bool,
+}
+
+fn entries_of(raw: Option<Vec<RawModelEntry>>) -> Vec<ModelEntry> {
+    let entry = |e: RawModelEntry| ModelEntry {
+        model: e.model,
+        effort: e.effort,
+        prioritize: e.prioritize,
+    };
+    raw.into_iter().flatten().map(entry).collect()
+}
+
+/// What the user switched off or kept for themselves must not be ignored because of
+/// a typo. Any other unknown setting only gets a note.
+fn misspelled_switch(path: &str) -> Option<String> {
+    let name = path.rsplit('.').next().unwrap_or(path);
+    (["enabled", "reserve", "use", "auto_update", "weekly_share"].iter())
+        .find(|known| typos(name, known) <= if known.len() < 5 { 1 } else { 2 })
+        .map(|known| format!("{path}: did you mean {known}?"))
+}
+
+/// How many letters to add, remove or change to get from one word to the other.
+fn typos(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut above_left = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let here = (above_left + usize::from(x != *y)).min(row[j].min(row[j + 1]) + 1);
+            above_left = std::mem::replace(&mut row[j + 1], here);
+        }
+    }
+    row[b.len()]
+}
+
+fn words(text: &str) -> Vec<String> {
+    (text.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Reads the file and names the settings in it that this version does not know.
+fn read_raw(yaml: &str) -> Result<(RawConfig, Vec<String>), serde_yaml_ng::Error> {
+    let mut unknown = Vec::new();
+    let raw = serde_ignored::deserialize(serde_yaml_ng::Deserializer::from_str(yaml), |path| {
+        // An optional block adds a `?` to the path.
+        let path = path.to_string();
+        let named: Vec<&str> = path.split('.').filter(|part| *part != "?").collect();
+        unknown.push(named.join("."));
+    })?;
+    Ok((raw, unknown))
+}
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawModelConfig {
     #[serde(default)]
     name: Option<String>,
@@ -527,7 +594,6 @@ struct RawModelConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawCellEntry {
     #[serde(default)]
     model: String,
@@ -540,7 +606,6 @@ struct RawCellEntry {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawSwarmConfig {
     #[serde(default)]
     weekly_share: Option<f64>,
@@ -551,16 +616,15 @@ struct RawSwarmConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawAdvisorConfig {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
     who: Option<AdvisorWho>,
     #[serde(default)]
-    normal: Option<Vec<ModelEntry>>,
+    normal: Option<Vec<RawModelEntry>>,
     #[serde(default)]
-    last_resort: Option<Vec<ModelEntry>>,
+    last_resort: Option<Vec<RawModelEntry>>,
     // Legacy Part H fields (`premium` and `models`).
     #[serde(default)]
     premium: Option<bool>,
@@ -572,7 +636,6 @@ type RawDiffMap = BTreeMap<String, Option<Vec<RawCellEntry>>>;
 type RawCells = BTreeMap<String, Option<RawDiffMap>>;
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawConfig {
     #[serde(default)]
     providers: BTreeMap<String, Option<ProviderConfig>>,
@@ -581,7 +644,7 @@ struct RawConfig {
     #[serde(default)]
     advisors: BTreeMap<String, Option<RawModelConfig>>,
     #[serde(default)]
-    levels: Option<BTreeMap<String, Option<Vec<ModelEntry>>>>,
+    levels: Option<BTreeMap<String, Option<Vec<RawModelEntry>>>>,
     #[serde(default)]
     kinds: BTreeMap<String, String>,
     #[serde(default)]
@@ -747,11 +810,10 @@ impl Config {
 
     /// Parse, apply defaults, and validate a routing config from YAML text.
     pub fn from_yaml(yaml: &str, label: &str) -> Result<Self, ConfigError> {
-        let raw: RawConfig =
-            serde_yaml_ng::from_str(yaml).map_err(|source| ConfigError::Parse {
-                path: label.to_string(),
-                source,
-            })?;
+        let (raw, unknown) = read_raw(yaml).map_err(|source| ConfigError::Parse {
+            path: label.to_string(),
+            source,
+        })?;
 
         let providers = raw
             .providers
@@ -759,7 +821,10 @@ impl Config {
             .map(|(k, v)| (k, v.unwrap_or_default()))
             .collect();
 
-        let mut errs: Vec<String> = Vec::new();
+        let mut errs: Vec<String> = unknown
+            .iter()
+            .filter_map(|p| misspelled_switch(p))
+            .collect();
         let mut empty_models = BTreeSet::new();
         let has_explicit_levels = raw.levels.is_some();
         let mut levels = empty_levels();
@@ -771,7 +836,7 @@ impl Config {
                         TIERS.join(", ")
                     ));
                 } else {
-                    levels.insert(level, entries.unwrap_or_default());
+                    levels.insert(level, entries_of(entries));
                 }
             }
         }
@@ -1005,8 +1070,8 @@ impl Config {
                     enabled: ra.enabled.unwrap_or(true),
                     automatic: !explicit,
                     who: ra.who.unwrap_or_default(),
-                    normal: ra.normal.unwrap_or_default(),
-                    last_resort: ra.last_resort.unwrap_or_default(),
+                    normal: entries_of(ra.normal),
+                    last_resort: entries_of(ra.last_resort),
                 }
             }
         };
@@ -1030,6 +1095,7 @@ impl Config {
             advisor_legacy_no_last_resort,
             missing: BTreeSet::new(),
             think_less: false,
+            unknown,
         };
 
         cfg.apply_defaults();
@@ -1038,8 +1104,118 @@ impl Config {
         Ok(cfg)
     }
 
-    /// The model a caller names: by its name here, its CLI ID, or the name it had
-    /// when each effort was a model of its own (`x-high`).
+    /// Settings in the file that have no effect: from a newer version, or misspelled.
+    pub fn unknown_settings(&self) -> &[String] {
+        &self.unknown
+    }
+
+    /// What to say about them, if there are any. Never a reason to stop work.
+    pub fn unknown_note(&self) -> Option<String> {
+        if self.unknown.is_empty() {
+            return None;
+        }
+        let why = if is_outdated() {
+            "Swarmyard was updated after this session started: restart the session, or reconnect the swarmyard MCP server in it"
+        } else {
+            "They are from a newer version, then `swarmyard update` helps, or misspelled"
+        };
+        Some(format!(
+            "The config file has settings this version of Swarmyard does not know, and it works without them: {}. {why}. Do not edit the file unless the user asks.",
+            self.unknown.join(", ")
+        ))
+    }
+
+    /// The models for a step. One the user named is the only one, also when it is
+    /// `on_request` or ahead of pace.
+    pub fn cell_for(
+        &self,
+        kind: &str,
+        difficulty: &str,
+        model: &str,
+        effort: &str,
+    ) -> Result<Cell, ConfigError> {
+        let refuse = |why: String| Err(ConfigError::Message(why));
+        if model.is_empty() {
+            if !effort.is_empty() {
+                return refuse("effort needs the model it is for".to_string());
+            }
+            return self.cell(kind, difficulty);
+        }
+        // For its checks of the kind and the difficulty.
+        self.listed_cell(kind, difficulty)?;
+        let Some((id, m)) = self.model_called(model) else {
+            let known: Vec<&str> = self.models.keys().map(String::as_str).collect();
+            return refuse(format!(
+                "unknown model {model:?}; valid models: {}",
+                known.join(", ")
+            ));
+        };
+        if !self.installed(&m.provider) {
+            return refuse(format!(
+                "{id} cannot run: the CLI of {} is not installed on this Mac",
+                m.provider
+            ));
+        }
+        if !self.enabled(&m.provider) {
+            return refuse(format!(
+                "{id} cannot run: {} is switched off in the user's settings",
+                m.provider
+            ));
+        }
+        if !effort.is_empty() && !m.efforts.iter().any(|e| e == effort) {
+            return refuse(format!(
+                "{id} has no effort {effort:?}; valid: {}",
+                m.efforts.join(", ")
+            ));
+        }
+        Ok(Cell {
+            key: format!("asked/{id}"),
+            entries: vec![Entry {
+                model: id.clone(),
+                weight: PRIORITY_WEIGHT,
+                effort: m.resolve_effort(effort, difficulty),
+                prioritize: true,
+                level: String::new(),
+            }],
+            stand_in: false,
+        })
+    }
+
+    /// The models that a message of the user names: by name, by ID, or by a word that
+    /// only one model has, also with an ending.
+    pub fn models_named_in(&self, message: &str) -> Vec<String> {
+        let said = words(message);
+        let all: Vec<(&String, [Vec<String>; 3])> = (self.models.iter())
+            .map(|(id, m)| (id, [id, &m.name, &m.cli_model_id].map(|n| words(n))))
+            .collect();
+        let only_in = |id: &str, word: &str| {
+            !(all.iter()).any(|(other, names)| {
+                other.as_str() != id && names.iter().flatten().any(|w| w == word)
+            })
+        };
+        let says = |id: &str, names: &[Vec<String>; 3]| {
+            names.iter().any(|name| {
+                !name.is_empty() && said.windows(name.len()).any(|part| part == name.as_slice())
+            }) || (names.iter().flatten())
+                .filter(|w| w.len() >= 3 && w.chars().all(char::is_alphabetic) && only_in(id, w))
+                .any(|w| {
+                    said.iter().any(|s| {
+                        s == w
+                            || w.len() >= 4
+                                && (s.strip_prefix(w.as_str()))
+                                    .is_some_and(|rest| rest.chars().count() <= 3)
+                    })
+                })
+        };
+        (all.iter())
+            .filter(|(id, names)| says(id, names))
+            .map(|(id, _)| id.to_string())
+            .collect()
+    }
+
+    /// The model a caller names: by its name here, its CLI ID, the name it had when
+    /// each effort was a model of its own (`x-high`), or the full ID a Claude model
+    /// knows itself by, where the CLI only needs its family.
     pub fn model_called(&self, asked: &str) -> Option<(&String, &ModelConfig)> {
         self.models.get_key_value(asked).or_else(|| {
             self.models.iter().find(|(id, m)| {
@@ -1051,6 +1227,7 @@ impl Config {
                                 .and_then(|s| s.strip_suffix('-'))
                                 == Some(id.as_str())
                         })
+                    || m.provider == "claude" && is_full_claude_id(asked, &m.cli_model_id)
             })
         })
     }
@@ -2028,6 +2205,18 @@ pub fn provider_origin(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// The provider whose models have IDs like this one, for a model no file lists.
+pub fn provider_of_model_id(id: &str) -> Option<&'static str> {
+    [
+        ("claude-", "claude"),
+        ("gpt-", "codex"),
+        (AGY_MODEL_PREFIX, "antigravity"),
+    ]
+    .into_iter()
+    .find(|(prefix, _)| id.starts_with(prefix))
+    .map(|(_, provider)| provider)
+}
+
 /// The other way round, for an origin that was stored.
 pub fn origin_provider(origin: &str) -> Option<&'static str> {
     ["claude", "codex", "antigravity"]
@@ -2362,6 +2551,141 @@ cells:
         );
     }
 
+    /// The default config of every release; those that changed nothing are left out.
+    fn released_configs() -> Vec<(String, String)> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/configs");
+        let mut all: Vec<(String, String)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| {
+                let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read_to_string(&p).unwrap())
+            })
+            .collect();
+        all.sort();
+        assert!(all.len() >= 4, "fixtures are missing");
+        all
+    }
+
+    #[test]
+    fn the_config_of_every_release_still_loads() {
+        for (name, yaml) in released_configs() {
+            let cfg = Config::from_yaml(&yaml, &name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(cfg.unknown_settings(), &[] as &[String], "{name}");
+            for kind in cfg.kind_names() {
+                for diff in DIFFICULTIES {
+                    let cell = cfg.cell(&kind, diff).unwrap();
+                    assert!(!cell.entries.is_empty(), "{name}: {kind}/{diff}");
+                }
+            }
+        }
+    }
+
+    /// Fails when the default changed: add it to the fixtures under the version that
+    /// will have it, and keep the others.
+    #[test]
+    fn the_current_default_is_among_the_fixtures() {
+        assert!(
+            released_configs()
+                .iter()
+                .any(|(_, yaml)| yaml == DEFAULT_YAML),
+            "copy config/default.yaml to tests/fixtures/configs/v<next version>.yaml"
+        );
+    }
+
+    #[test]
+    fn a_file_from_a_newer_version_loads_without_its_new_settings() {
+        let mut v: serde_yaml_ng::Value = serde_yaml_ng::from_str(DEFAULT_YAML).unwrap();
+        let new = || serde_yaml_ng::Value::from("new");
+        v["shiny"] = new();
+        v["models"]["opus"]["shiny"] = new();
+        v["levels"]["frontier"][0]["shiny"] = new();
+        v["providers"]["claude"]["shiny"] = new();
+        v["swarm"]["shiny"] = new();
+        v["cells"]["image"]["default"][0]["shiny"] = new();
+        let cfg = Config::from_yaml(&serde_yaml_ng::to_string(&v).unwrap(), "new").unwrap();
+        let mut got = cfg.unknown_settings().to_vec();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "cells.image.default.0.shiny",
+                "levels.frontier.0.shiny",
+                "models.opus.shiny",
+                "providers.claude.shiny",
+                "shiny",
+                "swarm.shiny"
+            ]
+        );
+        let note = cfg.unknown_note().unwrap();
+        assert!(note.contains("models.opus.shiny") && note.contains("swarmyard update"));
+        let plain = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        assert_eq!((&cfg.models, &cfg.cells), (&plain.models, &plain.cells));
+        assert!(plain.unknown_note().is_none());
+    }
+
+    #[test]
+    fn a_claude_model_is_found_by_its_full_id() {
+        let cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        let found = |asked: &str| cfg.model_called(asked).map(|(id, _)| id.as_str());
+        assert_eq!(found("claude-opus-5-5"), Some("opus"));
+        assert_eq!(found("claude-sonnet-5-5[1m]"), Some("sonnet"));
+        assert_eq!(found("claude-fable-5-2"), Some("fable"));
+        assert_eq!(found("claude-opusculum-1"), None);
+        assert_eq!(found("gpt-opus-5"), None);
+    }
+
+    #[test]
+    fn a_message_names_a_model_by_any_of_its_names() {
+        let cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        for (message, want) in [
+            ("Use Opus for this", vec!["opus"]),
+            (
+                "please take GPT-6.3 Astra, not sonnet",
+                vec!["astra", "sonnet"],
+            ),
+            ("urob to opusom", vec!["opus"]),
+            ("run it on claude-fable-5-2", vec!["fable"]),
+            ("use claude, or gpt, or gemini", vec![]),
+            ("solve the opposite problem", vec![]),
+            ("", vec![]),
+        ] {
+            assert_eq!(cfg.models_named_in(message), want, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_model_the_user_named_is_the_only_one_for_the_step() {
+        let cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        let asked = |model: &str, effort: &str| cfg.cell_for("docs", "low", model, effort);
+        let cell = asked("claude-opus-5-5", "high").unwrap();
+        assert_eq!(cell.entries.len(), 1);
+        assert_eq!(
+            (&*cell.entries[0].model, &*cell.entries[0].effort),
+            ("opus", "high")
+        );
+        assert!(cell.entries[0].prioritize);
+        // Kept for such requests.
+        assert_eq!(asked("fable", "").unwrap().entries[0].model, "fable");
+        assert_eq!(asked("", "").unwrap(), cfg.cell("docs", "low").unwrap());
+        for (model, effort, why) in [
+            ("grok", "", "unknown model"),
+            ("opus", "huge", "no effort"),
+            ("", "high", "effort needs the model"),
+        ] {
+            let err = asked(model, effort).unwrap_err().to_string();
+            assert!(err.contains(why), "{err}");
+        }
+        assert!(cfg.cell_for("nonsense", "low", "opus", "").is_err());
+        let gone = cfg.clone().with_missing(BTreeSet::from(["claude".into()]));
+        let err = gone.cell_for("docs", "low", "opus", "").unwrap_err();
+        assert!(err.to_string().contains("not installed"), "{err}");
+        let mut off = cfg;
+        off.providers.get_mut("claude").unwrap().enabled = Some(false);
+        let err = off.cell_for("docs", "low", "opus", "").unwrap_err();
+        assert!(err.to_string().contains("switched off"), "{err}");
+    }
+
     #[test]
     fn validation_rejects_bad_values() {
         let cases = [
@@ -2384,10 +2708,6 @@ cells:
             (
                 "unknown provider",
                 VALID_YAML.replacen("provider: codex,", "provider: grok,", 1),
-            ),
-            (
-                "unknown top-level key",
-                format!("{VALID_YAML}mystery: true\n"),
             ),
         ];
         for (name, body) in cases {
@@ -2847,6 +3167,8 @@ chooser:
     fn a_misspelled_advisor_or_usage_key_is_an_error_not_silence() {
         for bad in [
             "advisor:\n  enable: false\n",
+            "usage:\n  enabeld: false\n",
+            "app:\n  autoupdate: false\n",
             "usage:\n  enabled: maybe\n",
             "advisor:\n  models:\n    astra: perhaps\n",
         ] {

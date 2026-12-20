@@ -602,6 +602,8 @@ mod tests {
                 id: "s1".to_string(),
                 kind: "exploration".to_string(),
                 difficulty: "low".to_string(),
+                model: String::new(),
+                effort: String::new(),
                 prompt: "look".to_string(),
                 returns: Default::default(),
                 after: Vec::new(),

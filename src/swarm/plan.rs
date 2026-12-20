@@ -51,6 +51,11 @@ pub struct PlanStepSpec {
     pub id: String,
     pub kind: String,
     pub difficulty: String,
+    /// Only a model that the user named. Empty: Swarmyard chooses.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effort: String,
     pub prompt: String,
     #[serde(default)]
     pub returns: ReturnType,
@@ -152,7 +157,7 @@ impl Plan {
         }
         request.name = crate::live::checked_name("name", &request.name)?;
         for s in &request.steps {
-            cfg.cell(&s.kind, &s.difficulty)
+            cfg.cell_for(&s.kind, &s.difficulty, &s.model, &s.effort)
                 .map_err(|e| format!("step {:?}: {e}", s.id))?;
         }
         let plan = Self::of(request)?;

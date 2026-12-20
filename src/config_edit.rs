@@ -3179,6 +3179,11 @@ fn adopt_text(text: &str, update: &ModelUpdate, edit: &ConfigEdit) -> R<Option<S
 }
 
 fn planned_text(text: &str, edit: &ConfigEdit) -> R<Option<String>> {
+    text_with(text, &|cfg, raw| plan(edit, cfg, raw))
+}
+
+/// The text with the changes `plans_for` finds for it; `None` when there are none.
+fn text_with(text: &str, plans_for: &dyn Fn(&Config, &Value) -> R<Vec<Plan>>) -> R<Option<String>> {
     let old_cfg = Config::from_yaml(text, "config").map_err(|e| {
         format!(
             "The config file has a problem, so nothing was changed: {}",
@@ -3186,7 +3191,7 @@ fn planned_text(text: &str, edit: &ConfigEdit) -> R<Option<String>> {
         )
     })?;
     let raw_v: Value = serde_yaml_ng::from_str(text).map_err(|_| UNSAFE_YAML.to_string())?;
-    let plans = plan(edit, &old_cfg, &raw_v)?;
+    let plans = plans_for(&old_cfg, &raw_v)?;
     let mut new_text = text.to_string();
     for p in &plans {
         let doc = Doc::parse(&new_text)?;
@@ -3197,9 +3202,75 @@ fn planned_text(text: &str, edit: &ConfigEdit) -> R<Option<String>> {
         return Ok(None);
     }
     verify_plans(text, &new_text, &plans)?;
-    Config::from_yaml(&new_text, "config")
+    let new_cfg = Config::from_yaml(&new_text, "config")
         .map_err(|e| format!("That change was not saved: {}", sentence(&e)))?;
+    // Writing an entry anew would drop what a newer version keeps in it.
+    let (had, has) = (old_cfg.unknown_settings(), new_cfg.unknown_settings());
+    if has.len() < had.len() {
+        return Err(format!(
+            "That change was not saved: it would remove settings this version of Swarmyard does not know ({}). Update Swarmyard with `swarmyard update`, or correct them in the config file, and try again.",
+            had.join(", ")
+        ));
+    }
     Ok(Some(new_text))
+}
+
+/// Writes a file of an older form in today's form, once, when the server starts.
+/// The old one stays beside it. What it says does not change, or nothing is
+/// written: such a file can be read either way.
+///
+/// Like `adopt_automatic_chooser`, only the server does this, and only a week after
+/// this version first ran: a session of an old version may not read today's form.
+pub fn upgrade_form(path: &Path, store: &Store, now: Timestamp) {
+    match old_sessions_ended("current-form-seen", store, now) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(err) => return eprintln!("swarmyard: the config file keeps its form: {err}"),
+    }
+    match try_upgrade_form(path) {
+        Ok(None) => {}
+        Ok(Some(old)) => eprintln!(
+            "swarmyard: the config file now has the current form; the old one is {}",
+            old.display()
+        ),
+        Err(err) => eprintln!("swarmyard: the config file keeps its older form: {err}"),
+    }
+}
+
+fn try_upgrade_form(path: &Path) -> R<Option<PathBuf>> {
+    let target = resolve(path);
+    if !target.exists() {
+        return Ok(None);
+    }
+    let _lock = Lock::take(&target)?;
+    let Some(current) = read_current(&target)? else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&current).map_err(|_| UNSAFE_YAML.to_string())?;
+    let Some(new_text) = text_with(text, &|cfg, raw| Ok(migrate_legacy_levels(cfg, raw)))? else {
+        return Ok(None);
+    };
+    let read = |text: &str| Config::from_yaml(text, "config").map_err(|e| sentence(&e));
+    let (before, after) = (read(text)?, read(&new_text)?);
+    let same = before.models == after.models
+        && before.levels == after.levels
+        && before.cells == after.cells
+        && before.kinds == after.kinds
+        && before.effective_advisors() == after.effective_advisors();
+    if !same {
+        return Err("it would not mean the same".into());
+    }
+    let perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let old = sibling(&target, "", ".old-form");
+    if old.exists() {
+        return Err(format!("{} is in the way", old.display()));
+    }
+    if read_current(&target)?.as_deref() != Some(&current[..]) {
+        return Err(CHANGED_MSG.into());
+    }
+    write_atomic(&old, &current, perms.as_ref())?;
+    write_atomic(&target, new_text.as_bytes(), perms.as_ref())?;
+    Ok(Some(old))
 }
 
 // ---------------------------------------------------------------------------
@@ -3328,6 +3399,14 @@ const FORMER_CHOOSER_MODEL: &str = include_str!("../config/former-chooser-model.
 /// version refuses the whole file once it says `auto`.
 const OLD_SESSIONS_END: SignedDuration = SignedDuration::from_hours(7 * 24);
 
+/// Whether a version with the feature `first` first ran here long enough ago.
+fn old_sessions_ended(first: &str, store: &Store, now: Timestamp) -> R<bool> {
+    let text = |e: crate::store::StoreError| e.to_string();
+    store.claim_notification(first, now).map_err(text)?;
+    let seen = store.claimed_at(first).map_err(text)?;
+    Ok(seen.is_some_and(|at| now.duration_since(at) >= OLD_SESSIONS_END))
+}
+
 /// Only the server does this: the app can be newer than the installed command,
 /// which then could not read the file.
 ///
@@ -3341,14 +3420,10 @@ pub fn adopt_automatic_chooser(path: &Path, store: &Store, now: Timestamp) {
 }
 
 fn try_adopt(path: &Path, store: &Store, now: Timestamp) -> R<()> {
-    let text = |e: crate::store::StoreError| e.to_string();
-    let first = "automatic-chooser-seen";
-    store.claim_notification(first, now).map_err(text)?;
-    let seen = store.claimed_at(first).map_err(text)?;
-    if seen.is_none_or(|at| now.duration_since(at) < OLD_SESSIONS_END)
+    if !old_sessions_ended("automatic-chooser-seen", store, now)?
         || !store
             .claim_notification("automatic-chooser", now)
-            .map_err(text)?
+            .map_err(|e| e.to_string())?
     {
         return Ok(());
     }

@@ -40,6 +40,9 @@ pub struct ConfigShowResult {
     /// Everything `config_change` can do.
     pub changes: Vec<ChangeKindOut>,
     pub can_undo: bool,
+    /// Settings in the file that have no effect.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_note: String,
     /// What cannot be changed with these tools, and where to do it.
     pub not_possible_here: String,
 }
@@ -95,6 +98,7 @@ pub(crate) fn show(path: &Path) -> Result<ConfigShowResult, ServerError> {
             })
             .collect(),
         can_undo: config_edit::can_undo(path),
+        config_note: cfg.unknown_note().unwrap_or_default(),
         not_possible_here: settings::not_possible_here(&path.display().to_string()),
     })
 }

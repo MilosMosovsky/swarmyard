@@ -48,9 +48,9 @@ const STOP_LIMIT: Duration = Duration::from_secs(15);
 const REASON: usize = 600;
 const HIDDEN: &str = "[token]";
 
-/// What a swarm worker may do with the mailbox. It cannot start another model
-/// with `advise`, and it cannot close the run.
-const MAILBOX: [&str; 3] = ["join", "post", "inbox"];
+/// What a swarm worker may do with Swarmyard: use the mailbox and ask for a second
+/// opinion, which has a limit for the whole run. It cannot close the run.
+const MAILBOX: [&str; 5] = ["join", "post", "inbox", "advise", "advice"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Cli {
@@ -1140,9 +1140,9 @@ mod tests {
         assert_eq!(values(&args, "--permission-mode"), ["dontAsk"]);
         assert_eq!(
             values(&args, "--allowedTools"),
-            ["join", "post", "inbox"].map(|t| format!("mcp__swarmyard__{t}"))
+            MAILBOX.map(|t| format!("mcp__swarmyard__{t}"))
         );
-        assert!(values(&args, "--disallowedTools").contains(&"mcp__swarmyard__advise"));
+        assert!(values(&args, "--disallowedTools").contains(&"mcp__swarmyard__run_close"));
         assert_eq!(values(&args, "--json-schema"), [schema.to_string()]);
         for flag in ["--restricted", "--strict-mcp-config"] {
             assert!(args.iter().any(|a| a == flag), "{flag}");
@@ -1279,8 +1279,8 @@ mod tests {
         for (init, why) in [
             (claude_init(r#""Read","Agent""#, "dontAsk", ""), "Agent"),
             (
-                claude_init(r#""Read","mcp__swarmyard__advise""#, "dontAsk", ""),
-                "advise",
+                claude_init(r#""Read","mcp__swarmyard__run_close""#, "dontAsk", ""),
+                "run_close",
             ),
             (claude_init(r#""Read""#, "auto", ""), "permission mode"),
             (
@@ -1374,7 +1374,7 @@ echo '{"type":"turn.completed"}'"#,
         let set = values(&args, "-c");
         for want in [
             "agents.enabled=false",
-            r#"mcp_servers.swarmyard.enabled_tools=["join","post","inbox"]"#,
+            r#"mcp_servers.swarmyard.enabled_tools=["join","post","inbox","advise","advice"]"#,
             r#"model_reasoning_effort="low""#,
         ] {
             assert!(set.contains(&want), "{want} in {set:?}");
@@ -1504,7 +1504,7 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","structur
             "write_file(*)",
             "command(*)",
             "mcp(mail/*)",
-            "mcp(swarmyard/advise)",
+            "mcp(swarmyard/run_close)",
         ] {
             assert!(deny.contains(&json!(rule)), "{rule}");
         }

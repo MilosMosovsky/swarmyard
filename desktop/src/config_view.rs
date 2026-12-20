@@ -1193,14 +1193,17 @@ advisor:
                 Step {
                     kind: "triage".into(),
                     difficulty: "low".into(),
+                    ..Step::default()
                 },
                 Step {
                     kind: "implementation".into(),
                     difficulty: "medium".into(),
+                    ..Step::default()
                 },
                 Step {
                     kind: "review".into(),
                     difficulty: "ultrahard".into(),
+                    ..Step::default()
                 },
             ],
         )
@@ -1228,6 +1231,7 @@ advisor:
             &[Step {
                 kind: "review".into(),
                 difficulty: "ultrahard".into(),
+                ..Step::default()
             }],
         )
         .unwrap();
@@ -1254,6 +1258,7 @@ advisor:
                 &[Step {
                     kind: "advise".into(),
                     difficulty: difficulty.into(),
+                    ..Step::default()
                 }],
             )
             .unwrap()

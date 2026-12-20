@@ -487,7 +487,8 @@ pub(crate) fn handle_swarm_saved(
             let plan = serde_json::to_value(&request)
                 .and_then(serde_json::from_value)
                 .map_err(|e| ServerError::Message(format!("invalid plan: {e}")))?;
-            let started = handle_swarm_start(deps, caller, plan)?;
+            // What the plan names was checked when it was first started.
+            let started = start_plan(deps, caller, plan)?;
             (started.message.clone(), Vec::new(), Some(started))
         }
         SavedAction::Remove => {
@@ -582,6 +583,25 @@ fn to_start_request(input: &SwarmStartInput) -> Result<StartRequest, ServerError
 }
 
 pub(crate) fn handle_swarm_start(
+    deps: &SwarmDeps,
+    caller: Option<Host>,
+    input: SwarmStartInput,
+) -> Result<SwarmStartResult, ServerError> {
+    let request = to_start_request(&input)?;
+    session::ensure_named(
+        Some(&deps.state_dir),
+        &*(deps.config)()?,
+        caller,
+        Some(&request.workspace),
+        (request.steps.iter())
+            .map(|s| s.model.as_str())
+            .filter(|m| !m.is_empty()),
+    )
+    .map_err(ServerError::Message)?;
+    start_plan(deps, caller, input)
+}
+
+fn start_plan(
     deps: &SwarmDeps,
     caller: Option<Host>,
     input: SwarmStartInput,
@@ -942,7 +962,7 @@ mod tests {
                 host,
                 id: id.to_string(),
             };
-            session::spoke(&self.state_dir, &session, &self.repo, 0).unwrap();
+            session::spoke(&self.state_dir, &session, &self.repo, 0, Vec::new()).unwrap();
         }
 
         fn sample_input(&self, dry_run: bool) -> SwarmStartInput {

@@ -38,7 +38,8 @@ Each step:
 | Field | Meaning |
 |---|---|
 | `id` | Short name, unique. |
-| `kind`, `difficulty` | As for `plan`: the kind of work (`review`, `research`, `implementation`, `verification`, `docs`, and so on) and `low`, `medium` or `ultrahard`. Swarmyard picks the model; you never name one. |
+| `kind`, `difficulty` | As for `plan`: the kind of work (`review`, `research`, `implementation`, `verification`, `docs`, and so on) and `low`, `medium` or `ultrahard`. Swarmyard picks the model. |
+| `model`, `effort` | Leave them out: Swarmyard picks. Only when the user named a model for this work in their own message, pass exactly that one (its name in the config or its CLI ID), and the effort if they named it. |
 | `prompt` | What the worker does. Write it so it needs no other context. |
 | `returns` | `text` (default), `list` or `verdict`. |
 | `after` | Step ids that must finish first. |
