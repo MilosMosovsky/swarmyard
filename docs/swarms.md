@@ -142,8 +142,8 @@ Workers are models, and what they write can be wrong. The result marks their tex
 ## What workers can reach
 
 - A worker gets a copy of the project, without files that look like secrets and without files that are not in git yet. The result lists what was left out.
-- Each CLI starts as you set it up: your settings, permission mode, sandbox, MCP servers, hooks and environment. What your setup allows, a worker may do, the web and your servers included. In Claude's `default` mode nobody is there to approve an edit or a command, so set `defaultMode` (for example `auto` or `acceptEdits`) if workers should edit; Codex needs a sandbox that may write.
-- It cannot start agents or swarms of its own, and Antigravity takes no step that edits files.
-- The plan's checks run as plain commands in the merged copy, with your environment.
+- Each CLI starts as you set it up: your settings, permission mode, sandbox, MCP servers, connectors, hooks, and the environment of the Swarmyard that starts it (your CLI session's, or the app's, which has fewer variables when it was opened from the Finder). What your setup allows, a worker may do, the web and your servers included. In Claude's `default` mode nobody is there to approve an edit or a command, so set `defaultMode` (for example `auto` or `acceptEdits`) if workers should edit; Codex needs a sandbox that may write.
+- Swarmyard takes away the tools for agents, swarms, schedules and other worktrees, since a worker ends with its step. A command it runs could still start a CLI of its own. Antigravity takes no step that edits files.
+- The plan's checks run as plain commands in the merged copy, with the same environment.
 
 [SECURITY.md](../SECURITY.md) has the details and what is not covered.

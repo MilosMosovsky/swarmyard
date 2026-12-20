@@ -10,8 +10,22 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-/// Claude's tools for starting agents. A worker is one already.
-pub(crate) const CLAUDE_AGENT_TOOLS: &[&str] = &["Task", "Agent", "Workflow"];
+/// Claude's tools that a worker never gets: agents, since it is one already, and
+/// what outlives its step or leaves its folder, such as a schedule, a message to
+/// another session or another worktree.
+pub(crate) const CLAUDE_AGENT_TOOLS: &[&str] = &[
+    "Task",
+    "Agent",
+    "Workflow",
+    "CronCreate",
+    "CronDelete",
+    "RemoteTrigger",
+    "ScheduleWakeup",
+    "SendMessage",
+    "PushNotification",
+    "EnterWorktree",
+    "ExitWorktree",
+];
 
 /// Our server and hook for a Claude worker. The user's own servers and settings
 /// stay.

@@ -666,7 +666,10 @@ impl Reader {
         match self {
             Self::Claude { checked, result } => {
                 match (event["type"].as_str(), event["subtype"].as_str()) {
-                    (Some("system"), Some("init")) => *checked = true,
+                    (Some("system"), Some("init")) => {
+                        check_claude(&event)?;
+                        *checked = true;
+                    }
                     (Some("result"), _) => *result = Some(event),
                     _ => {}
                 }
@@ -743,6 +746,29 @@ impl Reader {
 }
 
 type Answer = Result<(String, Option<Value>), Option<String>>;
+
+/// The user's tools and servers are the user's business. Ours are not: a flag that
+/// changed its meaning in an update must not go unnoticed.
+fn check_claude(init: &Value) -> Result<(), String> {
+    let tools = init["tools"]
+        .as_array()
+        .ok_or("Claude did not say which tools it has")?;
+    let mailbox = MAILBOX.map(|tool| format!("mcp__swarmyard__{tool}"));
+    let refused: Vec<&str> = (tools.iter().filter_map(Value::as_str))
+        .filter(|tool| {
+            CLAUDE_AGENT_TOOLS.contains(tool)
+                || (tool.starts_with("mcp__swarmyard__") && !mailbox.iter().any(|m| m == tool))
+        })
+        .collect();
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Claude has tools a worker must not have: {}",
+            refused.join(", ")
+        ))
+    }
+}
 
 fn claude_answer(checked: bool, result: Option<Value>) -> Answer {
     let Some(mut result) = result else {
@@ -1038,8 +1064,30 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_worker_must_say_that_it_started() {
+    fn a_claude_worker_must_say_that_it_started_without_our_refused_tools() {
         let s = Scene::new();
+        for (init, why) in [
+            (claude_init(r#""Read","Agent""#, "auto"), "Agent"),
+            (claude_init(r#""Read","CronCreate""#, "auto"), "CronCreate"),
+            (
+                claude_init(r#""Read","mcp__swarmyard__run_close""#, "auto"),
+                "run_close",
+            ),
+            (
+                r#"echo '{"type":"system","subtype":"init"}'"#.into(),
+                "did not say",
+            ),
+        ] {
+            let pid = s.path("pid");
+            let _ = fs::remove_file(&pid);
+            s.fake(
+                Cli::Claude,
+                &format!("echo $$ > \"$D/pid\"\n{init}\nexec /bin/sleep 60"),
+            );
+            let reason = failed(s.run(s.spec(Cli::Claude)));
+            assert!(reason.contains(why), "{reason}");
+            assert!(!lives(read_pid(&pid)), "{why}: still runs");
+        }
         s.fake(Cli::Claude, CLAUDE_DONE);
         assert!(failed(s.run(s.spec(Cli::Claude))).contains("did not say"));
         s.fake(

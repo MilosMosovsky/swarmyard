@@ -3,21 +3,28 @@
 use crate::runner::RunnerError;
 use crate::runner::agystream::AGY_STREAM_ARGS;
 use crate::runner::lockdown::{AGY_LOCK, CODEX_LOCK};
+use regex::Regex;
+use std::sync::OnceLock;
 
 pub(crate) const WORKER_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-/// What the caller may choose. Without a choice, the user's own settings count.
-const CODEX_SANDBOXES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
-/// `manual` is another name for `default`.
-const CLAUDE_PERMISSION_MODES: &[&str] = &[
-    "acceptEdits",
-    "auto",
-    "bypassPermissions",
-    "plan",
-    "dontAsk",
-    "default",
-    "manual",
-];
-const AGY_MODES: &[&str] = &["accept-edits", "auto", "plan"];
+/// What the caller may choose. Without a choice, the user's own settings count:
+/// a caller may narrow them, but not open more than they do. So
+/// `danger-full-access` is missing on purpose.
+const CODEX_SANDBOXES: &[&str] = &["read-only", "workspace-write"];
+/// `auto` and `bypassPermissions` are missing on purpose. `manual` is another
+/// name for `default`.
+const CLAUDE_PERMISSION_MODES: &[&str] = &["acceptEdits", "plan", "dontAsk", "default", "manual"];
+/// `auto` is missing on purpose.
+const AGY_MODES: &[&str] = &["accept-edits", "plan"];
+
+/// Approving every command equals bypassing permissions.
+fn any_command_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(^|[\s,])(Bash|\*)([\s,]|$)|Bash\(\s*:?\*\s*\)")
+            .expect("valid any_command regex")
+    })
+}
 
 pub(crate) fn is_agy_model(id: &str) -> bool {
     crate::config::is_agy_model_id(id)
@@ -170,12 +177,21 @@ pub(crate) fn worker_args(
                 }
             }
             "-s" | "--sandbox" if !CODEX_SANDBOXES.contains(&value) => {
-                return Err(RunnerError::Invalid("unknown Codex sandbox".into()));
+                return Err(RunnerError::Invalid(
+                    "a Codex worker's sandbox is read-only or workspace-write; without one, \
+                     your own config counts"
+                        .into(),
+                ));
             }
             "--effort" => {
                 if !WORKER_EFFORTS.contains(&value) {
                     return Err(RunnerError::Invalid("unsupported worker effort".into()));
                 }
+            }
+            "--allowedTools" if any_command_regex().is_match(value) => {
+                return Err(RunnerError::Invalid(
+                    "name the commands a Claude worker may run, such as Bash(go test:*)".into(),
+                ));
             }
             "--permission-mode" if !CLAUDE_PERMISSION_MODES.contains(&value) => {
                 return Err(RunnerError::Invalid(
@@ -184,7 +200,7 @@ pub(crate) fn worker_args(
             }
             "--mode" if !AGY_MODES.contains(&value) => {
                 return Err(RunnerError::Invalid(
-                    "an agy worker's mode is accept-edits, auto or plan".into(),
+                    "an agy worker's mode is accept-edits or plan".into(),
                 ));
             }
             _ => {}
@@ -226,12 +242,19 @@ mod tests {
         };
         assert_eq!(sandbox(&["exec"]).unwrap(), None);
         assert_eq!(sandbox(&["exec", "-"]).unwrap(), None);
-        for mode in ["read-only", "workspace-write", "danger-full-access"] {
+        for mode in ["read-only", "workspace-write"] {
             assert_eq!(sandbox(&["exec", "-s", mode]).unwrap().unwrap(), mode);
             let inline = format!("--sandbox={mode}");
             assert_eq!(sandbox(&["exec", &inline]).unwrap().unwrap(), mode);
         }
-        assert!(sandbox(&["exec", "-s", "everything"]).is_err());
+        // A caller may narrow the user's config, not open it further.
+        for args in [
+            ["exec", "-s", "danger-full-access"].as_slice(),
+            &["exec", "--sandbox=danger-full-access"],
+            &["exec", "-s", "everything"],
+        ] {
+            assert!(sandbox(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
@@ -261,15 +284,26 @@ mod tests {
             !got.iter()
                 .any(|a| a == "--permission-mode" || a == "--tools")
         );
-        for value in ["Bash", "Read,Bash", "*", "Bash(go test:*)"] {
+        for value in [
+            "Bash(go test:*)",
+            "Read,Bash(git diff *),Edit",
+            "mcp__mail__send",
+        ] {
             let got = worker_args("claude", "opus", &s(&["--allowedTools", value])).unwrap();
             assert_eq!(last_value(&got, &["--allowedTools"]), Some(value));
         }
-        for mode in ["auto", "bypassPermissions", "acceptEdits"] {
+        for mode in ["acceptEdits", "plan", "dontAsk"] {
             let got = worker_args("claude", "opus", &s(&["--permission-mode", mode])).unwrap();
             assert_eq!(last_value(&got, &["--permission-mode"]), Some(mode));
         }
+        // A caller may narrow the user's settings, not open them further.
         for args in [
+            s(&["--allowedTools", "Bash"]),
+            s(&["--allowedTools", "Read,Bash"]),
+            s(&["--allowedTools=*"]),
+            s(&["--allowedTools", "Bash(:*)"]),
+            s(&["--permission-mode", "auto"]),
+            s(&["--permission-mode=bypassPermissions"]),
             s(&["--permission-mode", "anything"]),
             s(&["--allowed-tools", "Bash"]),
             s(&["--allowed-tools=Bash"]),
@@ -309,8 +343,8 @@ mod tests {
                 ends(&["--permission-mode", "plan", "--effort", "medium"]),
             ),
             (
-                s(&["--permission-mode=bypassPermissions"]),
-                ends(&["--permission-mode", "bypassPermissions"]),
+                s(&["--permission-mode=acceptEdits"]),
+                ends(&["--permission-mode", "acceptEdits"]),
             ),
             (
                 s(&[
@@ -398,7 +432,7 @@ mod tests {
         for (mode, ok) in [
             ("accept-edits", true),
             ("plan", true),
-            ("auto", true),
+            ("auto", false),
             ("x", false),
         ] {
             for args in [s(&["--mode", mode]), s(&[&format!("--mode={mode}")])] {
