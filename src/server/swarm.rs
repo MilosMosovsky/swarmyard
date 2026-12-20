@@ -569,7 +569,7 @@ fn describe_plan(input: &SwarmStartInput, workers_planned: usize, limits: &Swarm
         lines.push(format!("Checks: {}", input.checks.join(", ")));
     }
     lines.push(format!(
-        "Workers: at least {workers_planned}, at most {} in total ({} at once, up to {}% of each provider's week).",
+        "Workers: at least {workers_planned}, at most {} in total ({} at once, shared with other swarms, up to {}% of each provider's week).",
         limits.max_total_workers, limits.max_concurrent, limits.weekly_share
     ));
     lines.join("\n")
@@ -996,7 +996,17 @@ mod tests {
             *rig.notes.0.lock().unwrap(),
             vec![(format!("Swarm {id} started"), "Audit the login".to_string())]
         );
-        assert!(handle_swarm_start(&deps, CLAUDE, rig.sample_input(false)).is_err());
+        let again = handle_swarm_start(&deps, CLAUDE, rig.sample_input(false));
+        assert!(
+            again
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("swarm {id} "))
+        );
+        // Other work can run beside it.
+        let mut other = rig.sample_input(false);
+        other.goal.push_str(", once more");
+        assert!(handle_swarm_start(&deps, CLAUDE, other).unwrap().started);
     }
 
     #[test]

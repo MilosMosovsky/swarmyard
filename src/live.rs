@@ -268,7 +268,8 @@ fn load_since(
 
 /// One group for each task of a project. An agent takes the place of an earlier
 /// one that did the same step, as a step that is planned again is the same work.
-/// Takes and gives the newest first.
+/// Swarms of the same name can also work side by side. Takes and gives the newest
+/// first.
 fn in_place(groups: Vec<Group>) -> Vec<Group> {
     let mut out: Vec<Group> = Vec::new();
     for mut old in groups {
@@ -280,6 +281,9 @@ fn in_place(groups: Vec<Group>) -> Vec<Group> {
         };
         // A swarm is started again as a whole.
         if old.kind == GroupKind::Swarm {
+            if old.finished_at.is_none() {
+                out.push(old);
+            }
             continue;
         }
         old.agents
@@ -661,6 +665,27 @@ mod tests {
             groups(later(120)).is_empty(),
             "the end is told for a minute"
         );
+    }
+
+    #[test]
+    fn swarms_of_the_same_name_that_work_side_by_side_both_show() {
+        let at = Timestamp::now();
+        let swarm = |id, finished_at: Option<Timestamp>| Group {
+            id,
+            kind: GroupKind::Swarm,
+            project: "/code/shop".into(),
+            project_name: "shop".into(),
+            name: "Audit".into(),
+            state: finished_at.map_or(SwarmState::Running, |_| SwarmState::Done),
+            started_at: at,
+            finished_at,
+            planned: 0,
+            checking: None,
+            agents: Vec::new(),
+        };
+        let shown = |groups| -> Vec<i64> { in_place(groups).iter().map(|g| g.id).collect() };
+        assert_eq!(shown(vec![swarm(2, None), swarm(1, None)]), [2, 1]);
+        assert_eq!(shown(vec![swarm(2, None), swarm(1, Some(at))]), [2]);
     }
 
     #[test]

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.8
+
+### Changed
+
+- **Several swarms can run at the same time.** They share the agents you allow at once, so two swarms put no more load on your computer than one. A swarm that finds no free agent waits for its turn, and that time does not count against its hours. The total, the hours and the share of the week are still for each swarm.
+- A change of how many agents work at once now also counts for swarms that run.
+
 ## 0.2.7
 
 ### Changed

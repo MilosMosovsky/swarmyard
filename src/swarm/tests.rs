@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst};
 
 mod edits;
 mod proofs;
+mod shared;
 
 fn t0() -> Timestamp {
     "2026-12-10T12:00:00Z".parse().unwrap()
@@ -455,18 +456,11 @@ fn an_engine_that_dies_three_times_without_progress_is_not_started_again() {
 }
 
 #[test]
-fn one_engine_for_a_swarm_and_one_running_swarm() {
+fn one_engine_for_a_swarm() {
     let done = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&done);
     let env = TestEnv::new(move |_, _| Fake::Runs(Arc::clone(&flag)));
     let id = env.begin(vec![step("a")]);
-    let second = start(
-        &env.deps(),
-        env.request(vec![step("b")]),
-        Starter::default(),
-    );
-    assert!(matches!(second, Err(SwarmError::AlreadyRunning(n)) if n == id));
-
     let deps = env.deps();
     let engine = std::thread::spawn(move || run_engine(&deps, id).unwrap());
     while env.started().is_empty() {
@@ -966,14 +960,15 @@ fn what_cannot_be_resumed() {
     assert_eq!(finish(&env, failed).state, SwarmState::Failed);
     assert!(refused(failed).contains("start a new one"));
 
-    // One swarm at a time.
+    // Also while another one runs.
     let stopped = env.begin(vec![step("a")]);
     control(&deps, stopped, Action::Stop).unwrap();
     let other = env.begin(vec![step("a")]);
-    let resumed = control(&deps, stopped, Action::Resume);
-    assert!(matches!(resumed, Err(SwarmError::AlreadyRunning(id)) if id == other));
-    assert_eq!(env.stored(stopped).state, SwarmState::Stopped);
+    control(&deps, stopped, Action::Resume).unwrap();
+    assert_eq!(env.stored(stopped).state, SwarmState::Running);
+    assert_eq!(env.stored(other).state, SwarmState::Running);
     control(&deps, other, Action::Stop).unwrap();
+    control(&deps, stopped, Action::Stop).unwrap();
 
     // Its files are kept for a week, also when it was resumed in between.
     env.later(KEEP_FILES - SignedDuration::from_hours(1));

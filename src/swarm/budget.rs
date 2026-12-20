@@ -15,7 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The limits of a swarm, fixed at its start.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SwarmLimits {
-    /// Workers at the same time.
+    /// Workers at the same time, of all swarms together. This is what was set at
+    /// the start, for whoever started it; the engine asks the current settings.
     pub max_concurrent: usize,
     /// Workers in total, retries included.
     pub max_total_workers: usize,
@@ -63,8 +64,8 @@ fn long_windows(reading: &Reading) -> impl Iterator<Item = &Window> {
     (reading.windows.iter()).filter(|w| w.quota != QUOTA_FIVE_HOUR)
 }
 
-/// How far the fullest window of a provider rose since the swarm began. The
-/// user's own work counts too: nobody can tell the two apart.
+/// How far the fullest window of a provider rose since the swarm began. All other
+/// work counts too: a reading cannot tell them apart.
 fn risen(before: &[Window], reading: &Reading, now: Timestamp) -> f64 {
     let one_active = reading.windows.iter().any(|w| w.active);
     long_windows(reading)
@@ -106,6 +107,8 @@ pub(crate) struct Budget<'a> {
     pub limits: SwarmLimits,
     pub usage: &'a Usage,
     pub spent: &'a BTreeMap<String, f64>,
+    /// What other swarms used meanwhile, so that they do not stop this one.
+    pub others: &'a BTreeMap<String, f64>,
 }
 
 impl Budget<'_> {
@@ -158,7 +161,8 @@ impl Budget<'_> {
             (Some(before), Some(reading)) => risen(before, reading, self.input.now),
             _ => 0.0,
         };
-        if risen >= 2.0 * share {
+        let others = self.others.get(provider).copied().unwrap_or_default();
+        if risen - others >= 2.0 * share {
             return Standing::Used(format!(
                 "{name}: its use rose by {risen:.0}%, twice the swarm's share of the week"
             ));
@@ -327,6 +331,7 @@ mod tests {
                 limits: SwarmLimits::new(&SwarmConfig::default(), None),
                 usage: &Usage::new(),
                 spent: &BTreeMap::new(),
+                others: &BTreeMap::new(),
             };
             let step = serde_json::json!({
                 "id": "a", "kind": "implementation", "difficulty": "low", "prompt": "p",
@@ -373,6 +378,7 @@ mod tests {
             limits: SwarmLimits::new(&SwarmConfig::default(), None),
             usage: &Usage::new(),
             spent: &BTreeMap::new(),
+            others: &BTreeMap::new(),
         };
         let is_out = |provider: &str, edits: bool| {
             let step = serde_json::json!({

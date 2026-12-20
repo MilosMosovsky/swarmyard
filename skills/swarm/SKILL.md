@@ -15,7 +15,7 @@ When the user wants it cheap, keep the plan to kinds that start at the lowest le
 
 Do not use one for a single question, a small edit, or work you can finish faster yourself. If the user only asks what the word means, or the word is part of their subject (a Docker swarm, a file name), answer normally and start nothing. If they say to use Claude's own workflow or your own subagents, do that.
 
-Only one swarm runs at a time on this Mac, and only the user can raise its limits. The defaults are 4 workers at once, 20 in total, 2 hours, and 10% of a provider's week. Use the actual limits in the config or returned by a dry run. Never try to raise them.
+Several swarms can run at the same time, also from other sessions. They share the workers of this computer: 4 at once by default, however many swarms there are, so splitting one request into several swarms makes nothing faster. A swarm that finds no free worker waits for one by itself. Each swarm may use 20 workers in total, 2 hours, and 10% of a provider's week by default. Only the user can raise the limits. Use the actual limits in the config or returned by a dry run. Never try to raise them.
 
 ## The plan
 
@@ -173,7 +173,7 @@ Give editing workers parts that do not overlap. Two parts that edit the same lin
 - **Saving a plan.** When the user asks to keep a swarm, call `swarm_saved` with `action` `"save"`, its `id` and a `name`. Start a saved one with `"start"`, its `name` and the `workspace`; `"list"` shows them. A saved swarm starts from the beginning. To go on with one that was paused or stopped, resume it instead.
 - **Pausing, stopping or resuming.** Call `swarm_control` with `id` and `action`. `"pause"` lets running workers finish and starts nothing new, `"stop"` cuts them off, and both keep finished steps. Use `"resume"` only when the user asks for it; they can also press Resume in the app. A swarm that Swarmyard paused goes on by itself.
 
-Do not poll faster, and do not start another swarm while one runs.
+Do not poll faster. While a swarm runs, start another one only when the user asks for other work to be swarmed.
 
 ## When it finishes
 

@@ -601,10 +601,10 @@ mod tests {
         let (code, out, _) = world.swarm(&format!("stop {id}"), "");
         assert!(code == 0 && out.contains("stopped"), "{out}");
         assert!(out.contains("result.md"), "{out}");
-        // It could go on, but not beside another one.
-        let other = world.seed();
-        let (code, _, err) = world.swarm(&format!("resume {id}"), "");
-        assert!(code == 1 && err.contains(&format!("{other}")), "{err}");
+        // It can go on, also beside another one.
+        world.seed();
+        let (code, out, err) = world.swarm(&format!("resume {id}"), "");
+        assert_eq!(code, 0, "{out}{err}");
 
         for bad in [
             "resume x",

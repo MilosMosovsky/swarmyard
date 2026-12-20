@@ -348,7 +348,7 @@ fn an_engine_does_not_give_up_because_somebody_looked_at_its_lock() {
 }
 
 #[test]
-fn a_paused_swarm_does_not_run_beside_another_one() {
+fn a_paused_swarm_goes_on_by_itself_beside_another_one() {
     let env = TestEnv::new(|_, _| end("ok"));
     env.read(fresh("claude", t0(), 90.0, 10.0));
     env.read(fresh("codex", t0(), 90.0, 10.0));
@@ -362,12 +362,13 @@ fn a_paused_swarm_does_not_run_beside_another_one() {
     let later = *env.now.lock().unwrap();
     env.read(fresh("claude", later, 5.0, 10.0));
     env.read(fresh("codex", later, 5.0, 10.0));
+    env.launched.lock().unwrap().clear();
     revive(&env.deps());
-    // A leftover engine process of the paused swarm.
-    let _ = run(&env.deps(), first);
-    assert_eq!(env.stored(first).state, SwarmState::Paused);
-    assert_eq!(env.stored(second).state, SwarmState::Running);
-    assert!(env.started().is_empty());
+    assert_eq!(env.launched.lock().unwrap().len(), 2);
+    for id in [first, second] {
+        assert_eq!(env.stored(id).state, SwarmState::Running);
+        assert_eq!(finish(&env, id).state, SwarmState::Done);
+    }
 }
 
 #[test]
