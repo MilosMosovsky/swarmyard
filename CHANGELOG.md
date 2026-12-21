@@ -4,7 +4,7 @@
 
 ### Changed
 
-- **Claude Opus 5.6 and Sonnet 5.6.** Claude Code's `opus` and `sonnet` already mean the new models, so steps use them without a change to your config. The default config now shows their new names. Every place, effort and star stays as it was: both do better work than 5.5 at the same token prices.
+- **Claude Opus 5.6 and Sonnet 5.6.** Claude Code's `opus` and `sonnet` already mean the new models, so steps use them without a change to your config. The app now shows their new names, also when your config was saved with the 5.5 ones; names you chose yourself stay. Every place, effort and star stays as it was: both do better work than 5.5 at the same token prices.
 
 ## 0.2.10
 
