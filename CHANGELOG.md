@@ -2,9 +2,18 @@
 
 ## 0.2.11
 
+### Added
+
+- **The app tells you about models that need no switch.** A card says once that Claude Opus 5.6 and Sonnet 5.6 are out. Until now a card came only when there was something to change in your config.
+
 ### Changed
 
-- **Claude Opus 5.6 and Sonnet 5.6.** Claude Code's `opus` and `sonnet` already mean the new models, so steps use them without a change to your config. The app now shows their new names, also when your config was saved with the 5.5 ones; names you chose yourself stay. Every place, effort and star stays as it was: both do better work than 5.5 at the same token prices.
+- **Claude Opus 5.6 and Sonnet 5.6.** From version 2.1.354 on, Claude Code's `opus` and `sonnet` mean the new models, so steps use them without a change to your config. The app shows their new names, also when your config was saved with the 5.5 ones; names you chose yourself stay. Every place, effort and star stays as it was: both do better work than 5.5 at the same token prices.
+
+### Fixed
+
+- **Only one Swarmyard runs at a time.** After a restart of the Mac there could be two in the menu bar: one from "Open at login" and one that macOS opened again.
+- The app starts again after it updated itself, also when "Open at login" had started it.
 
 ## 0.2.10
 

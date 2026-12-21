@@ -1321,6 +1321,19 @@ advisor:
         assert_eq!(lr_second.effort, "high");
     }
 
+    /// For `scripts/readme-pictures.py`: `SWARMYARD_VIEW=<file> cargo test -- --ignored write_the_view`
+    #[test]
+    #[ignore = "writes the settings of the default config as the page gets them"]
+    fn write_the_view_of_the_default_config() {
+        let cfg = Config::from_yaml(YAML, "config/default.yaml");
+        let mut view = describe(Path::new("config.yaml"), None, cfg);
+        for p in &mut view.providers {
+            p.installed = true;
+        }
+        let file = std::env::var("SWARMYARD_VIEW").unwrap();
+        std::fs::write(file, serde_json::to_vec(&view).unwrap()).unwrap();
+    }
+
     #[test]
     fn no_default_config_model_name_appears_in_desktop_dist_or_non_test_rust_code() {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))

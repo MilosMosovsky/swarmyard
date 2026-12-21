@@ -156,6 +156,7 @@ header { position: relative; }
 .pill .ring { color: var(--accent); width: 13px; height: 13px; }
 .pill > .glyph:last-child { color: var(--secondary); width: 12px; }
 .setup { padding: 0 13px 9px 43px; }
+.goal .title { text-wrap: balance; }
 .setup p { margin: 0 0 8px; color: var(--secondary); font-size: 12px; line-height: 16px; overflow-wrap: anywhere; }
 .setup .danger { color: var(--danger); }
 .places { list-style: none; margin: -2px 0 10px; padding: 0; font-size: 12px; line-height: 16px; }

@@ -32,7 +32,7 @@ pub fn start(app: &AppHandle) {
                         while in_use(&app) {
                             std::thread::sleep(QUIET);
                         }
-                        app.restart();
+                        restart(&app);
                     }
                     Ok(false) => {}
                     Err(err) => eprintln!("swarmyard-desktop: update: {err}"),
@@ -85,9 +85,27 @@ pub async fn check_now(app: &AppHandle) -> Result<Option<String>, String> {
 /// Somebody asked, so it starts the new app at once.
 pub async fn install_now(app: &AppHandle) -> Result<(), String> {
     match install(app).await {
-        Ok(true) => app.restart(),
+        Ok(true) => {
+            restart(app);
+            Ok(())
+        }
         Ok(false) => Ok(()),
         Err(err) => Err(format!("The update could not be installed: {err}")),
+    }
+}
+
+/// Starts the new app and ends this one. In a process group of its own: when
+/// "Open at login" started this app, launchd kills what is left in its group.
+fn restart(app: &AppHandle) {
+    let started = tauri::process::current_binary(&app.env()).and_then(|program| {
+        let mut command = std::process::Command::new(program);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command.spawn()
+    });
+    match started {
+        Ok(_) => app.exit(0),
+        Err(err) => eprintln!("swarmyard-desktop: start the new version: {err}"),
     }
 }
 

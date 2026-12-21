@@ -14,6 +14,7 @@ mod onboarding;
 mod placement;
 mod popup;
 mod refresh;
+mod single;
 mod summary;
 mod swarm_view;
 mod tray;
@@ -28,6 +29,9 @@ fn main() {
     if let Some(code) = refresh::run_if_child() {
         std::process::exit(code);
     }
+    let Some(_only) = single::claim() else {
+        return;
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
