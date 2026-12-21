@@ -422,17 +422,48 @@ impl Default for AdvisorConfig {
     }
 }
 
-/// Usage records (`usage:`): what the user's own tool calls were, never what
-/// they said.
+/// The local log (`usage:`): which tools were called and what they chose, and
+/// while `text` is on, what was asked and answered. It stays on this Mac.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageConfig {
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Keep what each call asked and answered, without tokens.
+    #[serde(default = "yes")]
+    pub text: bool,
+    /// Days the log is kept; see [`UsageConfig::days`].
+    #[serde(default = "default_keep_days")]
+    pub keep_days: u32,
+}
+
+pub const DEFAULT_KEEP_DAYS: u32 = 90;
+/// The range of `usage.keep_days`.
+pub const KEEP_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=3650;
+
+fn default_keep_days() -> u32 {
+    DEFAULT_KEEP_DAYS
+}
+
+impl UsageConfig {
+    /// Days the log is kept, within [`KEEP_DAYS_RANGE`] whatever the file says.
+    pub fn days(&self) -> u32 {
+        self.keep_days
+            .clamp(*KEEP_DAYS_RANGE.start(), *KEEP_DAYS_RANGE.end())
+    }
+
+    /// Whether texts are written: they are part of the log.
+    pub fn keeps_text(&self) -> bool {
+        self.enabled && self.text
+    }
 }
 
 impl Default for UsageConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            text: true,
+            keep_days: DEFAULT_KEEP_DAYS,
+        }
     }
 }
 

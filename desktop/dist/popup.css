@@ -708,6 +708,7 @@ select:enabled:hover, input:enabled:hover, textarea:enabled:hover { border-color
 .call-count { display: block; font-size: 13px; font-weight: 560; margin: 2px 0 5px; }
 .call-count span { font-weight: 450; }
 .assignments { margin-top: 8px; }
+.unknown-kinds { margin-top: 12px; }
 .activity .call-count { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; }
 .tasks, .tools {
   width: 100%;

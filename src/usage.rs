@@ -1,34 +1,40 @@
-//! Records of the tool calls of Swarmyard's own MCP server, and the view of them.
+//! The local log of Swarmyard's own MCP server, and the view and export of it.
 //!
-//! What is kept: when, which tool, which CLI and folder, the run or swarm, how
-//! it ended (a word from a fixed list), how long it took, and for `plan` the
-//! kind, difficulty, model and provider of each step. What is never kept: what
-//! was asked or answered, tokens, file contents, error texts. The records stay
-//! in the local database, are kept 90 days, and can be switched off or cleared.
+//! Always kept, while the log is on: when, which tool, which CLI and folder, the
+//! run or swarm, how it ended (a word from a fixed list), how long it took, for
+//! `plan` the kind, difficulty, model and provider of each step, and the task
+//! kinds a call named that the config did not have. While texts are kept too
+//! (`usage.text`): what the call asked and answered and its error, as JSON. A
+//! token never gets in. The log stays in the local database, is kept
+//! `usage.keep_days` days, and can be switched off, cleared or exported.
 //!
 //! A record is written after the answer has gone out, on a connection of its
 //! own that gives up quickly, so it can never fail or slow the call.
 
+use crate::config::UsageConfig;
 use crate::store::{Store, StoreError, Tx};
 use crate::trigger::Host;
 use jiff::{SignedDuration, Timestamp};
+use regex::Regex;
 use rusqlite::params;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-/// How long records are kept.
-pub const KEEP_DAYS: i64 = 90;
 pub const DEFAULT_DAYS: u32 = 7;
 const MAX_PICKS: usize = 50;
 /// A background write that cannot get the database lock in this time is dropped.
 const WRITE_PATIENCE: Duration = Duration::from_millis(250);
 /// A value from the plan answer is cut here, so nothing long gets in.
 const SHORT: usize = 80;
+/// Characters of one request, answer or error. A longer one is cut.
+const MAX_TEXT: usize = 100_000;
+/// What stands where a token was.
+const HIDDEN: &str = "[hidden]";
 
 /// How a call can end badly. A call never records anything else, whatever the
 /// error said.
@@ -70,6 +76,152 @@ pub struct Call {
     /// Which kind of change a `config_change` made.
     pub op: String,
     pub picks: Vec<Pick>,
+    /// Task kinds the call named that the config did not have.
+    pub unknown_kinds: Vec<String>,
+    /// What was asked and answered; `None` while texts are not kept.
+    pub texts: Option<Texts>,
+}
+
+/// What one call asked and answered, as JSON without tokens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Texts {
+    pub request: String,
+    pub answer: String,
+    pub error: String,
+}
+
+/// A key whose value is a secret wherever it is.
+fn is_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "token"
+        || key.ends_with("_token")
+        || key == "job_id"
+        || key == "authorization"
+        || ["secret", "password", "api_key", "apikey"]
+            .iter()
+            .any(|word| key.contains(word))
+}
+
+/// `token=...` and `job_id=...` inside a text, such as the header of a prompt.
+fn secret_in_text() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b((?:[a-z_]*token|job_id))=[^\s\]\)\x22',;]+").expect("valid regex")
+    })
+}
+
+fn collect_secrets(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, v) in map {
+                match v {
+                    Value::String(text) if is_secret_key(key) && text.len() >= 6 => {
+                        out.push(text.clone());
+                    }
+                    _ => collect_secrets(v, out),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| collect_secrets(v, out)),
+        _ => {}
+    }
+}
+
+fn scrub_text(text: &str, secrets: &[String]) -> String {
+    let mut text = secret_in_text()
+        .replace_all(text, format!("$1={HIDDEN}"))
+        .into_owned();
+    for secret in secrets {
+        if text.contains(secret.as_str()) {
+            text = text.replace(secret.as_str(), HIDDEN);
+        }
+    }
+    text
+}
+
+fn scrub(value: &Value, secrets: &[String]) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, v)| {
+                    let v = if is_secret_key(key) && !v.is_null() {
+                        Value::String(HIDDEN.to_string())
+                    } else {
+                        scrub(v, secrets)
+                    };
+                    (key.clone(), v)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(|v| scrub(v, secrets)).collect()),
+        Value::String(text) => Value::String(scrub_text(text, secrets)),
+        other => other.clone(),
+    }
+}
+
+fn capped(text: String) -> String {
+    if text.chars().count() <= MAX_TEXT {
+        return text;
+    }
+    let mut cut: String = text.chars().take(MAX_TEXT).collect();
+    cut.push_str(" …[cut]");
+    cut
+}
+
+/// What a call asked and answered, with every token hidden: values of secret
+/// keys, `token=` in texts, and any secret of the request or answer wherever
+/// else it appears.
+pub fn texts_of(
+    request: Option<&Map<String, Value>>,
+    answer: Option<&Value>,
+    error: Option<&str>,
+) -> Texts {
+    let request = request.map(|m| Value::Object(m.clone()));
+    let mut secrets = Vec::new();
+    for value in [request.as_ref(), answer].into_iter().flatten() {
+        collect_secrets(value, &mut secrets);
+    }
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    let json = |v: Option<&Value>| {
+        v.map(|v| capped(scrub(v, &secrets).to_string()))
+            .unwrap_or_default()
+    };
+    Texts {
+        request: json(request.as_ref()),
+        answer: json(answer),
+        error: error
+            .map(|e| capped(scrub_text(e, &secrets)))
+            .unwrap_or_default(),
+    }
+}
+
+/// The task kinds a call names: `kind` of each entry of any `steps` list.
+pub fn kinds_named(arguments: Option<&Map<String, Value>>) -> Vec<String> {
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, v) in map {
+                    if key == "steps"
+                        && let Value::Array(steps) = v
+                    {
+                        let kinds = steps.iter().filter_map(|s| s.get("kind")?.as_str());
+                        out.extend(kinds.map(cut));
+                    }
+                    walk(v, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(args) = arguments {
+        walk(&Value::Object(args.clone()), &mut out);
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The CLI behind an MCP client, from the name it gives itself. Anything else
@@ -161,6 +313,18 @@ fn write(store: &Store, call: &Call) -> Result<(), StoreError> {
                 params![id, pick.kind, pick.difficulty, pick.model, pick.provider],
             )?;
         }
+        for kind in &call.unknown_kinds {
+            tx.conn().execute(
+                "INSERT INTO call_unknown_kinds(call_id, kind) VALUES (?1, ?2)",
+                params![id, kind],
+            )?;
+        }
+        if let Some(t) = &call.texts {
+            tx.conn().execute(
+                "INSERT INTO call_texts(call_id, request, answer, error) VALUES (?1, ?2, ?3, ?4)",
+                params![id, t.request, t.answer, t.error],
+            )?;
+        }
         Ok(())
     })
 }
@@ -235,8 +399,8 @@ impl UsageLog {
         }
     }
 
-    pub fn summary(&self, enabled: bool, days: u32, now: Timestamp) -> Summary {
-        summary(&self.store, enabled, days, now)
+    pub fn summary(&self, settings: &UsageConfig, days: u32, now: Timestamp) -> Summary {
+        summary(&self.store, settings, days, now)
     }
 
     pub fn clear(&self) -> Result<(), StoreError> {
@@ -246,8 +410,8 @@ impl UsageLog {
 
 #[cfg(test)]
 impl UsageLog {
-    /// Every column of every row as `|a|b|` lines, for tests that look for
-    /// what must not be there.
+    /// Every column of every row of the log as `|a|b|` lines, for tests that
+    /// look for what must not be there.
     pub(crate) fn store_dump(&self) -> String {
         use rusqlite::types::Value as Cell;
         self.flush();
@@ -275,6 +439,18 @@ impl UsageLog {
                     .conn()
                     .prepare("SELECT call_id, kind, difficulty, model, provider FROM tool_call_picks")?;
                 for row in picks.query_map([], |r| line(r, 5))? {
+                    out.push_str(&row?);
+                }
+                let mut kinds = tx
+                    .conn()
+                    .prepare("SELECT call_id, kind FROM call_unknown_kinds")?;
+                for row in kinds.query_map([], |r| line(r, 2))? {
+                    out.push_str(&row?);
+                }
+                let mut texts = tx
+                    .conn()
+                    .prepare("SELECT call_id, request, answer, error FROM call_texts")?;
+                for row in texts.query_map([], |r| line(r, 4))? {
                     out.push_str(&row?);
                 }
                 Ok(out)
@@ -324,6 +500,12 @@ pub struct ToolCount {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KindCount {
+    pub kind: String,
+    pub calls: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PickCount {
     pub kind: String,
     pub model: String,
@@ -331,11 +513,20 @@ pub struct PickCount {
     pub count: i64,
 }
 
-/// What the records say over the last `days` days. Whether they are being
-/// written is `enabled`; what is there stays visible until it is cleared.
+/// What the log says over the last `days` days. Whether it is being written is
+/// `enabled`; what is there stays visible until it is cleared.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Summary {
     pub enabled: bool,
+    /// Whether what calls asked and answered is kept too.
+    #[serde(default)]
+    pub text: bool,
+    /// Days the log is kept.
+    #[serde(default)]
+    pub keep_days: u32,
+    /// Size of the whole local database on disk, its log included.
+    #[serde(default)]
+    pub db_bytes: u64,
     pub days: u32,
     pub calls: i64,
     pub failed: i64,
@@ -343,7 +534,27 @@ pub struct Summary {
     pub tools: Vec<ToolCount>,
     /// The choices of `plan`, most frequent first, at most 50.
     pub picks: Vec<PickCount>,
+    /// Calls whose texts are kept.
+    #[serde(default)]
+    pub texts: i64,
+    /// Task kinds that calls named and the config did not have, most frequent first.
+    #[serde(default)]
+    pub unknown_kinds: Vec<KindCount>,
     pub error: Option<String>,
+}
+
+/// Bytes of the database file and its journal files; 0 in memory.
+pub fn db_bytes(store: &Store) -> u64 {
+    let path = store.path();
+    ["", "-wal", "-shm"]
+        .iter()
+        .filter_map(|suffix| {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            std::fs::metadata(file).ok()
+        })
+        .map(|m| m.len())
+        .sum()
 }
 
 /// A database that was never given the table has no records.
@@ -362,7 +573,7 @@ fn since(now: Timestamp, days: u32) -> i64 {
     (now - SignedDuration::from_hours(24 * i64::from(days))).as_millisecond()
 }
 
-pub fn summary(store: &Store, enabled: bool, days: u32, now: Timestamp) -> Summary {
+pub fn summary(store: &Store, settings: &UsageConfig, days: u32, now: Timestamp) -> Summary {
     let from = since(now, days);
     let read = store.view(|tx: &Tx<'_>| -> Result<_, StoreError> {
         let conn = tx.conn();
@@ -402,43 +613,85 @@ pub fn summary(store: &Store, enabled: bool, days: u32, now: Timestamp) -> Summa
             .collect::<Result<Vec<_>, _>>()?;
         Ok((calls, failed.unwrap_or(0), tools, picks))
     });
+    // Tables of a newer version: an older database reads as having none.
+    let extra = store.view(|tx: &Tx<'_>| -> Result<_, StoreError> {
+        let conn = tx.conn();
+        let texts: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM call_texts t JOIN tool_calls c ON c.id = t.call_id WHERE c.at >= ?1",
+            params![from],
+            |r| r.get(0),
+        )?;
+        let mut kinds = conn.prepare(
+            "SELECT k.kind, COUNT(*) FROM call_unknown_kinds k JOIN tool_calls c ON c.id = k.call_id \
+             WHERE c.at >= ?1 GROUP BY k.kind ORDER BY COUNT(*) DESC, k.kind LIMIT ?2",
+        )?;
+        let kinds = kinds
+            .query_map(params![from, MAX_PICKS as i64], |r| {
+                Ok(KindCount {
+                    kind: r.get(0)?,
+                    calls: r.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((texts, kinds))
+    });
     let mut out = Summary {
-        enabled,
+        enabled: settings.enabled,
+        text: settings.keeps_text(),
+        keep_days: settings.days(),
+        db_bytes: db_bytes(store),
         days,
         calls: 0,
         failed: 0,
         tools: Vec::new(),
         picks: Vec::new(),
+        texts: 0,
+        unknown_kinds: Vec::new(),
         error: None,
     };
-    match or_empty(read) {
-        Ok((calls, failed, tools, picks)) => {
+    match or_empty(read).and_then(|read| Ok((read, or_empty(extra)?))) {
+        Ok(((calls, failed, tools, picks), (texts, kinds))) => {
             (out.calls, out.failed, out.tools, out.picks) = (calls, failed, tools, picks);
+            (out.texts, out.unknown_kinds) = (texts, kinds);
         }
         Err(err) => out.error = Some(format!("The usage records could not be read: {err}")),
     }
     out
 }
 
-/// Deletes every record.
+/// The tables that hang off `tool_calls`, deleted before it.
+const CALL_PARTS: &[&str] = &["tool_call_picks", "call_unknown_kinds", "call_texts"];
+
+/// Deletes every record of the log.
 pub fn clear(store: &Store) -> Result<(), StoreError> {
     or_empty(store.write_tx(|tx| {
-        tx.conn().execute("DELETE FROM tool_call_picks", [])?;
+        for table in CALL_PARTS {
+            tx.conn().execute(&format!("DELETE FROM {table}"), [])?;
+        }
         tx.conn().execute("DELETE FROM tool_calls", [])?;
         Ok(())
     }))
 }
 
-/// Deletes the records older than [`KEEP_DAYS`].
-pub fn prune(store: &Store, now: Timestamp) -> Result<(), StoreError> {
-    let cutoff = since(now, u32::try_from(KEEP_DAYS).unwrap_or(90));
+/// Deletes the log older than `keep_days`, and the finished questions to the
+/// advisor of that age with it.
+pub fn prune(store: &Store, now: Timestamp, keep_days: u32) -> Result<(), StoreError> {
+    let cutoff = since(now, keep_days);
     or_empty(store.write_tx(|tx| {
-        tx.conn().execute(
-            "DELETE FROM tool_call_picks WHERE call_id IN (SELECT id FROM tool_calls WHERE at < ?1)",
-            params![cutoff],
-        )?;
+        for table in CALL_PARTS {
+            tx.conn().execute(
+                &format!(
+                    "DELETE FROM {table} WHERE call_id IN (SELECT id FROM tool_calls WHERE at < ?1)"
+                ),
+                params![cutoff],
+            )?;
+        }
         tx.conn()
             .execute("DELETE FROM tool_calls WHERE at < ?1", params![cutoff])?;
+        tx.conn().execute(
+            "DELETE FROM advise_jobs WHERE state IN ('done', 'failed') AND created_at < ?1",
+            params![cutoff],
+        )?;
         Ok(())
     }))
 }
@@ -447,13 +700,21 @@ pub fn prune(store: &Store, now: Timestamp) -> Result<(), StoreError> {
 pub fn describe(s: &Summary) -> String {
     use std::fmt::Write;
     let mut out = String::new();
+    let state = match (s.enabled, s.text) {
+        (false, _) => "off; what it holds",
+        (true, true) => "on, with what calls asked and answered, and",
+        (true, false) => "on, without what calls asked and answered, and",
+    };
     let _ = writeln!(
         out,
-        "Usage records are {}. Last {} days: {} tool calls, {} failed.",
-        if s.enabled { "on" } else { "off" },
-        s.days,
-        s.calls,
-        s.failed
+        "The log is {state} is kept {} days. The database takes {} on this Mac.",
+        s.keep_days,
+        size_text(s.db_bytes),
+    );
+    let _ = writeln!(
+        out,
+        "Last {} days: {} tool calls, {} failed, {} with texts.",
+        s.days, s.calls, s.failed, s.texts
     );
     if let Some(err) = &s.error {
         let _ = writeln!(out, "{err}");
@@ -478,8 +739,34 @@ pub fn describe(s: &Summary) -> String {
             );
         }
     }
+    if !s.unknown_kinds.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nTask kinds that calls named and the config does not have:"
+        );
+        for k in &s.unknown_kinds {
+            let _ = writeln!(out, "  {:<32} {:>6} calls", k.kind, k.calls);
+        }
+    }
     out
 }
 
+/// A size as people read it, such as `12.3 MB`.
+pub fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["bytes", "KB", "MB", "GB"];
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1000.0 && unit < UNITS.len() - 1 {
+        size /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} bytes")
+    } else {
+        format!("{size:.1} {}", UNITS[unit])
+    }
+}
+
+pub mod export;
 #[cfg(test)]
 mod tests;

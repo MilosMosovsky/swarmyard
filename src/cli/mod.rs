@@ -555,7 +555,7 @@ const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "usage",
-        summary: "show what the MCP tools were used for: usage [--days N] [--json] [--clear]",
+        summary: "show, clear or export the local log: usage [--days N] [--json] [--clear] | usage export [--out FILE]",
         run: usage::run,
     },
     CommandDef {

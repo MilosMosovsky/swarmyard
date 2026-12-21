@@ -21,7 +21,7 @@ swarmyard config > ~/.config/swarmyard/config.yaml
 - **`advisor`**: who gives second opinions: `enabled`, `who` (`other_company` or `any_other_model`), and the lists `normal` and `last_resort`. Without lists, all frontier models are asked, and `on_request` models only as a last resort.
 - **`swarm`**: `weekly_share`, the part of each provider's week one swarm may use (default `10`), `limits` (defaults: `at_once: 4` for all swarms together, `agents: 20` and `hours: 2` for each), and `keywords`, your own words that start a swarm (`add`) and built-in ones you do not want (`off`).
 - **`app`**: `live_card`, whether the floating card appears when agents start (default `true`).
-- **`usage`** — Optional `enabled` switch (default true) for the usage records described under [Usage records](#usage-records).
+- **`usage`** — The local log described under [The local log](#the-local-log): `enabled` (default true), `text` (default true) and `keep_days` (default 90).
 - **`chooser`** — AI tie-breaker, on by default, that picks among models within `0.10` of the highest needed speed (skipped when only one model qualifies). With `provider: auto`, the default, it is the cheapest model of the installed provider where you have the biggest plan (Claude Max: Haiku, ChatGPT Pro: Luna); equal plans go Claude, Codex, Antigravity, and a provider at its limit is passed over. The same happens when the CLI of the named provider is not installed. Or name a `provider` and `cli_model_id` yourself: `antigravity` (`gemini-*` models only), `claude` or `codex`. It never uses premium advisor models, and falls back to rule order if disabled or on failure.
 - **Pacing and reset thresholds** — `pace_slack` (default `2`), `pending_estimates` (`low: 0.2`, `medium: 0.5`, `ultrahard: 1.5`), `providers.claude.reserve` (default `10`), `stale_minutes` (default `75`), and `reset_advice` (`usage_threshold`, `min_hours_to_reset`, `expiry_warning_hours`).
 
@@ -92,17 +92,34 @@ Some models need no switch: Claude Code's `opus` and `sonnet` move to the newest
 
 The card comes only when the provider is in use and its CLI offers the model to you. You can also ask your agent; the change is called `adopt_model`. What replaces what is in [`config/model-updates.json`](../config/model-updates.json). The choice of models uses benchmarks by [Artificial Analysis](https://artificialanalysis.ai/).
 
-## Usage records
+## The local log
 
-Swarmyard keeps a short record of every MCP tool call: the tool, which CLI called it, the project folder, whether it worked, how long it took, and for `plan` the kind, difficulty, model and provider of each step. It never keeps what you asked, prompts, messages, tokens or error texts, and it stays in the local database. Records older than 90 days are deleted when `swarmyard collect` runs. A record that cannot be written never makes a tool call fail or wait.
+Swarmyard logs every call of its MCP tools in its database on your Mac, so you can see what it decided, and send the log to whoever asked for feedback. Nothing is sent anywhere by itself.
+
+- **Always, while the log is on:** the tool, which CLI called it, the project folder, the run or swarm, whether it worked, how long it took, for `plan` the kind, difficulty, model and provider of each step, and any task kind a call named that your config does not have.
+- **With `text` on (the default):** what each call asked and answered, and its error, such as a plan's steps and prompts or a question to the advisor and its answer. Tokens are hidden before anything is written: values of keys such as `token` or `job_id`, and `token=` inside a text. A text longer than 100,000 characters is cut.
+- **Kept for `keep_days` days** (90 by default, 1 to 3650). Older calls, and finished questions to the advisor, are deleted when `swarmyard collect` runs. Swarms and their results are not part of this.
+
+A log entry that cannot be written never makes a tool call fail or wait.
 
 ```sh
-swarmyard usage                 # the last 7 days, in words
+swarmyard usage                 # the last 7 days, in words, and the size of the database
 swarmyard usage --days 30 --json
-swarmyard usage --clear         # delete every record
+swarmyard usage --clear         # delete the log
+swarmyard usage export          # write it to swarmyard-log-<date>.jsonl
+swarmyard usage export --days 14 --no-text --note "plan picked haiku for reviews"
 ```
 
-Turn it off with `usage: {enabled: false}` in the config. The menu bar app shows the same counts and has a button to delete them.
+The export is one JSON object per line. The first line (`"type":"meta"`) has the version, the period, the task kinds of your config, with `"own": true` on those you added, and your note. Then one line per tool call (`call`), question to the advisor (`advice`) and swarm (`swarm`), oldest first. Your home folder reads as `~`. With `--no-text`, lines hold only what was chosen and how it ended. Read the file before you send it: with texts it holds your prompts.
+
+```yaml
+usage:
+  enabled: true
+  text: true       # false keeps only what was chosen, never what was asked
+  keep_days: 90
+```
+
+The menu bar app's **Activity** page shows the same counts, the size of the database and the task kinds Swarmyard does not know, and has these settings, an export button and a button to delete the log.
 
 ## Modes
 

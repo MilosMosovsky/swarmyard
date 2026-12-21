@@ -127,9 +127,9 @@ pub struct Loaded {
     /// `None` when the file fails to parse.
     pub swarm_weekly_share: Option<f64>,
     pub swarm_keywords: KeywordsView,
-    /// Whether tool calls are being recorded; not while the file is broken,
-    /// because the server then records nothing either.
-    pub usage_enabled: bool,
+    /// The settings of the local log; off while the file is broken, because
+    /// the server then records nothing either.
+    pub usage: swarmyard::config::UsageConfig,
     pub modes: Option<ModesView>,
 }
 
@@ -141,7 +141,13 @@ pub fn load_all(path: &Path) -> Loaded {
         Ok(cfg) => trigger::keywords_view(&cfg.swarm.keywords),
         Err(_) => KeywordsView::default(),
     };
-    let usage_enabled = loaded.as_ref().is_ok_and(|cfg| cfg.usage.enabled);
+    let usage = match &loaded {
+        Ok(cfg) => cfg.usage.clone(),
+        Err(_) => swarmyard::config::UsageConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    };
     let discovered = cached_agy_models();
     let suggested = match &loaded {
         Ok(cfg) => suggested_models_for(cfg, &discovered),
@@ -165,7 +171,7 @@ pub fn load_all(path: &Path) -> Loaded {
         view,
         swarm_weekly_share: share,
         swarm_keywords,
-        usage_enabled,
+        usage,
         modes,
     }
 }

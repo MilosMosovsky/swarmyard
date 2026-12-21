@@ -409,34 +409,48 @@ async fn dump(log: &UsageLog) -> String {
     log.store_dump()
 }
 
-#[tokio::test]
-async fn every_call_is_recorded_in_one_place_and_never_with_what_was_said() {
-    let rig = rig();
-    let client = connect(rig.server(ToolMode::Full)).await;
-    let secret = "TOP-SECRET-DESCRIPTION";
-    let _ = ok(&client, "status", json!({})).await;
-    let _ = ok(&client, "config_show", json!({})).await;
+/// The same calls, each of which says something that is not a token, or gives one.
+async fn say_things<S: rmcp::Service<RoleClient>>(client: &Client<S>) {
+    let _ = ok(client, "status", json!({})).await;
+    let _ = ok(client, "config_show", json!({})).await;
     let _ = ok(
-        &client,
+        client,
         "config_change",
-        json!({"edit": {"op": "set_kind_description", "kind": "docs", "description": secret}}),
+        json!({"edit": {"op": "set_kind_description", "kind": "docs", "description": "TOP-SECRET-DESCRIPTION"}}),
     )
     .await;
     let _ = refused(
-        &client,
+        client,
         "config_change",
         json!({"edit": {"op": "set_reserve", "provider": "nowhere-secret-name", "reserve": 5}}),
     )
     .await;
-    let _ = call(&client, "join", json!({"token": "TOP-SECRET-TOKEN"})).await;
+    let _ = call(client, "join", json!({"token": "TOP-SECRET-TOKEN"})).await;
+    // Refused before the tool runs; what it said is still recorded.
+    let mut header = CallToolRequestParams::new("inbox");
+    header.arguments = json!({"note": "[swarmyard run=1 step=2 token=HEADER-SECRET-TOKEN] hi"})
+        .as_object()
+        .cloned();
+    let _ = client.call_tool(header).await;
     let _ = client
         .call_tool(CallToolRequestParams::new("no_such_tool"))
         .await;
-    let _ = refused(&client, "config_change", json!({"edit": {"op": "mystery"}})).await;
+    let _ = refused(client, "config_change", json!({"edit": {"op": "mystery"}})).await;
+}
+
+const NEVER_A_TOKEN: [&str; 2] = ["TOP-SECRET-TOKEN", "HEADER-SECRET-TOKEN"];
+
+#[tokio::test]
+async fn every_call_is_recorded_in_one_place_with_what_was_said_but_never_a_token() {
+    let rig = rig();
+    let client = connect(rig.server(ToolMode::Full)).await;
+    say_things(&client).await;
 
     let usage = ok(&client, "usage", json!({"days": 1})).await;
     assert_eq!(usage["days"], 1);
     assert_eq!(usage["enabled"], true);
+    assert_eq!(usage["text"], true);
+    assert_eq!(usage["keep_days"], 90);
     let tools: std::collections::BTreeMap<String, (i64, i64)> = usage["tools"]
         .as_array()
         .unwrap()
@@ -452,29 +466,71 @@ async fn every_call_is_recorded_in_one_place_and_never_with_what_was_said() {
     assert_eq!(tools["config_show"], (1, 0));
     assert_eq!(tools["config_change"], (3, 2));
     assert_eq!(tools["join"], (1, 1));
+    assert_eq!(tools["inbox"], (1, 1));
     assert_eq!(tools["unknown"], (1, 1), "a made-up tool name is not kept");
     assert!(!tools.contains_key("no_such_tool"));
 
-    // The rows hold words from fixed lists and nothing that was asked.
+    let rows = dump(&rig.log).await;
+    for kept in [
+        "set_kind_description",
+        "missing field",
+        "TOP-SECRET-DESCRIPTION",
+        "nowhere-secret-name",
+        "mystery",
+        "[hidden]",
+    ] {
+        assert!(rows.contains(kept), "{kept} missing: {rows}");
+    }
+    for never in NEVER_A_TOKEN.iter().chain(&["no_such_tool"]) {
+        assert!(!rows.contains(never), "{never} was stored: {rows}");
+    }
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
+async fn without_texts_nothing_that_was_said_is_kept() {
+    let rig = rig();
+    rig.env.config.lock().unwrap().usage.text = false;
+    let client = connect(rig.server(ToolMode::Full)).await;
+    say_things(&client).await;
     let rows = dump(&rig.log).await;
     for kept in [
         "config_change",
         "set_kind_description",
         "hub",
         "unknown_tool",
-        "other",
     ] {
         assert!(rows.contains(kept), "{kept} missing: {rows}");
     }
-    for never in [
-        secret,
-        "TOP-SECRET-TOKEN",
+    for never in NEVER_A_TOKEN.iter().chain(&[
+        "TOP-SECRET-DESCRIPTION",
         "nowhere-secret-name",
         "mystery",
         "no_such_tool",
-    ] {
+    ]) {
         assert!(!rows.contains(never), "{never} was stored: {rows}");
     }
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
+async fn a_task_kind_the_config_lacks_is_kept_by_name() {
+    let rig = rig();
+    let client = connect(rig.server(ToolMode::Full)).await;
+    let _ = call(
+        &client,
+        "plan",
+        json!({"project": "/", "name": "Try", "steps": [
+            {"title": "A", "kind": "docs", "difficulty": "low"},
+            {"title": "B", "kind": "translation-qa", "difficulty": "low"}]}),
+    )
+    .await;
+    let usage = ok(&client, "usage", json!({})).await;
+    assert_eq!(
+        usage["unknown_kinds"],
+        json!([{"kind": "translation-qa", "calls": 1}]),
+        "{usage}"
+    );
     let _ = client.cancel().await;
 }
 
@@ -504,7 +560,9 @@ async fn plan_records_what_was_chosen_and_the_cli_comes_from_the_client() {
     let run_id = planned["run_id"].as_i64().unwrap();
     assert!(run_id > 0);
 
-    let summary = rig.log.summary(true, 7, Timestamp::now());
+    let summary = rig
+        .log
+        .summary(&crate::config::UsageConfig::default(), 7, Timestamp::now());
     assert_eq!(summary.picks.len(), 2, "{summary:?}");
     let chosen: Vec<(String, String)> = planned["steps"]
         .as_array()
@@ -535,12 +593,11 @@ async fn plan_records_what_was_chosen_and_the_cli_comes_from_the_client() {
         rows.contains(&format!("|{run_id}|")),
         "the run is kept: {rows}"
     );
-    for never in [planned["coordinator_token"].as_str().unwrap(), "reason"] {
-        assert!(
-            !never.is_empty() && !rows.contains(never),
-            "{never} leaked: {rows}"
-        );
-    }
+    let coordinator = planned["coordinator_token"].as_str().unwrap();
+    assert!(
+        !coordinator.is_empty() && !rows.contains(coordinator),
+        "the coordinator token leaked: {rows}"
+    );
     for step in planned["steps"].as_array().unwrap() {
         if let Some(token) = step["token"].as_str() {
             assert!(!rows.contains(token), "a step token was stored");
@@ -555,7 +612,19 @@ async fn records_can_be_switched_off_and_a_broken_table_never_fails_a_call() {
     let client = connect(rig.server(ToolMode::Full)).await;
     rig.env.config.lock().unwrap().usage.enabled = false;
     let _ = ok(&client, "status", json!({})).await;
-    assert_eq!(rig.log.summary(false, 7, Timestamp::now()).calls, 0);
+    assert_eq!(
+        rig.log
+            .summary(
+                &crate::config::UsageConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                7,
+                Timestamp::now()
+            )
+            .calls,
+        0
+    );
     let shown = ok(&client, "usage", json!({})).await;
     assert_eq!(shown["enabled"], false);
 
@@ -606,7 +675,7 @@ async fn the_real_backend_records_from_its_own_connection_and_names_the_cli() {
     let _ = ok(&client, "status", json!({})).await;
     let _ = ok(&client, "config_show", json!({})).await;
     log.flush();
-    let seen = log.summary(true, 7, Timestamp::now());
+    let seen = log.summary(&crate::config::UsageConfig::default(), 7, Timestamp::now());
     assert_eq!(seen.calls, 2, "{seen:?}");
     assert!(log.store_dump().contains("codex"));
     let _ = client.cancel().await;

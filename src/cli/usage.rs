@@ -1,14 +1,34 @@
-//! `swarmyard usage [--days N] [--json] [--clear]`: what the tool calls of
-//! Swarmyard's MCP server were, or delete the records.
+//! `swarmyard usage [--days N] [--json] [--clear]`: what the local log holds,
+//! or delete it; `swarmyard usage export`: write it to one file to read or send.
 
 use crate::cli::{CliEnv, Flag, parse_flags, resolve_default_db_path};
+use crate::config::{Config, KEEP_DAYS_RANGE};
 use crate::store::Store;
-use crate::usage::{self, DEFAULT_DAYS, KEEP_DAYS};
+use crate::usage::export::{ExportOptions, export};
+use crate::usage::{self, DEFAULT_DAYS};
+use serde_json::{Map, Value, json};
 use std::io::Write;
+use std::path::PathBuf;
 
-const USAGE: &str = "usage: swarmyard usage [--days N] [--json] [--clear]";
+const USAGE: &str = "usage: swarmyard usage [--days N] [--json] [--clear]\n       \
+                     swarmyard usage export [--out FILE] [--days N] [--no-text] [--note TEXT]";
+
+fn days_of(env: &mut CliEnv, given: Option<&String>, default: u32) -> Result<u32, i32> {
+    let most = *KEEP_DAYS_RANGE.end();
+    match given.map(|d| d.parse::<u32>()) {
+        None => Ok(default),
+        Some(Ok(d)) if (1..=most).contains(&d) => Ok(d),
+        Some(_) => {
+            let _ = writeln!(env.stderr, "usage: --days takes a number from 1 to {most}");
+            Err(2)
+        }
+    }
+}
 
 pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some("export") {
+        return run_export(env, &args[1..]);
+    }
     let flags = [Flag::Bool("json"), Flag::Bool("clear"), Flag::Value("days")];
     let set = match parse_flags(env, args, true, &flags) {
         Ok((pos, set)) if pos.is_empty() => set,
@@ -18,22 +38,11 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
         }
         Err(code) => return code,
     };
-    let days = match set.get("days").map(|d| d.parse::<u32>()) {
-        None => DEFAULT_DAYS,
-        Some(Ok(d)) if (1..=KEEP_DAYS as u32).contains(&d) => d,
-        Some(_) => {
-            let _ = writeln!(
-                env.stderr,
-                "usage: --days takes a number from 1 to {KEEP_DAYS}"
-            );
-            return 2;
-        }
+    let days = match days_of(env, set.get("days"), DEFAULT_DAYS) {
+        Ok(days) => days,
+        Err(code) => return code,
     };
-    let db = if env.db_path.as_os_str().is_empty() {
-        resolve_default_db_path()
-    } else {
-        env.db_path.clone()
-    };
+    let db = db_of(env);
 
     if set.contains_key("clear") {
         if !db.exists() {
@@ -55,8 +64,8 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
         };
     }
 
-    // Only the switch is needed, so no provider adapters are required here.
-    let cfg = match crate::config::Config::load_or_builtin(&env.config_file()) {
+    // Only the settings are needed, so no provider adapters are required here.
+    let cfg = match Config::load_or_builtin(&env.config_file()) {
         Ok(cfg) => cfg,
         Err(err) => {
             let _ = writeln!(env.stderr, "{err}");
@@ -70,7 +79,7 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
             return 1;
         }
     };
-    let summary = usage::summary(&store, cfg.usage.enabled, days, (env.now)());
+    let summary = usage::summary(&store, &cfg.usage, days, (env.now)());
     if set.contains_key("json") {
         let wrote = serde_json::to_writer_pretty(&mut env.stdout, &summary);
         let _ = writeln!(env.stdout);
@@ -78,6 +87,115 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     }
     let _ = write!(env.stdout, "{}", usage::describe(&summary));
     0
+}
+
+fn db_of(env: &CliEnv) -> PathBuf {
+    if env.db_path.as_os_str().is_empty() {
+        resolve_default_db_path()
+    } else {
+        env.db_path.clone()
+    }
+}
+
+/// The task kinds of the config, each marked when Swarmyard does not ship it.
+fn kinds_of(cfg: &Config) -> Value {
+    let shipped = Config::from_yaml(crate::config::DEFAULT_YAML, "default")
+        .map(|d| d.kind_names())
+        .unwrap_or_default();
+    let kinds = cfg.kind_names().into_iter().map(|kind| {
+        let own = !shipped.contains(&kind);
+        json!({"kind": kind, "own": own})
+    });
+    Value::Array(kinds.collect())
+}
+
+fn run_export(env: &mut CliEnv, args: &[String]) -> i32 {
+    let flags = [
+        Flag::Value("out"),
+        Flag::Value("days"),
+        Flag::Bool("no-text"),
+        Flag::Value("note"),
+    ];
+    let set = match parse_flags(env, args, true, &flags) {
+        Ok((pos, set)) if pos.is_empty() => set,
+        Ok(_) => {
+            let _ = writeln!(env.stderr, "{USAGE}");
+            return 2;
+        }
+        Err(code) => return code,
+    };
+    let cfg = match Config::load_or_builtin(&env.config_file()) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let _ = writeln!(env.stderr, "{err}");
+            return 1;
+        }
+    };
+    let days = match days_of(env, set.get("days"), cfg.usage.days()) {
+        Ok(days) => days,
+        Err(code) => return code,
+    };
+    let now = (env.now)();
+    let out = match set.get("out") {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(format!(
+            "swarmyard-log-{}.jsonl",
+            now.strftime("%Y-%m-%d-%H%M")
+        )),
+    };
+    let store = match Store::open_read_only_or_empty(db_of(env)) {
+        Ok(store) => store,
+        Err(err) => {
+            let _ = writeln!(env.stderr, "usage export: {err}");
+            return 1;
+        }
+    };
+    let mut meta = Map::new();
+    meta.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+    meta.insert("os".into(), json!(std::env::consts::OS));
+    meta.insert("kinds".into(), kinds_of(&cfg));
+    if let Some(note) = set.get("note").filter(|n| !n.trim().is_empty()) {
+        meta.insert("note".into(), json!(note));
+    }
+    let opts = ExportOptions {
+        days,
+        texts: !set.contains_key("no-text"),
+        home: std::env::var("HOME").ok(),
+        meta,
+        now,
+    };
+    let written = std::fs::File::create(&out)
+        .map_err(|e| e.to_string())
+        .and_then(|file| {
+            let mut file = std::io::BufWriter::new(file);
+            export(&store, &mut file, &opts).map_err(|e| e.to_string())
+        });
+    match written {
+        Ok(counts) => {
+            let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+            let _ = writeln!(
+                env.stdout,
+                "Wrote {} tool calls, {} questions to the advisor and {} swarms of the last {days} days to {} ({}).",
+                counts.calls,
+                counts.advice,
+                counts.swarms,
+                out.display(),
+                usage::size_text(size),
+            );
+            if opts.texts {
+                let _ = writeln!(
+                    env.stdout,
+                    "It holds what your agents asked and answered, with tokens hidden and your home folder as ~. \
+                     Read it before you send it, or export with --no-text."
+                );
+            }
+            0
+        }
+        Err(err) => {
+            let _ = writeln!(env.stderr, "usage export: {err}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]
@@ -120,6 +238,8 @@ mod tests {
                 took: Duration::from_millis(3),
                 op: String::new(),
                 picks: Vec::new(),
+                unknown_kinds: Vec::new(),
+                texts: None,
             });
         }
 
@@ -181,11 +301,49 @@ mod tests {
     }
 
     #[test]
+    fn export_writes_one_file_with_the_kinds_and_the_note() {
+        let w = World::new();
+        w.record("plan", 1);
+        w.record("status", 200);
+        let out_file = w.dir.path().join("log.jsonl");
+        let (mut env, out, err) = test_cli_env("");
+        env.db_path = w.db();
+        env.config_path = w.dir.path().join("config.yaml");
+        env.now = std::sync::Arc::new(now);
+        let args: Vec<String> = [
+            "export",
+            "--out",
+            out_file.to_str().unwrap(),
+            "--note",
+            "plan picked haiku for reviews",
+        ]
+        .map(String::from)
+        .to_vec();
+        let code = run(&mut env, &args);
+        let (out, err) = (out.to_string_lossy(), err.to_string_lossy());
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("Wrote 1 tool calls"), "kept 90 days: {out}");
+        assert!(out.contains("Read it before you send it"), "{out}");
+        let text = std::fs::read_to_string(&out_file).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(meta["note"], "plan picked haiku for reviews");
+        assert!(
+            (meta["kinds"].as_array().unwrap().iter())
+                .any(|k| k["kind"] == "docs" && k["own"] == false),
+            "{meta}"
+        );
+        assert_eq!(text.lines().count(), 2);
+
+        let (code, _, err) = w.run("export --days 0");
+        assert_eq!(code, 2, "{err}");
+    }
+
+    #[test]
     fn bad_input_is_refused() {
         let w = World::new();
         for args in [
             "--days 0",
-            "--days 91",
+            "--days 3651",
             "--days many",
             "extra",
             "--nonsense",

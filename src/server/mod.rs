@@ -329,7 +329,7 @@ impl SwarmyardServer {
             tools.push(
                 Tool::new(
                     "usage",
-                    "Read-only counts of this server's own tool calls over the last days (default 7): calls and failures per tool, and what plan chose for which kind of task. Never holds what was asked or answered.",
+                    "Read-only summary of this server's local log over the last days (default 7): calls and failures per tool, what plan chose for which kind of task, task kinds that calls named and the config does not have, how long the log is kept and how much room the database takes. The texts it keeps are not returned; the user exports them with `swarmyard usage export`.",
                     JsonObject::new(),
                 )
                 .with_input_schema::<UsageInput>()
@@ -606,8 +606,16 @@ impl ServerHandler for SwarmyardServer {
             .peer
             .peer_info()
             .map_or("", |info| crate::usage::cli_of(&info.client_info.name));
+        let arguments = request.arguments.clone();
         let mut result = self.dispatch(request, context).await;
-        self.record(&tool, op, cli, started.elapsed(), &mut result);
+        self.record(
+            &tool,
+            op,
+            cli,
+            arguments.as_ref(),
+            started.elapsed(),
+            &mut result,
+        );
         result
     }
 }
@@ -642,13 +650,20 @@ impl SwarmyardServer {
         tool: &str,
         op: String,
         cli: &'static str,
+        arguments: Option<&JsonObject>,
         took: std::time::Duration,
         result: &mut Result<CallToolResponse, McpError>,
     ) {
         let mut error = None;
+        let mut error_text = None;
         let mut answer = None;
+        // What an answer without a structured part said.
+        let mut plain = None;
         match result {
-            Err(err) => error = Some(code_kind(err)),
+            Err(err) => {
+                error = Some(code_kind(err));
+                error_text = Some(err.message.to_string());
+            }
             Ok(CallToolResponse::Complete(done)) => {
                 if done.is_error == Some(true) {
                     let marked = done
@@ -657,6 +672,15 @@ impl SwarmyardServer {
                         .and_then(|m| m.0.remove(ERROR_MARKER))
                         .and_then(|v| v.as_str().map(crate::usage::error_kind));
                     error = Some(marked.unwrap_or("other"));
+                    let said: Vec<&str> = (done.content.iter())
+                        .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
+                        .collect();
+                    error_text = Some(said.join("\n"));
+                } else if done.structured_content.is_none() {
+                    let said: Vec<&str> = (done.content.iter())
+                        .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
+                        .collect();
+                    plain = Some(Value::String(said.join("\n")));
                 }
                 if done.meta.as_ref().is_some_and(|m| m.0.is_empty()) {
                     done.meta = None;
@@ -665,13 +689,27 @@ impl SwarmyardServer {
             }
             Ok(_) => {}
         }
-        let (Some(log), true) = (&self.usage, self.records_usage()) else {
+        let (Some(log), Some((settings, kinds))) = (&self.usage, self.log_settings()) else {
             return;
         };
+        if !settings.enabled {
+            return;
+        }
         let known = is_our_tool(tool);
         if !known {
             error = Some("unknown_tool");
         }
+        let unknown_kinds = if matches!(tool, "plan" | "swarm_start") {
+            crate::usage::kinds_named(arguments)
+                .into_iter()
+                .filter(|kind| !kinds.contains(kind))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let texts = (settings.keeps_text() && known).then(|| {
+            crate::usage::texts_of(arguments, answer.or(plain.as_ref()), error_text.as_deref())
+        });
         log.record(crate::usage::Call {
             at: self.now(),
             tool: if known { tool } else { "unknown" }.to_string(),
@@ -687,17 +725,20 @@ impl SwarmyardServer {
                 .filter(|_| tool == "plan")
                 .map(crate::usage::picks_of)
                 .unwrap_or_default(),
+            unknown_kinds,
+            texts,
         });
     }
 
-    /// Whether the user has records switched on. A config that cannot be read
-    /// records nothing.
-    fn records_usage(&self) -> bool {
+    /// The settings of the log and the task kinds of the config. A config that
+    /// cannot be read records nothing.
+    fn log_settings(&self) -> Option<(crate::config::UsageConfig, Vec<String>)> {
+        let read = |cfg: &crate::config::Config| (cfg.usage.clone(), cfg.kind_names());
         match &self.backend {
-            ServerBackend::Real(deps) => (deps.config)().is_ok_and(|cfg| cfg.usage.enabled),
+            ServerBackend::Real(deps) => (deps.config)().ok().map(|cfg| read(&cfg)),
             #[cfg(test)]
-            ServerBackend::Test(env) => env.config.lock().unwrap().usage.enabled,
-            ServerBackend::Empty => false,
+            ServerBackend::Test(env) => Some(read(&env.config.lock().unwrap())),
+            ServerBackend::Empty => None,
         }
     }
 
@@ -813,9 +854,16 @@ impl SwarmyardServer {
                         "The usage records are not available on this server.".to_string(),
                     )));
                 };
+                let log_settings =
+                    self.log_settings()
+                        .map(|(s, _)| s)
+                        .unwrap_or(crate::config::UsageConfig {
+                            enabled: false,
+                            ..Default::default()
+                        });
                 tool_outcome(Ok::<_, ServerError>(settings::usage(
                     log,
-                    self.records_usage(),
+                    &log_settings,
                     input,
                     self.now(),
                 )))

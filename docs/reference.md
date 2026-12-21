@@ -55,7 +55,8 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard collect` | Take one usage snapshot per enabled provider and expire old messages |
 | `swarmyard status [--json]` | Print pools, pace lines, credits, and reset advice |
 | `swarmyard redeem codex [--credit ID]` | Redeem a free Codex quota reset credit |
-| `swarmyard usage [--days N] [--json] [--clear]` | Show the usage records of the last days, or delete them |
+| `swarmyard usage [--days N] [--json] [--clear]` | Show the local log of the last days and the size of the database, or delete the log |
+| `swarmyard usage export [--out FILE] [--days N] [--no-text] [--note TEXT]` | Write the log to a JSON Lines file to read or send (see [The local log](configuration.md#the-local-log)) |
 | `swarmyard config` | Print the built-in default `config.yaml` |
 | `swarmyard update [--check]` | Install the latest release, or only look for it |
 | `swarmyard version` | Print the version (also `--version`) |

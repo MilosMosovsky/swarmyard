@@ -53,6 +53,7 @@ fn main() {
             commands::control_swarm,
             commands::open_result,
             commands::clear_usage,
+            commands::export_usage,
             commands::live_snapshot,
             commands::live_resize,
             commands::live_hide,

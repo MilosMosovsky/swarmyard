@@ -1325,11 +1325,57 @@ function renderActivity(usage) {
   if (error) content.append(el('p', 'alert', error));
   if (hasRecords(usage)) activityCounts(content, usage);
   else if (!error) content.append(el('p', 'empty', 'No activity recorded in the ' + activityPeriod(usage).toLowerCase() + '.'));
-  content.append(group('records', switchRow('keep-records', 'Keep records', enabled,
-    { op: 'set_usage_enabled', enabled: !enabled }),
-    hint('Records stay on this Mac, and Swarmyard never saves prompts or results.')));
-  renderRemoval('delete-records', 'Delete records', 'Delete all activity records?',
-    'This permanently deletes the records on this Mac. You can’t undo this.', clearUsage);
+  const unknown = (usage.unknown_kinds || []).filter(Boolean);
+  if (unknown.length) content.append(group('unknown-kinds',
+    activityTable('tools', 'Task kinds Swarmyard doesn’t know', ['Unknown task', 'Calls'], unknown, unknownActivity),
+    hint('Agents asked for these kinds of work, which your settings don’t have, so they got no model.')));
+  const keep = usage.keep_days || 90;
+  const keeps = KEEP_DAYS.some(([days]) => days === keep) ? KEEP_DAYS : [...KEEP_DAYS, [keep, keep + ' days']].sort((a, b) => a[0] - b[0]);
+  const menu = select('keep-days', 'Keep the log for', keeps.map(([days, text]) => [String(days), text]), String(keep),
+    days => save([{ op: 'set_usage_keep_days', days: Number(days) }]));
+  const settings = group('records', switchRow('keep-records', 'Keep a log', enabled,
+    { op: 'set_usage_enabled', enabled: !enabled }));
+  if (enabled) settings.append(switchRow('keep-texts', 'Include what was asked and answered', !!usage.text,
+    { op: 'set_usage_text', enabled: !usage.text }));
+  settings.append(group('row ai-switch', el('h3', '', 'Keep for'),
+    picker(null, keeps.find(([days]) => days === keep)[1], menu)),
+    hint('The log stays on this Mac' + (usage.db_bytes ? ' in a database of ' + sizeText(usage.db_bytes) : '') +
+      '. Tokens are never kept.'));
+  content.append(settings);
+  const exporting = button('export-log', 'link', 'Export log…', exportLog);
+  exporting.prepend(icon('share'));
+  content.append(group('records', exporting,
+    hint('Writes the log to a file on your Desktop, to read or to send when someone asks for feedback. '
+      + (usage.text ? 'It includes your prompts, so read it first.' : 'It has what was chosen, not what was asked.'))));
+  renderRemoval('delete-records', 'Delete log', 'Delete the whole log?',
+    'This permanently deletes the log on this Mac. You can’t undo this.', clearUsage);
+}
+
+const KEEP_DAYS = [[7, '1 week'], [30, '30 days'], [90, '90 days'], [180, '6 months'], [365, '1 year']];
+
+function sizeText(bytes) {
+  const units = ['bytes', 'KB', 'MB', 'GB'];
+  let size = bytes;
+  let unit = 0;
+  while (size >= 1000 && unit < units.length - 1) {
+    size /= 1000;
+    unit += 1;
+  }
+  return unit ? size.toFixed(1) + ' ' + units[unit] : bytes + ' bytes';
+}
+
+function unknownActivity(row, item) {
+  const name = el('th', '', item.kind);
+  name.scope = 'row';
+  row.append(name);
+  row.insertCell().textContent = item.calls;
+}
+
+function exportLog() {
+  return runChange(async () => {
+    const path = await bridge.core.invoke('export_usage', {});
+    return 'Saved to ' + path.split('/').slice(-2).join('/');
+  }, { undoable: false, progress: 'Exporting…', focus: 'export-log' });
 }
 
 function pageTitle() {

@@ -185,15 +185,15 @@ pub(crate) fn undo(path: &Path) -> Result<ConfigChangeResult, ServerError> {
 
 pub(crate) fn usage(
     log: &usage::UsageLog,
-    enabled: bool,
+    settings: &crate::config::UsageConfig,
     input: UsageInput,
     now: Timestamp,
 ) -> Summary {
     let days = input
         .days
         .unwrap_or(usage::DEFAULT_DAYS)
-        .clamp(1, u32::try_from(usage::KEEP_DAYS).unwrap_or(90));
-    log.summary(enabled, days, now)
+        .clamp(1, settings.days());
+    log.summary(settings, days, now)
 }
 
 #[cfg(test)]

@@ -127,6 +127,12 @@ pub fn open_result(app: AppHandle, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// Writes the local log to a new file on the Desktop and shows it in the Finder.
+#[tauri::command(async)]
+pub fn export_usage() -> Result<String, String> {
+    usage_view::export_to_desktop().map(|path| path.display().to_string())
+}
+
 /// Deletes the usage records, then shows the empty counts.
 #[tauri::command(async)]
 pub fn clear_usage(app: AppHandle) -> Result<(), String> {

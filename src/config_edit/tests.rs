@@ -1277,6 +1277,24 @@ fn the_advisor_and_usage_switches_edit_cleanly_and_keep_comments() {
 }
 
 #[test]
+fn the_log_keeps_texts_and_days_as_told() {
+    let f = fixture(DEFAULT_YAML);
+    f.edit(r#"{"op":"set_usage_text","enabled":false}"#)
+        .unwrap();
+    f.edit(r#"{"op":"set_usage_keep_days","days":30}"#).unwrap();
+    let cfg = f.cfg();
+    assert!(cfg.usage.enabled && !cfg.usage.text && !cfg.usage.keeps_text());
+    assert_eq!(cfg.usage.days(), 30);
+    for days in ["0", "3651"] {
+        let said = f
+            .edit(&format!(r#"{{"op":"set_usage_keep_days","days":{days}}}"#))
+            .unwrap_err();
+        assert!(said.contains("1 to 3650"), "{said}");
+    }
+    assert_eq!(f.cfg().usage.days(), 30, "a refused change changes nothing");
+}
+
+#[test]
 fn set_advisors_ends_automatic_and_set_advisors_automatic_restores_it() {
     let f = fixture(DEFAULT_YAML);
     f.edit(

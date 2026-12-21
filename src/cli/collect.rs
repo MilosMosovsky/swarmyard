@@ -78,8 +78,8 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
         &mut env.stdout,
         &mut env.stderr,
     );
-    // Records of tool calls older than 90 days. A failure is no reason to fail a collection.
-    let _ = crate::usage::prune(&store, (env.now)());
+    // The log older than the user keeps it. A failure is no reason to fail a collection.
+    let _ = crate::usage::prune(&store, (env.now)(), cfg.usage.days());
     // After the readings: a paused swarm may go on with them.
     if let Ok(deps) = crate::cli::swarm::deps(env, env.config_source(), store.clone()) {
         crate::swarm::revive(&deps);
@@ -460,6 +460,8 @@ mod tests {
                 took: std::time::Duration::ZERO,
                 op: String::new(),
                 picks: Vec::new(),
+                unknown_kinds: Vec::new(),
+                texts: None,
             });
         }
         let (mut env, ..) = crate::cli::test_support::test_cli_env("");
@@ -468,7 +470,7 @@ mod tests {
         env.now = Arc::new(fixed_now);
         // Whatever the providers say, the old records go.
         let _ = run(&mut env, &[]);
-        let left = log.summary(true, 90, now);
+        let left = log.summary(&crate::config::UsageConfig::default(), 90, now);
         let names: Vec<&str> = left.tools.iter().map(|t| t.tool.as_str()).collect();
         assert_eq!(names, ["recent"], "{left:?}");
     }

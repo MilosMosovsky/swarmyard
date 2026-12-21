@@ -174,9 +174,17 @@ pub enum ConfigEdit {
         word: String,
         on: bool,
     },
-    /// Whether tool calls are recorded for the usage view.
+    /// Whether tool calls are recorded in the local log.
     SetUsageEnabled {
         enabled: bool,
+    },
+    /// Whether the log keeps what calls asked and answered.
+    SetUsageText {
+        enabled: bool,
+    },
+    /// How many days the log is kept.
+    SetUsageKeepDays {
+        days: u32,
     },
     /// Whether new releases are installed without asking.
     SetAutoUpdate {
@@ -593,6 +601,21 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
         }
         ConfigEdit::SetKeyword { word, on } => plan_set_keyword(cfg, word, *on),
         ConfigEdit::SetUsageEnabled { enabled } => Ok(vec![flag(&["usage", "enabled"], *enabled)]),
+        ConfigEdit::SetUsageText { enabled } => Ok(vec![flag(&["usage", "text"], *enabled)]),
+        ConfigEdit::SetUsageKeepDays { days } => {
+            let range = crate::config::KEEP_DAYS_RANGE;
+            if !range.contains(days) {
+                return Err(format!(
+                    "The log can be kept from {} to {} days.",
+                    range.start(),
+                    range.end()
+                ));
+            }
+            Ok(vec![Plan {
+                path: vec![s("usage"), s("keep_days")],
+                leaf: Leaf::Scalar(days.to_string()),
+            }])
+        }
         ConfigEdit::SetAutoUpdate { enabled } => Ok(vec![flag(&["app", "auto_update"], *enabled)]),
         ConfigEdit::SetLiveCard { enabled } => Ok(vec![flag(&["app", "live_card"], *enabled)]),
     }
