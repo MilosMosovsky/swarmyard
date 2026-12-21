@@ -10,6 +10,7 @@ What the CLIs offer and the default config does not use. Models and efforts that
 | gpt-6.1-sol, gpt-6-sol | 2026-12-19 | Older than gpt-6.2-sol. |
 | gpt-6.1-terra | 2026-12-19 | Weaker than gpt-6.2-sol at each effort; costs much more per task than gpt-6-luna at medium and high. |
 | gpt-5.6-luna | 2026-12-19 | Older than gpt-6-luna. |
+| claude-opus-5-5, claude-sonnet-5-5 | 2026-12-21 | Replaced by 5.6. The CLI's names `opus` and `sonnet` follow by themselves. |
 | gemini-4-neon at medium | 2026-12-19 | Replaced by gemini-helium in `light`: it cost more there than most of `standard`. |
 
 ## Refused suggestions
