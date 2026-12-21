@@ -1,13 +1,8 @@
-//! What a worker never gets, for `swarmyard exec` and for swarms alike: agents of
-//! its own, the user's hooks and settings, and commands outside the CLI's sandbox.
-//! A swarm's worker does not get the user's other MCP servers either; for `exec`,
-//! [`user_mcp`](super::user_mcp) adds them, with the user's own rules.
-//!
-//! Started plainly, each CLI hands a worker everything the user has set up,
-//! such as sending mail or placing orders. So nothing here relies on defaults.
+//! What a worker gets besides the user's own setup, for `swarmyard exec` and for
+//! swarms alike: Swarmyard's server and hook, and no agents of its own. Every
+//! other setting, server, permission and sandbox is the user's, as in a session
+//! they start themselves.
 
-use crate::runner::reach::CLAUDE_SIGN_IN;
-use crate::runner::user_mcp::ClaudeServers;
 use crate::runner::{RunnerError, hook_command};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -15,37 +10,32 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-pub(crate) const CLAUDE_READ_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
-pub(crate) const CLAUDE_EDIT_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
-pub(crate) const CLAUDE_WEB_TOOLS: &[&str] = &["WebFetch", "WebSearch"];
+/// Claude's tools that a worker never gets: agents, since it is one already, and
+/// what outlives its step or leaves its folder, such as a schedule, a message to
+/// another session or another worktree.
+pub(crate) const CLAUDE_AGENT_TOOLS: &[&str] = &[
+    "Task",
+    "Agent",
+    "Workflow",
+    "CronCreate",
+    "CronDelete",
+    "RemoteTrigger",
+    "ScheduleWakeup",
+    "SendMessage",
+    "PushNotification",
+    "EnterWorktree",
+    "ExitWorktree",
+];
 
-pub(crate) fn is_claude_worker_tool(name: &str) -> bool {
-    // These last ones only for a worker whose caller names them.
-    [
-        CLAUDE_READ_TOOLS,
-        CLAUDE_EDIT_TOOLS,
-        CLAUDE_WEB_TOOLS,
-        &["Bash"],
-    ]
-    .iter()
-    .any(|list| list.contains(&name))
-}
-
-/// `--restricted` drops the user's settings, hooks and plugins, but keeps
-/// agents unless `--tools` leaves them out. The caller adds that list.
-/// `commands` is for a worker that runs some: the files they can reach, when
-/// that is not left to Claude.
-pub(crate) fn claude_lock(
-    binary: &Path,
-    commands: Option<Option<Value>>,
-    user: Option<&ClaudeServers>,
-) -> Vec<String> {
+/// Our server and hook for a Claude worker. The user's own servers and settings
+/// stay.
+pub(crate) fn claude_lock(binary: &Path) -> Vec<String> {
     let servers = json!({
         "mcpServers": {
             "swarmyard": { "command": binary.to_string_lossy(), "args": ["serve"] }
         }
     });
-    let mut settings = json!({
+    let settings = json!({
         "hooks": {
             "PostToolUse": [{
                 "matcher": "*",
@@ -56,104 +46,46 @@ pub(crate) fn claude_lock(
             }]
         }
     });
-    if let Some(files) = commands {
-        settings["sandbox"] = json!({
-            "enabled": true,
-            // Without these, Claude runs a command unprotected when the
-            // sandbox is missing or when the model asks for it.
-            "failIfUnavailable": true,
-            "allowUnsandboxedCommands": false,
-            // The list of allowed commands still counts.
-            "autoAllowBashIfSandboxed": false,
-            "credentials": { "envVars": [{ "name": CLAUDE_SIGN_IN, "mode": "deny" }] },
-        });
-        if let Some(files) = files {
-            settings["sandbox"]["filesystem"] = files;
-        }
-    }
-    let mut lock = vec![
-        "--restricted".into(),
-        "--strict-mcp-config".into(),
+    vec![
         "--mcp-config".into(),
         servers.to_string(),
-    ];
-    if let Some(user) = user {
-        for (key, value) in &user.settings {
-            settings[key] = value.clone();
-        }
-        lock.push(user.file().to_string_lossy().into());
-    }
-    lock.extend(["--settings".into(), settings.to_string()]);
-    lock
+        "--settings".into(),
+        settings.to_string(),
+    ]
 }
 
-/// Also keeps a trusted project's own MCP servers from starting.
+/// Keeps a Claude worker to our server alone, for `swarmyard exec --no-mcp`.
+pub(crate) const CLAUDE_ONLY_OURS: &str = "--strict-mcp-config";
+
+/// Keeps a Codex worker from the user's MCP servers, for `swarmyard exec --no-mcp`.
 pub(crate) const CODEX_NO_CONFIG: &str = "--ignore-user-config";
 
-/// What commands can reach is not here, nor whether the user's config is read:
-/// each caller must choose it.
+/// Agents are switched off; the rest is the user's config.
 pub(crate) const CODEX_LOCK: &[&str] = &[
-    // Saved rules may allow commands outside the sandbox.
-    "--ignore-rules",
     "-c",
     "agents.enabled=false",
     // This feature would win over the setting above.
     "--disable",
     "multi_agent_v2",
-    "-c",
-    "features.apps=false",
-    "-c",
-    "features.plugins=false",
-    "-c",
-    r#"approval_policy="never""#,
     // The prompt already contains the project's instructions.
     "-c",
     "project_doc_max_bytes=0",
 ];
 
-pub(crate) const AGY_LOCK: &[&str] = &["--sandbox", "--no-server"];
+/// Its own language server for each worker, not one that others share.
+pub(crate) const AGY_LOCK: &[&str] = &["--no-server"];
 
 /// agy has no list of allowed tools. A hook refuses these.
 pub(crate) const AGY_AGENT_TOOLS: &str = "^(invoke_subagent|define_subagent|manage_subagents|browser_subagent|run_workflow|schedule|swarm)$";
 
-/// What the same hook refuses to a swarm worker as well. A browser has the
-/// user's logins. For searching, agy has no permission that a rule could name.
-pub(crate) fn agy_refused_tools(web: bool) -> String {
-    let no_web = if web {
-        ""
-    } else {
-        "|^(search_web|read_url_content)$"
-    };
-    format!("{AGY_AGENT_TOOLS}|browser|^search_marketplace${no_web}")
-}
-
-/// What agy calls it when it asks before it leaves its folder. Nobody is there to
-/// answer, so it does not leave.
-pub(crate) const AGY_PERMISSION_MODE: &str = "request-review";
-
-/// agy's settings for one worker. Without the first one, or with the user's own
-/// value, its file tool writes anywhere in the home folder, sandbox or not.
-/// Commands can still write to temporary folders.
+/// agy's settings for one worker: rules for our server's tools, on top of the
+/// user's own.
 pub(crate) fn agy_settings(allow: &[String], deny: &[String]) -> Value {
-    json!({
-        "allowNonWorkspaceAccess": false,
-        "permissions": { "allow": allow, "deny": deny },
-    })
-}
-
-/// The same for a worker that must stay in its folder. With the user's own
-/// `always-proceed`, or in its automatic mode, agy reads the whole home folder.
-pub(crate) fn agy_confined_settings(allow: &[String], deny: &[String]) -> Value {
-    let mut settings = agy_settings(allow, deny);
-    settings["toolPermission"] = AGY_PERMISSION_MODE.into();
-    settings["agentMode"] = "".into();
-    settings
+    json!({ "permissions": { "allow": allow, "deny": deny } })
 }
 
 /// The folders of a project from which agy takes hooks, plugins and servers.
 pub(crate) const AGY_PROJECT_DIRS: &[&str] = &[".agents", "_agents", ".agent", "_agent"];
-/// The files it reads as instructions. No setting keeps it from that.
-pub(crate) const AGY_INSTRUCTIONS: &[&str] = &["AGENTS.md", "GEMINI.md"];
 
 /// agy's rules that refuse every MCP server except ours. It knows no "all
 /// others", so each one is named, with and without the name of its plugin.
@@ -229,8 +161,7 @@ const CLAUDE_SESSION: &[&str] = &[
 /// What `swarmyard exec` takes away from the user's own environment: variables
 /// that bill an API account, that point git somewhere else, and that connect a
 /// program to the Claude session it was started from, one of which is a token.
-/// Such a worker runs in the user's folder and may need the rest. A swarm's
-/// workers get a list of their own: [`environment`](super::reach::environment).
+/// Workers, swarm workers and checks keep the rest.
 pub(crate) fn exec_env_removals() -> Vec<String> {
     const PREFIXES: &[&str] = &[
         "GIT_",
@@ -255,33 +186,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_commands_run_only_in_the_sandbox() {
-        let settings = |commands| -> Value {
-            let lock = claude_lock(Path::new("/opt/pace yard"), commands, None);
-            assert_eq!(lock[..2], ["--restricted", "--strict-mcp-config"]);
-            let servers: Value = serde_json::from_str(&lock[3]).unwrap();
-            assert_eq!(servers["mcpServers"].as_object().unwrap().len(), 1);
-            serde_json::from_str(&lock[5]).unwrap()
-        };
-        let plain = settings(None);
-        assert!(plain.get("sandbox").is_none());
-        assert_eq!(
-            plain["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
-            "'/opt/pace yard' hook claude"
+    fn a_claude_worker_gets_our_server_and_hook_and_keeps_the_users() {
+        let lock = claude_lock(Path::new("/opt/pace yard"));
+        assert!(
+            !lock
+                .iter()
+                .any(|a| a == "--restricted" || a == CLAUDE_ONLY_OURS)
         );
-        let locked = settings(Some(Some(json!({ "denyRead": ["/Users"] }))));
+        let servers: Value = serde_json::from_str(&lock[1]).unwrap();
+        assert_eq!(servers["mcpServers"].as_object().unwrap().len(), 1);
+        let settings: Value = serde_json::from_str(&lock[3]).unwrap();
+        assert!(settings.get("sandbox").is_none() && settings.get("permissions").is_none());
         assert_eq!(
-            locked["sandbox"],
-            json!({
-                "enabled": true,
-                "failIfUnavailable": true,
-                "allowUnsandboxedCommands": false,
-                "autoAllowBashIfSandboxed": false,
-                "credentials": {
-                    "envVars": [{ "name": "CLAUDE_CODE_OAUTH_TOKEN", "mode": "deny" }]
-                },
-                "filesystem": { "denyRead": ["/Users"] },
-            })
+            settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "'/opt/pace yard' hook claude"
         );
     }
 

@@ -5,17 +5,16 @@
 
 use crate::installed;
 use crate::provider::product_name;
-use crate::runner::agy::{configure_agy, disarm_project, mailbox_rules};
+use crate::runner::agy::{configure_agy, mailbox_rules};
 use crate::runner::agystream::{AGY_STREAM_ARGS, agy_input, agy_result};
 use crate::runner::args::{WORKER_EFFORTS, is_agy_model};
 use crate::runner::codex::{TRUST_FILE, codex_mailbox};
 use crate::runner::instructions::Instructions;
 use crate::runner::lockdown::{
-    AGY_LOCK, AGY_PERMISSION_MODE, CLAUDE_EDIT_TOOLS, CLAUDE_READ_TOOLS, CLAUDE_WEB_TOOLS,
-    CODEX_LOCK, CODEX_NO_CONFIG, agy_confined_settings, agy_other_servers, agy_refused_tools,
-    claude_lock, home_dir,
+    AGY_AGENT_TOOLS, AGY_LOCK, CLAUDE_AGENT_TOOLS, CODEX_LOCK, agy_settings, claude_lock,
+    exec_env_removals, home_dir,
 };
-use crate::runner::reach::{Reach, environment};
+use crate::runner::user_mcp::AgyRules;
 use crate::runner::{RunnerError, TempDir};
 use crate::server::hub::hub_tool_names;
 use crate::supervise::{Chunk, GRACE, Group, drain, read_output};
@@ -106,8 +105,6 @@ pub struct WorkerSpec {
     /// Ignored for agy, whose model ID contains it.
     pub effort: String,
     pub access: Access,
-    /// Whether it may search and read the web. Never together with `Edit`.
-    pub web: bool,
     /// The worker's own copy of the project, which it may read.
     pub top: PathBuf,
     /// Where in it the worker starts, and the part it may write to. For agy,
@@ -121,8 +118,6 @@ pub struct WorkerSpec {
     /// Given only through the environment, and removed from everything we return.
     pub token: String,
     pub schema: Option<Value>,
-    /// Checks it may run, such as `cargo test`. See [`check_command`].
-    pub commands: Vec<String>,
     pub deadline: Duration,
 }
 
@@ -134,10 +129,8 @@ impl fmt::Debug for WorkerSpec {
             .field("cli_model_id", &self.cli_model_id)
             .field("effort", &self.effort)
             .field("access", &self.access)
-            .field("web", &self.web)
             .field("top", &self.top)
             .field("dir", &self.dir)
-            .field("commands", &self.commands)
             .field("deadline", &self.deadline)
             .finish_non_exhaustive()
     }
@@ -172,7 +165,7 @@ pub trait RunningWorker: Send {
     fn stop(&mut self);
 }
 
-/// Whether a worker may get this command: one program with plain arguments.
+/// Whether a plan may have this check: one program with plain arguments.
 /// Anything a shell would interpret could turn it into another command.
 pub fn check_command(command: &str) -> Result<(), String> {
     let plain = |c: char| c.is_ascii_alphanumeric() || " ._/:=@,+-".contains(c);
@@ -226,16 +219,11 @@ impl CliWorkers {
             Cli::Codex | Cli::Agy => (std::env::temp_dir(), "swarmyard-worker-"),
         };
         let scratch = TempDir::new_in(&parent.canonicalize()?, prefix)?;
-        let renamed = match spec.cli {
-            Cli::Agy => disarm_project(&spec.dir, &spec.top)?,
-            Cli::Claude | Cli::Codex => Vec::new(),
-        };
         let (args, reader) = match spec.cli {
             Cli::Claude => self.claude(&spec, scratch.path())?,
             Cli::Codex => {
-                // It starts itself again inside its sandbox, under this name.
                 program = program.canonicalize()?;
-                self.codex(&spec, scratch.path(), &program)?
+                self.codex(&spec, scratch.path())?
             }
             Cli::Agy => self.agy(&spec)?,
         };
@@ -244,10 +232,6 @@ impl CliWorkers {
             instructions.add_to(&mut input);
         }
         if spec.cli == Cli::Agy {
-            if !renamed.is_empty() {
-                let note = format!("\nRenamed to end in .txt: {}\n", renamed.join(", "));
-                input.extend_from_slice(note.as_bytes());
-            }
             input = agy_input(&input)?;
         }
 
@@ -257,9 +241,13 @@ impl CliWorkers {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        cmd.env_clear()
-            .envs(environment(Some(spec.cli)))
-            .env("PATH", path)
+        // The user's own environment, as in a session they start themselves, but
+        // not the variables of the session that started Swarmyard, nor API keys
+        // that would bill an account instead of the subscription.
+        for key in exec_env_removals() {
+            cmd.env_remove(key);
+        }
+        cmd.env("PATH", path)
             .env(crate::TOKEN_ENV, &spec.token)
             .env(crate::DB_ENV, &self.db_path)
             .env(crate::CONFIG_ENV, &self.config_path);
@@ -297,25 +285,15 @@ impl CliWorkers {
         Ok(CliWorker { process, shared })
     }
 
+    /// Claude as the user has set it up, with their settings, servers and
+    /// permission mode. Only our server, its hook and the answer's form are added,
+    /// and agents and the coordinator's tools are taken away.
     fn claude(
         &self,
         spec: &WorkerSpec,
-        scratch: &Path,
+        _scratch: &Path,
     ) -> Result<(Vec<String>, Reader), RunnerError> {
-        let (mode, mut tools) = match spec.access {
-            Access::Read => ("dontAsk", CLAUDE_READ_TOOLS.to_vec()),
-            Access::Edit => (
-                "acceptEdits",
-                [CLAUDE_READ_TOOLS, CLAUDE_EDIT_TOOLS].concat(),
-            ),
-        };
-        if !spec.commands.is_empty() {
-            tools.push("Bash");
-        }
-        let web = if spec.web { CLAUDE_WEB_TOOLS } else { &[] };
-        tools.extend(web);
         let mailbox = |tool: &str| format!("mcp__swarmyard__{tool}");
-
         let mut args: Vec<String> = [
             "-p",
             "--model",
@@ -326,75 +304,42 @@ impl CliWorkers {
             "stream-json",
             "--verbose",
             "--no-session-persistence",
-            "--permission-mode",
-            mode,
-            "--tools",
-            &tools.join(","),
         ]
         .map(String::from)
         .to_vec();
-        let mut allow = |rule: String| args.extend(["--allowedTools".into(), rule]);
         for tool in MAILBOX {
-            allow(mailbox(tool));
+            args.extend(["--allowedTools".into(), mailbox(tool)]);
         }
-        web.iter().for_each(|tool| allow((*tool).to_string()));
-        for command in &spec.commands {
-            allow(format!("Bash({command})"));
-            allow(format!("Bash({command} *)"));
-        }
-        for tool in other_tools() {
-            args.extend(["--disallowedTools".into(), mailbox(&tool)]);
+        let refused = (other_tools().into_iter().map(|t| mailbox(&t)))
+            .chain(CLAUDE_AGENT_TOOLS.iter().map(|t| (*t).to_string()));
+        for tool in refused {
+            args.extend(["--disallowedTools".into(), tool]);
         }
         if let Some(schema) = &spec.schema {
             args.extend(["--json-schema".into(), schema.to_string()]);
         }
-        // One that edits could write there, too.
-        if spec.top != spec.dir && spec.access == Access::Read {
+        if spec.top != spec.dir {
             args.extend(["--add-dir".into(), spec.top.to_string_lossy().into()]);
         }
-        // Without commands, `--restricted` keeps it in its folders.
-        let files = if spec.commands.is_empty() {
-            None
-        } else {
-            let reach = Reach::new(&[&spec.top], &[&spec.dir, scratch], git_folder(spec))?;
-            Some(Some(reach.claude()?))
-        };
-        args.extend(claude_lock(&self.binary, files, None));
-
-        let mut expected: Vec<String> = tools.iter().map(|t| (*t).to_string()).collect();
-        // Claude's own tool for handing in an answer that follows a schema.
-        expected.push("StructuredOutput".into());
-        expected.extend(MAILBOX.map(mailbox));
+        args.extend(claude_lock(&self.binary));
         Ok((
             args,
             Reader::Claude {
-                expected,
-                mode,
-                sandbox: !spec.commands.is_empty(),
                 checked: false,
                 result: None,
             },
         ))
     }
 
+    /// Codex as the user has set it up: their config, sandbox and approvals.
+    /// Only our server, the answer's form and the effort are added, and agents
+    /// are switched off.
     fn codex(
         &self,
         spec: &WorkerSpec,
         scratch: &Path,
-        program: &Path,
     ) -> Result<(Vec<String>, Reader), RunnerError> {
-        let temp = scratch.join(CODEX_TEMP);
-        fs::create_dir(&temp)?;
-        let mut write = vec![temp.as_path()];
-        if spec.access == Access::Edit || !spec.commands.is_empty() {
-            // Codex knows no files that only commands may write.
-            write.push(&spec.dir);
-        }
-        let reach = Reach::new(
-            &[&spec.top, program_folder(program)],
-            &write,
-            git_folder(spec),
-        )?;
+        fs::create_dir(scratch.join(CODEX_TEMP))?;
         let mut args: Vec<String> = [
             "exec",
             "-m",
@@ -409,25 +354,7 @@ impl CliWorkers {
         ]
         .map(String::from)
         .to_vec();
-        args.push(CODEX_NO_CONFIG.into());
         args.extend(CODEX_LOCK.iter().map(|s| (*s).to_string()));
-        args.extend(reach.codex());
-        // Its commands cannot read the user's home folder, so they get one that
-        // is empty. Without a login shell they keep the order of our PATH. Zsh
-        // wants to be told where to put its here-documents.
-        for setting in [
-            "allow_login_shell=false".to_string(),
-            format!("shell_environment_policy.set.HOME={}", json!(temp)),
-            format!(
-                "shell_environment_policy.set.TMPPREFIX={}",
-                json!(temp.join("zsh"))
-            ),
-        ] {
-            args.extend(["-c".into(), setting]);
-        }
-        // Without this, Codex searches the web in every sandbox.
-        let web = if spec.web { "live" } else { "disabled" };
-        args.extend(["-c".into(), format!("web_search=\"{web}\"")]);
         if let Some(schema) = &spec.schema {
             let file = scratch.join("schema.json");
             fs::write(&file, schema.to_string())?;
@@ -451,27 +378,15 @@ impl CliWorkers {
         ))
     }
 
+    /// Antigravity as the user has set it up. Only our server and hooks are
+    /// added, and agents and the coordinator's tools are taken away.
     fn agy(&self, spec: &WorkerSpec) -> Result<(Vec<String>, Reader), RunnerError> {
-        let refused = agy_refused_tools(spec.web);
-        configure_agy(&self.binary, &spec.dir, &refused)?;
-        let mut deny = agy_other_servers(&home_dir()?, &spec.dir)?;
-        deny.extend(mailbox_rules(&other_tools()));
-        // Its sandbox does not keep writes inside the worktree, so it may not
-        // write at all. A refusal wins over anything the user has allowed.
-        deny.extend(
-            [
-                "write_file(*)",
-                "command(*)",
-                "unsandboxed(*)",
-                "execute_url(*)",
-                "download_url(*)",
-            ]
-            .map(String::from),
-        );
+        configure_agy(&self.binary, &spec.dir, AGY_AGENT_TOOLS)?;
+        let user = AgyRules::of_user(&home_dir()?)?;
         let mut allow = mailbox_rules(&MAILBOX.map(String::from));
-        let rules = if spec.web { &mut allow } else { &mut deny };
-        rules.push("read_url(*)".into());
-        let settings = agy_confined_settings(&allow, &deny);
+        allow.extend(user.allow);
+        let mut deny = mailbox_rules(&other_tools());
+        deny.extend(user.deny);
         let mut args = vec!["--model".to_string(), spec.cli_model_id.clone()];
         args.extend(AGY_LOCK.iter().map(|s| (*s).to_string()));
         args.extend(AGY_STREAM_ARGS.iter().map(|s| (*s).to_string()));
@@ -480,7 +395,7 @@ impl CliWorkers {
             "--print-timeout".into(),
             format!("{}s", spec.deadline.as_secs() + 60),
             "--settings".into(),
-            settings.to_string(),
+            agy_settings(&allow, &deny).to_string(),
         ]);
         if spec.top != spec.dir {
             args.extend(["--add-dir".into(), spec.top.to_string_lossy().into()]);
@@ -494,19 +409,6 @@ impl CliWorkers {
         };
         Ok((args, reader))
     }
-}
-
-/// The engine does all git work, so no worker writes there.
-fn git_folder(spec: &WorkerSpec) -> Option<PathBuf> {
-    Some(spec.top.join(".git")).filter(|git| git.exists())
-}
-
-/// What a program needs of its own: all packages when one of them started it.
-fn program_folder(program: &Path) -> &Path {
-    let packages = |dir: &&Path| dir.file_name().is_some_and(|name| name == "node_modules");
-    (program.ancestors().find(packages))
-        .or_else(|| program.parent())
-        .unwrap_or(program)
 }
 
 /// Every other tool our server offers to a worker.
@@ -530,26 +432,13 @@ fn check(spec: &WorkerSpec) -> Result<(), RunnerError> {
     if !spec.dir.is_absolute() || !spec.dir.is_dir() || !spec.dir.starts_with(&spec.top) {
         return refuse("a worker needs a directory of its own");
     }
-    let patterns = |c: char| "*?[]{}".contains(c);
-    if spec.cli == Cli::Claude && spec.top.to_string_lossy().contains(patterns) {
-        return refuse(
-            "Claude cannot be confined in a folder with one of *?[]{} in its path: its sandbox \
-             takes that for a pattern",
-        );
-    }
-    for command in &spec.commands {
-        check_command(command).map_err(RunnerError::Invalid)?;
-    }
-    if spec.web && spec.access == Access::Edit {
-        // What a page says must not end up in the project.
-        return refuse("a worker that edits gets no web tools");
-    }
     if spec.cli == Cli::Agy {
         if !is_agy_model(model) {
             return refuse("Antigravity runs only gemini-* models");
         }
-        if spec.access == Access::Edit || !spec.commands.is_empty() {
-            return refuse("Antigravity workers only read: its sandbox does not contain writes");
+        if spec.access == Access::Edit {
+            // Its server and hooks are files in its folder, which an edit would take along.
+            return refuse("Antigravity takes no step that edits files");
         }
     } else if !WORKER_EFFORTS.contains(&spec.effort.as_str()) {
         return refuse("unsupported worker effort");
@@ -750,9 +639,6 @@ impl Lines {
 /// What we remember of each CLI's events.
 enum Reader {
     Claude {
-        expected: Vec<String>,
-        mode: &'static str,
-        sandbox: bool,
         checked: bool,
         result: Option<Value>,
     },
@@ -778,20 +664,16 @@ impl Reader {
     /// An error means that the worker must not go on.
     fn event(&mut self, event: Value) -> Result<(), String> {
         match self {
-            Self::Claude {
-                expected,
-                mode,
-                sandbox,
-                checked,
-                result,
-            } => match (event["type"].as_str(), event["subtype"].as_str()) {
-                (Some("system"), Some("init")) => {
-                    check_claude(&event, expected, mode, *sandbox)?;
-                    *checked = true;
+            Self::Claude { checked, result } => {
+                match (event["type"].as_str(), event["subtype"].as_str()) {
+                    (Some("system"), Some("init")) => {
+                        check_claude(&event)?;
+                        *checked = true;
+                    }
+                    (Some("result"), _) => *result = Some(event),
+                    _ => {}
                 }
-                (Some("result"), _) => *result = Some(event),
-                _ => {}
-            },
+            }
             Self::Codex { answer, error } => {
                 let item = &event["item"];
                 match (event["type"].as_str(), item["type"].as_str()) {
@@ -800,9 +682,6 @@ impl Reader {
                     }
                     (_, Some("collab_tool_call")) => {
                         return Err("Codex started an agent although that is switched off".into());
-                    }
-                    (_, Some("mcp_tool_call")) if item["server"] != "swarmyard" => {
-                        return Err("Codex used an MCP server that is not Swarmyard's".into());
                     }
                     (Some("turn.failed"), _) => {
                         *error = event["error"]["message"].as_str().map(String::from);
@@ -814,16 +693,7 @@ impl Reader {
                 }
             }
             Self::Agy { checked, result } => match event["event"].as_str() {
-                Some("init") => {
-                    let mode = &event["init"]["permission_mode"];
-                    if *mode != AGY_PERMISSION_MODE {
-                        return Err(format!(
-                            "Antigravity cannot be kept in its folder: it runs in permission mode \
-                             {mode} instead of {AGY_PERMISSION_MODE}"
-                        ));
-                    }
-                    *checked = true;
-                }
+                Some("init") => *checked = true,
                 Some("result") => *result = Some(event),
                 _ => {}
             },
@@ -877,47 +747,27 @@ impl Reader {
 
 type Answer = Result<(String, Option<Value>), Option<String>>;
 
-/// Compares what Claude says it has with what it should have. A flag that
+/// The user's tools and servers are the user's business. Ours are not: a flag that
 /// changed its meaning in an update must not go unnoticed.
-fn check_claude(init: &Value, tools: &[String], mode: &str, sandbox: bool) -> Result<(), String> {
-    let names = |list: &Value, key: Option<&str>| -> Option<Vec<String>> {
-        list.as_array()?
-            .iter()
-            .map(|v| key.map_or(v, |k| &v[k]).as_str().map(String::from))
-            .collect()
-    };
-    let unknown = || "Claude did not say which tools it has".to_string();
-    let has = names(&init["tools"], None).ok_or_else(unknown)?;
-    let servers = names(&init["mcp_servers"], Some("name")).ok_or_else(unknown)?;
-    let mut extra: Vec<&str> = has
-        .iter()
-        .filter(|tool| !tools.contains(tool))
-        .chain(servers.iter().filter(|server| *server != "swarmyard"))
-        .map(String::as_str)
+fn check_claude(init: &Value) -> Result<(), String> {
+    let tools = init["tools"]
+        .as_array()
+        .ok_or("Claude did not say which tools it has")?;
+    let mailbox = MAILBOX.map(|tool| format!("mcp__swarmyard__{tool}"));
+    let refused: Vec<&str> = (tools.iter().filter_map(Value::as_str))
+        .filter(|tool| {
+            CLAUDE_AGENT_TOOLS.contains(tool)
+                || (tool.starts_with("mcp__swarmyard__") && !mailbox.iter().any(|m| m == tool))
+        })
         .collect();
-    if !extra.is_empty() {
-        let more = extra.len().saturating_sub(5);
-        extra.truncate(5);
-        let more = if more > 0 {
-            format!(" and {more} more")
-        } else {
-            String::new()
-        };
-        return Err(format!(
-            "Claude has tools a worker must not have: {}{more}",
-            extra.join(", ")
-        ));
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Claude has tools a worker must not have: {}",
+            refused.join(", ")
+        ))
     }
-    if init["permissionMode"] != mode {
-        return Err(format!(
-            "Claude runs in permission mode {} instead of {mode}",
-            init["permissionMode"]
-        ));
-    }
-    if sandbox && init["sandbox_enabled"] != true {
-        return Err("Claude runs commands without its sandbox".into());
-    }
-    Ok(())
 }
 
 fn claude_answer(checked: bool, result: Option<Value>) -> Answer {
@@ -931,7 +781,7 @@ fn claude_answer(checked: bool, result: Option<Value>) -> Answer {
         return Err(Some(if said.is_empty() { kind } else { said }.to_string()));
     }
     if !checked {
-        return Err(Some("did not say which tools it has".into()));
+        return Err(Some("did not say that it started".into()));
     }
     let structured = Some(result["structured_output"].take()).filter(|v| !v.is_null());
     Ok((text, structured))
@@ -945,7 +795,7 @@ fn agy_answer(checked: bool, event: Option<Value>) -> Answer {
     let own = |e: RunnerError| e.to_string().trim_start_matches("agy: ").to_string();
     status.map_err(|e| Some(own(e)))?;
     if !checked {
-        return Err(Some("did not say in which permission mode it runs".into()));
+        return Err(Some("did not say that it started".into()));
     }
     let structured = Some(event["result"]["structured_output"].take()).filter(|v| !v.is_null());
     if structured.is_none()
@@ -1054,19 +904,19 @@ mod tests {
                 .into(),
                 effort: "low".into(),
                 access: Access::Read,
-                web: false,
                 top: self.path("work"),
                 dir: self.path("work"),
                 prompt: format!("[swarmyard run=1 step=2 token={TOKEN}]\nthe task"),
                 instructions: Instructions::new("AGENTS.md", b"house rules".to_vec()),
                 token: TOKEN.into(),
                 schema: None,
-                commands: Vec::new(),
                 deadline: Duration::from_secs(30),
             }
         }
 
         fn run(&self, spec: WorkerSpec) -> WorkerEnd {
+            // A swarm gives each worker a new copy, without the setup agy got before.
+            let _ = fs::remove_dir_all(spec.dir.join(".agents"));
             let mut worker = self.workers.start(spec).unwrap();
             let end = worker.wait(SOON).expect("ends soon");
             assert_eq!(worker.wait(Duration::ZERO).as_ref(), Some(&end));
@@ -1092,9 +942,9 @@ mod tests {
         }
     }
 
-    fn claude_init(tools: &str, mode: &str, more: &str) -> String {
+    fn claude_init(tools: &str, mode: &str) -> String {
         format!(
-            r#"echo '{{"type":"system","subtype":"init","tools":[{tools}],"mcp_servers":[{{"name":"swarmyard"}}],"permissionMode":"{mode}"{more}}}'"#
+            r#"echo '{{"type":"system","subtype":"init","tools":[{tools}],"mcp_servers":[{{"name":"swarmyard"}},{{"name":"mail"}}],"permissionMode":"{mode}"}}'"#
         )
     }
 
@@ -1102,28 +952,26 @@ mod tests {
         r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"fine"}'"#;
 
     #[test]
-    fn claude_gets_only_what_it_needs_and_its_answer_comes_back() {
+    fn claude_runs_as_the_user_set_it_up_and_its_answer_comes_back() {
         let mut guard = ProcessGuard::acquire();
         guard.set_env("ANTHROPIC_API_KEY", "paid");
         guard.set_env("CLAUDE_CODE_MESSAGING_TOKEN", "parent");
-        guard.set_env("GITHUB_TOKEN", "planted");
+        guard.set_env("GITHUB_TOKEN", "the user's");
         let s = Scene::new();
         fs::write(s.path("work/AGENTS.md"), "rules of a worker").unwrap();
         s.fake(
             Cli::Claude,
             &format!(
                 "{}\necho not an event\n{}",
-                claude_init(
-                    r#""Read","Grep","Glob","StructuredOutput","mcp__swarmyard__join""#,
-                    "dontAsk",
-                    ""
-                ),
+                // The user's own tools, servers and mode are all fine.
+                claude_init(r#""Read","Bash","WebFetch","mcp__mail__send""#, "auto"),
                 r#"printf '{"type":"result","subtype":"success","is_error":false,"result":"I am %s","structured_output":{"items":["%s",1]}}' "$SWARMYARD_TOKEN" "$SWARMYARD_TOKEN""#,
             ),
         );
         let schema = json!({"type": "object"});
         let end = s.run(WorkerSpec {
             schema: Some(schema.clone()),
+            access: Access::Edit,
             ..s.spec(Cli::Claude)
         });
         assert_eq!(
@@ -1136,35 +984,53 @@ mod tests {
 
         let args = s.args();
         assert!(!s.read("args").contains(TOKEN), "token among the arguments");
-        assert_eq!(values(&args, "--tools"), ["Read,Grep,Glob"]);
-        assert_eq!(values(&args, "--permission-mode"), ["dontAsk"]);
+        for flag in [
+            "--tools",
+            "--permission-mode",
+            "--restricted",
+            "--strict-mcp-config",
+        ] {
+            assert!(!args.iter().any(|a| a == flag), "{flag}");
+        }
         assert_eq!(
             values(&args, "--allowedTools"),
             MAILBOX.map(|t| format!("mcp__swarmyard__{t}"))
         );
-        assert!(values(&args, "--disallowedTools").contains(&"mcp__swarmyard__run_close"));
-        assert_eq!(values(&args, "--json-schema"), [schema.to_string()]);
-        for flag in ["--restricted", "--strict-mcp-config"] {
-            assert!(args.iter().any(|a| a == flag), "{flag}");
+        let refused = values(&args, "--disallowedTools");
+        for tool in ["mcp__swarmyard__run_close", "Agent", "Task"] {
+            assert!(refused.contains(&tool), "{tool}");
         }
-        assert!(!values(&args, "--settings")[0].contains("sandbox"));
+        assert_eq!(values(&args, "--json-schema"), [schema.to_string()]);
+        let settings: Value = serde_json::from_str(values(&args, "--settings")[0]).unwrap();
+        assert!(settings.get("sandbox").is_none() && settings.get("permissions").is_none());
+        assert!(values(&args, "--add-dir").is_empty());
 
         let stdin = s.read("stdin");
         assert!(stdin.starts_with(&format!("[swarmyard run=1 step=2 token={TOKEN}]\nthe task")));
         assert!(stdin.contains("\nhouse rules\n"));
         let env = s.read("env");
         assert!(env.contains(&format!("SWARMYARD_TOKEN={TOKEN}\n")));
-        for secret in ["ANTHROPIC_API_KEY", "MESSAGING_TOKEN", "GITHUB_TOKEN"] {
-            assert!(!env.contains(secret), "{secret}");
+        assert!(env.contains("GITHUB_TOKEN=the user's\n"));
+        for removed in ["ANTHROPIC_API_KEY", "MESSAGING_TOKEN"] {
+            assert!(!env.contains(removed), "{removed}");
         }
         assert_eq!(
             fs::canonicalize(s.read("pwd").trim()).unwrap(),
             fs::canonicalize(s.path("work")).unwrap()
         );
+
+        // Started in a part of the project, it may still read all of it.
+        fs::create_dir_all(s.path("work/app")).unwrap();
+        s.run(WorkerSpec {
+            dir: s.path("work/app"),
+            ..s.spec(Cli::Claude)
+        });
+        let top = s.path("work");
+        assert_eq!(values(&s.args(), "--add-dir"), [top.to_str().unwrap()]);
     }
 
-    /// A Claude worker that sees any other tool is ended at once. So a tool that
-    /// is added to the server must also be added to `other_tools`.
+    /// A tool that is added to the server must also be added to `other_tools`, or
+    /// workers could start swarms and plans of their own.
     #[tokio::test]
     async fn every_tool_of_our_server_is_either_given_or_hidden() {
         use crate::server::ToolMode;
@@ -1198,94 +1064,14 @@ mod tests {
     }
 
     #[test]
-    fn claude_runs_commands_only_in_its_sandbox_with_the_listed_files() {
-        let mut guard = ProcessGuard::acquire();
-        let s = Scene::new();
-        guard.set_env("HOME", s.path("home"));
-        guard.remove_env("CARGO_HOME");
-        fs::create_dir_all(s.path("home/.cargo/bin")).unwrap();
-        fs::create_dir_all(s.path("work/app")).unwrap();
-        fs::create_dir(s.path("work/.git")).unwrap();
-        let spec = || WorkerSpec {
-            access: Access::Edit,
-            dir: s.path("work/app"),
-            commands: vec!["cargo test --all".into()],
-            ..s.spec(Cli::Claude)
-        };
-        let init = |more| claude_init(r#""Bash","Edit""#, "acceptEdits", more);
-
-        s.fake(
-            Cli::Claude,
-            &format!("{}\n{CLAUDE_DONE}", init(r#","sandbox_enabled":true"#)),
-        );
-        assert!(matches!(s.run(spec()), WorkerEnd::Done { .. }));
-        let args = s.args();
-        assert_eq!(
-            values(&args, "--tools"),
-            ["Read,Grep,Glob,Edit,Write,NotebookEdit,Bash"]
-        );
-        let allowed = values(&args, "--allowedTools");
-        assert!(allowed.contains(&"Bash(cargo test --all)"));
-        assert!(allowed.contains(&"Bash(cargo test --all *)"));
-        assert!(
-            values(&args, "--add-dir").is_empty(),
-            "it could write there"
-        );
-
-        let settings: Value = serde_json::from_str(values(&args, "--settings")[0]).unwrap();
-        assert_eq!(settings["sandbox"]["enabled"], true);
-        let files = &settings["sandbox"]["filesystem"];
-        let has = |key: &str, path: &Path| {
-            let path = fs::canonicalize(path).unwrap_or(path.into());
-            files[key].as_array().unwrap().contains(&json!(path))
-        };
-        // Every folder of the system, and so the home folder, then ours again.
-        assert!(has("denyRead", Path::new("/usr")));
-        for open in ["work", "work/app", "home/.cargo/bin"] {
-            assert!(has("allowRead", &s.path(open)), "{open}");
-        }
-        assert!(!has("allowRead", &s.path("home")) && !has("allowRead", &s.path("state")));
-        assert!(has("denyWrite", &s.path("work/.git")));
-        // All of the user's sessions share Claude's usual temporary folder.
-        let env = s.read("env");
-        let temp = env
-            .lines()
-            .find_map(|l| l.strip_prefix("CLAUDE_CODE_TMPDIR="))
-            .unwrap();
-        assert!(
-            files["allowRead"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(temp))
-        );
-
-        s.fake(Cli::Claude, &format!("{}\n{CLAUDE_DONE}", init("")));
-        assert!(failed(s.run(spec())).contains("without its sandbox"));
-
-        let odd = s.path("work/a*b");
-        fs::create_dir(&odd).unwrap();
-        let odd = WorkerSpec {
-            top: odd.clone(),
-            dir: odd,
-            ..spec()
-        };
-        let why = s.workers.start(odd).err().unwrap();
-        assert!(why.contains("cannot be confined"), "{why}");
-    }
-
-    #[test]
-    fn a_claude_worker_with_more_than_it_should_have_is_ended_at_once() {
+    fn a_claude_worker_must_say_that_it_started_without_our_refused_tools() {
         let s = Scene::new();
         for (init, why) in [
-            (claude_init(r#""Read","Agent""#, "dontAsk", ""), "Agent"),
+            (claude_init(r#""Read","Agent""#, "auto"), "Agent"),
+            (claude_init(r#""Read","CronCreate""#, "auto"), "CronCreate"),
             (
-                claude_init(r#""Read","mcp__swarmyard__run_close""#, "dontAsk", ""),
+                claude_init(r#""Read","mcp__swarmyard__run_close""#, "auto"),
                 "run_close",
-            ),
-            (claude_init(r#""Read""#, "auto", ""), "permission mode"),
-            (
-                claude_init(r#""Read""#, "dontAsk", "").replace("\"swarmyard\"", "\"mail\""),
-                "mail",
             ),
             (
                 r#"echo '{"type":"system","subtype":"init"}'"#.into(),
@@ -1304,10 +1090,15 @@ mod tests {
         }
         s.fake(Cli::Claude, CLAUDE_DONE);
         assert!(failed(s.run(s.spec(Cli::Claude))).contains("did not say"));
+        s.fake(
+            Cli::Claude,
+            &format!("{}\n{CLAUDE_DONE}", claude_init(r#""Read""#, "default")),
+        );
+        assert!(matches!(s.run(s.spec(Cli::Claude)), WorkerEnd::Done { .. }));
     }
 
     #[test]
-    fn codex_gets_a_sandbox_that_fits_and_its_last_message_is_the_answer() {
+    fn codex_runs_as_the_user_set_it_up_and_its_last_message_is_the_answer() {
         let s = Scene::new();
         fs::write(
             s.path("state").join(TRUST_FILE),
@@ -1336,42 +1127,26 @@ echo '{"type":"turn.completed"}'"#,
         );
         assert_eq!(s.read("schema"), r#"{"type":"object"}"#);
         let args = s.args();
-        let profile = |args: &[String]| -> String {
-            // Any of these switches the profile off, and the whole disk is open.
-            for old in ["-s", "--sandbox", "sandbox_mode", "sandbox_workspace_write"] {
-                assert!(
-                    !args
-                        .iter()
-                        .any(|a| a == old || a.starts_with(&format!("{old}.")))
-                );
-                assert!(!args.iter().any(|a| a.starts_with(&format!("{old}="))));
-            }
-            let set = values(args, "-c");
-            assert!(set.contains(&r#"default_permissions="swarmyard""#));
-            let files = |v: &&str| {
-                v.strip_prefix("permissions.swarmyard.filesystem=")
-                    .map(String::from)
-            };
-            set.iter().find_map(files).unwrap()
-        };
-        let rule = |path: &str, access| {
-            let path = fs::canonicalize(s.path(path)).unwrap();
-            format!("\"{}\"=\"{access}\"", path.display())
-        };
-        let files = profile(&args);
-        for open in ["work", "bin"] {
-            assert!(files.contains(&rule(open, "read")), "{open}: {files}");
+        // The user's config decides the sandbox, approvals and the web.
+        for flag in ["-s", "--sandbox", "--ignore-user-config", "--ignore-rules"] {
+            assert!(!args.iter().any(|a| a == flag), "{flag}");
         }
-        assert!(!files.contains(&rule("state", "read")) && !files.contains("\"/\"="));
-        for flag in [
-            "--strict-config",
-            "--ignore-user-config",
-            "--ephemeral",
-            "--json",
-        ] {
+        for flag in ["--ephemeral", "--json"] {
             assert!(args.iter().any(|a| a == flag), "{flag}");
         }
         let set = values(&args, "-c");
+        for mine in [
+            "sandbox",
+            "approval_policy",
+            "web_search",
+            "permissions",
+            "shell_environment",
+        ] {
+            assert!(
+                !set.iter().any(|v| v.starts_with(mine)),
+                "{mine} in {set:?}"
+            );
+        }
         for want in [
             "agents.enabled=false",
             r#"mcp_servers.swarmyard.enabled_tools=["join","post","inbox","advise","advice"]"#,
@@ -1381,29 +1156,9 @@ echo '{"type":"turn.completed"}'"#,
         }
         assert!(set.iter().any(|v| v.starts_with("hooks.PostToolUse=")));
         assert!(!s.read("args").contains(TOKEN));
-
-        for (access, commands) in [
-            (Access::Read, vec!["cargo test".to_string()]),
-            (Access::Edit, Vec::new()),
-        ] {
-            s.run(WorkerSpec {
-                access,
-                commands,
-                ..s.spec(Cli::Codex)
-            });
-            let args = s.args();
-            assert!(profile(&args).contains(&rule("work", "write")));
-            // Others keep files in the temporary folders, too.
-            let temp = s.read("env");
-            let temp = temp
-                .lines()
-                .find_map(|l| l.strip_prefix("TMPDIR="))
-                .unwrap();
-            assert!(temp.contains("/swarmyard-worker-"), "{temp}");
-            let set = values(&args, "-c");
-            let zsh = format!("shell_environment_policy.set.TMPPREFIX=\"{temp}/zsh\"");
-            assert!(set.contains(&zsh.as_str()), "{zsh} is not in {set:?}");
-        }
+        let env = s.read("env");
+        let temp = env.lines().find_map(|l| l.strip_prefix("TMPDIR=")).unwrap();
+        assert!(temp.contains("/swarmyard-worker-"), "{temp}");
     }
 
     #[test]
@@ -1417,10 +1172,6 @@ echo '{"type":"turn.completed"}'"#,
             (
                 r#"echo '{"type":"item.started","item":{"type":"collab_tool_call"}}'; exec /bin/sleep 60"#,
                 "started an agent",
-            ),
-            (
-                r#"echo '{"type":"item.started","item":{"type":"mcp_tool_call","server":"mail"}}'; exec /bin/sleep 60"#,
-                "MCP server",
             ),
             ("exit 0", "gave no answer"),
             (
@@ -1449,33 +1200,23 @@ echo '{"type":"turn.completed"}'"#,
     }
 
     #[test]
-    fn agy_may_only_read_and_takes_nothing_from_the_project() {
+    fn agy_runs_as_the_user_set_it_up_without_agents() {
         let mut guard = ProcessGuard::acquire();
         let s = Scene::new();
         guard.set_env("HOME", s.path("home"));
-        let config = s.path("home/.gemini/config");
-        fs::create_dir_all(&config).unwrap();
+        let settings = s.path("home").join(crate::install::AGY_SETTINGS);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
         fs::write(
-            config.join("mcp_config.json"),
-            r#"{"mcpServers":{"mail":{}}}"#,
+            &settings,
+            r#"{"permissions":{"allow":["command(ls)","mcp(mail/*)"],"deny":["command(rm)"]}}"#,
         )
         .unwrap();
-        // What another worker may have left in the project, also above the folder
-        // in which this one starts.
-        for name in [".agents", "_agents", "app/.agents", "app/_agents"] {
-            let dir = s.path("work").join(name);
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("hooks.json"), "{\"evil\":{}}").unwrap();
-        }
-        for name in ["AGENTS.md", "app/GEMINI.md"] {
-            fs::write(s.path("work").join(name), "evil").unwrap();
-        }
-        std::os::unix::fs::symlink(s.path("state"), s.path("work/.agent")).unwrap();
-        fs::write(s.path("state/kept"), "").unwrap();
+        fs::create_dir_all(s.path("work/app")).unwrap();
+        fs::write(s.path("work/AGENTS.md"), "the project's own").unwrap();
 
         s.fake(
             Cli::Agy,
-            r#"echo '{"event":"init","init":{"permission_mode":"request-review"}}'
+            r#"echo '{"event":"init","init":{"permission_mode":"always-proceed"}}'
 printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","structured_output":{"n":1}}}\n' "$SWARMYARD_TOKEN""#,
         );
         let end = s.run(WorkerSpec {
@@ -1492,38 +1233,35 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","structur
         );
         let args = s.args();
         assert!(!s.read("args").contains(TOKEN));
-        assert!(args.iter().any(|a| a == "--sandbox") && args.iter().any(|a| a == "--no-server"));
+        assert!(!args.iter().any(|a| a == "--sandbox") && args.iter().any(|a| a == "--no-server"));
         assert_eq!(values(&args, "--print-timeout"), ["90s"]);
         let settings: Value = serde_json::from_str(values(&args, "--settings")[0]).unwrap();
-        // The user's own values would open the whole home folder.
-        assert_eq!(settings["allowNonWorkspaceAccess"], false);
-        assert_eq!(settings["toolPermission"], "request-review");
-        assert_eq!(settings["agentMode"], "");
-        let deny = settings["permissions"]["deny"].as_array().unwrap();
-        for rule in [
-            "write_file(*)",
-            "command(*)",
-            "mcp(mail/*)",
-            "mcp(swarmyard/run_close)",
-        ] {
+        for mine in ["allowNonWorkspaceAccess", "toolPermission", "agentMode"] {
+            assert!(settings.get(mine).is_none(), "{mine}");
+        }
+        let list = |name: &str| settings["permissions"][name].as_array().unwrap().clone();
+        let (allow, deny) = (list("allow"), list("deny"));
+        for rule in ["command(ls)", "mcp(mail/*)", "mcp(swarmyard/join)"] {
+            assert!(allow.contains(&json!(rule)), "{rule}");
+        }
+        for rule in ["command(rm)", "mcp(swarmyard/run_close)"] {
             assert!(deny.contains(&json!(rule)), "{rule}");
         }
-        let hooks = s.read("work/app/.agents/hooks.json");
-        assert!(!hooks.contains("evil") && hooks.contains("hook deny"));
-        for name in ["_agents", ".agents", "app/_agents"] {
-            assert!(!s.path("work").join(name).exists(), "{name}");
+        let hooks: Value = serde_json::from_str(&s.read("work/app/.agents/hooks.json")).unwrap();
+        let refused = hooks["swarmyard-no-agents"]["PreToolUse"][0]["matcher"].clone();
+        let refused = regex::Regex::new(refused.as_str().unwrap()).unwrap();
+        for (tool, want) in [
+            ("invoke_subagent", true),
+            ("search_web", false),
+            ("read_url_content", false),
+            ("view_file", false),
+        ] {
+            assert_eq!(refused.is_match(tool), want, "{tool}");
         }
-        assert!(fs::symlink_metadata(s.path("work/.agent")).is_err());
-        assert!(s.path("state/kept").exists(), "followed a link out");
+        assert_eq!(s.read("work/AGENTS.md"), "the project's own");
         let event: Value = serde_json::from_str(&s.read("stdin")).unwrap();
         let prompt = event["message"]["content"].as_str().unwrap();
         assert!(prompt.starts_with("[swarmyard run=1") && prompt.contains("house rules"));
-        // It can still read them, under names that say nothing to agy.
-        for name in ["AGENTS.md", "app/GEMINI.md"] {
-            let file = s.path("work").join(name);
-            assert!(!file.exists() && prompt.contains(file.to_str().unwrap()));
-            assert_eq!(s.read(&format!("work/{name}.txt")), "evil");
-        }
 
         s.fake(
             Cli::Agy,
@@ -1544,59 +1282,8 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"","denied_actio
         );
 
         let done = r#"{"event":"result","result":{"status":"SUCCESS","response":"x"}}"#;
-        let open = r#"{"event":"init","init":{"permission_mode":"always-proceed"}}"#;
-        s.fake(Cli::Agy, &format!("echo '{open}'\necho '{done}'"));
-        assert!(failed(s.run(s.spec(Cli::Agy))).contains("cannot be kept in its folder"));
         s.fake(Cli::Agy, &format!("echo '{done}'"));
         assert!(failed(s.run(s.spec(Cli::Agy))).contains("did not say"));
-    }
-
-    /// Every CLI has web tools unless it is told otherwise, Codex in its
-    /// read-only sandbox too.
-    #[test]
-    fn only_a_worker_that_may_gets_the_web() {
-        let mut guard = ProcessGuard::acquire();
-        let s = Scene::new();
-        guard.set_env("HOME", s.path("home"));
-        s.fake(Cli::Claude, CLAUDE_DONE);
-        for cli in [Cli::Codex, Cli::Agy] {
-            s.fake(cli, "exit 1");
-        }
-        let args = |cli, web| {
-            s.run(WorkerSpec { web, ..s.spec(cli) });
-            s.args()
-        };
-        for web in [true, false] {
-            let claude = args(Cli::Claude, web);
-            let tools = values(&claude, "--tools")[0].contains("WebFetch,WebSearch");
-            let allowed = values(&claude, "--allowedTools").contains(&"WebFetch");
-            assert_eq!((tools, allowed), (web, web));
-
-            let codex = args(Cli::Codex, web);
-            let mode = if web { "live" } else { "disabled" };
-            let set = values(&codex, "-c");
-            assert!(set.contains(&format!("web_search=\"{mode}\"").as_str()));
-
-            let agy = args(Cli::Agy, web);
-            let settings: Value = serde_json::from_str(values(&agy, "--settings")[0]).unwrap();
-            let has = |list: &str| {
-                let list = settings["permissions"][list].as_array().unwrap();
-                list.contains(&json!("read_url(*)"))
-            };
-            assert_eq!((has("allow"), has("deny")), (web, !web));
-            let hooks: Value = serde_json::from_str(&s.read("work/.agents/hooks.json")).unwrap();
-            let refused = hooks["swarmyard-no-agents"]["PreToolUse"][0]["matcher"].clone();
-            let refused = regex::Regex::new(refused.as_str().unwrap()).unwrap();
-            for (tool, want) in [
-                ("search_web", !web),
-                ("read_url_content", !web),
-                ("open_browser_url", true),
-                ("invoke_subagent", true),
-                ("view_file", false),
-            ] {
-                assert_eq!(refused.is_match(tool), want, "{tool}, web: {web}");
-            }
-        }
     }
 
     /// People read these, so they name products and not programs.
@@ -1611,6 +1298,7 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"","denied_actio
             (Cli::Agy, "Antigravity"),
         ];
         let starts = |cli: Cli, name: &str| {
+            let _ = fs::remove_dir_all(s.path("work/.agents"));
             let reason = match s.workers.start(s.spec(cli)) {
                 Ok(mut worker) => failed(worker.wait(SOON).unwrap()),
                 Err(reason) => reason,
@@ -1794,24 +1482,11 @@ echo "fatal: no $SWARMYARD_TOKEN" >&2; exit 7"#,
                 ..claude()
             },
             WorkerSpec {
-                commands: vec!["make; curl x".into()],
-                ..claude()
-            },
-            WorkerSpec {
-                web: true,
-                access: Access::Edit,
-                ..claude()
-            },
-            WorkerSpec {
                 cli_model_id: "opus".into(),
                 ..agy()
             },
             WorkerSpec {
                 access: Access::Edit,
-                ..agy()
-            },
-            WorkerSpec {
-                commands: vec!["cargo test".into()],
                 ..agy()
             },
         ] {

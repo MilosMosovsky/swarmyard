@@ -5,8 +5,7 @@ use crate::hub::Agent;
 use crate::runner::agystream::{agy_prompt, agy_result};
 use crate::runner::codex::create_dir_all_0700;
 use crate::runner::lockdown::{
-    AGY_AGENT_TOOLS, AGY_INSTRUCTIONS, AGY_PROJECT_DIRS, agy_other_servers, agy_settings,
-    exec_env_removals, home_dir,
+    AGY_AGENT_TOOLS, agy_other_servers, agy_settings, exec_env_removals, home_dir,
 };
 use crate::runner::user_mcp::AgyRules;
 use crate::runner::{CommandSpec, Runner, RunnerError, hook_command};
@@ -227,35 +226,6 @@ impl Runner {
             _ => Ok(()),
         }
     }
-}
-
-/// Takes away what agy would load by itself from the copy of a project: hooks,
-/// plugins and servers, which it runs outside its sandbox, and files with
-/// instructions. Another worker may have written them. Goes from `dir` up to
-/// `top`, and returns the names of files that got another one, for the worker.
-pub(crate) fn disarm_project(dir: &Path, top: &Path) -> Result<Vec<String>, RunnerError> {
-    let mut renamed = Vec::new();
-    let missing = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
-    for folder in dir.ancestors().take_while(|f| f.starts_with(top)) {
-        // A link in it must not lead us to a folder of the user.
-        let root = Dir::open_ambient_dir(folder, ambient_authority())?;
-        for name in AGY_PROJECT_DIRS {
-            let removed = match root.symlink_metadata(name) {
-                Ok(meta) if meta.is_dir() => root.remove_dir_all(name),
-                Ok(_) => root.remove_file(name),
-                Err(e) => Err(e),
-            };
-            removed.or_else(|e| if missing(&e) { Ok(()) } else { Err(e) })?;
-        }
-        for name in AGY_INSTRUCTIONS {
-            match root.rename(name, &root, format!("{name}.txt")) {
-                Ok(()) => renamed.push(folder.join(name).to_string_lossy().into_owned()),
-                Err(e) if missing(&e) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-    Ok(renamed)
 }
 
 /// Writes the mailbox's server, hook and skill, and the hook that keeps agy from

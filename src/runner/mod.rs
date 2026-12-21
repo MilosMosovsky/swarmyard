@@ -6,8 +6,7 @@ pub mod agystream;
 pub mod args;
 pub mod codex;
 pub(crate) mod instructions;
-mod lockdown;
-pub(crate) mod reach;
+pub(crate) mod lockdown;
 mod user_mcp;
 pub mod worker;
 
@@ -18,7 +17,6 @@ use crate::config::{Config, ConfigError};
 use crate::hub::Agent;
 use crate::pace::Assignment;
 use crate::provider::codex::CodexError;
-use crate::runner::user_mcp::{ClaudeHome, CodexUser};
 use regex::Regex;
 use std::fs;
 use std::future::Future;
@@ -347,54 +345,23 @@ impl Runner {
             "claude" => {
                 worker.push("--allowedTools".into());
                 worker.push("mcp__swarmyard".into());
-                let runs_commands = args::last_value(&worker, &["--tools"])
-                    .is_some_and(|tools| tools.split(',').any(|t| t == "Bash"));
-                let servers = if self.user_mcp {
-                    let home = ClaudeHome::new(
-                        &lockdown::home_dir()?,
-                        std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
-                    );
-                    user_mcp::claude_servers(&home, Path::new("."), &self.state_dir())?
-                } else {
-                    None
-                };
-                // In these two modes nobody would answer for a server. Another one
-                // is what the caller asked for.
-                if servers.as_ref().is_some_and(|s| s.auto)
-                    && let Some(at) = worker.iter().rposition(|a| a == "--permission-mode")
-                    && (worker[at + 1] == "acceptEdits"
-                        || !args.iter().any(|a| a.starts_with("--permission-mode")))
-                {
-                    worker[at + 1] = "auto".into();
+                for tool in lockdown::CLAUDE_AGENT_TOOLS {
+                    worker.extend(["--disallowedTools".into(), (*tool).into()]);
                 }
-                worker.extend(lockdown::claude_lock(
-                    &self.binary,
-                    runs_commands.then_some(None),
-                    servers.as_ref(),
-                ));
+                worker.extend(lockdown::claude_lock(&self.binary));
+                if !self.user_mcp {
+                    worker.push(lockdown::CLAUDE_ONLY_OURS.into());
+                }
                 self.add_instructions(Path::new("."))?;
                 self.child(token, None, cli, &worker)
             }
             "codex" => {
-                let user = if self.user_mcp {
-                    let home = std::env::var_os("CODEX_HOME")
-                        .filter(|dir| !dir.is_empty())
-                        .map(PathBuf::from);
-                    let home = home.map_or_else(
-                        || Ok(lockdown::home_dir()?.join(".codex")),
-                        Ok::<_, RunnerError>,
-                    )?;
-                    Some(CodexUser::read(&home)?)
-                } else {
-                    None
-                };
-                let hooks = user.as_ref().map_or(&[][..], |u| &u.hooks);
-                let overrides = self.codex_overrides(hooks)?;
+                // The user's own hooks stay, as in a session they start themselves.
+                let overrides = self.codex_overrides(&[])?;
                 let dir = args::last_value(&worker, &["-C", "--cd"]).unwrap_or(".");
                 self.add_instructions(&PathBuf::from(dir))?;
-                match &user {
-                    Some(user) => worker.extend(user.args()),
-                    None => worker.push(lockdown::CODEX_NO_CONFIG.into()),
+                if !self.user_mcp {
+                    worker.push(lockdown::CODEX_NO_CONFIG.into());
                 }
                 worker.extend(overrides);
                 worker.push("-".into());
@@ -897,12 +864,10 @@ mod tests {
             let launch = |origin: &str, cli: &str, args: &[String]| {
                 let (mut r, _tmp, _out, _diag) = test_runner();
                 r.user_mcp = user_mcp;
-                let seen = Arc::new(Mutex::new((Vec::new(), None)));
+                let seen = Arc::new(Mutex::new(Vec::new()));
                 let keep = Arc::clone(&seen);
                 r.exec = Arc::new(move |spec, _, _, _| {
-                    let file = spec.args.iter().find(|a| a.ends_with("/servers.json"));
-                    let servers = file.map(|f| fs::read_to_string(f).unwrap());
-                    *keep.lock().unwrap() = (spec.args, servers);
+                    *keep.lock().unwrap() = spec.args;
                     Ok(ok_status())
                 });
                 let agent = worker_agent(1, "1", origin, "m", "m-1");
@@ -912,37 +877,28 @@ mod tests {
                 seen.lock().unwrap().clone()
             };
 
-            let (args, servers) = launch("anthropic", "claude", &[]);
-            assert_eq!(servers.is_some_and(|s| s.contains("docs")), user_mcp);
-            let allowed = args.iter().any(|a| a.contains(r#""allow":["mcp__docs"]"#));
-            assert_eq!(allowed, user_mcp);
-            let mode = |args: &[&str]| {
-                let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-                let (got, _) = launch("anthropic", "claude", &args);
-                args::last_value(&got, &["--permission-mode"])
-                    .unwrap()
-                    .to_string()
-            };
-            assert_eq!(mode(&[]), if user_mcp { "auto" } else { "dontAsk" });
-            let edit = mode(&["--permission-mode", "acceptEdits"]);
-            assert_eq!(edit, if user_mcp { "auto" } else { "acceptEdits" });
-            assert_eq!(mode(&["--permission-mode=dontAsk"]), "dontAsk");
-            assert_eq!(mode(&["--permission-mode", "plan"]), "plan");
-            assert!(args.iter().any(|a| a == "--restricted"));
-            assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+            // The user's servers, settings and mode, unless the caller names one.
+            let args = launch("anthropic", "claude", &[]);
+            let has = |args: &[String], want: &str| args.iter().any(|a| a == want);
+            assert_eq!(has(&args, "--strict-mcp-config"), !user_mcp);
+            assert!(!has(&args, "--restricted") && !has(&args, "--tools"));
+            assert!(args::last_value(&args, &["--permission-mode"]).is_none());
+            let args = launch("anthropic", "claude", &["--permission-mode=plan".into()]);
+            assert_eq!(
+                args::last_value(&args, &["--permission-mode"]),
+                Some("plan")
+            );
 
-            let (args, _) = launch("openai", "codex", &["exec".into()]);
-            let has = |want: &str| args.iter().any(|a| a == want);
-            assert_eq!(has("--ignore-user-config"), !user_mcp);
-            for kept in [
-                "notify=[]",
-                r#"hooks.state={"a.json:stop:0:0"={enabled=false,trusted_hash=""}}"#,
-                "sandbox_workspace_write.network_access=false",
-                "sandbox_workspace_write.writable_roots=[]",
-            ] {
-                assert_eq!(has(kept), user_mcp, "{kept}");
+            let args = launch("openai", "codex", &["exec".into()]);
+            assert_eq!(has(&args, "--ignore-user-config"), !user_mcp);
+            for mine in ["--ignore-rules", "-s", r#"approval_policy="never""#] {
+                assert!(!has(&args, mine), "{mine}");
             }
-            assert!(has("--ignore-rules") && has(r#"approval_policy="never""#));
+            // The user's own hooks stay trusted.
+            assert!(
+                !args.iter().any(|a| a.starts_with("hooks.state")),
+                "{args:?}"
+            );
         }
     }
 
@@ -1307,22 +1263,6 @@ mod tests {
             let (_, input) = record("codex", "openai", &["exec", flag, dir]);
             assert!(input.starts_with("input\n") && input.contains("\nother rules\n"));
         }
-    }
-
-    #[test]
-    fn a_claude_worker_that_may_run_commands_is_sandboxed() {
-        let mut guard = ProcessGuard::acquire();
-        let _repo = test_repo(&mut guard);
-        let sandboxed = |args: &[&str]| {
-            let (args, _) = record("claude", "anthropic", args);
-            let settings = args::last_value(&args, &["--settings"]).unwrap();
-            let settings: Value = serde_json::from_str(settings).unwrap();
-            settings["sandbox"]["enabled"] == true
-        };
-        assert!(!sandboxed(&[]));
-        assert!(!sandboxed(&["--permission-mode", "acceptEdits"]));
-        assert!(sandboxed(&["--allowedTools", "Bash(cargo test:*)"]));
-        assert!(sandboxed(&["--tools", "Read,Bash"]));
     }
 
     #[test]

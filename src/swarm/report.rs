@@ -155,8 +155,7 @@ pub(crate) fn render(
                     "" if none => "Not tested: the plan names no checks.".into(),
                     "" => "Not tested: the swarm ended before the checks.".into(),
                     tested => format!(
-                        "Run on the merged result, without network and without the files named at \
-                         the end:\n\n{tested}"
+                        "Run on the merged result, without the files named at the end:\n\n{tested}"
                     ),
                 });
             }

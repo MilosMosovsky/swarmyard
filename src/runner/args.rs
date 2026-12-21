@@ -2,13 +2,13 @@
 
 use crate::runner::RunnerError;
 use crate::runner::agystream::AGY_STREAM_ARGS;
-use crate::runner::lockdown::{
-    AGY_LOCK, CLAUDE_EDIT_TOOLS, CLAUDE_READ_TOOLS, CODEX_LOCK, is_claude_worker_tool,
-};
+use crate::runner::lockdown::{AGY_LOCK, CODEX_LOCK};
 use regex::Regex;
 use std::sync::OnceLock;
 
 pub(crate) const WORKER_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// What the caller may choose. Without a choice, the user's own settings count:
+/// a caller may narrow them, but not open more than they do. So
 /// `danger-full-access` is missing on purpose.
 const CODEX_SANDBOXES: &[&str] = &["read-only", "workspace-write"];
 /// `auto` and `bypassPermissions` are missing on purpose. `manual` is another
@@ -34,44 +34,6 @@ pub(crate) fn is_agy_model(id: &str) -> bool {
 pub(crate) fn last_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
     let at = args.iter().rposition(|a| names.contains(&a.as_str()))?;
     args.get(at + 1).map(String::as_str)
-}
-
-/// Splits a list of permission rules at commas and spaces, but not inside
-/// brackets, as in `Read,Bash(git diff *)`.
-fn rules(list: &str) -> Vec<&str> {
-    let mut depth = 0usize;
-    list.split(|c: char| {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        depth == 0 && (c == ',' || c.is_whitespace())
-    })
-    .filter(|rule| !rule.is_empty())
-    .collect()
-}
-
-/// The built-in tools a list names. Everything that is not for workers is an
-/// error, so that a caller does not wonder later why a tool was missing.
-fn claude_tools(list: &str, or_mailbox: bool) -> Result<Vec<&str>, RunnerError> {
-    let mut out = Vec::new();
-    for rule in rules(list) {
-        let name = rule.split('(').next().unwrap_or(rule);
-        if is_claude_worker_tool(name) {
-            out.push(name);
-        } else if !(or_mailbox
-            && (name == "mcp__swarmyard" || name.starts_with("mcp__swarmyard__")))
-        {
-            return Err(RunnerError::Invalid(
-                "a Claude worker can get Read, Grep, Glob, Edit, Write, NotebookEdit, Bash, \
-                 WebFetch and WebSearch; it has no agents, and for \
-                 other MCP servers your own Claude rules count"
-                    .into(),
-            ));
-        }
-    }
-    Ok(out)
 }
 
 /// Accepts only the options used for dispatch and constructs a fresh invocation so that
@@ -140,16 +102,12 @@ pub(crate) fn worker_args(
                 ));
             }
             out = vec!["--model".into(), model.into()];
-            switches = AGY_LOCK;
+            switches = &["--sandbox", "--no-server"];
             values = &["--print-timeout", "--mode", "--add-dir"];
         }
         _ => return Err(RunnerError::Invalid("unknown worker CLI".into())),
     }
 
-    let mut sandboxed = false;
-    let mut claude_mode = "dontAsk";
-    let mut claude_list: Option<Vec<&str>> = None;
-    let mut claude_named: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < slice.len() {
         let (flag, inline_val) = match slice[i].split_once('=') {
@@ -162,8 +120,8 @@ pub(crate) fn worker_args(
             break;
         }
         if switches.contains(&flag) && !inline {
-            // agy's are always set, below.
-            if cli != "agy" {
+            // agy's `--no-server` is always set, below.
+            if !AGY_LOCK.contains(&flag) {
                 out.push(flag.into());
             }
             i += 1;
@@ -218,42 +176,27 @@ pub(crate) fn worker_args(
                     ));
                 }
             }
-            "-s" | "--sandbox" => {
-                if !CODEX_SANDBOXES.contains(&value) {
-                    return Err(RunnerError::Invalid(
-                        "a Codex worker's sandbox is read-only or workspace-write".into(),
-                    ));
-                }
-                sandboxed = true;
+            "-s" | "--sandbox" if !CODEX_SANDBOXES.contains(&value) => {
+                return Err(RunnerError::Invalid(
+                    "a Codex worker's sandbox is read-only or workspace-write; without one, \
+                     your own config counts"
+                        .into(),
+                ));
             }
             "--effort" => {
                 if !WORKER_EFFORTS.contains(&value) {
                     return Err(RunnerError::Invalid("unsupported worker effort".into()));
                 }
             }
-            "--allowedTools" => {
-                if any_command_regex().is_match(value) {
-                    return Err(RunnerError::Invalid(
-                        "name the commands a Claude worker may run, such as Bash(go test:*)".into(),
-                    ));
-                }
-                claude_named.extend(claude_tools(value, true)?);
+            "--allowedTools" if any_command_regex().is_match(value) => {
+                return Err(RunnerError::Invalid(
+                    "name the commands a Claude worker may run, such as Bash(go test:*)".into(),
+                ));
             }
-            // These two are set once, below.
-            "--tools" => {
-                claude_list = Some(claude_tools(value, false)?);
-                i += 1;
-                continue;
-            }
-            "--permission-mode" => {
-                if !CLAUDE_PERMISSION_MODES.contains(&value) {
-                    return Err(RunnerError::Invalid(
-                        "unsupported Claude permission mode".into(),
-                    ));
-                }
-                claude_mode = value;
-                i += 1;
-                continue;
+            "--permission-mode" if !CLAUDE_PERMISSION_MODES.contains(&value) => {
+                return Err(RunnerError::Invalid(
+                    "unsupported Claude permission mode".into(),
+                ));
             }
             "--mode" if !AGY_MODES.contains(&value) => {
                 return Err(RunnerError::Invalid(
@@ -268,37 +211,10 @@ pub(crate) fn worker_args(
         i += 1;
     }
 
+    // Without a mode, sandbox or list of tools, the user's own settings count.
     match cli {
-        "claude" => {
-            // Without a list, a worker also gets agents; without a mode, the
-            // user's own, which may approve everything.
-            let tools = claude_list.unwrap_or_else(|| {
-                let mut tools = CLAUDE_READ_TOOLS.to_vec();
-                if claude_mode == "acceptEdits" {
-                    tools.extend(CLAUDE_EDIT_TOOLS);
-                }
-                for name in claude_named {
-                    if !tools.contains(&name) {
-                        tools.push(name);
-                    }
-                }
-                tools
-            });
-            out.extend([
-                "--permission-mode".into(),
-                claude_mode.into(),
-                "--tools".into(),
-                tools.join(","),
-            ]);
-        }
-        "codex" => {
-            // Codex would take it from the user's own config, which may be full
-            // access.
-            if !sandboxed {
-                out.extend(["-s".into(), "read-only".into()]);
-            }
-            out.extend(CODEX_LOCK.iter().map(|s| (*s).to_string()));
-        }
+        "claude" => {}
+        "codex" => out.extend(CODEX_LOCK.iter().map(|s| (*s).to_string())),
         _ => {
             out.extend(AGY_LOCK.iter().map(|s| (*s).to_string()));
             out.extend(AGY_STREAM_ARGS.iter().map(|s| (*s).to_string()));
@@ -317,26 +233,25 @@ mod tests {
     }
 
     #[test]
-    fn a_codex_worker_never_takes_the_sandbox_from_the_users_config() {
+    fn a_codex_worker_keeps_the_users_sandbox_unless_the_caller_names_one() {
         let sandbox = |args: &[&str]| {
             worker_args("codex", "gpt-6.2-sol", &s(args)).map(|out| {
                 let at = out.iter().position(|a| a == "-s" || a == "--sandbox");
-                out[at.expect("a sandbox flag") + 1].clone()
+                at.map(|at| out[at + 1].clone())
             })
         };
-        assert_eq!(sandbox(&["exec"]).unwrap(), "read-only");
-        assert_eq!(sandbox(&["exec", "-"]).unwrap(), "read-only");
+        assert_eq!(sandbox(&["exec"]).unwrap(), None);
+        assert_eq!(sandbox(&["exec", "-"]).unwrap(), None);
         for mode in ["read-only", "workspace-write"] {
-            assert_eq!(sandbox(&["exec", "-s", mode]).unwrap(), mode);
-            assert_eq!(
-                sandbox(&["exec", &format!("--sandbox={mode}")]).unwrap(),
-                mode
-            );
+            assert_eq!(sandbox(&["exec", "-s", mode]).unwrap().unwrap(), mode);
+            let inline = format!("--sandbox={mode}");
+            assert_eq!(sandbox(&["exec", &inline]).unwrap().unwrap(), mode);
         }
+        // A caller may narrow the user's config, not open it further.
         for args in [
             ["exec", "-s", "danger-full-access"].as_slice(),
             &["exec", "--sandbox=danger-full-access"],
-            &["exec", "-s", "read-only", "-s", "danger-full-access"],
+            &["exec", "-s", "everything"],
         ] {
             assert!(sandbox(args).is_err(), "{args:?}");
         }
@@ -346,7 +261,7 @@ mod tests {
     fn a_codex_worker_has_no_agents() {
         let got = worker_args("codex", "gpt-6.2-sol", &s(&["exec"])).unwrap();
         let has = |pair: [&str; 2]| got.windows(2).any(|w| w == pair);
-        assert!(got.iter().any(|a| a == "--ignore-rules"));
+        assert!(!got.iter().any(|a| a == "--ignore-rules"));
         assert!(has(["-c", "agents.enabled=false"]));
         assert!(has(["--disable", "multi_agent_v2"]));
         for args in [
@@ -363,23 +278,33 @@ mod tests {
     }
 
     #[test]
-    fn test_claude_worker_cannot_approve_every_command() {
-        let cases = [
-            ("Bash", false),
-            ("Read,Bash", false),
-            ("Read Bash Edit", false),
-            ("Bash(*)", false),
-            ("Bash(:*)", false),
-            ("*", false),
-            ("Bash(go test:*)", true),
-            ("Read,Bash(git diff *),Edit", true),
-        ];
-        for (value, ok) in cases {
-            let res = worker_args("claude", "opus", &s(&["--allowedTools", value]));
-            assert_eq!(res.is_ok(), ok, "{value:?}: expected ok={ok}, got {res:?}");
+    fn a_claude_worker_takes_the_tools_and_mode_it_is_given_or_the_users() {
+        let got = worker_args("claude", "opus", &[]).unwrap();
+        assert!(
+            !got.iter()
+                .any(|a| a == "--permission-mode" || a == "--tools")
+        );
+        for value in [
+            "Bash(go test:*)",
+            "Read,Bash(git diff *),Edit",
+            "mcp__mail__send",
+        ] {
+            let got = worker_args("claude", "opus", &s(&["--allowedTools", value])).unwrap();
+            assert_eq!(last_value(&got, &["--allowedTools"]), Some(value));
         }
+        for mode in ["acceptEdits", "plan", "dontAsk"] {
+            let got = worker_args("claude", "opus", &s(&["--permission-mode", mode])).unwrap();
+            assert_eq!(last_value(&got, &["--permission-mode"]), Some(mode));
+        }
+        // A caller may narrow the user's settings, not open them further.
         for args in [
-            s(&["--allowedTools=Bash"]),
+            s(&["--allowedTools", "Bash"]),
+            s(&["--allowedTools", "Read,Bash"]),
+            s(&["--allowedTools=*"]),
+            s(&["--allowedTools", "Bash(:*)"]),
+            s(&["--permission-mode", "auto"]),
+            s(&["--permission-mode=bypassPermissions"]),
+            s(&["--permission-mode", "anything"]),
             s(&["--allowed-tools", "Bash"]),
             s(&["--allowed-tools=Bash"]),
         ] {
@@ -400,56 +325,26 @@ mod tests {
             "json",
             "--no-session-persistence",
         ]);
-        let ends = |mode: &str, tools: &str, extra: &[&str]| {
+        let ends = |extra: &[&str]| {
             let mut v = base.clone();
             v.extend(s(extra));
-            v.extend(s(&["--permission-mode", mode, "--tools", tools]));
             v
         };
-        let read = "Read,Grep,Glob";
 
         let accepted: Vec<(Vec<String>, Vec<String>)> = vec![
-            (vec![], ends("dontAsk", read, &[])),
-            (
-                s(&["--model", "opus", "--model=opus"]),
-                ends("dontAsk", read, &[]),
-            ),
+            (vec![], ends(&[])),
+            (s(&["--model", "opus", "--model=opus"]), ends(&[])),
             (
                 s(&["--effort", "low", "--effort=xhigh", "--effort", "max"]),
-                ends(
-                    "dontAsk",
-                    read,
-                    &["--effort", "low", "--effort", "xhigh", "--effort", "max"],
-                ),
+                ends(&["--effort", "low", "--effort", "xhigh", "--effort", "max"]),
             ),
             (
                 s(&["--permission-mode", "plan", "--effort", "medium"]),
-                ends("plan", read, &["--effort", "medium"]),
+                ends(&["--permission-mode", "plan", "--effort", "medium"]),
             ),
             (
-                s(&["--permission-mode", "dontAsk", "--permission-mode=default"]),
-                ends("default", read, &[]),
-            ),
-            (
-                s(&["--permission-mode", "acceptEdits"]),
-                ends("acceptEdits", "Read,Grep,Glob,Edit,Write,NotebookEdit", &[]),
-            ),
-            (
-                s(&[
-                    "--allowedTools",
-                    "Read,Bash(git diff *),Bash(go test:*) WebFetch(domain:docs.rs)",
-                    "--allowedTools=mcp__swarmyard__join",
-                ]),
-                ends(
-                    "dontAsk",
-                    "Read,Grep,Glob,Bash,WebFetch",
-                    &[
-                        "--allowedTools",
-                        "Read,Bash(git diff *),Bash(go test:*) WebFetch(domain:docs.rs)",
-                        "--allowedTools",
-                        "mcp__swarmyard__join",
-                    ],
-                ),
+                s(&["--permission-mode=acceptEdits"]),
+                ends(&["--permission-mode", "acceptEdits"]),
             ),
             (
                 s(&[
@@ -462,23 +357,16 @@ mod tests {
                     "--json-schema",
                     r#"{"type":"object"}"#,
                 ]),
-                ends(
-                    "dontAsk",
+                ends(&[
+                    "--tools",
                     "",
-                    &[
-                        "--disallowedTools",
-                        "Write",
-                        "--add-dir",
-                        "/tmp/extra",
-                        "--json-schema",
-                        r#"{"type":"object"}"#,
-                    ],
-                ),
-            ),
-            (
-                // The list wins over what is merely allowed.
-                s(&["--tools=", "--tools", "Read,Grep", "--allowedTools", "Edit"]),
-                ends("dontAsk", "Read,Grep", &["--allowedTools", "Edit"]),
+                    "--disallowedTools",
+                    "Write",
+                    "--add-dir",
+                    "/tmp/extra",
+                    "--json-schema",
+                    r#"{"type":"object"}"#,
+                ]),
             ),
         ];
 
@@ -498,12 +386,8 @@ mod tests {
             s(&["--effort", r#""high""#]),
             s(&["--effort", ""]),
             s(&["--effort"]),
-            s(&["--permission-mode", "bypassPermissions"]),
-            s(&["--permission-mode=bypassPermissions"]),
-            s(&["--permission-mode", "auto"]),
             s(&["--permission-mode", ""]),
             s(&["--dangerously-skip-permissions"]),
-            s(&["--allow-dangerously-skip-permissions"]),
             s(&["--allowedTools", ""]),
             s(&["--allowedTools="]),
             s(&["--disallowedTools", ""]),
@@ -516,16 +400,6 @@ mod tests {
             s(&["--no-session-persistence"]),
             s(&["--mcp-config", r#"{"mcpServers":{}}"#]),
             s(&["--settings", "{}"]),
-            s(&["--restricted"]),
-            s(&["--tools", "default"]),
-            s(&["--tools", "Read,Agent"]),
-            s(&["--tools", "Task"]),
-            s(&["--tools", "Workflow Read"]),
-            s(&["--tools", "mcp__swarmyard"]),
-            s(&["--allowedTools", "Read,Agent(Explore)"]),
-            s(&["--allowedTools", "Skill"]),
-            s(&["--allowedTools", "mcp__mail__send"]),
-            s(&["--allowedTools", "mcp__swarmyardish"]),
             s(&["--", "--effort", "high"]),
         ];
 
@@ -543,16 +417,24 @@ mod tests {
             &s(&["-m", "gemini-4-neon-high", "--model=gemini-4-neon-high"]),
         )
         .expect("should accept planned gemini model");
-        let mut want = s(&["--model", "gemini-4-neon-high", "--sandbox", "--no-server"]);
-        want.extend(AGY_STREAM_ARGS.iter().map(|x| (*x).to_string()));
-        assert_eq!(got, want);
+        let stream = AGY_STREAM_ARGS.iter().map(|x| (*x).to_string());
+        let mut want = s(&["--model", "gemini-4-neon-high", "--no-server"]);
+        want.extend(stream.clone());
+        assert_eq!(got, want, "no sandbox unless the caller asks");
         let again = worker_args(
             "agy",
             "gemini-4-neon-high",
             &s(&["--sandbox", "--no-server"]),
         );
-        assert_eq!(again.unwrap(), want, "each lock flag appears once");
-        for (mode, ok) in [("accept-edits", true), ("plan", true), ("auto", false)] {
+        let mut sandboxed = s(&["--model", "gemini-4-neon-high", "--sandbox", "--no-server"]);
+        sandboxed.extend(stream);
+        assert_eq!(again.unwrap(), sandboxed, "each flag appears once");
+        for (mode, ok) in [
+            ("accept-edits", true),
+            ("plan", true),
+            ("auto", false),
+            ("x", false),
+        ] {
             for args in [s(&["--mode", mode]), s(&[&format!("--mode={mode}")])] {
                 let res = worker_args("agy", "gemini-4-neon-high", &args);
                 assert_eq!(res.is_ok(), ok, "{args:?}");

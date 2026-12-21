@@ -242,7 +242,6 @@ impl<'a> Engine<'a> {
         let checked = match place {
             Ok(place) => {
                 let place = checks::Place {
-                    top: &top,
                     dir: &place.dir,
                     temp: &temp,
                     search_path: &swarm.search_path,
@@ -624,19 +623,11 @@ impl<'a> Engine<'a> {
             let (top, dir) = (files.top.clone(), files.dir.clone());
             let notes = files.notes.clone();
             attempt.place = Some(files);
-            // Agy has no sandbox for commands, so it gets none.
-            let commands = if cli == Cli::Agy {
-                &[][..]
-            } else {
-                &self.plan.request.checks
-            };
-            let web = step.kind == "research" && !step.edits;
             let place = prompt::Place {
                 id: self.held.id,
                 agent: &self.agent(task),
                 empty: self.snapshot.empty,
-                commands,
-                web,
+                commands: &self.plan.request.checks,
                 changed: &changed,
                 notes: &notes,
                 top: &top,
@@ -651,14 +642,12 @@ impl<'a> Engine<'a> {
                 } else {
                     Access::Read
                 },
-                web,
                 top,
                 dir,
                 prompt,
                 instructions,
                 token: attempt.token.clone(),
                 schema: answer::schema(step.returns),
-                commands: commands.to_vec(),
                 deadline: Duration::from_millis(self.limits.worker_deadline_ms),
             })
         };
