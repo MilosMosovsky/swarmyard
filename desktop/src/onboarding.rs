@@ -13,7 +13,7 @@
 //! its own (`WORK`), never held while anything slow runs.
 
 use crate::swarm_view::{self, CliCheck};
-use crate::{live, popup, refresh, tray};
+use crate::{live, model_offer, popup, refresh, tray};
 use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -136,10 +136,13 @@ fn is_due(store: &Store) -> bool {
 }
 
 fn remember_in(store: &Store) -> Result<(), String> {
-    store
+    let first = store
         .claim_notification(KEY, Timestamp::now())
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if first {
+        model_offer::skip_news(store).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn remember() {

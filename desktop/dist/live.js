@@ -164,13 +164,16 @@ async function adopt() {
 }
 
 async function closeOffer(forGood) {
-  if (offerStep !== 'done') await invoke('offer_close', { id: offer.id, forGood });
+  if (offerStep !== 'done') await invoke('offer_close', { id: offer.id, forGood: forGood || isNews(offer) });
   offerStep = 'asked';
   offerError = '';
   // Another one may have come while this one was answered.
   offer = await bridge.core.invoke('offer_snapshot').catch(() => null);
   refresh();
 }
+
+// Nothing to answer: the model is in use already.
+const isNews = offer => !offer.changes.length;
 
 // What changes, a line for each place in the user's own lists.
 function replaced(changes) {
@@ -195,12 +198,13 @@ function replaced(changes) {
 function offerSection() {
   const done = offerStep === 'done';
   const running = offerStep === 'running';
+  const news = isNews(offer);
   const header = el('header');
   header.append(group('goal', providerLogo(offer.provider), group('copy',
-    el('span', 'title', done ? offer.name + ' is in use' : offer.known ? 'Suggested switch: ' + offer.name : offer.company + ' released ' + offer.name))));
+    el('span', 'title', done ? offer.name + ' is in use' : offer.known && !news ? 'Suggested switch: ' + offer.name : offer.company + ' released ' + offer.name.replace(/ (?=\d)/g, '\u00a0')))));
   if (!running) {
     const close = action('close', () => closeOffer(false));
-    close.setAttribute('aria-label', done ? 'Close' : 'Ask me later');
+    close.setAttribute('aria-label', done || news ? 'Close' : 'Ask me later');
     close.append(icon('cross'));
     header.append(close);
   }
@@ -209,7 +213,7 @@ function offerSection() {
   if (!done) body.append(...replaced(offer.changes));
   if (offerError) body.append(el('p', 'danger', offerError));
   const buttons = group('buttons');
-  if (done) buttons.append(Object.assign(action('primary', () => closeOffer(false)), { textContent: 'Got it' }));
+  if (done || news) buttons.append(Object.assign(action('primary', () => closeOffer(false)), { textContent: 'Got it' }));
   else {
     const yes = Object.assign(action('primary', adopt), { textContent: running ? 'Switching…' : 'Switch' });
     const no = Object.assign(action('link', () => closeOffer(true)), { textContent: 'No, keep mine' });

@@ -88,6 +88,8 @@ Each release brings the newest models in its default config. Your own config doe
 - **No, keep mine** changes nothing, and you are not asked about that model again.
 - Closing the card asks you again when the app starts the next time.
 
+Some models need no switch: Claude Code's `opus` and `sonnet` move to the newest version by themselves. Then the card only tells you, once.
+
 The card comes only when the provider is in use and its CLI offers the model to you. You can also ask your agent; the change is called `adopt_model`. What replaces what is in [`config/model-updates.json`](../config/model-updates.json). The choice of models uses benchmarks by [Artificial Analysis](https://artificialanalysis.ai/).
 
 ## Usage records

@@ -1,6 +1,6 @@
 //! The card that tells about a new model: what it would change in the user's own
-//! config, with yes and no. What replaces what comes with the release
-//! (`swarmyard::model_updates`), so an update of the app brings the question.
+//! config, with yes and no, or that it is in use already. Both come with the
+//! release (`swarmyard::model_updates`), so an update of the app brings the card.
 
 use crate::{config_view, live, tray};
 use jiff::Timestamp;
@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use swarmyard::config::{self, Config, ModelConfig};
 use swarmyard::config_edit::{self, ConfigEdit};
 use swarmyard::model_updates::{self, Offer};
-use swarmyard::store::{Store, default_db_path};
+use swarmyard::store::{Store, StoreError, default_db_path};
 use tauri::AppHandle;
 
 /// Closed without an answer: asked again when the app starts the next time.
@@ -31,7 +31,8 @@ fn current() -> Option<Offer> {
     first(&store, &cfg, &later, can_run)
 }
 
-/// The first update that is not answered yet and that the user's CLI can run.
+/// The first update that is not answered yet and that the user's CLI can run,
+/// then the first news that is not read yet.
 fn first(
     store: &Store,
     cfg: &Config,
@@ -39,13 +40,22 @@ fn first(
     can_run: impl Fn(&ModelConfig) -> bool,
 ) -> Option<Offer> {
     (model_updates::offers(cfg).into_iter())
+        .chain(model_updates::news(cfg))
         .filter(|o| !later.contains(&o.id))
         .filter(|o| matches!(store.is_claimed(&key(&o.id)), Ok(false)))
-        .find(|o| model_updates::find(&o.id).is_some_and(|u| can_run(u.new_model())))
+        .find(|o| o.is_news() || model_updates::find(&o.id).is_some_and(|u| can_run(u.new_model())))
 }
 
 fn key(id: &str) -> String {
     format!("model-update:{id}")
+}
+
+/// For who starts with this version: what it brings is not news to them.
+pub fn skip_news(store: &Store) -> Result<(), StoreError> {
+    for news in model_updates::all_news() {
+        store.claim_notification(&key(&news.id), Timestamp::now())?;
+    }
+    Ok(())
 }
 
 /// Whether the installed CLI has the model: an older CLI or a smaller plan may
@@ -135,6 +145,28 @@ kinds: {docs: standard}
 
         let at = Timestamp::now();
         store.claim_notification(&key(&offer.id), at).unwrap();
+        assert!(first(&store, &cfg, &none, |_| true).is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn news_is_told_once_and_not_to_new_users() {
+        let dir = std::env::temp_dir().join(format!("swarmyard-news-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config::from_yaml(config::DEFAULT_YAML, "test").unwrap();
+        let none = BTreeSet::new();
+        let store = Store::open(dir.join("old.db")).unwrap();
+        // An older CLI has no say: there is nothing to switch to.
+        let told = first(&store, &cfg, &none, |_| false).unwrap();
+        assert!(told.is_news());
+        store
+            .claim_notification(&key(&told.id), Timestamp::now())
+            .unwrap();
+        assert!(first(&store, &cfg, &none, |_| true).is_none());
+
+        let store = Store::open(dir.join("new.db")).unwrap();
+        skip_news(&store).unwrap();
         assert!(first(&store, &cfg, &none, |_| true).is_none());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

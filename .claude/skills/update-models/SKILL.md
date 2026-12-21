@@ -27,7 +27,7 @@ Run both, from the root of the repository:
 - **`scores` only ranks.** It reads the key `AI_KEY` from `.env` in the main checkout, which git ignores. Without one it stops with exit code 3. Then ask the maintainer to make a free key and save it there. Don't read the numbers off the website instead: its terms don't allow reuse, the API's do, with credit. Don't make the account, and never print the key.
 - New candidates are the models and efforts that are neither in `config/default.yaml` nor in `considered.md`. Look up only these on the web. The scores are read again for every model, also for those in `considered.md`: prices and scores move.
 - For each candidate, read what its maker says (release notes, model page): what it is for, its price, whether it is a preview or about to be retired. Search the web for it. Use the maker's own page as the source.
-- Claude's names (`haiku`, `sonnet`, `opus`) follow the newest model by themselves. When one moved, change its `name` in `config/default.yaml`. That needs no entry for users.
+- Claude's names (`haiku`, `sonnet`, `opus`) follow the newest model by themselves. When one moved, change its `name` in `config/default.yaml`; saved configs then show the new name too. Tell the users with an entry in `config/model-news.json`: `id` (never used twice), `company`, `models` (their names in the default config) and `why`, one or two plain sentences that also say from which version of Claude Code on. One entry for models that came out together; take out entries that are no longer news.
 
 ## 2. Is it better
 
@@ -112,7 +112,7 @@ If it would take over `image`, have it make one small picture too and look at th
    - Use only settings that the last release can read, because open sessions still run it.
 4. For an accepted task group, change `kinds`, `descriptions` and, if it has one, its list in `cells`. Then search for a neighbouring group's name (`rg -w critique`) and add the new one wherever the groups are listed: the app's names for them in `desktop/dist/shared.js` and `desktop/dist/onboarding.js`, `src/skills.rs`, `src/profiles.rs`, and the docs. Leave it out of the skills in `skills/`: existing users get those too, and their config does not have the new group.
 5. Update `considered.md`: what was replaced, and what was looked at and left out, with the reason. No scores.
-6. Search for the old name and ID (`rg -i`) and update the README and `docs/`. Leave tests that use an old config on purpose, and old changelog sections.
+6. Search for the old name and ID (`rg -i`) and update the README and `docs/`. When a picture in the README shows an old name, run `scripts/readme-pictures.py` and look at the results. Leave tests that use an old config on purpose, and old changelog sections.
 7. Add a line under `## Unreleased` in `CHANGELOG.md`. Don't change the version: merging a new version publishes a release.
 
 ## 6. Check

@@ -753,8 +753,8 @@ pub fn split_agy_effort_suffix(cli_model_id: &str) -> Option<(&str, &'static str
     None
 }
 
-/// The usual effort the shipped config gives a CLI model; empty when it gives none.
-fn builtin_usual_effort(provider: &str, cli_model_id: &str) -> String {
+/// What the shipped config says about a CLI model.
+fn builtin_model(provider: &str, cli_model_id: &str) -> Option<&'static RawModelConfig> {
     // Not a `Config`: that is made with this.
     static BUILTIN: std::sync::OnceLock<RawConfig> = std::sync::OnceLock::new();
     BUILTIN
@@ -763,8 +763,27 @@ fn builtin_usual_effort(provider: &str, cli_model_id: &str) -> String {
         .values()
         .flatten()
         .find(|m| m.provider == provider && m.cli_model_id == cli_model_id)
+}
+
+/// The usual effort the shipped config gives a CLI model; empty when it gives none.
+fn builtin_usual_effort(provider: &str, cli_model_id: &str) -> String {
+    builtin_model(provider, cli_model_id)
         .and_then(|m| m.usual_effort.clone())
         .unwrap_or_default()
+}
+
+/// The shipped name of a CLI model, when `name` is that name with an older
+/// version. An ID without a version moves to the newest model by itself, but a
+/// saved config keeps the name from when it was written. Own names stay.
+fn newer_builtin_name(provider: &str, cli_model_id: &str, name: &str) -> Option<String> {
+    let split = |n: &str| -> Option<(String, Vec<u32>)> {
+        let (family, version) = n.rsplit_once(' ')?;
+        let version: Option<Vec<u32>> = version.split('.').map(|p| p.parse().ok()).collect();
+        Some((family.to_string(), version?))
+    };
+    let shipped = builtin_model(provider, cli_model_id)?.name.clone()?;
+    let ((family, now), (own, then)) = (split(&shipped)?, split(name)?);
+    (family == own && then < now).then_some(shipped)
 }
 
 /// The efforts the shipped config lists for a CLI model; empty when it has none.
@@ -978,6 +997,7 @@ impl Config {
                 .name
                 .map(|n| n.trim().to_string())
                 .filter(|n| !n.is_empty())
+                .map(|n| newer_builtin_name(&rm.provider, &cli_model_id, &n).unwrap_or(n))
                 .unwrap_or_else(|| default_model_name(&id));
 
             // A file from before this setting, or without it, follows the shipped one.
@@ -2622,6 +2642,24 @@ cells:
         let plain = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
         assert_eq!((&cfg.models, &cfg.cells), (&plain.models, &plain.cells));
         assert!(plain.unknown_note().is_none());
+    }
+
+    #[test]
+    fn a_saved_name_follows_the_model_its_id_moved_to() {
+        let named = |name: &str, id: &str| {
+            let yaml = DEFAULT_YAML
+                .replace("name: Opus 5.6,", &format!("name: {name},"))
+                .replace("cli_model_id: opus,", &format!("cli_model_id: {id},"));
+            assert!(yaml.contains(&format!("name: {name},")));
+            let cfg = Config::from_yaml(&yaml, "saved").unwrap();
+            cfg.models["opus"].name.clone()
+        };
+        assert_eq!(named("Opus 5.5", "opus"), "Opus 5.6");
+        // Newer than this version knows, a name of their own, or a fixed model.
+        for own in ["Opus 5.10", "Opus", "My Opus 5.5", "Opus 5.5 fast"] {
+            assert_eq!(named(own, "opus"), own);
+        }
+        assert_eq!(named("Opus 5.5", "claude-opus-5-5"), "Opus 5.5");
     }
 
     #[test]

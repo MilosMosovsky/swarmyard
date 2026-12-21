@@ -205,6 +205,31 @@ fn nothing_is_offered_for_a_provider_that_is_off_or_not_installed() {
     assert!(offers(&off).is_empty());
 }
 
+#[test]
+fn news_is_told_only_about_models_the_user_has() {
+    let mut ids: BTreeSet<_> = all().iter().map(|u| &u.id).collect();
+    for n in all_news() {
+        assert!(ids.insert(&n.id), "{} is there twice", n.id);
+        assert!(!n.why.trim().is_empty() && !n.company.trim().is_empty());
+        let providers: BTreeSet<_> = (n.models.iter())
+            .map(|m| &shipped().models[m].provider)
+            .collect();
+        assert_eq!(providers.len(), 1, "{}", n.id);
+    }
+
+    let told = news(&File::new(BEFORE).cfg());
+    assert_eq!(told.len(), 1);
+    assert!(told[0].is_news());
+    assert_eq!(told[0].name, "Opus 5.6 and Sonnet 5.6");
+    let own = File::new(OWN).cfg();
+    assert_eq!(news(&own)[0].name, "Opus 5.6");
+
+    // A fixed model does not move.
+    let fixed = OWN.replace("cli_model_id: opus,", "cli_model_id: claude-opus-5-5,");
+    assert!(news(&File::new(&fixed).cfg()).is_empty());
+    assert!(news(&own.with_missing(["claude".to_string()].into())).is_empty());
+}
+
 /// `SWARMYARD_TRY=<copy of a config> cargo test try_the_updates -- --ignored --nocapture`
 #[test]
 #[ignore = "shows what the updates do to a copy of somebody's file"]

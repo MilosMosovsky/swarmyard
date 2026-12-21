@@ -23,6 +23,18 @@ pub struct ModelUpdate {
     pub replaces: Vec<Replaces>,
 }
 
+/// Models that their CLI moved to by itself: the user is told, not asked.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelNews {
+    /// Never reused, also not from `ModelUpdate`: who has read it is not told again.
+    pub id: String,
+    pub company: String,
+    /// Their names under `models` in the shipped config, all of one provider.
+    pub models: Vec<String>,
+    pub why: String,
+}
+
 /// An older model of the same provider, at one effort or at all of them.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +60,7 @@ pub struct Change {
     pub new_effort: String,
 }
 
-/// What the app asks the user.
+/// What the app asks the user, or only tells when there is nothing to change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Offer {
     pub id: String,
@@ -64,6 +76,12 @@ pub struct Offer {
     pub cli_model_id: String,
 }
 
+impl Offer {
+    pub fn is_news(&self) -> bool {
+        self.changes.is_empty()
+    }
+}
+
 pub(crate) fn shipped() -> &'static Config {
     static SHIPPED: LazyLock<Config> = LazyLock::new(|| {
         Config::from_yaml(DEFAULT_YAML, "built-in default config").expect("valid built-in config")
@@ -77,6 +95,14 @@ pub fn all() -> &'static [ModelUpdate] {
             .expect("valid built-in model updates")
     });
     &UPDATES
+}
+
+pub fn all_news() -> &'static [ModelNews] {
+    static NEWS: LazyLock<Vec<ModelNews>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../config/model-news.json"))
+            .expect("valid built-in model news")
+    });
+    &NEWS
 }
 
 pub fn find(id: &str) -> Option<&'static ModelUpdate> {
@@ -170,6 +196,36 @@ pub fn offers(cfg: &Config) -> Vec<Offer> {
                 why: u.why.clone(),
                 changes,
                 cli_model_id: new.cli_model_id.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The news about models that are in `cfg`, whose provider is installed and in use.
+pub fn news(cfg: &Config) -> Vec<Offer> {
+    (all_news().iter())
+        .filter_map(|n| {
+            let has = |m: &&ModelConfig| {
+                cfg.installed(&m.provider)
+                    && cfg.enabled(&m.provider)
+                    && (cfg.models.values())
+                        .any(|own| own.provider == m.provider && own.cli_model_id == m.cli_model_id)
+            };
+            let models: Vec<_> = (n.models.iter())
+                .map(|id| &shipped().models[id])
+                .filter(has)
+                .collect();
+            let first = models.first()?;
+            let names: Vec<_> = models.iter().map(|m| m.name.as_str()).collect();
+            Some(Offer {
+                id: n.id.clone(),
+                company: n.company.clone(),
+                provider: first.provider.clone(),
+                name: names.join(" and "),
+                known: true,
+                why: n.why.clone(),
+                changes: Vec::new(),
+                cli_model_id: first.cli_model_id.clone(),
             })
         })
         .collect()
