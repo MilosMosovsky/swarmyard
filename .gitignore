@@ -4,3 +4,4 @@
 /.cargo-home/
 /desktop/gen/
 /.env
+/.zig-cache/
