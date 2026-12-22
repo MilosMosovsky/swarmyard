@@ -1271,3 +1271,47 @@ fn legacy_swarms_retain_the_original_default_limits() {
     let old = Store::open_read_only(env.store.path()).unwrap();
     assert_eq!(read(&old), limits);
 }
+
+#[test]
+fn a_named_model_is_the_only_one_whatever_the_kind_would_take() {
+    let env = TestEnv::new(|_, _| end("done"));
+    let named = |id: &str, kind: &str, model: &str| PlanStepSpec {
+        kind: kind.into(),
+        model: model.into(),
+        ..step(id)
+    };
+    // Opus is no light model, Fable is in no list, and images never go to Claude.
+    let id = env.begin(vec![
+        named("look", "exploration", "opus"),
+        named("think", "docs", "fable"),
+        named("draw", "image", "opus"),
+    ]);
+    let view = finish(&env, id);
+    let models: Vec<&str> = view.tasks.iter().map(|t| t.model.as_str()).collect();
+    assert_eq!(models, ["opus", "fable", "opus"], "{:?}", states(&view));
+    assert!(env.started().iter().all(|w| w.cli == Cli::Claude));
+}
+
+#[test]
+fn a_second_try_and_a_check_stay_on_the_named_model() {
+    let env = TestEnv::new(|n, spec| match n {
+        0 => fail("broke"),
+        _ if is_step(spec, "find") => answer(items(&["one"])),
+        _ => answer(verdict("confirmed")),
+    });
+    let on_opus = |s: PlanStepSpec| PlanStepSpec {
+        model: "opus".into(),
+        ..s
+    };
+    let id = env.begin(vec![
+        on_opus(returns("find", ReturnType::List)),
+        on_opus(each("check", "find", ReturnType::Verdict)),
+    ]);
+    let view = finish(&env, id);
+    assert!(
+        view.tasks
+            .iter()
+            .all(|t| t.model == "opus" && t.state == TaskState::Done)
+    );
+    assert_eq!(env.started().len(), 3);
+}

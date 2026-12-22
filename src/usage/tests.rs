@@ -233,11 +233,11 @@ fn the_run_comes_from_the_answer() {
 
 #[test]
 fn the_cli_comes_from_a_short_list_of_names() {
-    assert_eq!(cli_of("claude-code"), "claude");
-    assert_eq!(cli_of("Codex-MCP-Client"), "codex");
-    assert_eq!(cli_of("antigravity"), "antigravity");
-    assert_eq!(cli_of("agy"), "antigravity");
-    assert_eq!(cli_of("something with /home/me in it"), "");
+    assert_eq!(cli_of(Host::of_client("claude-code")), "claude");
+    assert_eq!(cli_of(Host::of_client("Codex-MCP-Client")), "codex");
+    assert_eq!(cli_of(Host::of_client("antigravity")), "antigravity");
+    assert_eq!(cli_of(Host::of_client("agy")), "antigravity");
+    assert_eq!(cli_of(Host::of_client("something with /home/me in it")), "");
 }
 
 #[test]

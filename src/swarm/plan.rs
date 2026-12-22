@@ -1,6 +1,6 @@
 //! What a lead may ask for: the plan of a swarm, and the checks before anything is spent.
 
-use crate::config::Config;
+use crate::config::{Cell, Config, ConfigError};
 use crate::runner::worker::check_command;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -74,6 +74,11 @@ pub struct PlanStepSpec {
 }
 
 impl PlanStepSpec {
+    /// The models that may do it: the one the user named, else those of its kind.
+    pub(crate) fn cell(&self, cfg: &Config) -> Result<Cell, ConfigError> {
+        cfg.cell_for(&self.kind, &self.difficulty, &self.model, &self.effort)
+    }
+
     /// The steps it needs, each once.
     pub(crate) fn inputs(&self) -> impl Iterator<Item = &str> {
         let each = self.for_each.as_deref();
@@ -157,8 +162,7 @@ impl Plan {
         }
         request.name = crate::live::checked_name("name", &request.name)?;
         for s in &request.steps {
-            cfg.cell_for(&s.kind, &s.difficulty, &s.model, &s.effort)
-                .map_err(|e| format!("step {:?}: {e}", s.id))?;
+            s.cell(cfg).map_err(|e| format!("step {:?}: {e}", s.id))?;
         }
         let plan = Self::of(request)?;
         let workers = plan.fixed_workers();

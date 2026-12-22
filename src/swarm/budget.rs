@@ -114,7 +114,7 @@ pub(crate) struct Budget<'a> {
 impl Budget<'_> {
     pub fn options(&self, step: &PlanStepSpec) -> Options {
         let cfg = self.input.config;
-        let cell = match cfg.cell(&step.kind, &step.difficulty) {
+        let cell = match step.cell(cfg) {
             Ok(cell) => cell,
             Err(e) => return Options::Never(e.to_string()),
         };
@@ -194,7 +194,7 @@ impl Budget<'_> {
                 return Standing::Later(Some(reset), why);
             }
         }
-        let cell = cfg.cell(&step.kind, &step.difficulty);
+        let cell = step.cell(cfg);
         let full = (cell.iter().flat_map(|c| &c.entries))
             .map(|e| &cfg.models[&e.model])
             .filter(|m| m.provider == provider)

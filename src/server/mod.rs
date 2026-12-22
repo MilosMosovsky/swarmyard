@@ -6,7 +6,11 @@ mod instructions;
 pub mod plan;
 mod session;
 pub mod settings;
+mod successor;
 pub mod swarm;
+
+use successor::Successor;
+pub(crate) use successor::announce_updates;
 
 pub use advisor::{AdviceInput, AdviseInput};
 pub use hub::{
@@ -44,9 +48,9 @@ use rmcp::ServiceExt;
 use rmcp::model::{
     CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
     Implementation, JsonObject, ListToolsResult, MetaObject, PaginatedRequestParams,
-    ServerCapabilities, ServerConfig, Tool,
+    ServerCapabilities, ServerConfig, SubscriptionFilter, Tool,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -140,6 +144,7 @@ pub struct SwarmyardServer {
     /// a server that was not told which file to use never guesses one.
     config_file: Option<std::path::PathBuf>,
     usage: Option<crate::usage::UsageLog>,
+    successor: Successor,
     mode: ToolMode,
     version: String,
 }
@@ -185,6 +190,7 @@ impl SwarmyardServer {
             swarm: None,
             config_file: None,
             usage: None,
+            successor: Successor::default(),
             mode: ToolMode::Empty,
             version: version.to_string(),
         }
@@ -250,7 +256,7 @@ impl SwarmyardServer {
                  warning means every eligible model is ahead of pace, fallback means pacing was skipped because usage is unknown; stale_providers were paced from their last known reading; \
                  chosen_by names the AI that picked among the under-pace models, or why the rules picked. \
                  Leave model and effort of a step empty unless the user named them for this work; then pass exactly what they named. \
-                 Show a config_note to the user. \
+                 Show a config_note and a session_note to the user. \
                  Surface any reset_advice to the user; never redeem a credit yourself. \
                  Pass run=true to create a run and receive its run_id, coordinator_token and a token for each step's mailbox. \
                  {}\n\
@@ -487,6 +493,7 @@ pub fn build_server(deps: Deps, version: &str) -> SwarmyardServer {
         swarm: None,
         config_file: None,
         usage: None,
+        successor: Successor::default(),
         mode,
         version: version.to_string(),
     }
@@ -564,12 +571,21 @@ fn code_kind(err: &McpError) -> &'static str {
     }
 }
 
+/// The CLI that calls. Since the MCP version of July 2026 a client says who it is with
+/// every request, before that only once when it connected.
+fn host_of(context: &RequestContext<RoleServer>) -> Option<Host> {
+    Host::of_client(&context.client_info()?.name)
+}
+
 impl ServerHandler for SwarmyardServer {
     fn get_info(&self) -> ServerConfig {
         let caps = if self.mode == ToolMode::Empty {
             ServerCapabilities::default()
         } else {
-            ServerCapabilities::builder().enable_tools().build()
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build()
         };
         let info = ServerConfig::new(caps)
             .with_server_info(Implementation::new(crate::APP_NAME, self.version.clone()));
@@ -583,9 +599,30 @@ impl ServerHandler for SwarmyardServer {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        if let Some(tools) = self.successor.tools(&context).await {
+            return Ok(tools);
+        }
         Ok(ListToolsResult::with_all_items(self.tool_definitions()))
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        // Only what `get_info` offers is kept: the list of tools.
+        (self.mode != ToolMode::Empty).then(|| requested.clone())
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
+        let mut updates = successor::Updates::default();
+        loop {
+            tokio::select! {
+                () = context.cancelled() => return Ok(()),
+                () = updates.next() => drop(context.sink().notify_tool_list_changed().await),
+            }
+        }
     }
 
     async fn call_tool(
@@ -593,6 +630,10 @@ impl ServerHandler for SwarmyardServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        // The new version records it.
+        if let Some(answer) = self.successor.call(&request, &context).await {
+            return answer;
+        }
         // The one place a call is recorded, whichever tool it is and however
         // it ends.
         let started = std::time::Instant::now();
@@ -602,10 +643,7 @@ impl ServerHandler for SwarmyardServer {
         } else {
             String::new()
         };
-        let cli = context
-            .peer
-            .peer_info()
-            .map_or("", |info| crate::usage::cli_of(&info.client_info.name));
+        let cli = crate::usage::cli_of(host_of(&context));
         let arguments = request.arguments.clone();
         let mut result = self.dispatch(request, context).await;
         self.record(
@@ -791,10 +829,7 @@ impl SwarmyardServer {
                 )));
             }
         };
-        let caller = context
-            .peer
-            .peer_info()
-            .and_then(|info| Host::of_client(&info.client_info.name));
+        let caller = host_of(&context);
         let cancelled = context.ct.cancelled();
         match name {
             "swarm_start" => {
@@ -942,14 +977,17 @@ impl SwarmyardServer {
                 match name {
                     "plan" => {
                         let input: PlanInput = decode_args(request.arguments)?;
-                        let host = context
-                            .peer
-                            .peer_info()
-                            .and_then(|info| Host::of_client(&info.client_info.name));
+                        let host = host_of(&context);
                         if let Err(err) = plan::ensure_named(deps, host, &input) {
                             return tool_outcome::<Value>(Err(err));
                         }
-                        tool_outcome(plan::plan(deps, input).await)
+                        let project = input.project.clone();
+                        let mut planned = plan::plan(deps, input).await;
+                        if let Ok(plan) = &mut planned {
+                            plan.session_note =
+                                plan::session_note(deps, host, &project, &plan.steps);
+                        }
+                        tool_outcome(planned)
                     }
                     "status" => {
                         let _input: StatusInput = decode_args(request.arguments)?;
@@ -1067,6 +1105,7 @@ pub(crate) mod test_support {
                 swarm: None,
                 config_file: None,
                 usage: None,
+                successor: Successor::default(),
                 mode,
                 version: "test".to_string(),
             }
@@ -1182,6 +1221,7 @@ pub(crate) mod test_support {
                 coordinator_token: String::new(),
                 chosen_by: String::new(),
                 config_note: String::new(),
+                session_note: String::new(),
             };
             self.assign(&cfg, &steps, &cells, |tx, readings, now, out, chosen_by| {
                 res.steps = out

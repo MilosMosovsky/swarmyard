@@ -40,6 +40,8 @@ End any request with "just swarm it" and it becomes a swarm. If you say "nuke it
 
 The plan says what kind of work each step is, not which model does it, unless you named one for this work. Otherwise that is decided when the step starts, from what is left of each subscription at that moment.
 
+To choose yourself, say so in your message: "run this in a swarm with opus" puts every step on Opus, and "let astra do the design" only the design steps. Agents can't pick a model you did not name, and Swarmyard stops a plan once when you named one and no step uses it.
+
 | Building block | What it does |
 |---|---|
 | `variants` | One worker per entry: different angles, areas or options |

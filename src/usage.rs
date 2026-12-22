@@ -226,8 +226,8 @@ pub fn kinds_named(arguments: Option<&Map<String, Value>>) -> Vec<String> {
 
 /// The CLI behind an MCP client, from the name it gives itself. Anything else
 /// is not kept.
-pub fn cli_of(client_name: &str) -> &'static str {
-    match Host::of_client(client_name) {
+pub fn cli_of(host: Option<Host>) -> &'static str {
+    match host {
         Some(Host::Claude) => "claude",
         Some(Host::Codex) => "codex",
         Some(Host::Agy) => "antigravity",

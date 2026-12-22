@@ -39,7 +39,7 @@ Each step:
 |---|---|
 | `id` | Short name, unique. |
 | `kind`, `difficulty` | As for `plan`: the kind of work (`review`, `research`, `implementation`, `verification`, `docs`, and so on) and `low`, `medium` or `ultrahard`. Swarmyard picks the model. |
-| `model`, `effort` | Leave them out: Swarmyard picks. Only when the user named a model for this work in their own message, pass exactly that one (its name in the config or its CLI ID), and the effort if they named it. |
+| `model`, `effort` | When the user named a model for this work in their own message, pass it, and the effort if they named one. Otherwise leave both out: Swarmyard picks. See below. |
 | `prompt` | What the worker does. Write it so it needs no other context. |
 | `returns` | `text` (default), `list` or `verdict`. |
 | `after` | Step ids that must finish first. |
@@ -49,6 +49,13 @@ Each step:
 | `edits` | `true` when the step changes files. Default `false`. |
 
 Result types are fixed. A `list` is items of `{key, title, detail, location}`; a `verdict` is `confirmed`, `rejected` or `unsure` with `evidence`. There are no conditions or expressions. If the next step depends on your judgement, let this swarm finish and start another with what you learned.
+
+### When the user names a model
+
+"Run this in a swarm with opus" means: `"model": "opus"` on **every** step. "Let astra do the design" means: on the design steps only, and the others stay without one. Use the model's name in the config, its CLI ID, or the name the user wrote, such as "Opus 5.6". A named model goes ahead of the pace, and the step waits for it when its quota is used up.
+
+- Swarmyard refuses a model the user did not name, and refuses once when they named one and no step asks for it. Read the message and fix the plan; do not drop their model to get the plan through.
+- If their model cannot be used, tell them before you go on with another one.
 
 ### The kind decides the cost
 

@@ -94,6 +94,43 @@ pub struct PlanResult {
     /// Settings in the config file that have no effect, for the user to know.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub config_note: String,
+    /// This session runs an older version of a model in the plan, and its own
+    /// subagents would too. For the user to know.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_note: String,
+}
+
+/// Claude Code starts a subagent asked for by family name on the version its session
+/// runs, and a session opened again keeps the version it had.
+pub(crate) fn session_note(
+    deps: &Deps,
+    host: Option<Host>,
+    project: &str,
+    steps: &[PlanStep],
+) -> String {
+    let (Some(state), Some(Host::Claude), Ok(cfg)) = (&deps.state_dir, host, (deps.config)())
+    else {
+        return String::new();
+    };
+    let ids: BTreeSet<&str> = (steps.iter())
+        .filter(|s| s.assignment.provider == "claude")
+        .map(|s| s.assignment.cli_model_id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return String::new();
+    }
+    let Some(runs) = crate::session::model_of(state, Host::Claude, Path::new(project)) else {
+        return String::new();
+    };
+    (ids.into_iter())
+        .find_map(|id| cfg.older_claude(&runs, id))
+        .map(|old| {
+            format!(
+                "This session runs on {}. Subagents you start in it with model `{}` get that version too, not {}. Tell the user, and that `/model {}` in this session changes it, or `/model {}` if it still shows the old one. Go on with the work.",
+                old.runs, old.alias, old.newest, old.alias, old.newest_id
+            )
+        })
+        .unwrap_or_default()
 }
 
 fn is_zero_i64(v: &i64) -> bool {
@@ -167,7 +204,8 @@ pub struct StatusResult {
     pub reset_advice: Vec<Advice>,
 }
 
-/// Refuses a plan that names a model the user did not name.
+/// Refuses a plan that names a model the user did not name, and once a plan that
+/// leaves out the one they named.
 pub(crate) fn ensure_named(
     deps: &Deps,
     host: Option<Host>,
@@ -177,16 +215,13 @@ pub(crate) fn ensure_named(
         .map(|s| s.step.model.as_str())
         .filter(|m| !m.is_empty())
         .collect();
-    if asked.is_empty() {
-        return Ok(());
-    }
     let project = Some(Path::new(&input.project)).filter(|p| p.is_absolute());
-    crate::session::ensure_named(
+    crate::session::check_named(
         deps.state_dir.as_deref(),
         &*(deps.config)()?,
         host,
         project,
-        asked.into_iter(),
+        &asked,
     )
     .map_err(ServerError::Message)
 }
@@ -210,6 +245,7 @@ pub async fn plan(deps: &Deps, input: PlanInput) -> Result<PlanResult, ServerErr
         coordinator_token: String::new(),
         chosen_by: String::new(),
         config_note: cfg.unknown_note().unwrap_or_default(),
+        session_note: String::new(),
     };
 
     assign(deps, &cfg, &steps, &cells, |tx, in_p, out, chosen_by| {
