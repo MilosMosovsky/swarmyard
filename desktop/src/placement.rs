@@ -105,6 +105,11 @@ pub fn card(
     put.or_else(|| screens.get(primary).map(|s| top_right(s, size)))
 }
 
+/// Whether a window has the size it should, but for the rounding to pixels.
+pub fn same_size(is: (f64, f64), wanted: (f64, f64)) -> bool {
+    (is.0 - wanted.0).abs() <= 1.0 && (is.1 - wanted.1).abs() <= 1.0
+}
+
 /// The corner to remember for a card that was let go at `at`; `None` near its own.
 pub fn dropped(screens: &[Screen], primary: usize, at: Area) -> Option<(f64, f64)> {
     // The screen under its middle has it, also when it hangs over an edge.
@@ -427,6 +432,14 @@ mod tests {
         assert_eq!(sanitize_height(0.0), Some(MIN_HEIGHT));
         assert_eq!(sanitize_height(480.5), Some(480.5));
         assert_eq!(sanitize_height(1e9), Some(MAX_HEIGHT));
+    }
+
+    #[test]
+    fn a_card_without_a_screen_has_no_place_and_gets_its_size_later() {
+        // The displays sleep.
+        assert_eq!(card(&[], 0, Some((900.0, 200.0)), (388.0, 201.0)), None);
+        assert!(!same_size((1.0, 1.0), (388.0, 201.0)));
+        assert!(same_size((388.5, 200.5), (388.0, 201.0)));
     }
 
     #[test]
