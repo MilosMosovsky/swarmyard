@@ -232,7 +232,7 @@ impl ModelConfig {
 /// A Claude session on an older version of a model than the newest known one.
 #[derive(Debug, PartialEq, Eq)]
 pub struct OlderClaude {
-    /// Such as `Opus 5.5`.
+    /// Its name with that older version.
     pub runs: String,
     pub alias: String,
     pub newest: String,
@@ -1294,7 +1294,7 @@ impl Config {
                 })
             })
             .or_else(|| {
-                // As people and our own tables write it: "Sonnet 5.6". The version is
+                // As people and our own tables write it: a name and a version, which is
                 // not looked at, as in a full ID.
                 let family = |name: &str| {
                     let mut words = words(name);

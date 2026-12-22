@@ -100,7 +100,7 @@ pub struct PlanResult {
     pub session_note: String,
 }
 
-/// Claude Code starts a subagent asked for as `opus` on the version its session
+/// Claude Code starts a subagent asked for by family name on the version its session
 /// runs, and a session opened again keeps the version it had.
 pub(crate) fn session_note(
     deps: &Deps,
