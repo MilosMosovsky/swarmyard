@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.16
+
+### Fixed
+
+- **"Run this in a swarm with opus" now runs it on Opus.** The skill told agents to pass the model you named, but `swarm_start` refused the field, so they started the swarm without it. `plan` and swarms also refused every model named in a current Claude Code or Codex: they now say who they are with each request, not once at the start, and Swarmyard did not know whose message to look in. A named model now also counts as the only one when a swarm checks what is left of your quota.
+- **A model you name is no longer forgotten.** When your message names one, the agent is told how to pass it to `plan` or `swarm_start`. If no step asks for it, the plan is stopped once with a reminder. Names such as "Sonnet 5.6" work too, not only `sonnet`.
+- **Updates reach the sessions you have open.** A session kept the Swarmyard it was started with, often for days. From this version on it passes its calls to the new version after an update. Sessions started before 0.2.16 need a restart, or a reconnect of the `swarmyard` MCP server, one last time.
+- **A swarm's result reaches the Claude session that started it again**, and the log and `swarmyard usage` show which CLI called. Both had the same cause.
+
+### Added
+
+- **`plan` says when your Claude session still runs an older model.** A session you open again keeps its model, and its subagents get the same version: in a session on Opus 5.5, `opus` means 5.5. The note names the `/model` command that changes it.
+
 ## 0.2.15
 
 ### Fixed
@@ -36,7 +49,7 @@
 
 ### Changed
 
-- **Claude Opus 5.6 and Sonnet 5.6.** From version 2.1.354 on, Claude Code's `opus` and `sonnet` mean the new models, so steps use them without a change to your config. The app shows their new names, also when your config was saved with the 5.5 ones; names you chose yourself stay. Every place, effort and star stays as it was: both do better work than 5.5 at the same token prices.
+- **Claude Opus 5.6 and Sonnet 5.6.** From version 2.1.354 on, Claude Code's `opus` and `sonnet` mean the new models, so steps use them without a change to your config. Sessions opened before keep their model, and so do the subagents they start, until you use `/model opus` there. The app shows their new names, also when your config was saved with the 5.5 ones; names you chose yourself stay. Every place, effort and star stays as it was: both do better work than 5.5 at the same token prices.
 
 ### Fixed
 

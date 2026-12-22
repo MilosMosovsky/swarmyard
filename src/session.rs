@@ -14,7 +14,7 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,6 +23,8 @@ const DIR: &str = "sessions";
 const OLD_DIR: &str = "permits";
 /// A note is a few hundred bytes; anything bigger is not ours.
 const MAX_FILE: u64 = 8 * 1024;
+/// How much of the end of a session file is read. One answer can be long.
+const TRANSCRIPT_END: u64 = 1024 * 1024;
 const KEEP: Duration = Duration::from_secs(12 * 60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +41,19 @@ struct Stored {
     spoke_ms: i64,
     #[serde(default)]
     named: Vec<String>,
+    /// Those of them named since the last plan.
+    #[serde(default)]
+    open: Vec<String>,
+    /// Where Claude Code keeps this session. Its end tells which model runs it.
+    #[serde(default)]
+    transcript: Option<PathBuf>,
+}
+
+/// What the prompt hook takes from a message of the user.
+#[derive(Debug, Default)]
+pub struct Said {
+    pub named: Vec<String>,
+    pub transcript: Option<PathBuf>,
 }
 
 /// Where Swarmyard keeps its state: next to the database, else under the home folder.
@@ -65,7 +80,7 @@ pub fn spoke(
     session: &Session,
     folder: &Path,
     now_ms: i64,
-    mut named: Vec<String>,
+    said: Said,
 ) -> std::io::Result<()> {
     if session.id.is_empty() {
         return Ok(());
@@ -80,10 +95,15 @@ pub fn spoke(
     }
     let host = session.host.as_str();
     let name = hex(&Sha256::digest(format!("{host}\n{}", session.id))[..16]);
-    if let Some(before) = read(&dir.join(format!("{name}.json"))) {
+    let path = dir.join(format!("{name}.json"));
+    let (mut named, mut open) = (said.named.clone(), said.named);
+    if let Some(before) = read(&path) {
         named.extend(before.named);
-        named.sort();
-        named.dedup();
+        open.extend(before.open);
+    }
+    for list in [&mut named, &mut open] {
+        list.sort();
+        list.dedup();
     }
     let stored = Stored {
         host: host.to_string(),
@@ -91,13 +111,19 @@ pub fn spoke(
         folder: real(folder),
         spoke_ms: now_ms,
         named,
+        open,
+        transcript: said.transcript,
     };
+    write(&dir, &path, &stored)
+}
+
+fn write(dir: &Path, path: &Path, stored: &Stored) -> std::io::Result<()> {
     let mut random = [0u8; 8];
     rand::rng().fill(&mut random);
     let temp = dir.join(format!("{}.tmp", hex(&random)));
     let written = create_private_file(&temp)
-        .and_then(|mut f| f.write_all(&serde_json::to_vec(&stored)?))
-        .and_then(|()| std::fs::rename(&temp, dir.join(format!("{name}.json"))));
+        .and_then(|mut f| f.write_all(&serde_json::to_vec(stored)?))
+        .and_then(|()| std::fs::rename(&temp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -117,6 +143,68 @@ pub fn latest(state_dir: &Path, host: Host, project: &Path) -> Option<Session> {
             host,
             id: s.session,
         })
+}
+
+/// The model a session of `host` around this project answers with now.
+pub fn model_of(state_dir: &Path, host: Host, project: &Path) -> Option<String> {
+    let (_, session) = latest_near(state_dir, host, project)?;
+    let mut file = std::fs::File::open(session.transcript?).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TRANSCRIPT_END)))
+        .ok()?;
+    let mut end = Vec::new();
+    file.take(TRANSCRIPT_END).read_to_end(&mut end).ok()?;
+    (end.rsplit(|b| *b == b'\n'))
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .filter(|v| v["type"] == "assistant" && v["isSidechain"] != true)
+        .find_map(|v| v["message"]["model"].as_str().map(str::to_string))
+        .filter(|model| model.starts_with("claude-"))
+}
+
+fn latest_near(state_dir: &Path, host: Host, project: &Path) -> Option<(PathBuf, Stored)> {
+    let project = real(project);
+    all(&state_dir.join(DIR))
+        .filter_map(|(path, stored)| Some((path, stored?)))
+        .filter(|(_, s)| s.host == host.as_str())
+        .filter(|(_, s)| project.starts_with(&s.folder) || s.folder.starts_with(&project))
+        .max_by_key(|(_, s)| s.spoke_ms)
+}
+
+/// `ensure_named`, and the other way round: refuses once when the user named a model
+/// since the last plan and no step asks for it. Words do not tell whether they want it
+/// for this work, so the same call goes through the second time.
+pub fn check_named(
+    state_dir: Option<&Path>,
+    cfg: &Config,
+    host: Option<Host>,
+    project: Option<&Path>,
+    asked: &[&str],
+) -> Result<(), String> {
+    ensure_named(state_dir, cfg, host, project, asked.iter().copied())?;
+    let (Some(state), Some(host), Some(project)) = (state_dir, host, project) else {
+        return Ok(());
+    };
+    let Some((path, mut session)) = latest_near(state, host, project) else {
+        return Ok(());
+    };
+    let open = std::mem::take(&mut session.open);
+    // If this cannot be saved, the same call would be refused for ever.
+    if open.is_empty() || write(&state.join(DIR), &path, &session).is_err() {
+        return Ok(());
+    }
+    let used = (asked.iter())
+        .filter_map(|model| cfg.model_called(model))
+        .any(|(id, _)| open.contains(id));
+    let known: Vec<String> = (open.iter())
+        .filter_map(|id| Some(format!("{} (`{id}`)", cfg.models.get(id)?.name)))
+        .collect();
+    if used || known.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Nothing was started: the user named {}, and no step asks for it. If they want it for this work, call again with it as `model` on every step it is for, which is all of them when they named it for the whole job. If they only mentioned it, repeat the same call: it goes through this time",
+        known.join(", ")
+    ))
 }
 
 /// Refuses a model that the user did not name in a session of `host`: one around this
@@ -150,7 +238,7 @@ pub fn ensure_named<'a>(
         });
         if said.is_empty() {
             return Err(format!(
-                "{id} was not used: Swarmyard cannot see here whether the user named it, because its prompt hook did not run in this session. Leave `model` out, and tell the user that `swarmyard install` sets the hook up"
+                "{id} was not used: Swarmyard cannot see here whether the user named it, because its prompt hook did not run in this session. Leave `model` out, and tell the user that their choice was not used and that `swarmyard install` sets the hook up"
             ));
         }
         if !said.iter().any(|s| s.named.contains(id)) {
@@ -231,7 +319,7 @@ mod tests {
                 host,
                 id: id.into(),
             };
-            spoke(&state, &session, folder, at, Vec::new()).unwrap();
+            spoke(&state, &session, folder, at, Said::default()).unwrap();
         };
         let found = |host| latest(&state, host, &project).map(|s| s.id);
 
@@ -257,6 +345,88 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_without_the_model_the_user_named_is_refused_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, project) = (dir.path().join("state"), dir.path().join("shop"));
+        std::fs::create_dir_all(&project).unwrap();
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let say = |at, message: &str| {
+            let session = Session {
+                host: Host::Claude,
+                id: "a".into(),
+            };
+            let said = Said {
+                named: cfg.models_named_in(message),
+                transcript: None,
+            };
+            spoke(&state, &session, &project, at, said).unwrap();
+        };
+        let plan = |asked: &[&str]| {
+            check_named(
+                Some(&state),
+                &cfg,
+                Some(Host::Claude),
+                Some(&project),
+                asked,
+            )
+        };
+
+        plan(&[]).unwrap();
+        say(1, "run this in a swarm with opus");
+        // An answer in between does not make it forgotten.
+        say(2, "yes, go");
+        let err = plan(&[]).unwrap_err();
+        assert!(err.contains("Opus 5.6 (`opus`)"), "{err}");
+        plan(&[]).unwrap();
+        // It may still be asked for, and a used one is settled.
+        plan(&["opus"]).unwrap();
+        say(3, "now sonnet");
+        plan(&["Sonnet 5.6"]).unwrap();
+        plan(&[]).unwrap();
+        // One of the two is enough: the other may be the one they do not want.
+        say(4, "opus, not sonnet");
+        plan(&["opus"]).unwrap();
+        plan(&[]).unwrap();
+        // Another one than they named is not theirs to choose.
+        assert!(plan(&["fable"]).unwrap_err().contains("did not name it"));
+    }
+
+    #[test]
+    fn the_model_of_a_session_is_the_one_of_its_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, project) = (dir.path().join("state"), dir.path().join("shop"));
+        let transcript = dir.path().join("s.jsonl");
+        std::fs::create_dir_all(&project).unwrap();
+        let session = Session {
+            host: Host::Claude,
+            id: "a".into(),
+        };
+        let said = Said {
+            named: Vec::new(),
+            transcript: Some(transcript.clone()),
+        };
+        spoke(&state, &session, &project, 1, said).unwrap();
+        let model = || model_of(&state, Host::Claude, &project);
+        assert_eq!(model(), None);
+        let answer = |model: &str, side: bool| {
+            format!(
+                r#"{{"type":"assistant","isSidechain":{side},"message":{{"model":"{model}"}}}}"#
+            )
+        };
+        let lines = [
+            answer("claude-opus-5-5", false),
+            "x".repeat(TRANSCRIPT_END as usize / 2),
+            answer("claude-opus-5-6", false),
+            answer("claude-sonnet-5-6", true),
+            r#"{"type":"user","message":{"content":"claude-opus-5-5"}}"#.into(),
+            r#"{"type":"assist"#.into(),
+        ];
+        std::fs::write(&transcript, lines.join("\n")).unwrap();
+        assert_eq!(model().as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(model_of(&state, Host::Codex, &project), None);
+    }
+
+    #[test]
     fn only_a_model_the_user_named_may_be_asked_for() {
         let dir = tempfile::tempdir().unwrap();
         let (state, project) = (dir.path().join("state"), dir.path().join("shop"));
@@ -273,7 +443,11 @@ mod tests {
                 host: Host::Claude,
                 id: id.into(),
             };
-            spoke(&state, &session, folder, at, cfg.models_named_in(message)).unwrap();
+            let said = Said {
+                named: cfg.models_named_in(message),
+                transcript: None,
+            };
+            spoke(&state, &session, folder, at, said).unwrap();
         };
 
         let err = ask(Host::Claude, &project, "opus").unwrap_err();

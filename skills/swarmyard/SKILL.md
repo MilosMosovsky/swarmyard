@@ -91,8 +91,9 @@ For a large job that several models should work on in parallel, or when the user
 
 1. Call `plan` once with all steps and `run: true`. If the user named a model for
    this work in their own message, pass it as `model` of those steps (and `effort`,
-   if named): it then goes ahead of the pace. Otherwise leave both out, also when
-   you would prefer a model. Give `project` (absolute path),
+   if named): it then goes ahead of the pace. Named for the whole job, it goes on
+   every step. Otherwise leave both out, also when you would prefer a model. If
+   Swarmyard refuses their model, tell them before you go on without it. Give `project` (absolute path),
    `name` (what the work is for, in a few words) and a `title` for each step: the user
    sees them while the agents work. Use the same ones when you plan the same work again. Keep the returned
    `coordinator_token` private and call `join` with it to receive coordinator mail.
@@ -122,5 +123,7 @@ For a large job that several models should work on in parallel, or when the user
    provider: Codex needs `-c sandbox_workspace_write.network_access=true` with
    workspace-write, and read-only Codex hangs. In agy, run that one command
    outside the terminal sandbox through the normal approval prompt.
-6. Call `run_close(coordinator_token)` at the end and report the unread
+6. Pass a `session_note` in the answer of `plan` on to the user: their session runs
+   an older version of a model, and native subagents get that version too.
+7. Call `run_close(coordinator_token)` at the end and report the unread
    counts it returns. A worker can finish before its next tool boundary.

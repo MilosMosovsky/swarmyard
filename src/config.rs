@@ -229,6 +229,16 @@ impl ModelConfig {
     }
 }
 
+/// A Claude session on an older version of a model than the newest known one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OlderClaude {
+    /// Such as `Opus 5.5`.
+    pub runs: String,
+    pub alias: String,
+    pub newest: String,
+    pub newest_id: String,
+}
+
 /// Whether `asked` is a full Claude ID (`claude-<family>-5-5`, also with `[1m]`) of
 /// the family that the CLI calls `alias`.
 fn is_full_claude_id(asked: &str, alias: &str) -> bool {
@@ -1268,18 +1278,59 @@ impl Config {
     /// each effort was a model of its own (`x-high`), or the full ID a Claude model
     /// knows itself by, where the CLI only needs its family.
     pub fn model_called(&self, asked: &str) -> Option<(&String, &ModelConfig)> {
-        self.models.get_key_value(asked).or_else(|| {
-            self.models.iter().find(|(id, m)| {
-                m.matches_cli_model_id(asked)
-                    || m.is_agy()
-                        && m.efforts.iter().any(|e| {
-                            asked
-                                .strip_suffix(e.as_str())
-                                .and_then(|s| s.strip_suffix('-'))
-                                == Some(id.as_str())
-                        })
-                    || m.provider == "claude" && is_full_claude_id(asked, &m.cli_model_id)
+        self.models
+            .get_key_value(asked)
+            .or_else(|| {
+                self.models.iter().find(|(id, m)| {
+                    m.matches_cli_model_id(asked)
+                        || m.is_agy()
+                            && m.efforts.iter().any(|e| {
+                                asked
+                                    .strip_suffix(e.as_str())
+                                    .and_then(|s| s.strip_suffix('-'))
+                                    == Some(id.as_str())
+                            })
+                        || m.provider == "claude" && is_full_claude_id(asked, &m.cli_model_id)
+                })
             })
+            .or_else(|| {
+                // As people and our own tables write it: "Sonnet 5.6". The version is
+                // not looked at, as in a full ID.
+                let family = |name: &str| {
+                    let mut words = words(name);
+                    while words.len() > 1 && words.last().is_some_and(|w| w.parse::<u32>().is_ok())
+                    {
+                        words.pop();
+                    }
+                    words
+                };
+                let asked = family(asked);
+                let mut found = (self.models.iter())
+                    .filter(|(id, m)| asked == family(&m.name) || asked == family(id));
+                found.next().filter(|_| found.next().is_none())
+            })
+    }
+
+    /// Whether `runs`, the full ID a Claude session runs on, is an older version of
+    /// `alias` than the one this version of Swarmyard knows.
+    pub fn older_claude(&self, runs: &str, alias: &str) -> Option<OlderClaude> {
+        let shipped = builtin_model("claude", alias)?.name.clone()?;
+        let (family, newest) = shipped.rsplit_once(' ')?;
+        let version = runs.strip_prefix("claude-")?.strip_prefix(alias)?;
+        // A date may follow the version, and `[1m]` for the long context.
+        let version: Vec<u32> = (version.strip_prefix('-')?.split(['-', '[']))
+            .map_while(|part| part.parse().ok().filter(|n| *n < 1000))
+            .collect();
+        let known: Vec<u32> = newest.split('.').map_while(|p| p.parse().ok()).collect();
+        if version.is_empty() || known.is_empty() || version >= known {
+            return None;
+        }
+        let dotted: Vec<String> = version.iter().map(u32::to_string).collect();
+        Some(OlderClaude {
+            runs: format!("{family} {}", dotted.join(".")),
+            alias: alias.to_string(),
+            newest_id: format!("claude-{alias}-{}", newest.replace('.', "-")),
+            newest: shipped,
         })
     }
 
@@ -2702,6 +2753,45 @@ cells:
         assert_eq!(found("claude-fable-5-2"), Some("fable"));
         assert_eq!(found("claude-opusculum-1"), None);
         assert_eq!(found("gpt-opus-5"), None);
+        // As the tables in the instructions and the user write them.
+        assert_eq!(found("Sonnet 5.6"), Some("sonnet"));
+        assert_eq!(found("opus 5.5"), Some("opus"));
+        assert_eq!(found("GPT-6.3 Astra"), Some("astra"));
+        assert_eq!(found("Gemini 4 Neon"), Some("neon"));
+        assert_eq!(found("Gemini"), None);
+        assert_eq!(found("5.6"), None);
+        assert_eq!(found(""), None);
+    }
+
+    #[test]
+    fn a_session_on_an_older_claude_is_noticed() {
+        let cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        for old in [
+            "claude-opus-5-5",
+            "claude-opus-5-5[1m]",
+            "claude-opus-5-20260101",
+        ] {
+            let found = cfg.older_claude(old, "opus").unwrap();
+            assert_eq!(
+                (&*found.alias, &*found.newest_id),
+                ("opus", "claude-opus-5-6")
+            );
+            assert_eq!(found.newest, "Opus 5.6");
+        }
+        assert_eq!(
+            cfg.older_claude("claude-opus-5-5", "opus").unwrap().runs,
+            "Opus 5.5"
+        );
+        for (runs, alias) in [
+            ("claude-opus-5-6", "opus"),
+            ("claude-opus-5-6-20261201", "opus"),
+            ("claude-opus-6", "opus"),
+            ("claude-sonnet-5-5", "opus"),
+            ("claude-opus", "opus"),
+            ("claude-opus-5-5", "claude-opus-5-5"),
+        ] {
+            assert_eq!(cfg.older_claude(runs, alias), None, "{runs} {alias}");
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ default-members = ["."]
 
 # The one version: of the command, the app and the release tag.
 [workspace.package]
-version = "0.2.15"
+version = "0.2.16"
 
 [package]
 name = "swarmyard"
@@ -38,7 +38,7 @@ minisign-verify = "0.3"
 rand = "0.10"
 regex = "1.13"
 reqwest = { version = "0.13", features = ["json"] }
-rmcp = { version = "3", default-features = false, features = ["base64", "macros", "schemars", "server", "transport-io"] }
+rmcp = { version = "3", default-features = false, features = ["base64", "client", "macros", "schemars", "server", "transport-child-process", "transport-io"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 schemars = { version = "1.2", features = ["derive", "jiff02"] }
 semver = "1"
@@ -56,4 +56,4 @@ uuid = { version = "1.29", features = ["v4"] }
 
 [dev-dependencies]
 minisign = "0.11"
-rmcp = { version = "3", default-features = false, features = ["client", "transport-async-rw", "transport-child-process"] }
+rmcp = { version = "3", default-features = false, features = ["transport-async-rw"] }

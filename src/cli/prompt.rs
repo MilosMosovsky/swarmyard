@@ -1,6 +1,7 @@
 //! `swarmyard prompt <claude|codex|agy>`: the prompt hook of each CLI.
 //!
-//! When the user's message holds a trigger word it adds one short note, and it
+//! When the user's message holds a trigger word or names a model it adds one short
+//! note, and it
 //! notes which session the user spoke in, so a finished swarm is reported there,
 //! and which models they named, so an agent can use one only when they did.
 //! It never starts anything, never blocks or changes the prompt, does nothing inside workers, and answers `{}` on every doubt. It reads no
@@ -9,7 +10,7 @@
 
 use crate::cli::CliEnv;
 use crate::config::Config;
-use crate::session::{self, Session};
+use crate::session::{self, Said, Session};
 use crate::trigger::{self, Hit, Host, Keywords, Options, Strength};
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -97,16 +98,22 @@ pub(crate) fn respond(host: Host, raw: &[u8], ctx: &Context) -> Option<String> {
         host,
         id: seen.session.clone(),
     };
+    let named = (ctx.config.as_ref())
+        .map(|cfg| cfg.models_named_in(&seen.prompt))
+        .unwrap_or_default();
+    let mut notes: Vec<String> = Vec::new();
+    notes.extend(trigger::find_with(&seen.prompt, &options).map(|hit| note(&hit)));
+    notes.extend((ctx.config.as_ref()).and_then(|cfg| model_note(cfg, &named)));
     if let (Some(state), Some(folder)) = (&ctx.state_dir, &seen.project) {
         // Without it the notice of a finished swarm only goes to the desktop.
-        let named = (ctx.config.as_ref())
-            .map(|cfg| cfg.models_named_in(&seen.prompt))
-            .unwrap_or_default();
         let now = Timestamp::now().as_millisecond();
-        let _ = session::spoke(state, &session, folder, now, named);
+        let said = Said {
+            named,
+            transcript: seen.transcript,
+        };
+        let _ = session::spoke(state, &session, folder, now, said);
     }
-    let hit = trigger::find_with(&seen.prompt, &options)?;
-    Some(render(host, &note(&hit)))
+    (!notes.is_empty()).then(|| render(host, &notes.join("\n")))
 }
 
 /// The user's message and where it was said.
@@ -114,6 +121,8 @@ struct Seen {
     prompt: String,
     session: String,
     project: Option<PathBuf>,
+    /// Only Claude Code's: its subagents follow the version of the session.
+    transcript: Option<PathBuf>,
 }
 
 impl Seen {
@@ -133,6 +142,7 @@ impl Seen {
                     prompt: text("prompt").to_string(),
                     session: text("session_id").to_string(),
                     project: some_path(text("cwd")),
+                    transcript: some_path(text("transcript_path")).filter(|_| host == Host::Claude),
                 })
             }
             Host::Agy => {
@@ -162,6 +172,7 @@ impl Seen {
                         conversation.to_string()
                     },
                     project,
+                    transcript: None,
                 })
             }
         }
@@ -185,6 +196,19 @@ fn note(hit: &Hit) -> String {
             hit.word
         ),
     }
+}
+
+/// How an agent passes on a model the user named, which it otherwise tends to forget.
+fn model_note(cfg: &Config, named: &[String]) -> Option<String> {
+    let names: Vec<String> = (named.iter())
+        .filter_map(|id| Some(format!("{} (`model: \"{id}\"`)", cfg.models.get(id)?.name)))
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "Swarmyard: the message above names {}. If the user wants it to do work, pass it as `model` in the swarmyard `plan` or `swarm_start` call, on every step it is for, which is all of them when they named it for the whole job. If they only mention it, or do not want it, ignore this note.",
+            names.join(", ")
+        )
+    })
 }
 
 fn render(host: Host, note: &str) -> String {
@@ -490,7 +514,19 @@ mod tests {
         let extra = [("SWARMYARD_CONFIG", config.to_str().unwrap())];
         let input = claude_input(&rig, "have opus fix the secret door");
         let (code, out) = call(&rig, "claude", &input, &extra);
-        assert_eq!((code, out.trim()), (0, "{}"));
+        assert_eq!(code, 0);
+        let note = note_of(&out);
+        assert!(note.contains("`model: \"opus\"`") && note.contains("Opus 5.6"));
+        assert!(
+            !note.contains("swarm_start` tool"),
+            "no swarm was asked for"
+        );
+        let input = claude_input(&rig, "run this in a swarm with opus");
+        let (_, out) = call(&rig, "claude", &input, &extra);
+        let note = note_of(&out);
+        assert!(note.contains("load the `swarm` skill") && note.contains("`model: \"opus\"`"));
+        let (_, out) = call(&rig, "claude", &claude_input(&rig, "fix it"), &extra);
+        assert_eq!(out.trim(), "{}");
         let cfg = Config::load(&config).unwrap();
         let ask = |model: &str| {
             let asked = [model].into_iter();

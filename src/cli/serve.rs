@@ -158,6 +158,7 @@ fn run_server(env: &mut CliEnv, server: SwarmyardServer) -> i32 {
             _ = &mut shutdown => return 0,
         };
 
+        tokio::spawn(crate::server::announce_updates(running.peer().clone()));
         let ct = running.cancellation_token();
         tokio::select! {
             res = running.waiting() => match res {

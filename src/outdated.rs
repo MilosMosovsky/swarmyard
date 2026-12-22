@@ -1,7 +1,7 @@
 //! Notices that Swarmyard was updated while this process runs.
 //!
-//! A session keeps the MCP server it started with. After an update that server
-//! can meet a config with settings it does not know. The file is fine then, and
+//! A session keeps the MCP server it started with. After an update that server passes
+//! its calls on to the new version (`server::successor`). Where that fails it can meet a config with settings it does not know. The file is fine then, and
 //! an agent that "repairs" it takes the user's settings away.
 
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ pub(crate) const RESTART: &str = "Swarmyard was updated after this session start
 
 /// A program file as it was when this process started from it.
 #[derive(Debug, PartialEq, Eq)]
-struct Program {
+pub(crate) struct Program {
     path: PathBuf,
     modified: SystemTime,
     len: u64,
@@ -21,7 +21,7 @@ struct Program {
 }
 
 impl Program {
-    fn at(path: PathBuf) -> Option<Self> {
+    pub(crate) fn at(path: PathBuf) -> Option<Self> {
         let meta = std::fs::metadata(&path).ok()?;
         #[cfg(unix)]
         let inode = std::os::unix::fs::MetadataExt::ino(&meta);
@@ -36,7 +36,7 @@ impl Program {
     }
 
     /// Also when the file is gone: some installers remove the old version.
-    fn replaced(&self) -> bool {
+    pub(crate) fn replaced(&self) -> bool {
         Self::at(self.path.clone()).as_ref() != Some(self)
     }
 }
@@ -51,6 +51,12 @@ pub(crate) fn watch() {
 /// Whether the program was updated since `watch`.
 pub(crate) fn is_outdated() -> bool {
     (STARTED.get()).is_some_and(|p| p.as_ref().is_some_and(Program::replaced))
+}
+
+/// Where the program of this process is, once another version is there.
+pub(crate) fn replaced_program() -> Option<PathBuf> {
+    let started = STARTED.get()?.as_ref()?;
+    started.replaced().then(|| started.path.clone())
 }
 
 #[cfg(test)]

@@ -81,6 +81,14 @@ pub struct SwarmStepInput {
     pub kind: String,
     #[schemars(description = "low, medium, or ultrahard.")]
     pub difficulty: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schemars(
+        description = "Only when the user named a model for this work in their own message: that model, by its name in the config or its CLI ID, on every step it is for, which is all of them when they named it for the whole swarm. It then goes ahead of the pace. Never because you prefer a model."
+    )]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schemars(description = "Only with model, when the user also named the effort.")]
+    pub effort: String,
     #[schemars(description = "Self-contained instructions for the worker.")]
     pub prompt: String,
     #[serde(default)]
@@ -535,6 +543,11 @@ fn describe_plan(input: &SwarmStartInput, workers_planned: usize, limits: &Swarm
     ];
     for (idx, step) in input.steps.iter().enumerate() {
         let mut details = vec![step.kind.clone(), step.difficulty.clone()];
+        if !step.model.is_empty() {
+            let effort = Some(step.effort.as_str()).filter(|e| !e.is_empty());
+            let effort = effort.map(|e| format!(" at {e}")).unwrap_or_default();
+            details.push(format!("on {}{effort}, as the user asked", step.model));
+        }
         if let Some(variants) = &step.variants {
             details.push(format!(
                 "{} variant{}: {}",
@@ -588,14 +601,16 @@ pub(crate) fn handle_swarm_start(
     input: SwarmStartInput,
 ) -> Result<SwarmStartResult, ServerError> {
     let request = to_start_request(&input)?;
-    session::ensure_named(
+    let asked: Vec<&str> = (request.steps.iter())
+        .map(|s| s.model.as_str())
+        .filter(|m| !m.is_empty())
+        .collect();
+    session::check_named(
         Some(&deps.state_dir),
         &*(deps.config)()?,
         caller,
         Some(&request.workspace),
-        (request.steps.iter())
-            .map(|s| s.model.as_str())
-            .filter(|m| !m.is_empty()),
+        &asked,
     )
     .map_err(ServerError::Message)?;
     start_plan(deps, caller, input)
@@ -789,7 +804,7 @@ mod tests {
     use crate::runner::worker::{RunningWorker, WorkerEnd, WorkerSpec, Workers};
     use crate::server::test_support::{TestServerEnv, dec7_now, shipped_config};
     use crate::server::{SwarmyardServer, ToolMode};
-    use crate::session::Session;
+    use crate::session::{Said, Session};
     use crate::store::Store;
     use crate::trigger::Host;
     use jiff::SignedDuration;
@@ -962,7 +977,21 @@ mod tests {
                 host,
                 id: id.to_string(),
             };
-            session::spoke(&self.state_dir, &session, &self.repo, 0, Vec::new()).unwrap();
+            session::spoke(&self.state_dir, &session, &self.repo, 0, Said::default()).unwrap();
+        }
+
+        /// The user says this in a Claude session, as the prompt hook notes it.
+        fn says(&self, at: i64, message: &str) {
+            let cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+            let session = Session {
+                host: Host::Claude,
+                id: "s".to_string(),
+            };
+            let said = Said {
+                named: cfg.models_named_in(message),
+                transcript: None,
+            };
+            session::spoke(&self.state_dir, &session, &self.repo, at, said).unwrap();
         }
 
         fn sample_input(&self, dry_run: bool) -> SwarmStartInput {
@@ -974,6 +1003,8 @@ mod tests {
                     id: "audit".to_string(),
                     kind: "review".to_string(),
                     difficulty: "low".to_string(),
+                    model: String::new(),
+                    effort: String::new(),
                     prompt: "Check src/ for missing authentication checks.".to_string(),
                     returns: SwarmReturnType::Text,
                     after: Vec::new(),
@@ -989,6 +1020,40 @@ mod tests {
                 dry_run,
             }
         }
+    }
+
+    #[test]
+    fn a_swarm_asked_for_with_opus_runs_on_opus() {
+        let rig = Rig::new();
+        let deps = rig.deps();
+        let plan = |model: Option<&str>| {
+            let mut plan = json!({
+                "workspace": rig.repo, "name": "Audit", "goal": "Audit the login",
+                "steps": [{"id": "a", "kind": "exploration", "difficulty": "low", "prompt": "Look."}],
+            });
+            if let Some(model) = model {
+                plan["steps"][0]["model"] = json!(model);
+            }
+            let plan: SwarmStartInput = serde_json::from_value(plan).unwrap();
+            handle_swarm_start(&deps, CLAUDE, plan)
+        };
+        rig.says(1, "check the login");
+        assert!(plan(Some("opus")).is_err(), "nobody named it");
+        rig.says(2, "I want you to run this in swarm with opus");
+        let err = plan(None).unwrap_err().to_string();
+        assert!(err.contains("Opus 5.6 (`opus`)"), "{err}");
+        assert!(rig.launched.lock().unwrap().is_empty());
+
+        let started = plan(Some("Opus 5.6")).unwrap();
+        assert!(
+            started.plan.contains("on Opus 5.6, as the user asked"),
+            "{}",
+            started.plan
+        );
+        let id = started.swarm_id.unwrap();
+        let done = swarm::run_engine(&deps, id).unwrap();
+        // An exploration step would go to a light model otherwise.
+        assert_eq!(done.tasks[0].model, "opus");
     }
 
     #[test]
