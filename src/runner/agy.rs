@@ -153,13 +153,17 @@ impl Runner {
 
             self.add_instructions(&dir)?;
             let child_err = self.agy_child(token, &dir, &child_args);
-            let diff_err = worktree_diff(&tree, &base, &installed, &mut *self.stdout);
+            let diff_err = worktree_diff(&tree, &base, &installed, &mut *self.stdout)
+                .map_err(|e| RunnerError::Invalid(format!("collect the worker's changes: {e}")));
             keep = child_err.is_err() || diff_err.is_err();
 
             match (child_err, diff_err) {
                 (Ok(()), Ok(())) => Ok(()),
                 (Err(e), Ok(())) => Err(e),
-                (Ok(()), Err(e)) => Err(e),
+                (Ok(()), Err(e)) => Err(RunnerError::Invalid(format!(
+                    "the agy worker finished and its answer is complete, so don't run it again; \
+                     its changes are only in the worktree: {e}"
+                ))),
                 (Err(ce), Err(de)) => Err(RunnerError::Invalid(format!("{ce}; {de}"))),
             }
         })();
@@ -368,7 +372,7 @@ pub(crate) fn worktree_diff(
     out: &mut dyn Write,
 ) -> Result<(), RunnerError> {
     let root = Dir::open_ambient_dir(tree.work_tree(), ambient_authority())?;
-    let mut paths: Vec<String> = vec!["--".into(), ".".into()];
+    let mut unchanged: Vec<String> = Vec::new();
 
     for (name, initial) in installed {
         let meta = match root.symlink_metadata(name) {
@@ -381,21 +385,18 @@ pub(crate) fn worktree_diff(
         }
         let data = root.read(name)?;
         if data == *initial {
-            paths.push(format!(":(exclude){name}"));
+            unchanged.push(format!(":(exclude){name}"));
         }
     }
 
     // An index of its own, because the worker may have staged things.
     let all = tree.with_index(&tree.git_dir().join("swarmyard-diff-index"));
-    let with_paths = |args: &[&'static str]| -> Vec<String> {
-        let args = args.iter().map(|a| (*a).to_string());
-        args.chain(paths.iter().cloned()).collect()
-    };
-    let run = |args: Vec<String>| all.run(&args.iter().map(String::as_str).collect::<Vec<_>>());
     all.run(&["read-tree", base])?;
-    run(with_paths(&["add", "-A"]))?;
-    let mut diff = with_paths(&["diff", "--cached", "--binary"]);
-    diff.insert(3, base.to_string());
-    out.write_all(&run(diff)?)?;
+    // Only the diff leaves files out: `git add` fails when it is given a path in
+    // an ignored folder, even one to leave out.
+    all.run(&["add", "-A", "--", "."])?;
+    let mut diff = vec!["diff", "--cached", "--binary", base, "--", "."];
+    diff.extend(unchanged.iter().map(String::as_str));
+    out.write_all(&all.run(&diff)?)?;
     Ok(())
 }

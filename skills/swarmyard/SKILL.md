@@ -113,6 +113,7 @@ For a large job that several models should work on in parallel, or when the user
      It uses your Codex config, sandbox included, unless you add `-s <mode>`.
    - `agy-wrapper`: from any coordinator, run `swarmyard exec -- agy [options]`
      (`gemini-*` model IDs only).
+   - `swarmyard exec --help` lists the `[options]` each CLI takes; others are refused.
 4. For `swarmyard exec`, supply the step token on the first line of stdin and
    the full child prompt with its join header on the following lines, using a
    private input file or inherited pipe. Keep tokens and prompts out of command
