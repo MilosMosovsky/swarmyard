@@ -13,10 +13,7 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     run_with(env, args, move |db_path, token| {
         let st = Store::open_existing(db_path).map_err(|e| format!("open database: {e}"))?;
         let hub = Hub::new(st, Arc::clone(&now));
-        let agent = hub.resolve(token).map_err(|e| e.to_string())?;
-        // Only for the live card: never a reason not to run.
-        let _ = hub.mark_joined(&agent);
-        Ok(agent)
+        hub.resolve(token).map_err(|e| e.to_string())
     })
 }
 
@@ -75,9 +72,23 @@ where
         }
     };
 
+    // A refused command is no failed step: the caller corrects it and starts again.
+    if let Err(err) = runner.check(&agent, cli, worker_args) {
+        env.restore_outputs(runner.stdout, runner.stderr);
+        let _ = writeln!(env.stderr, "{err}");
+        return 1;
+    }
+
+    // Only for the live card: never a reason not to run.
+    let hub = Store::open_existing(&runner.db_path)
+        .ok()
+        .map(|store| Hub::new(store, Arc::clone(&env.now)));
+    if let Some(hub) = &hub {
+        let _ = hub.mark_joined(&agent);
+    }
     let run_res = runner.run(&token, &agent, cli, worker_args);
-    if let Ok(store) = Store::open_existing(&runner.db_path) {
-        let _ = Hub::new(store, Arc::clone(&env.now)).mark_ended(&agent, run_res.is_ok());
+    if let Some(hub) = &hub {
+        let _ = hub.mark_ended(&agent, run_res.is_ok());
     }
     env.restore_outputs(runner.stdout, runner.stderr);
     match run_res {
@@ -191,6 +202,53 @@ mod tests {
             format!("{token}\n{}\n", db.display())
         );
         assert!(diag.to_string_lossy().contains("fixture stderr"));
+    }
+
+    #[test]
+    fn a_refused_command_leaves_the_step_for_the_next_try() {
+        let mut guard = ProcessGuard::acquire();
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("swarmyard.db");
+        let bin = tempfile::tempdir().unwrap();
+        write_executable(&bin.path().join("claude"), "#!/bin/sh\nprintf ran\n");
+        guard.prepend_path(bin.path());
+
+        let who = |origin: &str, model: &str| Participant {
+            cli_model_id: model.into(),
+            model: model.into(),
+            origin: origin.into(),
+        };
+        let hub = Hub::new(Store::open(&db).unwrap(), Arc::new(jiff::Timestamp::now));
+        let run_ids = hub
+            .create_run(&who("openai", "sol"), &[who("anthropic", "opus")])
+            .unwrap();
+        let token = run_ids.step_tokens[0].clone();
+        let noted = || -> Vec<Option<bool>> {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let mut stmt = conn.prepare("SELECT ok FROM agent_work").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let exec = |args: &[&str]| {
+            let (mut env, out, diag) = test_cli_env(format!("{token}\nprompt"));
+            env.db_path = db.clone();
+            let args: Vec<String> = ["--", "claude"]
+                .iter()
+                .chain(args)
+                .map(|a| (*a).to_string())
+                .collect();
+            let code = run(&mut env, &args);
+            (code, out.to_string_lossy(), diag.to_string_lossy())
+        };
+
+        let (code, out, diag) = exec(&["--verbose"]);
+        assert_eq!((code, out.as_str()), (1, ""));
+        assert_eq!(diag, "unsupported claude worker argument: --verbose\n");
+        assert_eq!(noted(), [], "the step has not started");
+
+        let (code, out, diag) = exec(&["--output-format", "json"]);
+        assert_eq!((code, out.as_str()), (0, "ran"), "{diag}");
+        assert_eq!(noted(), [Some(true)]);
     }
 
     #[test]
