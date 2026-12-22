@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.13
+
+### Fixed
+
+- **`swarmyard exec` accepts `--output-format json` for Antigravity and Claude workers.** They always answered with JSON, but the option itself was refused. For Claude, `-p` and `--no-session-persistence` are fine now too.
+- **A refused option is named.** Until now the message only said to send the prompt on stdin, also when the prompt was there.
+- **A refused command no longer shows its step as failed.** The options are checked before the step starts, so you can correct the command and run it again.
+
 ## 0.2.12
 
 ### Fixed

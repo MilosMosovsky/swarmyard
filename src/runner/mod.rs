@@ -304,13 +304,14 @@ impl Runner {
         Ok(())
     }
 
-    pub fn run(
-        &mut self,
-        token: &str,
+    /// The arguments the worker's CLI gets, or why it may not start like this.
+    /// Starts and changes nothing.
+    pub fn check(
+        &self,
         agent: &Agent,
         cli: &str,
         args: &[String],
-    ) -> Result<(), RunnerError> {
+    ) -> Result<Vec<String>, RunnerError> {
         let provider = if cli == "agy" { "antigravity" } else { cli };
         let expected_origin = lookup_provider_origin(provider);
         if agent.role() != "worker"
@@ -340,7 +341,17 @@ impl Runner {
             m.cli_model_id.clone()
         };
 
-        let mut worker = args::worker_args(cli, &model, args)?;
+        args::worker_args(cli, &model, args)
+    }
+
+    pub fn run(
+        &mut self,
+        token: &str,
+        agent: &Agent,
+        cli: &str,
+        args: &[String],
+    ) -> Result<(), RunnerError> {
+        let mut worker = self.check(agent, cli, args)?;
         match cli {
             "claude" => {
                 worker.push("--allowedTools".into());

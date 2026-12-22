@@ -30,6 +30,33 @@ pub(crate) fn is_agy_model(id: &str) -> bool {
     crate::config::is_agy_model_id(id)
 }
 
+/// What every worker of this CLI gets anyway. A caller may say it too, as in the
+/// usual headless command.
+fn always_set(cli: &str, flag: &str) -> bool {
+    match cli {
+        "claude" => matches!(flag, "-p" | "--print" | "--no-session-persistence"),
+        "agy" => AGY_LOCK.contains(&flag),
+        _ => false,
+    }
+}
+
+/// Names the refused option, but never repeats a value or other text: that may
+/// be a prompt or a token.
+fn unsupported(cli: &str, flag: &str) -> RunnerError {
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        Regex::new(r"^(-[A-Za-z]|--?[a-z][A-Za-z]*(-[A-Za-z]+)*)$").expect("valid option regex")
+    });
+    let prompt = matches!(flag, "-p" | "--print" | "--prompt");
+    RunnerError::Invalid(if flag.len() > 40 || !name.is_match(flag) {
+        format!("{cli} workers take only options as arguments; send the prompt on stdin")
+    } else if prompt {
+        format!("unsupported {cli} worker argument: {flag} (send the prompt on stdin)")
+    } else {
+        format!("unsupported {cli} worker argument: {flag}")
+    })
+}
+
 /// The last value of an option in an argument list made by [`worker_args`].
 pub(crate) fn last_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
     let at = args.iter().rposition(|a| names.contains(&a.as_str()))?;
@@ -58,8 +85,9 @@ pub(crate) fn worker_args(
                 "json".into(),
                 "--no-session-persistence".into(),
             ];
-            switches = &[];
+            switches = &["-p", "--print", "--no-session-persistence"];
             values = &[
+                "--output-format",
                 "--effort",
                 "--permission-mode",
                 "--allowedTools",
@@ -103,7 +131,7 @@ pub(crate) fn worker_args(
             }
             out = vec!["--model".into(), model.into()];
             switches = &["--sandbox", "--no-server"];
-            values = &["--print-timeout", "--mode", "--add-dir"];
+            values = &["--output-format", "--print-timeout", "--mode", "--add-dir"];
         }
         _ => return Err(RunnerError::Invalid("unknown worker CLI".into())),
     }
@@ -120,8 +148,7 @@ pub(crate) fn worker_args(
             break;
         }
         if switches.contains(&flag) && !inline {
-            // agy's `--no-server` is always set, below.
-            if !AGY_LOCK.contains(&flag) {
+            if !always_set(cli, flag) {
                 out.push(flag.into());
             }
             i += 1;
@@ -131,9 +158,7 @@ pub(crate) fn worker_args(
             || (cli != "claude" && flag == "-m")
             || (cli == "agy" && flag == "-model");
         if !is_model && !values.contains(&flag) {
-            return Err(RunnerError::Invalid(
-                "unsupported worker argument (send the prompt on stdin)".into(),
-            ));
+            return Err(unsupported(cli, flag));
         }
 
         let value = match inline_val {
@@ -162,6 +187,16 @@ pub(crate) fn worker_args(
         }
 
         match flag {
+            // The answer of these workers always comes as JSON.
+            "--output-format" if value == "json" => {
+                i += 1;
+                continue;
+            }
+            "--output-format" => {
+                return Err(RunnerError::Invalid(format!(
+                    "{cli} workers always answer with --output-format json"
+                )));
+            }
             "-c" | "--config" => {
                 let Some((key, effort)) = value.split_once('=') else {
                     return Err(RunnerError::Invalid(
@@ -334,6 +369,12 @@ mod tests {
         let accepted: Vec<(Vec<String>, Vec<String>)> = vec![
             (vec![], ends(&[])),
             (s(&["--model", "opus", "--model=opus"]), ends(&[])),
+            // The usual headless command: each part is set once.
+            (
+                s(&["-p", "--no-session-persistence", "--output-format", "json"]),
+                ends(&[]),
+            ),
+            (s(&["--print", "--output-format=json"]), ends(&[])),
             (
                 s(&["--effort", "low", "--effort=xhigh", "--effort", "max"]),
                 ends(&["--effort", "low", "--effort", "xhigh", "--effort", "max"]),
@@ -378,7 +419,8 @@ mod tests {
         let rejected: Vec<Vec<String>> = vec![
             s(&["prompt on argv"]),
             s(&["-"]),
-            s(&["-p"]),
+            s(&["-p", "prompt on argv"]),
+            s(&["-p=prompt on argv"]),
             s(&["-m", "opus"]),
             s(&["--model", "sonnet"]),
             s(&["--model="]),
@@ -397,7 +439,7 @@ mod tests {
             s(&["--tools", "--effort", "high"]),
             s(&["--tools=-p"]),
             s(&["--output-format", "stream-json"]),
-            s(&["--no-session-persistence"]),
+            s(&["--output-format"]),
             s(&["--mcp-config", r#"{"mcpServers":{}}"#]),
             s(&["--settings", "{}"]),
             s(&["--", "--effort", "high"]),
@@ -406,6 +448,46 @@ mod tests {
         for args in rejected {
             let res = worker_args("claude", "opus", &args);
             assert!(res.is_err(), "allowed claude {args:?} -> {res:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_option_and_nothing_else() {
+        let said = |cli: &str, model: &str, args: &[&str]| {
+            worker_args(cli, model, &s(args)).unwrap_err().to_string()
+        };
+        let agy = |args: &[&str]| said("agy", "gemini-4-neon-high", args);
+        assert_eq!(
+            agy(&["--effort", "high"]),
+            "unsupported agy worker argument: --effort"
+        );
+        assert_eq!(
+            agy(&["--settings=private"]),
+            "unsupported agy worker argument: --settings"
+        );
+        assert_eq!(
+            agy(&["-p", "private"]),
+            "unsupported agy worker argument: -p (send the prompt on stdin)"
+        );
+        assert_eq!(
+            agy(&["--output-format", "private"]),
+            "agy workers always answer with --output-format json"
+        );
+        assert_eq!(
+            said("codex", "gpt-6.2-sol", &["exec", "--enable", "x"]),
+            "unsupported codex worker argument: --enable"
+        );
+        for text in [
+            "a private prompt",
+            "- a private list",
+            "--private prompt",
+            "-private_0token",
+            "",
+        ] {
+            assert_eq!(
+                said("claude", "opus", &[text]),
+                "claude workers take only options as arguments; send the prompt on stdin"
+            );
         }
     }
 
@@ -429,6 +511,13 @@ mod tests {
         let mut sandboxed = s(&["--model", "gemini-4-neon-high", "--sandbox", "--no-server"]);
         sandboxed.extend(stream);
         assert_eq!(again.unwrap(), sandboxed, "each flag appears once");
+        for json in [
+            ["--sandbox", "--output-format", "json"].as_slice(),
+            &["--sandbox", "--output-format=json"],
+        ] {
+            let got = worker_args("agy", "gemini-4-neon-high", &s(json)).unwrap();
+            assert_eq!(got, sandboxed, "the answer is JSON anyway");
+        }
         for (mode, ok) in [
             ("accept-edits", true),
             ("plan", true),
@@ -448,6 +537,10 @@ mod tests {
 
         for args in [
             s(&["--output-format", "-p", "--model", "opus"]),
+            s(&["--output-format", "stream-json"]),
+            s(&["--output-format=text"]),
+            s(&["--output-format"]),
+            s(&["-p", "prompt on argv"]),
             s(&["--unknown", "--model=opus"]),
             s(&["--model", "gemini-other"]),
             s(&["--", "--model", "opus"]),

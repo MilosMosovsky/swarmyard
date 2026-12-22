@@ -69,7 +69,7 @@ An agent that starts its own subagents does not need a swarm. It asks `plan` whi
    ```text
    [swarmyard run=<run_id> step=<n> token=<step_token>] First call the swarmyard join tool with this token.
    ```
-   For CLI workers (`swarmyard exec -- <claude|codex|agy> [options]`), send the step token on line 1 of stdin followed by the prompt.
+   For CLI workers (`swarmyard exec -- <claude|codex|agy> [options]`), send the step token on line 1 of stdin followed by the prompt. Claude and Antigravity workers answer with one JSON object, as with `--output-format json`.
    <a id="mcp-servers-of-a-worker"></a>
    **MCP servers of a worker.** A worker started with `swarmyard exec`, or by a swarm, starts as you set up its CLI: your MCP servers, settings, hooks, sandbox and permission mode. Options you pass, such as `--permission-mode` or `-s`, may narrow that, never widen it: `auto`, `bypassPermissions`, `danger-full-access` and a rule that allows every command are refused. Nobody is there to answer, so a call that would have to ask is refused:
 
