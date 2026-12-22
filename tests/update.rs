@@ -38,9 +38,14 @@ async fn update_while_open(lifecycle: ClientLifecycleMode) {
     std::fs::copy(built, &program).unwrap();
     let config = dir.path().join("config.yaml");
     std::fs::write(&config, include_str!("../config/default.yaml")).unwrap();
+    // A model can be planned only when its CLI is there. This one is never started.
+    let clis = dir.path().join("bin");
+    std::fs::create_dir(&clis).unwrap();
+    put(&clis.join("claude"), "#!/bin/sh\nexit 1\n");
     let mut command = tokio::process::Command::new(&program);
     command
         .arg("serve")
+        .env("PATH", format!("{}:/usr/bin:/bin", clis.display()))
         .env("HOME", dir.path())
         .env("SWARMYARD_CONFIG", &config)
         .env("SWARMYARD_DB", dir.path().join("state/swarmyard.db"))
@@ -77,8 +82,10 @@ async fn update_while_open(lifecycle: ClientLifecycleMode) {
         call.arguments = plan.as_object().cloned();
         client.call_tool(call)
     };
-    let model =
-        |answer: CallToolResult| answer.structured_content.unwrap()["steps"][0]["model"].clone();
+    let model = |answer: CallToolResult| {
+        let said = format!("{answer:?}");
+        answer.structured_content.expect(&said)["steps"][0]["model"].clone()
+    };
     assert_eq!(model(plan().await.unwrap()), "opus");
 
     // The new version leaves a trace of each start and of what it was asked.
