@@ -325,16 +325,37 @@ pub fn resize(app: &AppHandle, width: f64, height: f64) {
     }
 }
 
+/// Gives the open card its size when it could not have it before: while the
+/// displays sleep there is no screen to put it on, and the page asks only once.
+pub fn settle(app: &AppHandle) {
+    let Some(window) = window(app) else { return };
+    if !window.is_visible().unwrap_or(false) {
+        return;
+    }
+    let (Some(card), Ok(size), Ok(scale)) =
+        (area_for(app), window.inner_size(), window.scale_factor())
+    else {
+        return;
+    };
+    let size = size.to_logical::<f64>(scale);
+    if !placement::same_size((size.width, size.height), (card.w, card.h)) {
+        place(app, &window);
+    }
+}
+
 /// Where the user put the card, else top right under the menu bar of the main screen.
-fn place(app: &AppHandle, window: &WebviewWindow) {
+fn area_for(app: &AppHandle) -> Option<Area> {
     let (screens, primary) = popup::screens(app);
     let (wanted, corner) = {
         let live = &tray::lock(app).live;
         (live.size, live.corner)
     };
-    let Some(card) = placement::card(&screens, primary, corner, wanted) else {
-        return;
-    };
+    placement::card(&screens, primary, corner, wanted)
+}
+
+/// Does nothing while there is no screen; `settle` makes up for it.
+fn place(app: &AppHandle, window: &WebviewWindow) {
+    let Some(card) = area_for(app) else { return };
     let size = tauri::LogicalSize::new(card.w, card.h);
     let at = tauri::LogicalPosition::new(card.x, card.y);
     if let Err(err) = window.set_size(size).and_then(|()| window.set_position(at)) {

@@ -492,6 +492,7 @@ fn poll(app: AppHandle) {
         loop {
             std::thread::sleep(CONFIG_INTERVAL);
             follow_live(&app, &mut live_seen);
+            on_main(&app, live::settle);
             let mode_over = (lock(&app).modes())
                 .and_then(|m| m.active.as_ref())
                 .is_some_and(|a| a.is_over(jiff::Timestamp::now()));

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.12
+
+### Fixed
+
+- **A card that came while the screen was asleep stayed invisible.** It was one pixel small, also after the screen was on again, until the app started the next time. So after an update at night nobody saw the news about Opus 5.6 and Sonnet 5.6. Now the card gets its size as soon as there is a screen.
+
 ## 0.2.11
 
 ### Added
