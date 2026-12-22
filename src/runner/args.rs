@@ -30,63 +30,23 @@ pub(crate) fn is_agy_model(id: &str) -> bool {
     crate::config::is_agy_model_id(id)
 }
 
-/// What every worker of this CLI gets anyway. A caller may say it too, as in the
-/// usual headless command.
-fn always_set(cli: &str, flag: &str) -> bool {
-    match cli {
-        "claude" => matches!(flag, "-p" | "--print" | "--no-session-persistence"),
-        "agy" => AGY_LOCK.contains(&flag),
-        _ => false,
-    }
+/// The options a caller may pass to one CLI, besides `--model`.
+struct Options {
+    /// Without a value.
+    switches: &'static [&'static str],
+    /// What every worker of this CLI gets anyway. A caller may say it too, as in
+    /// the usual headless command.
+    always_set: &'static [&'static str],
+    /// With a value.
+    values: &'static [&'static str],
 }
 
-/// Names the refused option, but never repeats a value or other text: that may
-/// be a prompt or a token.
-fn unsupported(cli: &str, flag: &str) -> RunnerError {
-    static NAME: OnceLock<Regex> = OnceLock::new();
-    let name = NAME.get_or_init(|| {
-        Regex::new(r"^(-[A-Za-z]|--?[a-z][A-Za-z]*(-[A-Za-z]+)*)$").expect("valid option regex")
-    });
-    let prompt = matches!(flag, "-p" | "--print" | "--prompt");
-    RunnerError::Invalid(if flag.len() > 40 || !name.is_match(flag) {
-        format!("{cli} workers take only options as arguments; send the prompt on stdin")
-    } else if prompt {
-        format!("unsupported {cli} worker argument: {flag} (send the prompt on stdin)")
-    } else {
-        format!("unsupported {cli} worker argument: {flag}")
-    })
-}
-
-/// The last value of an option in an argument list made by [`worker_args`].
-pub(crate) fn last_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
-    let at = args.iter().rposition(|a| names.contains(&a.as_str()))?;
-    args.get(at + 1).map(String::as_str)
-}
-
-/// Accepts only the options used for dispatch and constructs a fresh invocation so that
-/// subcommands, config overrides, and ambiguous flag values cannot select another model.
-pub(crate) fn worker_args(
-    cli: &str,
-    model: &str,
-    args: &[String],
-) -> Result<Vec<String>, RunnerError> {
-    let mut out: Vec<String>;
-    let switches: &[&str];
-    let values: &[&str];
-    let mut slice = args;
-
-    match cli {
-        "claude" => {
-            out = vec![
-                "-p".into(),
-                "--model".into(),
-                model.into(),
-                "--output-format".into(),
-                "json".into(),
-                "--no-session-persistence".into(),
-            ];
-            switches = &["-p", "--print", "--no-session-persistence"];
-            values = &[
+fn options(cli: &str) -> Option<Options> {
+    Some(match cli {
+        "claude" => Options {
+            switches: &[],
+            always_set: &["-p", "--print", "--no-session-persistence"],
+            values: &[
                 "--output-format",
                 "--effort",
                 "--permission-mode",
@@ -95,22 +55,12 @@ pub(crate) fn worker_args(
                 "--tools",
                 "--add-dir",
                 "--json-schema",
-            ];
-        }
-        "codex" => {
-            if slice.first().map(String::as_str) != Some("exec") {
-                return Err(RunnerError::Invalid("expected codex exec".into()));
-            }
-            slice = &slice[1..];
-            out = vec![
-                "exec".into(),
-                "-m".into(),
-                model.into(),
-                "-c".into(),
-                r#"model_provider="openai""#.into(),
-            ];
-            switches = &["--ephemeral", "--skip-git-repo-check", "--json"];
-            values = &[
+            ],
+        },
+        "codex" => Options {
+            switches: &["--ephemeral", "--skip-git-repo-check", "--json"],
+            always_set: &[],
+            values: &[
                 "-C",
                 "--cd",
                 "-s",
@@ -121,20 +71,125 @@ pub(crate) fn worker_args(
                 "--output-schema",
                 "-c",
                 "--config",
-            ];
-        }
-        "agy" => {
-            if !is_agy_model(model) {
-                return Err(RunnerError::Invalid(
-                    "agy requires an assigned gemini-* model".into(),
-                ));
-            }
-            out = vec!["--model".into(), model.into()];
-            switches = &["--sandbox", "--no-server"];
-            values = &["--output-format", "--print-timeout", "--mode", "--add-dir"];
-        }
-        _ => return Err(RunnerError::Invalid("unknown worker CLI".into())),
+            ],
+        },
+        "agy" => Options {
+            switches: &["--sandbox"],
+            always_set: &["-p", "--print", "--no-server"],
+            values: &["--output-format", "--print-timeout", "--mode", "--add-dir"],
+        },
+        _ => return None,
+    })
+}
+
+/// The options a worker of this CLI takes, for a message or the help.
+pub(crate) fn allowed(cli: &str) -> String {
+    let mut names = vec!["--model"];
+    if let Some(o) = options(cli) {
+        names.extend([o.values, o.switches, o.always_set].concat());
     }
+    names.join(", ")
+}
+
+/// Names the refused option, but never repeats a value or other text: that may
+/// be a prompt or a token.
+fn unsupported(cli: &str, flag: &str) -> RunnerError {
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        Regex::new(r"^(-[A-Za-z]|--?[a-z][A-Za-z]*(-[A-Za-z]+)*)$").expect("valid option regex")
+    });
+    let prompt = matches!(flag, "-p" | "--print" | "--prompt");
+    let what = if flag.len() > 40 || !name.is_match(flag) {
+        format!("{cli} workers take only options as arguments; send the prompt on stdin")
+    } else if prompt {
+        format!("unsupported {cli} worker argument: {flag} (send the prompt on stdin)")
+    } else {
+        format!("unsupported {cli} worker argument: {flag}")
+    };
+    RunnerError::Invalid(format!("{what}; allowed: {}", allowed(cli)))
+}
+
+/// The last value of an option in an argument list made by [`worker_args`].
+pub(crate) fn last_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
+    let at = args.iter().rposition(|a| names.contains(&a.as_str()))?;
+    args.get(at + 1).map(String::as_str)
+}
+
+/// Options that passed the check, and the models they named.
+struct Parsed {
+    out: Vec<String>,
+    models: Vec<String>,
+}
+
+/// Whether a worker of this CLI may start with these options, as far as that
+/// shows without its assignment.
+pub(crate) fn check_options(cli: &str, args: &[String]) -> Result<(), RunnerError> {
+    parse(cli, args).map(|_| ())
+}
+
+/// Accepts only the options used for dispatch and constructs a fresh invocation so that
+/// subcommands, config overrides, and ambiguous flag values cannot select another model.
+pub(crate) fn worker_args(
+    cli: &str,
+    model: &str,
+    args: &[String],
+) -> Result<Vec<String>, RunnerError> {
+    let own: &[&str] = match cli {
+        "claude" => &[
+            "-p",
+            "--model",
+            model,
+            "--output-format",
+            "json",
+            "--no-session-persistence",
+        ],
+        "codex" => &["exec", "-m", model, "-c", r#"model_provider="openai""#],
+        _ => &["--model", model],
+    };
+    if cli == "agy" && !is_agy_model(model) {
+        return Err(RunnerError::Invalid(
+            "agy requires an assigned gemini-* model".into(),
+        ));
+    }
+    let parsed = parse(cli, args)?;
+    if parsed.models.iter().any(|named| named != model) {
+        return Err(RunnerError::Invalid(
+            "model does not match the planned assignment".into(),
+        ));
+    }
+    let mut out: Vec<String> = own.iter().map(|s| (*s).to_string()).collect();
+    out.extend(parsed.out);
+
+    // Without a mode, sandbox or list of tools, the user's own settings count.
+    match cli {
+        "claude" => {}
+        "codex" => out.extend(CODEX_LOCK.iter().map(|s| (*s).to_string())),
+        _ => {
+            out.extend(AGY_LOCK.iter().map(|s| (*s).to_string()));
+            out.extend(AGY_STREAM_ARGS.iter().map(|s| (*s).to_string()));
+        }
+    }
+    Ok(out)
+}
+
+fn parse(cli: &str, args: &[String]) -> Result<Parsed, RunnerError> {
+    let Some(Options {
+        switches,
+        always_set,
+        values,
+    }) = options(cli)
+    else {
+        return Err(RunnerError::Invalid("unknown worker CLI".into()));
+    };
+    let mut slice = args;
+    if cli == "codex" {
+        if slice.first().map(String::as_str) != Some("exec") {
+            return Err(RunnerError::Invalid("expected codex exec".into()));
+        }
+        slice = &slice[1..];
+    }
+    let mut out = Vec::new();
+    let mut models = Vec::new();
 
     let mut i = 0;
     while i < slice.len() {
@@ -147,10 +202,12 @@ pub(crate) fn worker_args(
         if flag == "-" && !inline && i == slice.len() - 1 && cli == "codex" {
             break;
         }
-        if switches.contains(&flag) && !inline {
-            if !always_set(cli, flag) {
-                out.push(flag.into());
-            }
+        if !inline && always_set.contains(&flag) {
+            i += 1;
+            continue;
+        }
+        if !inline && switches.contains(&flag) {
+            out.push(flag.into());
             i += 1;
             continue;
         }
@@ -177,11 +234,7 @@ pub(crate) fn worker_args(
         }
 
         if is_model {
-            if model != value {
-                return Err(RunnerError::Invalid(
-                    "model does not match the planned assignment".into(),
-                ));
-            }
+            models.push(value.to_string());
             i += 1;
             continue;
         }
@@ -246,17 +299,7 @@ pub(crate) fn worker_args(
         i += 1;
     }
 
-    // Without a mode, sandbox or list of tools, the user's own settings count.
-    match cli {
-        "claude" => {}
-        "codex" => out.extend(CODEX_LOCK.iter().map(|s| (*s).to_string())),
-        _ => {
-            out.extend(AGY_LOCK.iter().map(|s| (*s).to_string()));
-            out.extend(AGY_STREAM_ARGS.iter().map(|s| (*s).to_string()));
-        }
-    }
-
-    Ok(out)
+    Ok(Parsed { out, models })
 }
 
 #[cfg(test)]
@@ -459,23 +502,29 @@ mod tests {
         let agy = |args: &[&str]| said("agy", "gemini-4-neon-high", args);
         assert_eq!(
             agy(&["--effort", "high"]),
-            "unsupported agy worker argument: --effort"
+            "unsupported agy worker argument: --effort; allowed: --model, --output-format, \
+             --print-timeout, --mode, --add-dir, --sandbox, -p, --print, --no-server"
         );
-        assert_eq!(
-            agy(&["--settings=private"]),
-            "unsupported agy worker argument: --settings"
+        assert!(
+            agy(&["--settings=private"])
+                .starts_with("unsupported agy worker argument: --settings; allowed: ")
         );
-        assert_eq!(
-            agy(&["-p", "private"]),
-            "unsupported agy worker argument: -p (send the prompt on stdin)"
-        );
+        assert!(agy(&["-p", "private"]).starts_with(
+            "agy workers take only options as arguments; send the prompt on stdin; allowed: "
+        ));
+        assert!(!agy(&["-p", "private"]).contains("private"));
         assert_eq!(
             agy(&["--output-format", "private"]),
             "agy workers always answer with --output-format json"
         );
-        assert_eq!(
-            said("codex", "gpt-6.2-sol", &["exec", "--enable", "x"]),
-            "unsupported codex worker argument: --enable"
+        let codex = |args: &[&str]| said("codex", "gpt-6.2-sol", args);
+        assert!(
+            codex(&["exec", "--enable", "x"])
+                .starts_with("unsupported codex worker argument: --enable; allowed: --model, -C, ")
+        );
+        assert!(
+            codex(&["exec", "-p", "x"])
+                .starts_with("unsupported codex worker argument: -p (send the prompt on stdin); ")
         );
         for text in [
             "a private prompt",
@@ -486,8 +535,38 @@ mod tests {
         ] {
             assert_eq!(
                 said("claude", "opus", &[text]),
-                "claude workers take only options as arguments; send the prompt on stdin"
+                format!(
+                    "claude workers take only options as arguments; send the prompt on stdin; \
+                     allowed: {}",
+                    allowed("claude")
+                )
             );
+        }
+    }
+
+    #[test]
+    fn every_option_that_is_listed_is_taken() {
+        for (cli, model) in [
+            ("claude", "opus"),
+            ("codex", "gpt-6.2-sol"),
+            ("agy", "gemini-4-neon-high"),
+        ] {
+            let o = options(cli).unwrap();
+            for flag in allowed(cli).split(", ") {
+                let value = match flag {
+                    "--model" => Some(model),
+                    "--output-format" => Some("json"),
+                    "--effort" => Some("high"),
+                    "--permission-mode" | "--mode" => Some("plan"),
+                    "-s" | "--sandbox" if cli == "codex" => Some("read-only"),
+                    "-c" | "--config" => Some("model_reasoning_effort=high"),
+                    _ => o.values.contains(&flag).then_some("x"),
+                };
+                let mut args = s(if cli == "codex" { &["exec"] } else { &[] });
+                args.push(flag.into());
+                args.extend(value.map(String::from));
+                assert!(worker_args(cli, model, &args).is_ok(), "{cli} {args:?}");
+            }
         }
     }
 
@@ -514,6 +593,9 @@ mod tests {
         for json in [
             ["--sandbox", "--output-format", "json"].as_slice(),
             &["--sandbox", "--output-format=json"],
+            // The usual headless command.
+            &["-p", "--sandbox", "--output-format", "json"],
+            &["--print", "--sandbox"],
         ] {
             let got = worker_args("agy", "gemini-4-neon-high", &s(json)).unwrap();
             assert_eq!(got, sandboxed, "the answer is JSON anyway");

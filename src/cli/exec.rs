@@ -3,6 +3,7 @@
 use crate::cli::{CliEnv, Flag, parse_common_flags, parse_flags};
 use crate::hub::{Agent, Hub};
 use crate::runner::RunnerError;
+use crate::runner::args::{allowed, check_options};
 use crate::store::Store;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
@@ -37,11 +38,25 @@ where
             "usage: {} exec [--no-mcp] [flags] -- <claude|codex|agy> [options] (stdin: token line, then prompt)",
             crate::APP_NAME
         );
+        let _ = writeln!(env.stderr, "\noptions of a worker; others are refused:");
+        for (cli, name) in [
+            ("claude", "claude"),
+            ("codex", "codex exec"),
+            ("agy", "agy"),
+        ] {
+            let _ = writeln!(env.stderr, "  {name}: {}", allowed(cli));
+        }
         return 2;
     };
     let split = split.expect("checked above");
     let cli = &args[split + 1];
     let worker_args = &args[split + 2..];
+
+    // Before the token, so that a wrong option shows without a valid one.
+    if let Err(err) = check_options(cli, worker_args) {
+        let _ = writeln!(env.stderr, "{err}");
+        return 1;
+    }
 
     let raw_stdin = std::mem::replace(&mut env.stdin, Box::new(io::empty()));
     let mut input = BufReader::new(raw_stdin);
@@ -243,12 +258,38 @@ mod tests {
 
         let (code, out, diag) = exec(&["--verbose"]);
         assert_eq!((code, out.as_str()), (1, ""));
-        assert_eq!(diag, "unsupported claude worker argument: --verbose\n");
+        assert!(
+            diag.starts_with("unsupported claude worker argument: --verbose; allowed: --model, "),
+            "{diag}"
+        );
         assert_eq!(noted(), [], "the step has not started");
 
         let (code, out, diag) = exec(&["--output-format", "json"]);
         assert_eq!((code, out.as_str()), (0, "ran"), "{diag}");
         assert_eq!(noted(), [Some(true)]);
+    }
+
+    #[test]
+    fn the_help_and_a_wrong_option_need_no_token() {
+        let exec = |args: &[&str]| {
+            let (mut env, _, diag) = test_cli_env(String::new());
+            let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            let code = run_with(&mut env, &args, |_, _| panic!("no token to look up"));
+            (code, diag.to_string_lossy())
+        };
+        let (code, help) = exec(&["--help"]);
+        assert_eq!(code, 2);
+        assert!(help.contains("usage: swarmyard exec"), "{help}");
+        for (cli, name) in [
+            ("claude", "claude"),
+            ("codex", "codex exec"),
+            ("agy", "agy"),
+        ] {
+            assert!(help.contains(&format!("  {name}: {}\n", allowed(cli))));
+        }
+        let (code, said) = exec(&["--", "agy", "--effort", "high"]);
+        assert_eq!(code, 1);
+        assert!(said.starts_with("unsupported agy worker argument: --effort; "));
     }
 
     #[test]

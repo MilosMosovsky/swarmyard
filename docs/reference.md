@@ -47,7 +47,7 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard hook <claude\|codex\|agy\|deny>` | Deliver unread messages at a `PostToolUse` boundary, and note the end of a Claude Code agent (`Stop`, `SubagentStop`) |
 | `swarmyard prompt <claude\|codex\|agy>` | Prompt hook that notices when you ask for a swarm |
 | `swarmyard guard [claude\|codex\|agy]` | `PreToolUse` hook blocking subagent spawns before `plan` |
-| `swarmyard exec [--no-mcp] -- <claude\|codex\|agy> [options]` | Run a worker with mailbox env and stdin token + prompt. It gets [your MCP servers](#mcp-servers-of-a-worker) unless you add `--no-mcp` |
+| `swarmyard exec [--no-mcp] -- <claude\|codex\|agy> [options]` | Run a worker with mailbox env and stdin token + prompt. It gets [your MCP servers](#mcp-servers-of-a-worker) unless you add `--no-mcp`. `swarmyard exec --help` lists the options each CLI takes |
 | `swarmyard install [--home DIR] [--db PATH] [--dry-run]` | Install dispatch instructions, skills, hooks, and Codex trust |
 | `swarmyard sync [--check] [--json] [--only claude\|codex\|agy] [--dry-run]` | Check or update every CLI's Swarmyard setup |
 | `swarmyard uninstall [--home DIR] [--db PATH] [--dry-run] [--reset-instructions]` | Remove Swarmyard from CLI files, optionally resetting global instructions to their saved originals |

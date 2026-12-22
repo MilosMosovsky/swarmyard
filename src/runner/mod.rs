@@ -952,6 +952,75 @@ mod tests {
     }
 
     #[test]
+    fn an_agy_worker_succeeds_where_git_ignores_the_agents_folder() {
+        let mut guard = ProcessGuard::acquire();
+        for edits in [false, true] {
+            let (mut r, _tmp, out, diag) = test_runner();
+            let _repo = test_repo(&mut guard);
+            fs::write(".gitignore", ".agents/\n").unwrap();
+            fs::create_dir(".agents").unwrap();
+            fs::write(".agents/tracked.md", "before\n").unwrap();
+            git(&["add", ".gitignore"]);
+            git(&["add", "-f", ".agents/tracked.md"]);
+            git(&["commit", "-qm", "ignore the agents folder"]);
+            let agent = worker_agent(7, "1", "google", "neon-high", "gemini-4-neon-high");
+            let checkout_holder = Arc::new(Mutex::new(PathBuf::new()));
+            let checkout_ref = Arc::clone(&checkout_holder);
+            r.exec = Arc::new(move |spec, _, stdout, _| {
+                let checkout = spec.dir.clone().expect("agy dir");
+                if edits {
+                    fs::write(checkout.join("README.md"), "worker edit\n")?;
+                    fs::write(checkout.join(".agents/tracked.md"), "after\n")?;
+                    fs::write(checkout.join(".agents/ignored.md"), "scratch\n")?;
+                }
+                *checkout_ref.lock().unwrap() = checkout;
+                writeln!(
+                    stdout,
+                    r#"{{"event":"result","result":{{"status":"SUCCESS","response":"done"}}}}"#
+                )?;
+                Ok(ok_status())
+            });
+
+            let res = r.run("step-token", &agent, "agy", &[]);
+            assert!(res.is_ok(), "{res:?} {}", diag.to_string_lossy());
+            let output = out.to_string_lossy();
+            let answer = "{\"status\":\"SUCCESS\",\"response\":\"done\"}\n";
+            let patch = output.strip_prefix(answer).expect("the answer first");
+            if edits {
+                assert_eq!(patch.matches("diff --git").count(), 2, "{patch}");
+                assert!(patch.contains("+worker edit") && patch.contains("+after"));
+            } else {
+                assert_eq!(patch, "");
+            }
+            assert!(!checkout_holder.lock().unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn a_failed_diff_is_told_apart_from_a_failed_agy_worker() {
+        let mut guard = ProcessGuard::acquire();
+        let (mut r, _tmp, out, diag) = test_runner();
+        let _repo = test_repo(&mut guard);
+        let agent = worker_agent(7, "1", "google", "neon-high", "gemini-4-neon-high");
+        r.exec = Arc::new(move |spec, _, stdout, _| {
+            // Git can no longer read the checkout.
+            fs::remove_file(spec.dir.expect("agy dir").join(".git"))?;
+            writeln!(
+                stdout,
+                r#"{{"event":"result","result":{{"status":"SUCCESS","response":"done"}}}}"#
+            )?;
+            Ok(ok_status())
+        });
+        let err = r.run("step-token", &agent, "agy", &[]).unwrap_err();
+        assert!(
+            err.to_string().starts_with("the agy worker finished"),
+            "{err}"
+        );
+        assert!(out.to_string_lossy().contains("\"response\":\"done\""));
+        assert!(diag.to_string_lossy().contains("agy worktree kept at "));
+    }
+
+    #[test]
     fn test_agy_argv_worktree_and_diff() {
         let mut guard = ProcessGuard::acquire();
         for success in [true, false] {

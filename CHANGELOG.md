@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **An Antigravity worker no longer fails after its work is done when Git ignores `.agents/`.** `swarmyard exec` exited with 1 although the answer was complete, so a caller could pay for the same work twice. If the changes really can't be collected, the message now says that the worker itself finished.
+- **A refused option comes with the list of allowed ones**, and `swarmyard exec --help` shows them for each CLI. Options are checked before the token, so you can try a command without a valid one.
+- `swarmyard exec -- agy` accepts `-p` and `--print`, as in the usual headless command. The prompt still comes on stdin.
+
 ## 0.2.14
 
 ### Added
