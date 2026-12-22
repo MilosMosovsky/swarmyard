@@ -1,7 +1,7 @@
 -- Records of the tool calls of Swarmyard's own MCP server. Applied to every
 -- database without raising user_version, so an older Swarmyard can still open
--- it. Times are unix ms. Never what was asked or answered: no arguments, no
--- prompts, no results, no error texts.
+-- it. Times are unix ms. What was asked and answered is in `call_texts`, only
+-- while the user keeps texts (`usage.text`), and never a token.
 
 CREATE TABLE IF NOT EXISTS tool_calls (
   id          INTEGER PRIMARY KEY,
@@ -32,3 +32,19 @@ CREATE TABLE IF NOT EXISTS provider_plans (
   provider TEXT PRIMARY KEY,
   plan     TEXT NOT NULL
 );
+
+-- What a call asked and answered, as JSON, without tokens. Only while the user
+-- keeps texts.
+CREATE TABLE IF NOT EXISTS call_texts (
+  call_id  INTEGER PRIMARY KEY REFERENCES tool_calls(id) ON DELETE CASCADE,
+  request  TEXT NOT NULL DEFAULT '',
+  answer   TEXT NOT NULL DEFAULT '',
+  error    TEXT NOT NULL DEFAULT ''
+);
+
+-- Task kinds a call named that the config did not have.
+CREATE TABLE IF NOT EXISTS call_unknown_kinds (
+  call_id INTEGER NOT NULL REFERENCES tool_calls(id) ON DELETE CASCADE,
+  kind    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS call_unknown_kinds_call ON call_unknown_kinds(call_id);

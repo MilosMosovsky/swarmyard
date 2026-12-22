@@ -414,8 +414,18 @@ pub const CHANGES: &[ChangeKind] = &[
     },
     ChangeKind {
         op: "set_usage_enabled",
-        does: "Record the tool calls of this server for the usage view, or stop recording.",
+        does: "Keep the local log of this server's tool calls, or stop it.",
         example: r#"{"op":"set_usage_enabled","enabled":false}"#,
+    },
+    ChangeKind {
+        op: "set_usage_text",
+        does: "Keep what calls asked and answered in the local log (tokens hidden), or only what they chose.",
+        example: r#"{"op":"set_usage_text","enabled":false}"#,
+    },
+    ChangeKind {
+        op: "set_usage_keep_days",
+        does: "How many days the local log is kept, from 1 to 3650.",
+        example: r#"{"op":"set_usage_keep_days","days":30}"#,
     },
     ChangeKind {
         op: "set_live_card",

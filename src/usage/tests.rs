@@ -18,6 +18,8 @@ fn call(tool: &str, ago_hours: i64, error: Option<&'static str>) -> Call {
         took: Duration::from_millis(12),
         op: String::new(),
         picks: Vec::new(),
+        unknown_kinds: Vec::new(),
+        texts: None,
     }
 }
 
@@ -51,7 +53,7 @@ fn counts_calls_failures_tools_and_picks_of_the_last_days() {
     // Older than a week: counted for 30 days, not for 7.
     log.record(call("advise", 24 * 10, None));
 
-    let week = log.summary(true, 7, now());
+    let week = log.summary(&crate::config::UsageConfig::default(), 7, now());
     assert_eq!((week.calls, week.failed), (5, 1));
     assert_eq!(
         week.tools,
@@ -87,8 +89,29 @@ fn counts_calls_failures_tools_and_picks_of_the_last_days() {
     );
     assert_eq!(week.error, None);
     assert!(week.enabled);
-    assert_eq!(log.summary(false, 30, now()).calls, 6);
-    assert!(!log.summary(false, 30, now()).enabled);
+    assert_eq!(
+        log.summary(
+            &crate::config::UsageConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            30,
+            now()
+        )
+        .calls,
+        6
+    );
+    assert!(
+        !log.summary(
+            &crate::config::UsageConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            30,
+            now()
+        )
+        .enabled
+    );
 }
 
 #[test]
@@ -99,7 +122,12 @@ fn at_most_fifty_picks_are_shown() {
         .map(|i| pick(&format!("kind{i:02}"), "opus", "claude"))
         .collect();
     log.record(big);
-    assert_eq!(log.summary(true, 7, now()).picks.len(), MAX_PICKS);
+    assert_eq!(
+        log.summary(&crate::config::UsageConfig::default(), 7, now())
+            .picks
+            .len(),
+        MAX_PICKS
+    );
 }
 
 #[test]
@@ -110,8 +138,12 @@ fn old_records_are_pruned_and_clear_deletes_all() {
     old.picks = vec![pick("docs", "sol", "codex")];
     log.record(old);
     log.record(call("plan", 24 * 89, None));
-    prune(&store, now()).unwrap();
-    assert_eq!(log.summary(true, 90, now()).calls, 1);
+    prune(&store, now(), 90).unwrap();
+    assert_eq!(
+        log.summary(&crate::config::UsageConfig::default(), 90, now())
+            .calls,
+        1
+    );
     let leftovers: i64 = store
         .view::<_, _, StoreError>(|tx| {
             Ok(tx
@@ -125,7 +157,7 @@ fn old_records_are_pruned_and_clear_deletes_all() {
     with_picks.picks = vec![pick("docs", "sol", "codex")];
     log.record(with_picks);
     log.clear().unwrap();
-    let after = log.summary(true, 90, now());
+    let after = log.summary(&crate::config::UsageConfig::default(), 90, now());
     assert_eq!(
         (after.calls, after.tools.len(), after.picks.len()),
         (0, 0, 0)
@@ -228,7 +260,7 @@ fn a_background_write_reaches_the_file_on_its_own_connection() {
     log.record(call("status", 1, Some("config")));
     log.flush();
     let seen = Store::open_read_only(dir.path().join("swarmyard.db")).unwrap();
-    let summary = summary(&seen, true, 7, now());
+    let summary = summary(&seen, &crate::config::UsageConfig::default(), 7, now());
     assert_eq!((summary.calls, summary.failed), (2, 1));
 }
 
@@ -256,7 +288,7 @@ fn a_locked_database_costs_the_call_nothing() {
     log.record(call("status", 0, None));
     log.flush();
     let seen = Store::open_read_only(&path).unwrap();
-    let after = summary(&seen, true, 7, now());
+    let after = summary(&seen, &crate::config::UsageConfig::default(), 7, now());
     let tools: Vec<&str> = after.tools.iter().map(|t| t.tool.as_str()).collect();
     assert_eq!(tools, ["status"], "{after:?}");
 }
@@ -271,7 +303,7 @@ fn a_database_without_the_table_reads_as_empty_and_an_older_one_still_opens() {
         conn.execute_batch(SCHEMA_SQL).unwrap();
     }
     let reader = Store::open_read_only_or_empty(&old).unwrap();
-    let empty = summary(&reader, true, 7, now());
+    let empty = summary(&reader, &crate::config::UsageConfig::default(), 7, now());
     assert_eq!((empty.calls, empty.error.clone()), (0, None));
     assert!(clear(&reader).is_ok(), "nothing to clear is no error");
 
@@ -297,8 +329,18 @@ fn a_database_without_the_table_reads_as_empty_and_an_older_one_still_opens() {
 fn the_summary_reads_in_plain_words() {
     let log = UsageLog::inline(Store::open_memory().unwrap());
     log.record(call("plan", 1, None));
-    let text = describe(&log.summary(false, 7, now()));
-    assert!(text.contains("Usage records are off"), "{text}");
+    let text = describe(&log.summary(
+        &crate::config::UsageConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        7,
+        now(),
+    ));
+    assert!(
+        text.contains("The log is off; what it holds is kept 90 days"),
+        "{text}"
+    );
     assert!(text.contains("1 tool calls, 0 failed"), "{text}");
     assert!(text.contains("plan"), "{text}");
 }
@@ -309,14 +351,252 @@ fn the_summary_has_the_shape_the_page_reads() {
     let mut c = call("plan", 1, Some("store"));
     c.picks = vec![pick("docs", "sol", "codex")];
     log.record(c);
-    let json = serde_json::to_value(log.summary(true, 7, now())).unwrap();
+    let json = serde_json::to_value(log.summary(&crate::config::UsageConfig::default(), 7, now()))
+        .unwrap();
     assert_eq!(
         json,
         json!({
-            "enabled": true, "days": 7, "calls": 1, "failed": 1,
+            "enabled": true, "text": true, "keep_days": 90, "db_bytes": 0,
+            "days": 7, "calls": 1, "failed": 1,
             "tools": [{"tool": "plan", "calls": 1, "failed": 1}],
             "picks": [{"kind": "docs", "model": "sol", "provider": "codex", "count": 1}],
+            "texts": 0, "unknown_kinds": [],
             "error": null,
         })
     );
+}
+
+#[test]
+fn every_token_is_hidden_wherever_it_appears() {
+    let request = json!({
+        "token": "STEP-TOKEN-123456",
+        "question": "why does [swarmyard run=4 step=2 token=HEADER-TOKEN-1] fail? job_id=JOB-77",
+        "nested": [{"coordinator_token": "COORD-TOKEN-ABCDEF", "api_key": "sk-live-xyz"}],
+        "prompt": "keep this text",
+    });
+    let answer = json!({
+        "steps": [{"token": "WORKER-TOKEN-999999", "prompt": "header token=WORKER-TOKEN-999999 ok"}],
+        "said": "STEP-TOKEN-123456 was echoed back",
+    });
+    let texts = texts_of(
+        request.as_object(),
+        Some(&answer),
+        Some("refused COORD-TOKEN-ABCDEF"),
+    );
+    let all = format!("{}{}{}", texts.request, texts.answer, texts.error);
+    for secret in [
+        "STEP-TOKEN-123456",
+        "HEADER-TOKEN-1",
+        "JOB-77",
+        "COORD-TOKEN-ABCDEF",
+        "sk-live-xyz",
+        "WORKER-TOKEN-999999",
+    ] {
+        assert!(!all.contains(secret), "{secret} leaked: {all}");
+    }
+    assert!(
+        all.contains("keep this text") && all.contains("[hidden]"),
+        "{all}"
+    );
+    assert!(texts.error.starts_with("refused"), "{}", texts.error);
+}
+
+#[test]
+fn a_long_text_is_cut() {
+    let long = "x".repeat(MAX_TEXT * 2);
+    let texts = texts_of(None, Some(&json!(long)), None);
+    assert!(texts.answer.chars().count() < MAX_TEXT + 20);
+    assert!(texts.answer.ends_with("…[cut]"));
+}
+
+#[test]
+fn the_kinds_of_a_plan_or_a_swarm_are_found() {
+    let plan = json!({"steps": [{"kind": "docs"}, {"kind": "review"}, {"kind": "docs"}]});
+    assert_eq!(kinds_named(plan.as_object()), ["docs", "review"]);
+    let swarm = json!({"plan": {"goal": "g", "steps": [{"id": "a", "kind": "translation-qa"}]}});
+    assert_eq!(kinds_named(swarm.as_object()), ["translation-qa"]);
+    assert!(kinds_named(json!({"kind": "loose"}).as_object()).is_empty());
+}
+
+fn advise_job(store: &Store, key: &str, state: &str, days_ago: i64) {
+    let at = (now() - SignedDuration::from_hours(24 * days_ago)).as_millisecond();
+    store
+        .write_tx(|tx| {
+            tx.conn().execute(
+                "INSERT INTO advise_jobs(job_key, model, state, question, rationale, evidence, answer, created_at) \
+                 VALUES (?1, 'opus', ?2, 'Is X safe?', 'unsure', '[]', 'Yes, because Y.', ?3)",
+                params![key, state, at],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+}
+
+fn count(store: &Store, table: &str) -> i64 {
+    store
+        .view::<_, _, StoreError>(|tx| {
+            Ok(tx
+                .conn()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn the_log_is_kept_as_many_days_as_the_user_says() {
+    let store = Store::open_memory().unwrap();
+    let log = UsageLog::inline(store.clone());
+    for days in [1, 20, 40] {
+        let mut c = call("plan", 24 * days, None);
+        c.unknown_kinds = vec!["odd".into()];
+        c.texts = Some(Texts {
+            request: "{}".into(),
+            ..Texts::default()
+        });
+        log.record(c);
+    }
+    advise_job(&store, "old-done", "done", 40);
+    advise_job(&store, "old-running", "running", 40);
+    advise_job(&store, "new-done", "done", 1);
+
+    prune(&store, now(), 30).unwrap();
+    for table in ["tool_calls", "call_texts", "call_unknown_kinds"] {
+        assert_eq!(count(&store, table), 2, "{table}");
+    }
+    assert_eq!(
+        count(&store, "advise_jobs"),
+        2,
+        "an unfinished question stays"
+    );
+
+    clear(&store).unwrap();
+    for table in ["tool_calls", "call_texts", "call_unknown_kinds"] {
+        assert_eq!(count(&store, table), 0, "{table}");
+    }
+}
+
+#[test]
+fn the_summary_names_unknown_kinds_texts_and_the_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    let log = UsageLog::inline(store.clone());
+    let mut c = call("plan", 1, Some("bad_input"));
+    c.unknown_kinds = vec!["translation-qa".into()];
+    c.texts = Some(Texts::default());
+    log.record(c);
+    let s = summary(&store, &crate::config::UsageConfig::default(), 7, now());
+    assert_eq!(s.texts, 1);
+    assert_eq!(
+        s.unknown_kinds,
+        [KindCount {
+            kind: "translation-qa".into(),
+            calls: 1
+        }]
+    );
+    assert!(s.db_bytes > 0);
+    let text = describe(&s);
+    assert!(text.contains("translation-qa"), "{text}");
+    assert!(text.contains("KB") || text.contains("MB"), "{text}");
+}
+
+fn exported(store: &Store, texts: bool) -> Vec<Value> {
+    let mut meta = Map::new();
+    meta.insert("note".into(), json!("from /Users/someone/work"));
+    let opts = export::ExportOptions {
+        days: 30,
+        texts,
+        home: Some("/Users/someone".into()),
+        meta,
+        now: now(),
+    };
+    let mut out = Vec::new();
+    export::export(store, &mut out, &opts).unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn an_export_is_one_line_each_with_the_home_folder_as_a_tilde() {
+    let store = Store::open_memory().unwrap();
+    let log = UsageLog::inline(store.clone());
+    let mut c = call("plan", 2, None);
+    c.project = "/Users/someone/work/app".into();
+    c.picks = vec![pick("docs", "sol", "codex")];
+    c.unknown_kinds = vec!["translation-qa".into()];
+    c.texts = Some(texts_of(
+        json!({"steps": [{"kind": "docs", "prompt": "write the guide"}], "token": "TOKEN-ABCDEFG"})
+            .as_object(),
+        Some(&json!({"steps": [{"model": "sol"}]})),
+        None,
+    ));
+    log.record(c);
+    log.record(call("status", 24 * 60, None));
+    advise_job(&store, "job", "done", 1);
+
+    let lines = exported(&store, true);
+    assert_eq!(
+        lines.len(),
+        3,
+        "meta, one call in 30 days, one advice: {lines:?}"
+    );
+    assert_eq!(lines[0]["type"], "meta");
+    assert_eq!(lines[0]["texts"], true);
+    assert_eq!(lines[0]["note"], "from ~/work");
+    let call = &lines[1];
+    assert_eq!(call["type"], "call");
+    assert_eq!(call["project"], "~/work/app");
+    assert_eq!(call["picks"][0]["model"], "sol");
+    assert_eq!(call["unknown_kinds"], json!(["translation-qa"]));
+    assert_eq!(call["request"]["steps"][0]["prompt"], "write the guide");
+    assert_eq!(call["request"]["token"], "[hidden]");
+    assert_eq!(lines[2]["type"], "advice");
+    assert_eq!(lines[2]["question"], "Is X safe?");
+    assert_eq!(lines[2]["answer"], "Yes, because Y.");
+
+    let bare = exported(&store, false);
+    let all = serde_json::to_string(&bare).unwrap();
+    for said in ["write the guide", "Is X safe?", "Yes, because Y."] {
+        assert!(
+            !all.contains(said),
+            "{said} in an export without texts: {all}"
+        );
+    }
+    assert_eq!(bare[1]["picks"][0]["kind"], "docs", "what was chosen stays");
+}
+
+/// The first look after an update, before anything of the new version wrote.
+#[test]
+fn a_database_of_the_version_before_is_exported_pruned_and_cleared() {
+    let old = || {
+        let store = Store::open_memory().unwrap();
+        let log = UsageLog::inline(store.clone());
+        let mut c = call("plan", 2, None);
+        c.picks = vec![pick("docs", "sol", "codex")];
+        log.record(c);
+        log.record(call("status", 24 * 60, None));
+        store
+            .write_tx(|tx| -> Result<_, StoreError> {
+                tx.conn()
+                    .execute_batch("DROP TABLE call_texts; DROP TABLE call_unknown_kinds;")?;
+                Ok(())
+            })
+            .unwrap();
+        store
+    };
+
+    let lines = exported(&old(), true);
+    assert_eq!(lines.len(), 2, "meta and the call of this month: {lines:?}");
+    assert_eq!(lines[1]["tool"], "plan");
+    assert_eq!(lines[1]["picks"][0]["model"], "sol");
+
+    let store = old();
+    prune(&store, now(), 30).unwrap();
+    assert_eq!(count(&store, "tool_calls"), 1);
+
+    let store = old();
+    clear(&store).unwrap();
+    assert_eq!(count(&store, "tool_calls"), 0);
 }

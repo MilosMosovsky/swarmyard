@@ -130,7 +130,7 @@ impl Reading {
             config: loaded.view,
             swarm_weekly_share: loaded.swarm_weekly_share,
             swarm_keywords: loaded.swarm_keywords,
-            usage: usage_view::load(loaded.usage_enabled),
+            usage: usage_view::load(&loaded.usage),
             modes: loaded.modes,
         }
     }

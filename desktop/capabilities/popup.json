@@ -17,6 +17,7 @@
     "allow-control-swarm",
     "allow-open-result",
     "allow-clear-usage",
+    "allow-export-usage",
     "allow-set-mode",
     "allow-extend-burn",
     "allow-end-mode",

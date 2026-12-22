@@ -16,6 +16,7 @@ const COMMANDS: &[&str] = &[
     "control_swarm",
     "open_result",
     "clear_usage",
+    "export_usage",
     "live_snapshot",
     "live_resize",
     "live_hide",

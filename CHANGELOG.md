@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.14
+
+### Added
+
+- **A local log of what Swarmyard decided, to read and to send.** Every MCP tool call is logged in Swarmyard's database on your Mac. It shows what `plan` chose, which task kinds calls named that your config does not have, and by default what was asked and answered, such as a plan's steps or a question to the advisor and its answer. Tokens are hidden before anything is written. `swarmyard usage export` writes the log to one JSON Lines file, with your home folder as `~` and an optional `--note`, for whoever asked you for feedback. The **Activity** page and `swarmyard usage` show the size of the database and the unknown task kinds. They also have settings to keep only what was chosen (`usage.text: false`) and for how long the log is kept (`usage.keep_days`, 90 days by default). Finished questions to the advisor are now deleted with the log instead of kept forever. **This keeps your prompts on your Mac from this version on**; switch texts off if you don't want that.
+
 ## 0.2.13
 
 ### Fixed
