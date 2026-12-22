@@ -962,7 +962,15 @@ mod tests {
             fs::write(".agents/tracked.md", "before\n").unwrap();
             git(&["add", ".gitignore"]);
             git(&["add", "-f", ".agents/tracked.md"]);
-            git(&["commit", "-qm", "ignore the agents folder"]);
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "ignore the agents folder",
+            ]);
             let agent = worker_agent(7, "1", "google", "neon-high", "gemini-4-neon-high");
             let checkout_holder = Arc::new(Mutex::new(PathBuf::new()));
             let checkout_ref = Arc::clone(&checkout_holder);
