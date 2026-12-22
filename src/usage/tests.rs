@@ -566,3 +566,37 @@ fn an_export_is_one_line_each_with_the_home_folder_as_a_tilde() {
     }
     assert_eq!(bare[1]["picks"][0]["kind"], "docs", "what was chosen stays");
 }
+
+/// The first look after an update, before anything of the new version wrote.
+#[test]
+fn a_database_of_the_version_before_is_exported_pruned_and_cleared() {
+    let old = || {
+        let store = Store::open_memory().unwrap();
+        let log = UsageLog::inline(store.clone());
+        let mut c = call("plan", 2, None);
+        c.picks = vec![pick("docs", "sol", "codex")];
+        log.record(c);
+        log.record(call("status", 24 * 60, None));
+        store
+            .write_tx(|tx| -> Result<_, StoreError> {
+                tx.conn()
+                    .execute_batch("DROP TABLE call_texts; DROP TABLE call_unknown_kinds;")?;
+                Ok(())
+            })
+            .unwrap();
+        store
+    };
+
+    let lines = exported(&old(), true);
+    assert_eq!(lines.len(), 2, "meta and the call of this month: {lines:?}");
+    assert_eq!(lines[1]["tool"], "plan");
+    assert_eq!(lines[1]["picks"][0]["model"], "sol");
+
+    let store = old();
+    prune(&store, now(), 30).unwrap();
+    assert_eq!(count(&store, "tool_calls"), 1);
+
+    let store = old();
+    clear(&store).unwrap();
+    assert_eq!(count(&store, "tool_calls"), 0);
+}

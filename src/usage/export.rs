@@ -78,10 +78,12 @@ fn mask_home(value: Value, home: Option<&str>) -> Value {
     }
 }
 
-fn calls(tx: &Tx<'_>, from: i64, texts: bool) -> Result<Vec<Value>, StoreError> {
-    let conn = tx.conn();
-    let mut picks: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
-    let mut stmt = conn.prepare(
+/// What belongs to a call, by the call's ID.
+type ByCall<T> = BTreeMap<i64, Vec<T>>;
+
+fn picks(tx: &Tx<'_>, from: i64) -> Result<ByCall<Value>, StoreError> {
+    let mut picks = ByCall::new();
+    let mut stmt = tx.conn().prepare(
         "SELECT p.call_id, p.kind, p.difficulty, p.model, p.provider FROM tool_call_picks p \
          JOIN tool_calls c ON c.id = p.call_id WHERE c.at >= ?1",
     )?;
@@ -95,8 +97,12 @@ fn calls(tx: &Tx<'_>, from: i64, texts: bool) -> Result<Vec<Value>, StoreError> 
         let (id, pick) = row?;
         picks.entry(id).or_default().push(pick);
     }
-    let mut kinds: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
-    let mut stmt = conn.prepare(
+    Ok(picks)
+}
+
+fn unknown_kinds(tx: &Tx<'_>, from: i64) -> Result<ByCall<Value>, StoreError> {
+    let mut kinds = ByCall::new();
+    let mut stmt = tx.conn().prepare(
         "SELECT k.call_id, k.kind FROM call_unknown_kinds k \
          JOIN tool_calls c ON c.id = k.call_id WHERE c.at >= ?1",
     )?;
@@ -106,11 +112,42 @@ fn calls(tx: &Tx<'_>, from: i64, texts: bool) -> Result<Vec<Value>, StoreError> 
         let (id, kind) = row?;
         kinds.entry(id).or_default().push(Value::String(kind));
     }
-    let mut stmt = conn.prepare(
-        "SELECT c.id, c.at, c.tool, c.cli, c.project, c.run_id, c.ok, c.error_kind, c.duration_ms, \
-         c.op, t.request, t.answer, t.error \
-         FROM tool_calls c LEFT JOIN call_texts t ON t.call_id = c.id \
-         WHERE c.at >= ?1 ORDER BY c.at, c.id",
+    Ok(kinds)
+}
+
+/// What each call asked and answered, by field.
+fn texts_of(tx: &Tx<'_>, from: i64) -> Result<ByCall<(&'static str, Value)>, StoreError> {
+    let mut texts = ByCall::new();
+    let mut stmt = tx.conn().prepare(
+        "SELECT t.call_id, t.request, t.answer, t.error FROM call_texts t \
+         JOIN tool_calls c ON c.id = t.call_id WHERE c.at >= ?1",
+    )?;
+    let mut rows = stmt.query(params![from])?;
+    while let Some(row) = rows.next()? {
+        let fields: &mut Vec<_> = texts.entry(row.get(0)?).or_default();
+        for (i, key) in [(1, "request"), (2, "answer"), (3, "error")] {
+            let value = parsed(&row.get::<_, String>(i)?);
+            if !value.is_null() {
+                fields.push((key, value));
+            }
+        }
+    }
+    Ok(texts)
+}
+
+/// The parts are read one by one: a database that no newer version has written
+/// to yet lacks some of their tables, but it has the calls.
+fn calls(tx: &Tx<'_>, from: i64, texts: bool) -> Result<Vec<Value>, StoreError> {
+    let mut picks = or_empty(picks(tx, from))?;
+    let mut kinds = or_empty(unknown_kinds(tx, from))?;
+    let mut said = if texts {
+        or_empty(texts_of(tx, from))?
+    } else {
+        ByCall::new()
+    };
+    let mut stmt = tx.conn().prepare(
+        "SELECT id, at, tool, cli, project, run_id, ok, error_kind, duration_ms, op \
+         FROM tool_calls WHERE at >= ?1 ORDER BY at, id",
     )?;
     let rows = stmt.query_map(params![from], |r| {
         let id: i64 = r.get(0)?;
@@ -130,21 +167,15 @@ fn calls(tx: &Tx<'_>, from: i64, texts: bool) -> Result<Vec<Value>, StoreError> 
         if !op.is_empty() {
             map.insert("op".into(), Value::String(op));
         }
-        if texts {
-            for (i, key) in [(10, "request"), (11, "answer"), (12, "error")] {
-                let text: Option<String> = r.get(i)?;
-                let value = parsed(text.as_deref().unwrap_or_default());
-                if !value.is_null() {
-                    map.insert(key.into(), value);
-                }
-            }
-        }
         Ok((id, line))
     })?;
     let mut out = Vec::new();
     for row in rows {
         let (id, mut line) = row?;
         let map = line.as_object_mut().expect("an object");
+        for (key, value) in said.remove(&id).unwrap_or_default() {
+            map.insert(key.into(), value);
+        }
         if let Some(p) = picks.remove(&id) {
             map.insert("picks".into(), Value::Array(p));
         }

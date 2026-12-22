@@ -662,38 +662,41 @@ pub fn summary(store: &Store, settings: &UsageConfig, days: u32, now: Timestamp)
 /// The tables that hang off `tool_calls`, deleted before it.
 const CALL_PARTS: &[&str] = &["tool_call_picks", "call_unknown_kinds", "call_texts"];
 
+/// One deletion. A table the database does not have yet holds nothing, and must
+/// not keep the others from being emptied.
+fn delete(tx: &Tx<'_>, sql: &str, params: impl rusqlite::Params) -> Result<(), StoreError> {
+    or_empty((tx.conn().execute(sql, params)).map_err(StoreError::from))?;
+    Ok(())
+}
+
 /// Deletes every record of the log.
 pub fn clear(store: &Store) -> Result<(), StoreError> {
-    or_empty(store.write_tx(|tx| {
+    store.write_tx(|tx| {
         for table in CALL_PARTS {
-            tx.conn().execute(&format!("DELETE FROM {table}"), [])?;
+            delete(tx, &format!("DELETE FROM {table}"), [])?;
         }
-        tx.conn().execute("DELETE FROM tool_calls", [])?;
-        Ok(())
-    }))
+        delete(tx, "DELETE FROM tool_calls", [])
+    })
 }
 
 /// Deletes the log older than `keep_days`, and the finished questions to the
 /// advisor of that age with it.
 pub fn prune(store: &Store, now: Timestamp, keep_days: u32) -> Result<(), StoreError> {
     let cutoff = since(now, keep_days);
-    or_empty(store.write_tx(|tx| {
+    store.write_tx(|tx| {
         for table in CALL_PARTS {
-            tx.conn().execute(
-                &format!(
-                    "DELETE FROM {table} WHERE call_id IN (SELECT id FROM tool_calls WHERE at < ?1)"
-                ),
-                params![cutoff],
-            )?;
+            let sql = format!(
+                "DELETE FROM {table} WHERE call_id IN (SELECT id FROM tool_calls WHERE at < ?1)"
+            );
+            delete(tx, &sql, params![cutoff])?;
         }
-        tx.conn()
-            .execute("DELETE FROM tool_calls WHERE at < ?1", params![cutoff])?;
-        tx.conn().execute(
+        delete(tx, "DELETE FROM tool_calls WHERE at < ?1", params![cutoff])?;
+        delete(
+            tx,
             "DELETE FROM advise_jobs WHERE state IN ('done', 'failed') AND created_at < ?1",
             params![cutoff],
-        )?;
-        Ok(())
-    }))
+        )
+    })
 }
 
 /// The summary in plain words, for `swarmyard usage`.
