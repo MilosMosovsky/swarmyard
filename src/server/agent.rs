@@ -23,10 +23,19 @@ pub const AGENT_TOOL_NAMES: &[&str] = &["agent_pick", "agent_run", "agent_result
 
 const ANSWER_LIMIT: usize = 32 * 1024;
 
-pub(super) fn task_kind(given: &str) -> &str {
-    match given.trim() {
-        "" => "research",
-        kind => kind,
+/// The kind of a task whose caller only said how hard it is. Simple work goes to the
+/// light models. Without that kind in the config, any answer is research.
+fn usual_kind(cfg: &Config, difficulty: &str, edits: bool) -> &'static str {
+    let kind = match (difficulty, edits) {
+        ("low", false) => "triage",
+        ("low", true) => "mechanical",
+        (_, true) => "implementation",
+        (_, false) => "research",
+    };
+    if cfg.kinds.contains_key(kind) {
+        kind
+    } else {
+        "research"
     }
 }
 
@@ -35,7 +44,7 @@ pub(super) fn task_kind(given: &str) -> &str {
 pub struct AgentChoiceInput {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(
-        description = "best (default): Swarmyard chooses by what is left of each subscription; cheapest: a light model; a provider, such as claude, codex or gemini; or one model by its name in the config or its CLI ID. You may choose it yourself, except a model that is only for use on request: that one the user must have named."
+        description = "auto (default; best means the same): Swarmyard chooses by the task and by what is left of each subscription; cheapest: a light model; a provider, such as claude, codex or gemini; or one model by its name in the config or its CLI ID. You may choose it yourself, except a model that is only for use on request: that one the user must have named."
     )]
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -43,28 +52,32 @@ pub struct AgentChoiceInput {
     pub effort: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(
-        description = "Task kind from the config, as listed by plan (default research). It decides which models fit."
+        description = "Optional task kind from the config, as listed by plan. Without it the difficulty decides which models fit: low goes to a light model."
     )]
     pub kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(
-        description = "low, medium or ultrahard (default medium; low when model is cheapest)."
+        description = "How hard the task is: low for simple work such as classifying, extracting or summarizing, medium (default) or ultrahard. low is the default when model is cheapest."
     )]
     pub difficulty: String,
 }
 
 impl AgentChoiceInput {
     /// The one step such a call stands for, and the models that can do it.
-    fn step(&self, cfg: &Config) -> Result<(PlanStepSpec, Cell), ServerError> {
+    fn step(&self, cfg: &Config, edits: bool) -> Result<(PlanStepSpec, Cell), ServerError> {
         let choice = cfg.model_choice(&self.model);
         let difficulty = match self.difficulty.trim() {
             "" if choice == ModelChoice::Cheapest => "low",
             "" => "medium",
             given => given,
         };
+        let kind = match self.kind.trim() {
+            "" => usual_kind(cfg, difficulty, edits),
+            given => given,
+        };
         let unknown = (choice.named()).is_some_and(|model| cfg.model_called(model).is_none());
         let step = PlanStepSpec::agent(
-            task_kind(&self.kind).to_string(),
+            kind.to_string(),
             difficulty.to_string(),
             choice,
             self.effort.trim().to_string(),
@@ -72,7 +85,7 @@ impl AgentChoiceInput {
         match step.cell(cfg) {
             Ok(cell) => Ok((step, cell)),
             Err(e) if unknown => Err(ServerError::Message(format!(
-                "{e}. `model` also takes best, cheapest, or a provider such as claude, codex or gemini"
+                "{e}. `model` also takes auto, cheapest, or a provider such as claude, codex or gemini"
             ))),
             Err(e) => Err(e.into()),
         }
@@ -247,7 +260,7 @@ pub(crate) async fn handle_agent_pick(
         "" => None,
         project => Some(project_folder(project)?),
     };
-    let (step, cell) = input.choice.step(&cfg)?;
+    let (step, cell) = input.choice.step(&cfg, false)?;
     ensure_allowed(
         deps.state_dir.as_deref(),
         &cfg,
@@ -312,7 +325,7 @@ pub(crate) async fn handle_agent_run<C: Future<Output = ()>>(
     }
     let cfg = (deps.config)()?;
     let project = project_folder(&input.project)?;
-    let (step, _) = input.choice.step(&cfg)?;
+    let (step, _) = input.choice.step(&cfg, input.edits)?;
     ensure_allowed(Some(&deps.state_dir), &cfg, caller, Some(&project), &step)?;
     let by = starter(deps, caller, &project);
     let request = AgentRequest {

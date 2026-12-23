@@ -31,7 +31,7 @@ Tool visibility depends on process environment variables:
 
 ## Ask one agent
 
-Call `agent_run` directly for one question or one bounded job. It shares the swarm worker pool and its quota and time limits. It waits for a free worker and may retry a failed worker once. If no fitting model can run, it fails with a reason. If a worker failed and the retry was blocked, `why` explains both.
+Call `agent_run` directly for one question or one bounded job, such as classifying, extracting or summarizing. Say how hard the task is with `difficulty` and leave the model to Swarmyard; no `plan` or `agent_pick` comes first. It shares the swarm worker pool and its quota and time limits. It waits for a free worker and may retry a failed worker once. If no fitting model can run, it fails with a reason. If a worker failed and the retry was blocked, `why` explains both.
 
 For a subagent you start yourself, `agent_pick` returns the model, CLI model ID, effort and wrapper, and counts as a `plan` call. If you omit `project`, Swarmyard checks model requests and reminders against the session where the user last spoke in that CLI. For several agents, call `plan` once with all steps or start a swarm.
 
@@ -39,8 +39,8 @@ Both `agent_pick` and `agent_run` take these optional fields:
 
 | Field | Meaning |
 |---|---|
-| `model` | `best` (default) picks by task and quota. `cheapest` picks from the light level. `claude`, `codex` or `gemini` limit the pick to that provider. A model name or CLI ID picks that model. A model marked `on_request` needs the user's word. |
-| `kind` | Task kind from the config, default `research`. For `image`, a provider pick or `cheapest` can only select a model listed for images. |
+| `model` | `auto` (default) picks by task and quota; `best` means the same. `cheapest` picks from the light level. `claude`, `codex` or `gemini` limit the pick to that provider. A model name or CLI ID picks that model. A model marked `on_request` needs the user's word. |
+| `kind` | Optional task kind from the config. Without it, `low` tasks count as `triage` and others as `research`; with `edits`, as `mechanical` and `implementation`. A kind the config lacks becomes `research`. For `image`, a provider pick or `cheapest` can only select a model listed for images. |
 | `difficulty` | `low`, `medium` (default) or `ultrahard`. Defaults to `low` with `cheapest`. |
 | `effort` | Only when `model` names one model. |
 
@@ -55,8 +55,8 @@ Example `agent_run` input:
   "project": "/Users/you/Projects/shop-api",
   "name": "Find the login route",
   "prompt": "Find the file that defines the login route and give its path.",
-  "model": "cheapest",
-  "kind": "exploration"
+  "model": "auto",
+  "difficulty": "low"
 }
 ```
 
