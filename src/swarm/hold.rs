@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Workers for one task, so a failed one is tried once more.
-const MAX_ATTEMPTS: u32 = 2;
+pub(super) const MAX_ATTEMPTS: u32 = 2;
 const MAX_STARTS: u32 = 3;
 /// Nothing starts by itself when the last progress is older.
 pub(super) const UNATTENDED: SignedDuration = SignedDuration::from_hours(12);
@@ -264,6 +264,9 @@ impl<'a> Held<'a> {
             }
             store::finish(tx, self.id, state, why, (&path, &text), now).map_err(SwarmError::from)
         })?;
+        if plan.is_some_and(|p| p.request.one_shot) {
+            return Ok(());
+        }
         let ended = match state {
             SwarmState::Done => "is done",
             SwarmState::Stopped => "was stopped",

@@ -368,6 +368,10 @@ struct Work {
     ended: Option<Timestamp>,
 }
 
+pub(crate) fn effort_of(tx: &Tx<'_>, agent_id: i64) -> Result<Option<String>, StoreError> {
+    Ok(work_of(tx, agent_id)?.effort)
+}
+
 fn work_of(tx: &Tx<'_>, agent_id: i64) -> Result<Work, StoreError> {
     let sql = "SELECT effort, began_at, ended_at FROM agent_work WHERE agent_id = ?1";
     let found = (tx.conn())

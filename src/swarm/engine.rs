@@ -5,7 +5,7 @@
 use crate::cli::collect::read_all_concurrent;
 use crate::config::Config;
 use crate::foreign;
-use crate::pace::{self, Assignment, Step};
+use crate::pace::{self, Assignment};
 use crate::runner::worker::{Access, Cli, RunningWorker, WorkerEnd, WorkerSpec};
 use crate::server::{self, ServerError, ToolMode, plan::assign_with_exclude, plan::plan_input};
 use crate::swarm::budget::{
@@ -15,7 +15,7 @@ use crate::swarm::flow::Flow;
 use crate::swarm::git::{self, Change, Snapshot, swarm_dir};
 use crate::swarm::hold::{Held, may_try_again, plan_of};
 use crate::swarm::plan::{Plan, ReturnType};
-use crate::swarm::store::{self, Swarm, SwarmView, Task, TaskState};
+use crate::swarm::store::{self, Swarm, SwarmState, SwarmView, Task, TaskState};
 use crate::swarm::{SwarmDeps, SwarmError, answer, checks, prompt, report};
 use jiff::{SignedDuration, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
@@ -220,7 +220,15 @@ impl<'a> Engine<'a> {
                     let resume_at = blocked.iter().map(|(at, _)| at.unwrap_or(again)).min();
                     let whys: BTreeSet<String> = blocked.into_iter().map(|b| b.1).collect();
                     let whys: Vec<String> = whys.into_iter().collect();
-                    return self.held.pause(&whys.join("; "), resume_at);
+                    let why = whys.join("; ");
+                    if self.plan.request.one_shot {
+                        // The chooser may have been refused because the user stopped it.
+                        if self.held.load()?.0.stop_requested {
+                            continue;
+                        }
+                        return self.held.finish(SwarmState::Failed, &why);
+                    }
+                    return self.held.pause(&why, resume_at);
                 }
             }
         }
@@ -496,16 +504,16 @@ impl<'a> Engine<'a> {
         uses: &BTreeSet<String>,
         could_start: usize,
     ) -> Result<Vec<(Assignment, String)>, Refusal> {
-        let steps: Vec<Step> = (tasks.iter())
-            .map(|t| self.plan.step(&t.step))
-            .map(|s| Step {
-                kind: s.kind.clone(),
-                difficulty: s.difficulty.clone(),
-                model: s.model.clone(),
-                effort: s.effort.clone(),
-            })
-            .collect();
-        let cells = pace::cells(&self.cfg, &steps).map_err(|e| Refusal::Because(e.to_string()))?;
+        let mut steps = Vec::with_capacity(tasks.len());
+        let mut cells = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let step = self.plan.step(&task.step);
+            let cell = step
+                .cell(&self.cfg)
+                .map_err(|e| Refusal::Because(e.to_string()))?;
+            cells.push(cell);
+            steps.push(step.pace_step());
+        }
         let exclude = self
             .cfg
             .providers

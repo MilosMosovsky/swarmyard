@@ -1,6 +1,7 @@
 //! What a lead may ask for: the plan of a swarm, and the checks before anything is spent.
 
-use crate::config::{Cell, Config, ConfigError};
+use crate::config::{Cell, Config, ConfigError, ModelChoice};
+use crate::pace::Step;
 use crate::runner::worker::check_command;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -45,7 +46,7 @@ fn default_max_rounds() -> u32 {
     3
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanStepSpec {
     pub id: String,
@@ -54,6 +55,9 @@ pub struct PlanStepSpec {
     /// Only a model that the user named. Empty: Swarmyard chooses.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// Only for a one-shot agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<ModelChoice>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub effort: String,
     pub prompt: String,
@@ -74,9 +78,46 @@ pub struct PlanStepSpec {
 }
 
 impl PlanStepSpec {
-    /// The models that may do it: the one the user named, else those of its kind.
-    pub(crate) fn cell(&self, cfg: &Config) -> Result<Cell, ConfigError> {
-        cfg.cell_for(&self.kind, &self.difficulty, &self.model, &self.effort)
+    pub fn agent(kind: String, difficulty: String, choice: ModelChoice, effort: String) -> Self {
+        Self {
+            id: "agent".into(),
+            kind,
+            difficulty,
+            choice: Some(choice),
+            effort,
+            ..Self::default()
+        }
+    }
+
+    fn named_model(&self) -> &str {
+        match &self.choice {
+            Some(choice) => choice.named().unwrap_or_default(),
+            None => &self.model,
+        }
+    }
+
+    pub fn pace_step(&self) -> Step {
+        Step {
+            kind: self.kind.clone(),
+            difficulty: self.difficulty.clone(),
+            model: self.named_model().into(),
+            effort: self.effort.clone(),
+        }
+    }
+
+    /// The same candidates for the budget and for pacing.
+    pub fn cell(&self, cfg: &Config) -> Result<Cell, ConfigError> {
+        let (kind, difficulty) = (&self.kind, &self.difficulty);
+        match &self.choice {
+            Some(ModelChoice::Cheapest) if self.effort.is_empty() => {
+                cfg.light_cell(kind, difficulty)
+            }
+            Some(ModelChoice::Provider(provider)) if self.effort.is_empty() => {
+                cfg.provider_cell(kind, difficulty, provider)
+            }
+            // cell_for also refuses effort without a named model.
+            _ => cfg.cell_for(kind, difficulty, self.named_model(), &self.effort),
+        }
     }
 
     /// The steps it needs, each once.
@@ -106,6 +147,8 @@ impl PlanStepSpec {
 #[serde(deny_unknown_fields)]
 pub struct StartRequest {
     pub workspace: PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_shot: bool,
     /// Shown to the user. Plans stored by earlier versions have none.
     #[serde(default)]
     pub name: String,
@@ -162,7 +205,17 @@ impl Plan {
         }
         request.name = crate::live::checked_name("name", &request.name)?;
         for s in &request.steps {
-            s.cell(cfg).map_err(|e| format!("step {:?}: {e}", s.id))?;
+            let cell = s.cell(cfg).map_err(|e| format!("step {:?}: {e}", s.id))?;
+            if request.one_shot
+                && s.edits
+                && !cell.entries.is_empty()
+                && cell
+                    .entries
+                    .iter()
+                    .all(|e| !super::budget::can_edit(&cfg.models[&e.model].provider))
+            {
+                return Err("Antigravity cannot be used for edits".into());
+            }
         }
         let plan = Self::of(request)?;
         let workers = plan.fixed_workers();
@@ -182,6 +235,19 @@ impl Plan {
         }
         if request.steps.is_empty() || request.steps.len() > MAX_STEPS {
             return Err(format!("a plan needs 1 to {MAX_STEPS} steps"));
+        }
+        if request.one_shot {
+            let step = &request.steps[0];
+            if request.steps.len() != 1
+                || !step.is_single()
+                || step.returns != ReturnType::Text
+                || step.choice.is_none()
+                || !step.model.is_empty()
+            {
+                return Err("a one-shot agent needs one step and one model choice".into());
+            }
+        } else if request.steps.iter().any(|s| s.choice.is_some()) {
+            return Err("only a one-shot agent accepts a model choice".into());
         }
         if request.checks.len() > MAX_CHECKS {
             return Err(format!("a plan has at most {MAX_CHECKS} checks"));

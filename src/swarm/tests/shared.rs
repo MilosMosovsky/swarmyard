@@ -37,6 +37,15 @@ fn of(spec: &WorkerSpec, prefix: &str) -> bool {
 
 #[test]
 fn a_swarm_waits_for_an_agent_without_ending_or_using_its_time() {
+    waits_for_a_slot(|env| env.begin(vec![step("b")]));
+}
+
+#[test]
+fn a_one_shot_agent_waits_for_a_shared_slot() {
+    waits_for_a_slot(|env| env.begin_agent("best"));
+}
+
+fn waits_for_a_slot(second: impl FnOnce(&TestEnv) -> i64) {
     let done = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&done);
     let env = TestEnv::new(move |n, _| match n {
@@ -48,7 +57,7 @@ fn a_swarm_waits_for_an_agent_without_ending_or_using_its_time() {
     let first = env.begin(vec![step("a")]);
     let one = engine(&env, first);
     until("the first has the agent", || env.started().len() == 1);
-    let second = env.begin(vec![step("b")]);
+    let second = second(&env);
     let two = engine(&env, second);
     let waits = "SELECT COUNT(*) FROM swarm_queue WHERE run_id = ?1 AND wants = 1";
     until("the second waits", || {

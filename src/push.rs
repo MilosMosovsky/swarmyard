@@ -603,6 +603,7 @@ mod tests {
                 kind: "exploration".to_string(),
                 difficulty: "low".to_string(),
                 model: String::new(),
+                choice: None,
                 effort: String::new(),
                 prompt: "look".to_string(),
                 returns: Default::default(),

@@ -1019,10 +1019,21 @@ impl crate::chooser::Chooser for StoppingChooser {
 #[test]
 fn no_worker_starts_after_stop_even_if_it_came_while_choosing_a_model() {
     let env = TestEnv::new(|_, _| end("ok"));
-    env.config.lock().unwrap().chooser.provider = "claude".into();
     let mut review = step("s1");
     review.kind = "review".into();
     let id = env.begin(vec![review]);
+    stop_while_choosing(&env, id);
+}
+
+#[test]
+fn an_agent_stopped_while_choosing_a_model_does_not_count_as_failed() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    let id = env.begin_agent("best");
+    stop_while_choosing(&env, id);
+}
+
+fn stop_while_choosing(env: &TestEnv, id: i64) {
+    env.config.lock().unwrap().chooser.provider = "claude".into();
     let mut deps = env.deps();
     let by_user = env.deps();
     let asked = Arc::new(AtomicUsize::new(0));

@@ -322,6 +322,26 @@ pub struct Cell {
     pub stand_in: bool,
 }
 
+/// What a caller asked for, before pacing chooses a model.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelChoice {
+    #[default]
+    Best,
+    Cheapest,
+    Provider(String),
+    Model(String),
+}
+
+impl ModelChoice {
+    pub fn named(&self) -> Option<&str> {
+        match self {
+            Self::Model(model) => Some(model),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SwarmKeywordsConfig {
     #[serde(default)]
@@ -1186,6 +1206,48 @@ impl Config {
         ))
     }
 
+    pub fn model_choice(&self, asked: &str) -> ModelChoice {
+        let asked = asked.trim();
+        let word = asked.to_ascii_lowercase();
+        match word.as_str() {
+            "" | "best" => return ModelChoice::Best,
+            "cheapest" => return ModelChoice::Cheapest,
+            _ => {}
+        }
+        if let Some((id, _)) = self.model_called(asked) {
+            return ModelChoice::Model(id.clone());
+        }
+        let provider = self
+            .providers
+            .keys()
+            .find(|p| p.eq_ignore_ascii_case(asked));
+        if let Some(provider) = provider {
+            return ModelChoice::Provider(provider.clone());
+        }
+        let provider = match word.as_str() {
+            "gemini" => Some("antigravity"),
+            name if PROVIDER_ORDER.contains(&name) => Some(name),
+            name => origin_provider(name),
+        };
+        match provider {
+            Some(provider) => ModelChoice::Provider(provider.into()),
+            None => ModelChoice::Model(asked.into()),
+        }
+    }
+
+    pub(crate) fn provider_problem(&self, provider: &str) -> Option<String> {
+        let name = crate::provider::product_name(provider);
+        if !self.providers.contains_key(provider) {
+            Some(format!("{name} is not in the settings"))
+        } else if !self.installed(provider) {
+            Some(format!("the CLI of {name} is not installed on this Mac"))
+        } else if !self.enabled(provider) {
+            Some(format!("{name} is switched off in the user's settings"))
+        } else {
+            None
+        }
+    }
+
     /// The models for a step. One the user named is the only one, also when it is
     /// `on_request` or ahead of pace.
     pub fn cell_for(
@@ -1211,17 +1273,8 @@ impl Config {
                 known.join(", ")
             ));
         };
-        if !self.installed(&m.provider) {
-            return refuse(format!(
-                "{id} cannot run: the CLI of {} is not installed on this Mac",
-                m.provider
-            ));
-        }
-        if !self.enabled(&m.provider) {
-            return refuse(format!(
-                "{id} cannot run: {} is switched off in the user's settings",
-                m.provider
-            ));
+        if let Some(why) = self.provider_problem(&m.provider) {
+            return refuse(format!("{id} cannot run: {why}"));
         }
         if !effort.is_empty() && !m.efforts.iter().any(|e| e == effort) {
             return refuse(format!(
@@ -1882,35 +1935,36 @@ impl Config {
             .unwrap_or(usual)
     }
 
+    fn task_model(&self, id: &str) -> Option<&ModelConfig> {
+        self.models
+            .get(id)
+            .filter(|m| m.model_use == ModelUse::Tasks)
+    }
+
     fn resolve_cell_entries(&self, entries: &[Entry], difficulty: &str) -> Vec<Entry> {
         entries
             .iter()
-            .map(|e| {
-                let (effort, level) = match self.models.get(&e.model) {
-                    Some(m) => {
-                        let usual = m.resolve_effort(&e.effort, difficulty);
-                        let lvl = if e.level.is_empty() {
-                            self.model_level_for_effort(&e.model, &usual)
-                                .unwrap_or_default()
-                                .to_string()
-                        } else {
-                            e.level.clone()
-                        };
-                        (self.effort_now(m, usual), lvl)
-                    }
-                    None => (e.effort.clone(), e.level.clone()),
+            .filter_map(|e| {
+                let m = self.task_model(&e.model)?;
+                let usual = m.resolve_effort(&e.effort, difficulty);
+                let level = if e.level.is_empty() {
+                    self.model_level_for_effort(&e.model, &usual)
+                        .unwrap_or_default()
+                        .to_string()
+                } else {
+                    e.level.clone()
                 };
-                Entry {
+                Some(Entry {
                     model: e.model.clone(),
                     weight: if e.prioritize {
                         PRIORITY_WEIGHT
                     } else {
                         e.weight
                     },
-                    effort,
+                    effort: self.effort_now(m, usual),
                     prioritize: e.prioritize,
                     level,
-                }
+                })
             })
             .collect()
     }
@@ -1935,11 +1989,7 @@ impl Config {
                     .to_string(),
             ));
         }
-        let wanted = match self.kinds.get(kind) {
-            Some(tier) if difficulty != "ultrahard" => tier.as_str(),
-            _ => ULTRAHARD_TIER,
-        };
-        let at = TIERS.iter().position(|&t| t == wanted).unwrap_or(0);
+        let at = self.minimum_level(kind, difficulty);
         for tier in TIERS[..=at].iter().rev() {
             let mut entries = self.tier_entries(tier, difficulty);
             entries.retain(here);
@@ -1951,6 +2001,59 @@ impl Config {
         }
         Err(ConfigError::Message(format!(
             "no model for {kind:?} can run: none of the CLIs they need is installed on this Mac"
+        )))
+    }
+
+    fn minimum_level(&self, kind: &str, difficulty: &str) -> usize {
+        let wanted = match self.kinds.get(kind) {
+            Some(tier) if difficulty != "ultrahard" => tier.as_str(),
+            _ => ULTRAHARD_TIER,
+        };
+        TIERS.iter().position(|&t| t == wanted).unwrap_or(0)
+    }
+
+    pub(crate) fn light_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
+        self.listed_cell(kind, difficulty)?;
+        let mut entries = self.level_entries(&["light"], difficulty);
+        entries.retain(|e| self.installed(&self.models[&e.model].provider));
+        if entries.is_empty() {
+            return Err(ConfigError::Message(
+                "no model in the light level is installed".into(),
+            ));
+        }
+        Ok(Cell {
+            key: format!("cheapest/{kind}/{difficulty}"),
+            entries,
+            stand_in: false,
+        })
+    }
+
+    pub(crate) fn provider_cell(
+        &self,
+        kind: &str,
+        difficulty: &str,
+        provider: &str,
+    ) -> Result<Cell, ConfigError> {
+        let mut cell = self.listed_cell(kind, difficulty)?;
+        if let Some(why) = self.provider_problem(provider) {
+            return Err(ConfigError::Message(why));
+        }
+        cell.key = format!("provider/{provider}/{kind}/{difficulty}");
+        let matches = |e: &Entry| self.models[&e.model].provider == provider;
+        cell.entries.retain(matches);
+        if !cell.entries.is_empty() {
+            return Ok(cell);
+        }
+        // A pin may have left this provider out.
+        for level in &TIERS[self.minimum_level(kind, difficulty)..] {
+            cell.entries = self.level_entries(&[level], difficulty);
+            cell.entries.retain(matches);
+            if !cell.entries.is_empty() {
+                return Ok(cell);
+            }
+        }
+        Err(ConfigError::Message(format!(
+            "{provider} has no model for {kind} at {difficulty} difficulty"
         )))
     }
 
@@ -1986,20 +2089,15 @@ impl Config {
                 });
             }
         }
-        let Some(min_tier) = min_tier else {
+        if min_tier.is_none() {
             return Err(ConfigError::Message(format!(
                 "kind {kind:?} has no cell for difficulty {difficulty:?} and no default"
             )));
-        };
-        let resolved_tier = if difficulty == "ultrahard" {
-            ULTRAHARD_TIER
-        } else {
-            min_tier.as_str()
-        };
+        }
         Ok(Cell {
             key: cell_key(kind, difficulty),
             stand_in: false,
-            entries: self.tier_entries(resolved_tier, difficulty),
+            entries: self.level_entries(&TIERS[self.minimum_level(kind, difficulty)..], difficulty),
         })
     }
 
@@ -2017,10 +2115,7 @@ impl Config {
             .into_iter()
             .flatten()
             .filter(|e| {
-                self.models
-                    .get(&e.model)
-                    .is_some_and(|m| m.model_use == ModelUse::Tasks)
-                    && !self.advisor_legacy_off.contains(&e.model)
+                self.task_model(&e.model).is_some() && !self.advisor_legacy_off.contains(&e.model)
             })
             .cloned()
             .collect();
@@ -2114,16 +2209,17 @@ impl Config {
         let Some(lo) = TIERS.iter().position(|&t| t == min_tier) else {
             return Vec::new();
         };
+        self.level_entries(&TIERS[lo..], difficulty)
+    }
+
+    fn level_entries(&self, levels: &[&str], difficulty: &str) -> Vec<Entry> {
         let mut out = Vec::new();
-        for (offset, &tier) in TIERS[lo..].iter().enumerate() {
+        for (offset, &tier) in levels.iter().enumerate() {
             let weight = TIER_WEIGHTS[offset];
             for le in self.levels.get(tier).into_iter().flatten() {
-                let Some(m) = self.models.get(&le.model) else {
+                let Some(m) = self.task_model(&le.model) else {
                     continue;
                 };
-                if m.model_use != ModelUse::Tasks {
-                    continue;
-                }
                 // Only in the level that was asked for: a stronger one that steps
                 // in does so by pace.
                 let prioritize = le.prioritize && offset == 0;
@@ -2843,6 +2939,146 @@ cells:
         off.providers.get_mut("claude").unwrap().enabled = Some(false);
         let err = off.cell_for("docs", "low", "opus", "").unwrap_err();
         assert!(err.to_string().contains("switched off"), "{err}");
+    }
+
+    #[test]
+    fn agent_choice_recognizes_provider_words_but_a_model_name_wins() {
+        let mut cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        for word in ["", "best", "  BEST "] {
+            assert_eq!(cfg.model_choice(word), ModelChoice::Best);
+        }
+        assert_eq!(cfg.model_choice("cheapest"), ModelChoice::Cheapest);
+        for (provider, words) in [
+            ("claude", &["Claude", "ANTHROPIC"][..]),
+            ("codex", &["CODEX", "OpenAI"]),
+            ("antigravity", &["Antigravity", "gEmInI", "google"]),
+        ] {
+            for word in words {
+                let choice = cfg.model_choice(word);
+                assert_eq!(choice, ModelChoice::Provider(provider.into()));
+                assert_eq!(choice.named(), None);
+            }
+        }
+        cfg.providers
+            .insert("Local".into(), ProviderConfig::default());
+        assert_eq!(
+            cfg.model_choice("LOCAL"),
+            ModelChoice::Provider("Local".into())
+        );
+        assert_eq!(cfg.model_choice("GPT-6.3 Astra").named(), Some("astra"));
+        cfg.models.get_mut("opus").unwrap().name = "Google".into();
+        assert_eq!(cfg.model_choice("Google").named(), Some("opus"));
+    }
+
+    #[test]
+    fn agent_choices_obey_pins_and_only_fall_back_to_the_first_matching_level() {
+        let mut cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        let light = cfg.light_cell("review", "ultrahard").unwrap();
+        assert_eq!(light.entries.len(), cfg.levels["light"].len());
+        assert!(light.entries.iter().all(|e| e.level == "light"));
+        let shared = light.entries.iter().find(|e| e.model == "helium").unwrap();
+        assert_eq!(shared.effort, "medium");
+        let ui = |cfg: &Config, difficulty, provider| {
+            cfg.provider_cell("ui", difficulty, provider).unwrap()
+        };
+        let pinned = ui(&cfg, "low", "codex");
+        assert_eq!(pinned.entries.len(), 1);
+        assert_eq!(pinned.entries[0].model, "astra");
+        assert!(pinned.entries[0].prioritize);
+        let unpinned = cfg.provider_cell("docs", "medium", "codex").unwrap();
+        assert_eq!(
+            unpinned
+                .entries
+                .iter()
+                .map(|e| e.model.as_str())
+                .collect::<Vec<_>>(),
+            ["astra", "sol"]
+        );
+        for (difficulty, level) in [("low", "standard"), ("ultrahard", "frontier")] {
+            let fallback = ui(&cfg, difficulty, "antigravity");
+            assert_eq!(fallback.entries.len(), 2);
+            assert!(
+                fallback
+                    .entries
+                    .iter()
+                    .all(|e| e.level == level && cfg.models[&e.model].provider == "antigravity")
+            );
+        }
+        cfg.levels.get_mut("standard").unwrap().clear();
+        assert!(
+            ui(&cfg, "low", "antigravity")
+                .entries
+                .iter()
+                .all(|e| e.level == "frontier")
+        );
+        cfg.levels.get_mut("frontier").unwrap().clear();
+        assert!(cfg.provider_cell("ui", "low", "antigravity").is_err());
+        cfg.levels.get_mut("light").unwrap().clear();
+        assert!(cfg.light_cell("docs", "medium").is_err());
+    }
+
+    #[test]
+    fn agent_choices_never_find_an_on_request_model_by_accident() {
+        let mut cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        // Even a pin or level left over from before the change must not pick it.
+        for id in ["astra", "haiku"] {
+            cfg.models.get_mut(id).unwrap().model_use = ModelUse::OnRequest;
+        }
+        let cell = |asked, effort| {
+            crate::swarm::PlanStepSpec::agent(
+                "ui".into(),
+                "low".into(),
+                cfg.model_choice(asked),
+                String::from(effort),
+            )
+            .cell(&cfg)
+        };
+        let mut keys = BTreeSet::new();
+        for asked in ["best", "cheapest", "codex", "claude", "gemini"] {
+            let found = cell(asked, "").unwrap();
+            assert!(keys.insert(found.key));
+            assert!(!found.entries.is_empty());
+            assert!(
+                found
+                    .entries
+                    .iter()
+                    .all(|e| cfg.models[&e.model].model_use == ModelUse::Tasks)
+            );
+            let err = cell(asked, "medium").unwrap_err();
+            assert!(err.to_string().contains("effort needs the model"), "{err}");
+        }
+        assert_eq!(cell("", "").unwrap(), cfg.cell("ui", "low").unwrap());
+        let named = cell("astra", "medium").unwrap();
+        assert!(keys.insert(named.key));
+        assert_eq!(named.entries[0].model, "astra");
+        assert_eq!(named.entries[0].effort, "medium");
+        assert!(
+            cell("unknown", "")
+                .unwrap_err()
+                .to_string()
+                .contains("unknown model")
+        );
+        assert!(
+            cell("astra", "max")
+                .unwrap_err()
+                .to_string()
+                .contains("no effort")
+        );
+        for invalid in [("unknown", "low"), ("ui", "high")] {
+            assert!(cfg.light_cell(invalid.0, invalid.1).is_err());
+            assert!(cfg.provider_cell(invalid.0, invalid.1, "codex").is_err());
+        }
+    }
+
+    #[test]
+    fn agent_provider_must_be_installed_and_enabled() {
+        let mut cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        cfg.providers.get_mut("claude").unwrap().enabled = Some(false);
+        let cfg = cfg.with_missing(BTreeSet::from(["codex".into()]));
+        for (name, reason) in [("codex", "not installed"), ("claude", "switched off")] {
+            let err = cfg.provider_cell("docs", "medium", name).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
     }
 
     #[test]

@@ -31,6 +31,18 @@ fn wrong(why: String) -> SwarmError {
     SwarmError::Invalid(why)
 }
 
+fn check_swarm(plan: &Map<String, Value>) -> Result<(), SwarmError> {
+    let steps = plan.get("steps").and_then(Value::as_array);
+    if plan.contains_key("one_shot")
+        || steps.is_some_and(|steps| steps.iter().any(|s| s.get("choice").is_some()))
+    {
+        return Err(wrong(
+            "a one-shot agent cannot be saved or started as a saved swarm".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Saved swarms are next to the config file.
 pub fn folder(config_file: &Path) -> PathBuf {
     config_file.with_file_name("swarms")
@@ -58,6 +70,7 @@ pub(super) fn save(
     let path = file(folder, name)?;
     let mut plan: Map<String, Value> =
         serde_json::from_str(plan_json).map_err(|e| wrong(format!("read the plan: {e}")))?;
+    check_swarm(&plan)?;
     OF_ONE_START.iter().for_each(|key| drop(plan.remove(*key)));
     plan.insert("name".into(), name.trim().into());
     let text = serde_json::to_string_pretty(&plan).map_err(|e| wrong(e.to_string()))?;
@@ -81,7 +94,10 @@ pub(super) fn save(
 
 fn read(path: &Path) -> Result<Map<String, Value>, SwarmError> {
     let text = std::fs::read_to_string(path)?;
-    serde_json::from_str(&text).map_err(|e| wrong(format!("{} is not valid: {e}", path.display())))
+    let plan = serde_json::from_str(&text)
+        .map_err(|e| wrong(format!("{} is not valid: {e}", path.display())))?;
+    check_swarm(&plan)?;
+    Ok(plan)
 }
 
 fn describe(path: &Path, plan: &Map<String, Value>) -> Result<SavedSwarm, SwarmError> {

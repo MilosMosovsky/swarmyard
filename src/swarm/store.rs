@@ -807,6 +807,12 @@ pub(crate) fn note_progress(tx: &Tx<'_>, id: i64, now: Timestamp) -> Result<(), 
     Ok(())
 }
 
+pub(super) fn take_note(tx: &Tx<'_>, id: i64, now: Timestamp) -> Result<(), StoreError> {
+    let due = "finished_at IS NOT NULL AND delivered_at IS NULL";
+    update(tx, id, "delivered_at = ?1", due, &[&now.as_millisecond()])?;
+    Ok(())
+}
+
 pub(crate) fn take_notes(
     tx: &Tx<'_>,
     cli: &str,
@@ -820,7 +826,7 @@ pub(crate) fn take_notes(
                AND delivered_at IS NULL ORDER BY finished_at";
     let found = swarms(tx, due, [cli, session])?;
     for s in &found {
-        update(tx, s.id, "delivered_at = ?1", "1", &[&now.as_millisecond()])?;
+        take_note(tx, s.id, now)?;
     }
     let note = |s: Swarm| FinishedNotice {
         swarm_id: s.id,
