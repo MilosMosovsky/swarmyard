@@ -6,9 +6,10 @@
 //! about whether a swarm may start.
 //!
 //! The note also holds which models the user named there, never what they wrote.
-//! An agent may only ask for a model by name when the user did.
+//! An agent may only ask for a model by name when the user did, except where a tool
+//! lets it choose one itself (`check_choice`).
 
-use crate::config::Config;
+use crate::config::{Config, ModelChoice, ModelUse};
 use crate::trigger::Host;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -181,16 +182,52 @@ pub fn check_named(
     asked: &[&str],
 ) -> Result<(), String> {
     ensure_named(state_dir, cfg, host, project, asked.iter().copied())?;
-    let (Some(state), Some(host), Some(project)) = (state_dir, host, project) else {
-        return Ok(());
-    };
-    let Some((path, mut session)) = latest_near(state, host, project) else {
-        return Ok(());
-    };
+    match left_out(state_dir, cfg, host, project, asked) {
+        None => Ok(()),
+        Some(named) => Err(format!(
+            "Nothing was started: the user named {named}, and no step asks for it. If they want it for this work, call again with it as `model` on every step it is for, which is all of them when they named it for the whole job. If they only mentioned it, repeat the same call: it goes through this time"
+        )),
+    }
+}
+
+/// `check_named` for one agent whose model the caller may choose itself. Only a model
+/// that is kept for the user's own word needs that word.
+pub fn check_choice(
+    state_dir: Option<&Path>,
+    cfg: &Config,
+    host: Option<Host>,
+    project: Option<&Path>,
+    choice: &ModelChoice,
+) -> Result<(), String> {
+    let on_request = choice.named().filter(|model| {
+        cfg.model_called(model)
+            .is_some_and(|(_, m)| m.model_use == ModelUse::OnRequest)
+    });
+    ensure_named(state_dir, cfg, host, project, on_request.into_iter())?;
+    let asked: Vec<&str> = choice.named().into_iter().collect();
+    match left_out(state_dir, cfg, host, project, &asked) {
+        None => Ok(()),
+        Some(named) => Err(format!(
+            "Nothing was started: the user named {named}, and this call does not ask for it. If they want it for this work, call again with it as `model`. If they only mentioned it, repeat the same call: it goes through this time"
+        )),
+    }
+}
+
+/// The models the user named since the last plan, when none of them is asked for. Says
+/// so only once.
+fn left_out(
+    state_dir: Option<&Path>,
+    cfg: &Config,
+    host: Option<Host>,
+    project: Option<&Path>,
+    asked: &[&str],
+) -> Option<String> {
+    let state = state_dir?;
+    let (path, mut session) = latest_near(state, host?, project?)?;
     let open = std::mem::take(&mut session.open);
     // If this cannot be saved, the same call would be refused for ever.
     if open.is_empty() || write(&state.join(DIR), &path, &session).is_err() {
-        return Ok(());
+        return None;
     }
     let used = (asked.iter())
         .filter_map(|model| cfg.model_called(model))
@@ -198,13 +235,7 @@ pub fn check_named(
     let known: Vec<String> = (open.iter())
         .filter_map(|id| Some(format!("{} (`{id}`)", cfg.models.get(id)?.name)))
         .collect();
-    if used || known.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "Nothing was started: the user named {}, and no step asks for it. If they want it for this work, call again with it as `model` on every step it is for, which is all of them when they named it for the whole job. If they only mentioned it, repeat the same call: it goes through this time",
-        known.join(", ")
-    ))
+    (!used && !known.is_empty()).then(|| known.join(", "))
 }
 
 /// Refuses a model that the user did not name in a session of `host`: one around this

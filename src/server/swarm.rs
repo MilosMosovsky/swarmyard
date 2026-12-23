@@ -189,7 +189,7 @@ pub struct SwarmStartResult {
     pub warnings: Vec<String>,
 }
 
-fn default_wait_seconds() -> f64 {
+pub(crate) fn default_wait_seconds() -> f64 {
     MAX_WAIT_SECONDS
 }
 
@@ -273,7 +273,8 @@ pub struct SwarmWaitResult {
 impl SwarmWaitResult {
     pub(crate) fn from_view(deps: &SwarmDeps, view: SwarmView) -> Result<Self, ServerError> {
         let raw_result = swarm::result_text(deps, view.id)?;
-        let result = raw_result.map(|text| wrap_short_result(&text, &view.result_path));
+        let result =
+            raw_result.map(|text| wrap_result(&text, &view.result_path, SHORT_RESULT_LIMIT));
         let messages = hub(deps)
             .to_coordinator(view.id, SHOWN_MESSAGES)
             .map_err(SwarmError::from)?;
@@ -511,13 +512,13 @@ pub(crate) fn handle_swarm_saved(
     })
 }
 
-/// Truncates `result.md` cleanly and wraps it as untrusted data from other agents.
-pub(crate) fn wrap_short_result(text: &str, result_path: &str) -> String {
+/// Cuts what agents wrote after `limit` bytes and wraps it as untrusted data.
+pub(crate) fn wrap_result(text: &str, result_path: &str, limit: usize) -> String {
     let trimmed = text.trim();
-    let (slice, cut) = if trimmed.len() <= SHORT_RESULT_LIMIT {
+    let (slice, cut) = if trimmed.len() <= limit {
         (trimmed, false)
     } else {
-        let mut end = SHORT_RESULT_LIMIT;
+        let mut end = limit;
         while !trimmed.is_char_boundary(end) {
             end -= 1;
         }
@@ -616,6 +617,15 @@ pub(crate) fn handle_swarm_start(
     start_plan(deps, caller, input)
 }
 
+/// The session that asks, which is told when the work has ended.
+pub(crate) fn starter(deps: &SwarmDeps, caller: Option<Host>, project: &Path) -> Starter {
+    let session = caller.and_then(|h| session::latest(&deps.state_dir, h, project));
+    session.map_or_else(Starter::default, |s| Starter {
+        cli: s.host.as_str().to_string(),
+        session: s.id,
+    })
+}
+
 fn start_plan(
     deps: &SwarmDeps,
     caller: Option<Host>,
@@ -637,11 +647,7 @@ fn start_plan(
         });
     }
 
-    let session = caller.and_then(|h| session::latest(&deps.state_dir, h, &request.workspace));
-    let by = session.map_or_else(Starter::default, |s| Starter {
-        cli: s.host.as_str().to_string(),
-        session: s.id,
-    });
+    let by = starter(deps, caller, &request.workspace);
     let started = swarm::start(deps, request, by)?;
     let plan = describe_plan(&input, started.workers_planned, &started.limits);
     let swarm::Started {
@@ -680,13 +686,30 @@ pub(crate) async fn handle_swarm_wait<C: Future<Output = ()>>(
             "id must be a positive swarm number".to_string(),
         ));
     }
-    validate_wait(input.wait_seconds)?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(input.wait_seconds);
-    let ready = |v: &SwarmView| v.change > input.after_change || v.state != SwarmState::Running;
+    let SwarmWaitInput {
+        id,
+        after_change,
+        wait_seconds,
+    } = input;
+    let view = wait_for_change(deps, id, after_change, wait_seconds, cancelled).await?;
+    SwarmWaitResult::from_view(deps, view)
+}
 
-    let initial = swarm::wait(deps, input.id, input.after_change, Duration::ZERO)?;
-    if ready(&initial) || input.wait_seconds == 0.0 {
-        return SwarmWaitResult::from_view(deps, initial);
+/// The swarm once it changed after `after_change` or does not run, or when the time is over.
+pub(crate) async fn wait_for_change<C: Future<Output = ()>>(
+    deps: &SwarmDeps,
+    id: i64,
+    after_change: i64,
+    wait_seconds: f64,
+    cancelled: C,
+) -> Result<SwarmView, ServerError> {
+    validate_wait(wait_seconds)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(wait_seconds);
+    let ready = |v: &SwarmView| v.change > after_change || v.state != SwarmState::Running;
+
+    let initial = swarm::wait(deps, id, after_change, Duration::ZERO)?;
+    if ready(&initial) || wait_seconds == 0.0 {
+        return Ok(initial);
     }
 
     tokio::pin!(cancelled);
@@ -696,24 +719,23 @@ pub(crate) async fn handle_swarm_wait<C: Future<Output = ()>>(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval.tick().await;
 
-    let view = loop {
+    loop {
         tokio::select! {
             biased;
             _ = &mut cancelled => {
                 return Err(ServerError::Message("request cancelled".to_string()));
             }
             _ = &mut sleep => {
-                break swarm::wait(deps, input.id, input.after_change, Duration::ZERO)?;
+                return Ok(swarm::wait(deps, id, after_change, Duration::ZERO)?);
             }
             _ = interval.tick() => {
-                let current = swarm::wait(deps, input.id, input.after_change, Duration::ZERO)?;
+                let current = swarm::wait(deps, id, after_change, Duration::ZERO)?;
                 if ready(&current) {
-                    break current;
+                    return Ok(current);
                 }
             }
         }
-    };
-    SwarmWaitResult::from_view(deps, view)
+    }
 }
 
 pub(crate) fn handle_swarm_control(
@@ -792,7 +814,7 @@ pub(crate) fn handle_swarm_control(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const CLAUDE: Option<Host> = Some(Host::Claude);
@@ -829,8 +851,8 @@ mod tests {
         }
     }
 
-    struct FakeWorkers {
-        output: Mutex<String>,
+    pub(crate) struct FakeWorkers {
+        pub(crate) output: Mutex<String>,
         tokens_seen: Mutex<Vec<String>>,
     }
 
@@ -867,19 +889,19 @@ mod tests {
         }
     }
 
-    struct Rig {
+    pub(crate) struct Rig {
         _dir: tempfile::TempDir,
-        state_dir: PathBuf,
-        repo: PathBuf,
-        store: Store,
+        pub(crate) state_dir: PathBuf,
+        pub(crate) repo: PathBuf,
+        pub(crate) store: Store,
         notes: Arc<RecordingNotifier>,
-        workers: Arc<FakeWorkers>,
-        launched: Arc<Mutex<Vec<i64>>>,
-        now: Timestamp,
+        pub(crate) workers: Arc<FakeWorkers>,
+        pub(crate) launched: Arc<Mutex<Vec<i64>>>,
+        pub(crate) now: Timestamp,
     }
 
     impl Rig {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let state_dir = dir.path().join("state");
             let repo = dir.path().join("repo");
@@ -949,7 +971,7 @@ mod tests {
             }
         }
 
-        fn deps(&self) -> SwarmDeps {
+        pub(crate) fn deps(&self) -> SwarmDeps {
             let cfg = Arc::new(Config::from_yaml(DEFAULT_YAML, "default").unwrap());
             let now = self.now;
             let launched = Arc::clone(&self.launched);
@@ -972,7 +994,7 @@ mod tests {
             }
         }
 
-        fn spoke(&self, host: Host, id: &str) {
+        pub(crate) fn spoke(&self, host: Host, id: &str) {
             let session = Session {
                 host,
                 id: id.to_string(),
@@ -981,7 +1003,7 @@ mod tests {
         }
 
         /// The user says this in a Claude session, as the prompt hook notes it.
-        fn says(&self, at: i64, message: &str) {
+        pub(crate) fn says(&self, at: i64, message: &str) {
             let cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
             let session = Session {
                 host: Host::Claude,
@@ -1176,9 +1198,9 @@ mod tests {
     }
 
     #[test]
-    fn wrap_short_result_truncates_on_char_boundary() {
+    fn wrap_result_truncates_on_char_boundary() {
         let huge = "ä".repeat(SHORT_RESULT_LIMIT);
-        let wrapped = wrap_short_result(&huge, "/tmp/result.md");
+        let wrapped = wrap_result(&huge, "/tmp/result.md", SHORT_RESULT_LIMIT);
         assert!(wrapped.contains("[cut here: read /tmp/result.md for the full result]"));
         assert!(!wrapped.contains('\u{fffd}'));
     }

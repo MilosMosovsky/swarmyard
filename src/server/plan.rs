@@ -472,7 +472,11 @@ async fn choose(
     }
 }
 
-fn advice_for(cfg: &Config, readings: &BTreeMap<String, Reading>, now: Timestamp) -> Vec<Advice> {
+pub(crate) fn advice_for(
+    cfg: &Config,
+    readings: &BTreeMap<String, Reading>,
+    now: Timestamp,
+) -> Vec<Advice> {
     let mut out = Vec::new();
     for (name, reading) in readings {
         if cfg.enabled(name) && reading.newer_err.is_empty() {
