@@ -249,7 +249,7 @@ impl<'a> Held<'a> {
         let changes = self.publish(&mut swarm, &mut tasks);
         let plan = plan_of(&swarm).ok();
         let text = report::render(&swarm, plan.as_ref(), &tasks, changes, state, why);
-        let text = self.in_project(&text, &swarm.project);
+        let text = in_project(&self.deps.state_dir, &swarm, &text);
         // The database has the result too, so a full disk is no reason to go on.
         let path = git::swarm_dir(&self.deps.state_dir, self.id).join("result.md");
         let path = match write_whole(&path, &text) {
@@ -280,28 +280,28 @@ impl<'a> Held<'a> {
         Ok(())
     }
 
-    /// Workers name files in their own copies, which are gone by now.
-    fn in_project(&self, text: &str, project: &str) -> String {
-        let work = git::swarm_dir(&self.deps.state_dir, self.id).join("work");
-        // A worker may know the folder by its real path. The longer name goes
-        // first, because it can contain the other one.
-        let mut names = [work.canonicalize().unwrap_or_else(|_| work.clone()), work];
-        names.sort_by_key(|name| std::cmp::Reverse(name.as_os_str().len()));
-        let names: Vec<String> = (names.iter())
-            .map(|name| regex::escape(&name.to_string_lossy()))
-            .collect();
-        let copy = format!(r"(?:{})/\d+-\d+\b", names.join("|"));
-        match regex::Regex::new(&copy) {
-            Ok(copy) => copy
-                .replace_all(text, regex::NoExpand(project))
-                .into_owned(),
-            Err(_) => text.to_string(),
-        }
-    }
-
     fn notify(&self, what: &str, text: &str) {
         let title = format!("Swarm {} {what}", self.id);
         self.deps.tell(&title, text);
+    }
+}
+
+/// Workers name files in their own copies, which are gone by now.
+pub(super) fn in_project(state_dir: &Path, swarm: &Swarm, text: &str) -> String {
+    let work = git::swarm_dir(state_dir, swarm.id).join("work");
+    // A worker may know the folder by its real path. The longer name goes
+    // first, because it can contain the other one.
+    let mut names = [work.canonicalize().unwrap_or_else(|_| work.clone()), work];
+    names.sort_by_key(|name| std::cmp::Reverse(name.as_os_str().len()));
+    let names: Vec<String> = (names.iter())
+        .map(|name| regex::escape(&name.to_string_lossy()))
+        .collect();
+    let copy = format!(r"(?:{})/\d+-\d+\b", names.join("|"));
+    match regex::Regex::new(&copy) {
+        Ok(copy) => copy
+            .replace_all(text, regex::NoExpand(&swarm.project))
+            .into_owned(),
+        Err(_) => text.to_string(),
     }
 }
 

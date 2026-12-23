@@ -161,9 +161,11 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
         serde_json::to_string(request).map_err(|e| SwarmError::Invalid(e.to_string()))?;
     let running =
         |tx: &crate::store::Tx<'_>| store::running_with(tx, &request.workspace, &plan_json);
-    // Its snapshot is already taken. The user's checkout may have changed since.
+    // Recover a dead engine before deciding whether there is still an agent
+    // to join. Its checkout may differ from the user's current one.
     if request.one_shot
         && let Some(id) = deps.store.view(running)?
+        && revive_one(deps, id, now)?
     {
         started.swarm_id = Some(id);
         return Ok(started);
@@ -481,29 +483,32 @@ pub fn revive(deps: &SwarmDeps) {
     }
 }
 
-fn revive_one(deps: &SwarmDeps, id: i64, now: Timestamp) -> Result<(), SwarmError> {
+/// True when an engine is already there or was started again.
+fn revive_one(deps: &SwarmDeps, id: i64, now: Timestamp) -> Result<bool, SwarmError> {
     let Some(held) = Held::claim(deps, id, Duration::ZERO)? else {
-        return Ok(()); // Its engine lives.
+        return Ok(true);
     };
     let (swarm, _) = held.load()?;
     let due = match swarm.state {
         SwarmState::Running => true,
         SwarmState::Paused => swarm.resume_at.is_some_and(|t| t <= now),
-        _ => return Ok(()),
+        _ => return Ok(false),
     };
     if due && !swarm.stop_requested {
         if now.duration_since(swarm.progress_at) > UNATTENDED {
-            return held.pause("nothing happened for 12 hours", None);
+            held.pause("nothing happened for 12 hours", None)?;
+            return Ok(false);
         }
         if swarm.state == SwarmState::Paused {
             deps.store.write_tx(|tx| store::resume(tx, id, None))?;
         }
     }
-    if held.may_go_on()? {
-        drop(held);
-        (deps.launch_engine)(id).map_err(SwarmError::Invalid)?;
+    if !held.may_go_on()? {
+        return Ok(false);
     }
-    Ok(())
+    drop(held);
+    (deps.launch_engine)(id).map_err(SwarmError::Invalid)?;
+    Ok(true)
 }
 
 /// Deletes what only the workers of long ended swarms needed. Results and

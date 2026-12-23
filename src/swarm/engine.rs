@@ -49,6 +49,7 @@ enum Turn {
 
 enum Refusal {
     Full,
+    Recheck,
     Because(String),
 }
 
@@ -224,6 +225,12 @@ impl<'a> Engine<'a> {
                     if self.plan.request.one_shot {
                         // The chooser may have been refused because the user stopped it.
                         if self.held.load()?.0.stop_requested {
+                            continue;
+                        }
+                        if let [task] = tasks.as_slice()
+                            && task.attempt > 0
+                        {
+                            self.give_up(&[(task, why)])?;
                             continue;
                         }
                         return self.held.finish(SwarmState::Failed, &why);
@@ -441,6 +448,7 @@ impl<'a> Engine<'a> {
                 Ok(Turn::Again)
             }
             Err(Refusal::Full) => Ok(Turn::Full),
+            Err(Refusal::Recheck) => Ok(Turn::Again),
             Err(Refusal::Because(why)) => {
                 self.choose_again = Instant::now() + CHOOSE_AGAIN;
                 Ok(Turn::Nothing(vec![(None, foreign::reason(&why))]))
@@ -533,7 +541,7 @@ impl<'a> Engine<'a> {
         };
         let refuse = |why: String| Err(ServerError::Message(why));
         let mut chosen = Vec::new();
-        let mut full = false;
+        let mut refusal = None;
         let at_once = self.cfg.swarm.limits.at_once;
         let assigned = assign_with_exclude(
             &deps,
@@ -548,8 +556,8 @@ impl<'a> Engine<'a> {
                 }
                 // Another swarm may have been faster.
                 let now = (self.deps.now)();
-                full = store::places(tx, swarm.id, at_once, could_start, now)? < tasks.len();
-                if full {
+                if store::places(tx, swarm.id, at_once, could_start, now)? < tasks.len() {
+                    refusal = Some(Refusal::Full);
                     return refuse("all agents are at work".into());
                 }
                 store::queue(tx, swarm.id, could_start - tasks.len(), true, now)?;
@@ -564,6 +572,11 @@ impl<'a> Engine<'a> {
                             return refuse(format!("no model is free for {}", step.id));
                         }
                         Standing::Later(_, why) | Standing::Used(why) | Standing::Out(why) => {
+                            // A provider that was free before the choice is now blocked.
+                            // Roll back the pick and check all providers again.
+                            if self.plan.request.one_shot && !model.unavailable {
+                                refusal = Some(Refusal::Recheck);
+                            }
                             return refuse(why);
                         }
                     }
@@ -585,8 +598,7 @@ impl<'a> Engine<'a> {
         );
         match self.runtime.block_on(assigned) {
             Ok(_) => Ok(chosen),
-            Err(_) if full => Err(Refusal::Full),
-            Err(e) => Err(Refusal::Because(e.to_string())),
+            Err(e) => Err(refusal.unwrap_or_else(|| Refusal::Because(e.to_string()))),
         }
     }
 

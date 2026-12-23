@@ -318,6 +318,44 @@ async fn only_a_model_kept_for_the_user_needs_their_word() {
 }
 
 #[tokio::test]
+async fn a_pick_without_a_project_needs_the_latest_sessions_permission() {
+    let rig = Rig::new();
+    let deps = pick_deps(&rig);
+    let other = session::Session {
+        host: Host::Claude,
+        id: "other".into(),
+    };
+    let said = session::Said {
+        named: vec!["fable".into()],
+        ..Default::default()
+    };
+    session::spoke(&rig.state_dir, &other, &rig.state_dir, 1, said).unwrap();
+    rig.says(2, "check the login");
+    let input = AgentPickInput {
+        choice: choice("fable"),
+        ..Default::default()
+    };
+    let err = handle_agent_pick(&deps, CLAUDE, input.clone())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("did not name it"), "{err}");
+    rig.says(3, "use fable");
+    let pick = handle_agent_pick(&deps, CLAUDE, input).await.unwrap();
+    assert_eq!(pick.assignment.model, "fable");
+}
+
+#[tokio::test]
+async fn a_pick_without_a_project_reminds_once_about_the_latest_message() {
+    let rig = Rig::new();
+    let deps = pick_deps(&rig);
+    rig.says(1, "ask opus");
+    let pick = || handle_agent_pick(&deps, CLAUDE, AgentPickInput::default());
+    let err = pick().await.unwrap_err();
+    assert!(err.to_string().contains("opus"), "{err}");
+    pick().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_model_the_user_named_is_not_forgotten() {
     let rig = Rig::new();
     rig.says(1, "ask opus about the login");
@@ -443,7 +481,7 @@ async fn the_tools_are_for_the_users_own_session_and_are_recorded() {
         "project": rig.repo, "name": "Look", "prompt": "Is it safe?", "wait_seconds": 0,
     });
     let bodies = [
-        ("agent_pick", json!({})),
+        ("agent_pick", json!({"kind": "  research  "})),
         ("agent_run", run.clone()),
         ("agent_result", json!({"id": 1, "wait_seconds": 0})),
     ];
@@ -461,9 +499,10 @@ async fn the_tools_are_for_the_users_own_session_and_are_recorded() {
     *env.env_token.lock().unwrap() = None;
     assert!(rig.launched.lock().unwrap().is_empty());
 
+    run["kind"] = json!("");
     let started = call("agent_run", &run).await.structured_content.unwrap();
     assert_eq!(started["state"], "running");
-    run["kind"] = json!("interpretive-dance");
+    run["kind"] = json!("  interpretive-dance  ");
     assert_eq!(call("agent_run", &run).await.is_error, Some(true));
     let read = json!({"id": started["id"], "wait_seconds": 0});
     assert_ne!(call("agent_result", &read).await.is_error, Some(true));

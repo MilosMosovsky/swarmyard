@@ -2013,9 +2013,18 @@ impl Config {
     }
 
     pub(crate) fn light_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
-        self.listed_cell(kind, difficulty)?;
+        let listed = self.listed_cell(kind, difficulty)?;
         let mut entries = self.level_entries(&["light"], difficulty);
         entries.retain(|e| self.installed(&self.models[&e.model].provider));
+        if kind == IMAGE_KIND {
+            // The image list says which models can do the work. Keep the light effort.
+            entries.retain(|e| listed.entries.iter().any(|image| image.model == e.model));
+            if entries.is_empty() {
+                return Err(ConfigError::Message(
+                    "no installed light model is configured to make images".into(),
+                ));
+            }
+        }
         if entries.is_empty() {
             return Err(ConfigError::Message(
                 "no model in the light level is installed".into(),
@@ -2043,6 +2052,11 @@ impl Config {
         cell.entries.retain(matches);
         if !cell.entries.is_empty() {
             return Ok(cell);
+        }
+        if kind == IMAGE_KIND {
+            return Err(ConfigError::Message(format!(
+                "{provider} has no model configured to make images"
+            )));
         }
         // A pin may have left this provider out.
         for level in &TIERS[self.minimum_level(kind, difficulty)..] {
@@ -3015,6 +3029,21 @@ cells:
         assert!(cfg.provider_cell("ui", "low", "antigravity").is_err());
         cfg.levels.get_mut("light").unwrap().clear();
         assert!(cfg.light_cell("docs", "medium").is_err());
+    }
+
+    #[test]
+    fn image_agents_only_use_models_listed_for_images() {
+        let cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        assert!(cfg.provider_cell(IMAGE_KIND, "medium", "claude").is_err());
+        let pinned = cfg.provider_cell(IMAGE_KIND, "medium", "codex").unwrap();
+        assert_eq!(pinned.entries.len(), 1);
+        assert_eq!(pinned.entries[0].model, "sol");
+        let cheap = cfg.light_cell(IMAGE_KIND, "low").unwrap();
+        assert_eq!(cheap.entries.len(), 1);
+        let entry = &cheap.entries[0];
+        assert_eq!((&*entry.model, &*entry.effort), ("helium", "medium"));
+        let cfg = cfg.with_missing(BTreeSet::from(["antigravity".into()]));
+        assert!(cfg.light_cell(IMAGE_KIND, "low").is_err());
     }
 
     #[test]

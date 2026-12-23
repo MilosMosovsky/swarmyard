@@ -794,8 +794,10 @@ impl SwarmyardServer {
         }
         let named_kinds = match tool {
             "plan" | "swarm_start" => crate::usage::kinds_named(arguments),
-            _ if AGENT_TOOL_NAMES.contains(&tool) => {
-                let step = arguments.map(|a| as_only_step(&Value::Object(a.clone())));
+            "agent_pick" | "agent_run" => {
+                let kind = arguments.and_then(|a| a.get("kind")?.as_str());
+                let step =
+                    kind.map(|k| as_only_step(&serde_json::json!({"kind": agent::task_kind(k)})));
                 crate::usage::kinds_named(step.as_ref().and_then(Value::as_object))
             }
             _ => Vec::new(),

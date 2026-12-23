@@ -22,7 +22,13 @@ use std::path::{Path, PathBuf};
 pub const AGENT_TOOL_NAMES: &[&str] = &["agent_pick", "agent_run", "agent_result"];
 
 const ANSWER_LIMIT: usize = 32 * 1024;
-const DEFAULT_KIND: &str = "research";
+
+pub(super) fn task_kind(given: &str) -> &str {
+    match given.trim() {
+        "" => "research",
+        kind => kind,
+    }
+}
 
 /// Which model an agent gets. Everything may be left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -50,21 +56,18 @@ pub struct AgentChoiceInput {
 impl AgentChoiceInput {
     /// The one step such a call stands for, and the models that can do it.
     fn step(&self, cfg: &Config) -> Result<(PlanStepSpec, Cell), ServerError> {
-        let or = |given: &str, default: &str| match given.trim() {
-            "" => default.to_string(),
-            given => given.to_string(),
-        };
         let choice = cfg.model_choice(&self.model);
-        let difficulty = match choice {
-            ModelChoice::Cheapest => "low",
-            _ => "medium",
+        let difficulty = match self.difficulty.trim() {
+            "" if choice == ModelChoice::Cheapest => "low",
+            "" => "medium",
+            given => given,
         };
         let unknown = (choice.named()).is_some_and(|model| cfg.model_called(model).is_none());
         let step = PlanStepSpec::agent(
-            or(&self.kind, DEFAULT_KIND),
-            or(&self.difficulty, difficulty),
+            task_kind(&self.kind).to_string(),
+            difficulty.to_string(),
             choice,
-            or(&self.effort, ""),
+            self.effort.trim().to_string(),
         );
         match step.cell(cfg) {
             Ok(cell) => Ok((step, cell)),
@@ -82,7 +85,9 @@ pub struct AgentPickInput {
     #[serde(flatten)]
     pub choice: AgentChoiceInput,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[schemars(description = "Absolute path of the project folder the work is for.")]
+    #[schemars(
+        description = "Absolute path of the project folder. Without it, model requests are checked against the most recent session of this CLI."
+    )]
     pub project: String,
 }
 

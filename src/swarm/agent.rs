@@ -58,7 +58,7 @@ pub struct AgentResult {
 
 /// Reading the final answer also takes this agent's note to its starting session.
 pub fn agent_result(deps: &SwarmDeps, id: i64) -> Result<AgentResult, SwarmError> {
-    deps.store.write_tx(|tx| {
+    let (swarm, task, effort) = deps.store.write_tx(|tx| {
         let swarm = store::swarm(tx, id)?.ok_or(SwarmError::NotFound(id))?;
         if !hold::plan_of(&swarm)?.request.one_shot {
             return Err(SwarmError::Invalid(format!(
@@ -71,22 +71,25 @@ pub fn agent_result(deps: &SwarmDeps, id: i64) -> Result<AgentResult, SwarmError
             Some(agent) => crate::live::effort_of(tx, agent)?,
             None => None,
         };
-        let answer = if swarm.state.has_ended() {
+        if swarm.state.has_ended() {
             store::take_note(tx, id, (deps.now)())?;
-            task.output
-        } else {
-            String::new()
-        };
-        Ok(AgentResult {
-            id,
-            state: swarm.state,
-            why: swarm.why,
-            model: task.model,
-            provider: task.provider,
-            effort,
-            branch: swarm.branch,
-            result_path: swarm.result_path,
-            answer,
-        })
+        }
+        Ok((swarm, task, effort))
+    })?;
+    let answer = if swarm.state.has_ended() {
+        hold::in_project(&deps.state_dir, &swarm, &task.output)
+    } else {
+        String::new()
+    };
+    Ok(AgentResult {
+        id,
+        state: swarm.state,
+        why: swarm.why,
+        model: task.model,
+        provider: task.provider,
+        effort,
+        branch: swarm.branch,
+        result_path: swarm.result_path,
+        answer,
     })
 }

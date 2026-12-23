@@ -22,8 +22,11 @@ fn one_agent_has_one_prompt_one_answer_and_no_notifications() {
     let early = agent_result(&deps, id).unwrap();
     assert_eq!(early.state, SwarmState::Running);
     assert!(early.answer.is_empty() && early.model.is_empty() && early.effort.is_none());
+    // Simulate the live engine holding its lock while another caller joins.
+    let held = Held::claim(&deps, id, Duration::ZERO).unwrap().unwrap();
     assert_eq!(begin().swarm_id, Some(id));
     assert_eq!(*env.launched.lock().unwrap(), [id]);
+    drop(held);
     let view = finish(&env, id);
     assert_eq!(view.state, SwarmState::Done, "{}", view.why);
     assert_eq!(view.total, 1);
@@ -64,6 +67,49 @@ fn one_agent_has_one_prompt_one_answer_and_no_notifications() {
     assert_ne!(result_text(&deps, id).unwrap().unwrap(), result.answer);
     assert_eq!(agent_result(&deps, id).unwrap(), result);
     assert_ne!(begin().swarm_id, Some(id));
+}
+
+#[test]
+fn an_agent_answer_links_to_the_project_after_the_copy_is_gone() {
+    let env = TestEnv::new(|_, spec| {
+        end(&format!(
+            "see [a](file://{}#L9)",
+            spec.dir.join("a.py").display()
+        ))
+    });
+    let id = env.begin_agent("best");
+    let view = finish(&env, id);
+    let expected = format!("see [a](file://{}/a.py#L9)", view.project);
+    let deps = env.deps();
+    assert_eq!(agent_result(&deps, id).unwrap().answer, expected);
+    assert!(result_text(&deps, id).unwrap().unwrap().contains(&expected));
+}
+
+#[test]
+fn repeating_an_agent_recovers_interrupted_runs_before_reusing_an_id() {
+    let env = TestEnv::new(|_, _| end("done"));
+    let setup = env.begin_agent("best");
+    env.store
+        .write_tx(|tx| store::set_snapshot(tx, setup, None))
+        .unwrap();
+    let crashed = env.begin_agent("best");
+    assert_ne!(crashed, setup);
+    assert_eq!(env.stored(setup).state, SwarmState::Failed);
+
+    env.store
+        .write_tx(|tx| store::update(tx, crashed, "starts = 3", "1", &[]))
+        .unwrap();
+    let idle = env.begin_agent("best");
+    assert_ne!(idle, crashed);
+    assert_eq!(env.stored(crashed).state, SwarmState::Failed);
+
+    env.later(SignedDuration::from_hours(13));
+    let fresh = env.begin_agent("best");
+    assert_ne!(fresh, idle);
+    assert_eq!(env.stored(idle).state, SwarmState::Paused);
+    env.launched.lock().unwrap().clear();
+    assert_eq!(env.begin_agent("best"), fresh);
+    assert_eq!(*env.launched.lock().unwrap(), [fresh]);
 }
 
 #[test]
@@ -171,6 +217,25 @@ fn an_agent_fails_instead_of_waiting_for_a_provider() {
     blocked(started.swarm_id.unwrap(), "could not be read");
     assert!(env.started().is_empty());
     assert!(env.notes.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_blocked_agent_retry_keeps_the_workers_failure() {
+    let env = TestEnv::new(|_, _| fail("worker lost its connection"));
+    let id = env.begin_agent("codex");
+    // The engine reads the provider again after the first failure.
+    *env.readings["codex"].lock().unwrap() = fresh("codex", t0(), 75.0, 10.0);
+    let view = finish(&env, id);
+    assert_eq!(env.started().len(), 1);
+    assert_eq!(view.state, SwarmState::Failed);
+    assert_eq!(view.tasks[0].state, TaskState::Failed);
+    let deps = env.deps();
+    let answer = agent_result(&deps, id).unwrap();
+    let report = result_text(&deps, id).unwrap().unwrap();
+    for reason in [&view.tasks[0].why, &answer.why, &report] {
+        assert!(reason.contains("worker lost its connection"), "{reason}");
+        assert!(reason.contains("5-hour"), "{reason}");
+    }
 }
 
 #[test]
