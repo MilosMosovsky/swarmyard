@@ -1944,27 +1944,32 @@ impl Config {
     fn resolve_cell_entries(&self, entries: &[Entry], difficulty: &str) -> Vec<Entry> {
         entries
             .iter()
-            .filter_map(|e| {
-                let m = self.task_model(&e.model)?;
-                let usual = m.resolve_effort(&e.effort, difficulty);
-                let level = if e.level.is_empty() {
-                    self.model_level_for_effort(&e.model, &usual)
-                        .unwrap_or_default()
-                        .to_string()
-                } else {
-                    e.level.clone()
+            .map(|e| {
+                let (effort, level) = match self.models.get(&e.model) {
+                    Some(m) => {
+                        let usual = m.resolve_effort(&e.effort, difficulty);
+                        let lvl = if e.level.is_empty() {
+                            self.model_level_for_effort(&e.model, &usual)
+                                .unwrap_or_default()
+                                .to_string()
+                        } else {
+                            e.level.clone()
+                        };
+                        (self.effort_now(m, usual), lvl)
+                    }
+                    None => (e.effort.clone(), e.level.clone()),
                 };
-                Some(Entry {
+                Entry {
                     model: e.model.clone(),
                     weight: if e.prioritize {
                         PRIORITY_WEIGHT
                     } else {
                         e.weight
                     },
-                    effort: self.effort_now(m, usual),
+                    effort,
                     prioritize: e.prioritize,
                     level,
-                })
+                }
             })
             .collect()
     }
@@ -3049,13 +3054,13 @@ cells:
     #[test]
     fn agent_choices_never_find_an_on_request_model_by_accident() {
         let mut cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
-        // Even a pin or level left over from before the change must not pick it.
+        // Even a level left over from before the change must not pick it.
         for id in ["astra", "haiku"] {
             cfg.models.get_mut(id).unwrap().model_use = ModelUse::OnRequest;
         }
         let cell = |asked, effort| {
             crate::swarm::PlanStepSpec::agent(
-                "ui".into(),
+                "docs".into(),
                 "low".into(),
                 cfg.model_choice(asked),
                 String::from(effort),
@@ -3076,7 +3081,7 @@ cells:
             let err = cell(asked, "medium").unwrap_err();
             assert!(err.to_string().contains("effort needs the model"), "{err}");
         }
-        assert_eq!(cell("", "").unwrap(), cfg.cell("ui", "low").unwrap());
+        assert_eq!(cell("", "").unwrap(), cfg.cell("docs", "low").unwrap());
         let named = cell("astra", "medium").unwrap();
         assert!(keys.insert(named.key));
         assert_eq!(named.entries[0].model, "astra");

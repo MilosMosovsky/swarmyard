@@ -43,7 +43,7 @@ async fn read(rig: &Rig, id: i64) -> AgentOut {
         id,
         wait_seconds: 0.0,
     };
-    handle_agent_result(&rig.deps(), input, pending())
+    handle_agent_result(&rig.deps(), CLAUDE, input, pending())
         .await
         .unwrap()
 }
@@ -234,7 +234,7 @@ async fn a_cancelled_request_leaves_the_agent_at_work() {
         wait_seconds: 50.0,
     };
     assert!(
-        handle_agent_result(&rig.deps(), waiting, ready(()))
+        handle_agent_result(&rig.deps(), CLAUDE, waiting, ready(()))
             .await
             .is_err()
     );
@@ -282,7 +282,7 @@ async fn what_cannot_run_is_refused_before_anything_starts() {
         id: 99,
         wait_seconds: 50.0,
     };
-    let err = handle_agent_result(&rig.deps(), nobody, pending()).await;
+    let err = handle_agent_result(&rig.deps(), CLAUDE, nobody, pending()).await;
     let err = err.unwrap_err().to_string();
     assert!(err.contains("no agent 99"), "{err}");
 }

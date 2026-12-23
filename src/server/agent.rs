@@ -330,7 +330,7 @@ pub(crate) async fn handle_agent_run<C: Future<Output = ()>>(
     let started = swarm::start_agent(deps, request, by)?;
     let id = (started.swarm_id)
         .ok_or_else(|| ServerError::Message("the agent was not started".to_string()))?;
-    let result = (wait_for_answer(deps, id, input.wait_seconds, cancelled).await).map_err(|e| {
+    let result = (wait_for_answer(deps, caller, id, input.wait_seconds, cancelled).await).map_err(|e| {
         ServerError::Message(format!(
             "agent {id} was started and goes on, but its answer could not be waited for: {e}. Call agent_result with id {id}"
         ))
@@ -340,10 +340,11 @@ pub(crate) async fn handle_agent_run<C: Future<Output = ()>>(
 
 pub(crate) async fn handle_agent_result<C: Future<Output = ()>>(
     deps: &SwarmDeps,
+    caller: Option<Host>,
     input: AgentResultInput,
     cancelled: C,
 ) -> Result<AgentOut, ServerError> {
-    let result = wait_for_answer(deps, input.id, input.wait_seconds, cancelled).await;
+    let result = wait_for_answer(deps, caller, input.id, input.wait_seconds, cancelled).await;
     let result = result.map_err(|e| match e {
         ServerError::Swarm(SwarmError::NotFound(id)) => ServerError::Message(format!(
             "there is no agent {id}; use the id that agent_run returned"
@@ -358,19 +359,21 @@ pub(crate) async fn handle_agent_result<C: Future<Output = ()>>(
 
 async fn wait_for_answer<C: Future<Output = ()>>(
     deps: &SwarmDeps,
+    caller: Option<Host>,
     id: i64,
     wait_seconds: f64,
     cancelled: C,
 ) -> Result<AgentResult, ServerError> {
     validate_wait(wait_seconds)?;
+    let read = || swarm::agent_result(deps, id, |project| starter(deps, caller, project));
     // Also refuses the number of a swarm, before any waiting.
-    let result = swarm::agent_result(deps, id)?;
+    let result = read()?;
     if result.state != SwarmState::Running {
         return Ok(result);
     }
     // Only the end counts, not each change on the way.
     wait_for_change(deps, id, i64::MAX, wait_seconds, cancelled).await?;
-    Ok(swarm::agent_result(deps, id)?)
+    Ok(read()?)
 }
 
 #[cfg(test)]

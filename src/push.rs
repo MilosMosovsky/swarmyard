@@ -458,17 +458,22 @@ fn format_finished_notes(notes: &[FinishedNotice]) -> String {
         } else {
             format!(" ({})", clean(&n.why))
         };
+        let (what, tool) = if n.one_shot {
+            ("Agent", "agent_result")
+        } else {
+            ("Swarm", "swarm_wait")
+        };
         let where_result = if n.result_path.is_empty() {
-            format!("Call swarm_wait with id {} to read the result.", n.swarm_id)
+            format!("Call {tool} with id {} to read the result.", n.swarm_id)
         } else {
             format!(
-                "Result file: {} (or call swarm_wait with id {}).",
+                "Result file: {} (or call {tool} with id {}).",
                 clean(&n.result_path),
                 n.swarm_id
             )
         };
         lines.push(format!(
-            "Swarm {} finished — {state}{why}: {}\nProject: {}\n{where_result}",
+            "{what} {} finished — {state}{why}: {}\nProject: {}\n{where_result}",
             n.swarm_id,
             clean(&n.goal),
             clean(&n.project),
@@ -771,6 +776,24 @@ mod tests {
         assert_eq!(states(), [Running, Running]);
         call(json!({"hook_event_name": "Stop", "session_id": "c-1", "background_tasks": []}));
         assert_eq!(states(), [Done, Running]);
+    }
+
+    #[test]
+    fn a_finished_note_names_the_tool_that_reads_it() {
+        let note = |one_shot| FinishedNotice {
+            swarm_id: 7,
+            one_shot,
+            goal: "Look".into(),
+            project: "/p".into(),
+            state: swarm::SwarmState::Done,
+            why: String::new(),
+            result_path: "/r.md".into(),
+        };
+        let agent = format_finished_notes(&[note(true)]);
+        assert!(agent.contains("Agent 7 finished") && agent.contains("agent_result with id 7"));
+        assert!(!agent.contains("swarm_wait"));
+        let swarm = format_finished_notes(&[note(false)]);
+        assert!(swarm.contains("Swarm 7 finished") && swarm.contains("swarm_wait with id 7"));
     }
 
     #[test]

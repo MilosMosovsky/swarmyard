@@ -19,7 +19,7 @@ fn one_agent_has_one_prompt_one_answer_and_no_notifications() {
     let id = started.swarm_id.unwrap();
     assert_eq!(started.workers_planned, 1);
     assert_eq!(started.limits.max_total_workers, 2);
-    let early = agent_result(&deps, id).unwrap();
+    let early = agent_result(&deps, id, |_| Starter::default()).unwrap();
     assert_eq!(early.state, SwarmState::Running);
     assert!(early.answer.is_empty() && early.model.is_empty() && early.effort.is_none());
     // Simulate the live engine holding its lock while another caller joins.
@@ -57,7 +57,7 @@ fn one_agent_has_one_prompt_one_answer_and_no_notifications() {
     ] {
         assert!(!prompt.contains(absent), "{absent}: {prompt}");
     }
-    let result = agent_result(&deps, id).unwrap();
+    let result = agent_result(&deps, id, |_| Starter::default()).unwrap();
     assert_eq!(result.state, SwarmState::Done);
     assert_eq!((&*result.model, &*result.provider), ("opus", "claude"));
     assert_eq!(result.effort.as_deref(), Some("high"));
@@ -65,7 +65,10 @@ fn one_agent_has_one_prompt_one_answer_and_no_notifications() {
     assert_eq!(result.result_path, view.result_path);
     assert!(Path::new(&result.result_path).is_file());
     assert_ne!(result_text(&deps, id).unwrap().unwrap(), result.answer);
-    assert_eq!(agent_result(&deps, id).unwrap(), result);
+    assert_eq!(
+        agent_result(&deps, id, |_| Starter::default()).unwrap(),
+        result
+    );
     assert_ne!(begin().swarm_id, Some(id));
 }
 
@@ -81,7 +84,12 @@ fn an_agent_answer_links_to_the_project_after_the_copy_is_gone() {
     let view = finish(&env, id);
     let expected = format!("see [a](file://{}/a.py#L9)", view.project);
     let deps = env.deps();
-    assert_eq!(agent_result(&deps, id).unwrap().answer, expected);
+    assert_eq!(
+        agent_result(&deps, id, |_| Starter::default())
+            .unwrap()
+            .answer,
+        expected
+    );
     assert!(result_text(&deps, id).unwrap().unwrap().contains(&expected));
 }
 
@@ -127,7 +135,7 @@ fn an_agent_answer_takes_only_its_own_finished_note() {
             .unwrap()
     };
     let first = begin();
-    agent_result(&deps, first).unwrap();
+    agent_result(&deps, first, |_| by.clone()).unwrap();
     finish(&env, first);
     let second = begin();
     finish(&env, second);
@@ -137,16 +145,25 @@ fn an_agent_answer_takes_only_its_own_finished_note() {
         .unwrap();
     finish(&env, swarm);
     assert!(
-        agent_result(&deps, swarm)
+        agent_result(&deps, swarm, |_| by.clone())
             .unwrap_err()
             .to_string()
             .contains("not a one-shot")
     );
-    assert_eq!(agent_result(&deps, second).unwrap().answer, "done");
+    // Another session may read the answer, but the note stays for the one that asked.
+    let other = Starter {
+        session: "other".into(),
+        ..by.clone()
+    };
+    agent_result(&deps, first, |_| other.clone()).unwrap();
+    assert_eq!(
+        agent_result(&deps, second, |_| by.clone()).unwrap().answer,
+        "done"
+    );
     let notes = take_finished_notes(&env.store, &by.cli, &by.session, t0()).unwrap();
     assert_eq!(notes.len(), 2);
-    assert!(notes.iter().any(|n| n.swarm_id == first));
-    assert!(notes.iter().any(|n| n.swarm_id == swarm));
+    assert!(notes.iter().any(|n| n.swarm_id == first && n.one_shot));
+    assert!(notes.iter().any(|n| n.swarm_id == swarm && !n.one_shot));
 }
 
 #[test]
@@ -194,7 +211,7 @@ fn an_agent_fails_instead_of_waiting_for_a_provider() {
         let view = finish(&env, id);
         assert_eq!(view.state, SwarmState::Failed, "{view:?}");
         assert!(view.resume_at.is_none());
-        let result = agent_result(&deps, id).unwrap();
+        let result = agent_result(&deps, id, |_| Starter::default()).unwrap();
         assert!(result.why.contains(reason), "{reason}: {}", result.why);
         assert!(result.answer.is_empty());
     };
@@ -230,7 +247,7 @@ fn a_blocked_agent_retry_keeps_the_workers_failure() {
     assert_eq!(view.state, SwarmState::Failed);
     assert_eq!(view.tasks[0].state, TaskState::Failed);
     let deps = env.deps();
-    let answer = agent_result(&deps, id).unwrap();
+    let answer = agent_result(&deps, id, |_| Starter::default()).unwrap();
     let report = result_text(&deps, id).unwrap().unwrap();
     for reason in [&view.tasks[0].why, &answer.why, &report] {
         assert!(reason.contains("worker lost its connection"), "{reason}");
@@ -281,7 +298,7 @@ fn a_provider_choice_survives_the_agents_only_retry_and_has_its_own_cursor() {
     let workers = env.started();
     assert_eq!(workers.len(), 2);
     assert!(workers.iter().all(|w| w.cli == Cli::Claude));
-    let result = agent_result(&env.deps(), id).unwrap();
+    let result = agent_result(&env.deps(), id, |_| Starter::default()).unwrap();
     assert_eq!(result.provider, "claude");
     assert_eq!(result.effort.as_ref(), Some(&workers[1].effort));
     let cursor = |key| env.store.view(|tx| tx.cursor(key)).unwrap();
@@ -332,7 +349,7 @@ fn an_editing_agent_uses_a_branch_and_refuses_antigravity_only_choices() {
         .unwrap();
     let view = finish(&env, id);
     assert_eq!(view.state, SwarmState::Done, "{}", view.why);
-    let result = agent_result(&deps, id).unwrap();
+    let result = agent_result(&deps, id, |_| Starter::default()).unwrap();
     assert!(!result.branch.is_empty());
     assert_eq!(
         git(
