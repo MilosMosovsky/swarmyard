@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.17
 
 ### Added
 
-- **Ask one agent.** `agent_run` lets any connected coding CLI give one question or job to a model of Claude, Codex or Antigravity. Pick by quota with `best`, use a light model with `cheapest`, or name a provider or model. The agent shares the swarm worker pool and answers through `agent_result` if it is still working when the call returns. Changes to files come back on a local branch. Use `agent_pick` to choose a model for a subagent you start yourself.
+- **Ask one agent.** `agent_run` lets any connected coding CLI give one question or job to a model of Claude, Codex or Antigravity. Pick by quota with `best`, use a light model with `cheapest`, or name a provider or model. The agent shares the swarm worker pool and answers through `agent_result` if it is still working when the call returns. Changes to files come back on a local branch. Use `agent_pick` to choose a model for a subagent you start yourself. After the update, run `swarmyard sync` or choose **Update** in the app, so that Antigravity may call the new tools and your agents learn about them.
 
 ## 0.2.16
 
