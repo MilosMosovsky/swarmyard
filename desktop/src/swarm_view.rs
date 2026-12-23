@@ -520,6 +520,7 @@ mod tests {
                 kind: "review".to_string(),
                 difficulty: "low".to_string(),
                 model: String::new(),
+                choice: None,
                 effort: String::new(),
                 prompt: "Check login.".to_string(),
                 returns: Default::default(),

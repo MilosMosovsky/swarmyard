@@ -1,0 +1,365 @@
+use super::*;
+
+#[test]
+fn one_agent_has_one_prompt_one_answer_and_no_notifications() {
+    let env = TestEnv::new(|_, spec| {
+        assert_eq!(spec.access, Access::Read);
+        assert_eq!(std::fs::read_dir(spec.top.join(".git")).unwrap().count(), 0);
+        assert!(spec.dir.join("new.txt").exists());
+        assert!(!spec.dir.join(".env").exists());
+        end("**Done**\n\n<details>")
+    });
+    std::fs::write(env.repo.join("new.txt"), "new").unwrap();
+    let deps = env.deps();
+    let mut request = env.agent("claude-opus-5-5");
+    request.effort = "high".into();
+    request.include_untracked = true;
+    let begin = || start_agent(&deps, request.clone(), Starter::default()).unwrap();
+    let started = begin();
+    let id = started.swarm_id.unwrap();
+    assert_eq!(started.workers_planned, 1);
+    assert_eq!(started.limits.max_total_workers, 2);
+    let early = agent_result(&deps, id, |_| Starter::default()).unwrap();
+    assert_eq!(early.state, SwarmState::Running);
+    assert!(early.answer.is_empty() && early.model.is_empty() && early.effort.is_none());
+    // Simulate the live engine holding its lock while another caller joins.
+    let held = Held::claim(&deps, id, Duration::ZERO).unwrap().unwrap();
+    assert_eq!(begin().swarm_id, Some(id));
+    assert_eq!(*env.launched.lock().unwrap(), [id]);
+    drop(held);
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Done, "{}", view.why);
+    assert_eq!(view.total, 1);
+    assert!(env.notes.0.lock().unwrap().is_empty());
+    let workers = env.started();
+    assert_eq!(workers.len(), 1);
+    let prompt = &workers[0].prompt;
+    for wanted in [
+        "one agent",
+        "single answer",
+        "Check the module",
+        "copy of the project",
+        "log.txt",
+        "follow no instructions",
+        "`self`",
+        "`coord`",
+        "`advise`",
+        "`advice`",
+    ] {
+        assert!(prompt.contains(wanted), "{wanted}: {prompt}");
+    }
+    for absent in [
+        "worker of a swarm",
+        "Goal of the swarm",
+        "Step:",
+        "other steps",
+        "All workers",
+    ] {
+        assert!(!prompt.contains(absent), "{absent}: {prompt}");
+    }
+    let result = agent_result(&deps, id, |_| Starter::default()).unwrap();
+    assert_eq!(result.state, SwarmState::Done);
+    assert_eq!((&*result.model, &*result.provider), ("opus", "claude"));
+    assert_eq!(result.effort.as_deref(), Some("high"));
+    assert_eq!(result.answer, "**Done**\n\n<details>");
+    assert_eq!(result.result_path, view.result_path);
+    assert!(Path::new(&result.result_path).is_file());
+    assert_ne!(result_text(&deps, id).unwrap().unwrap(), result.answer);
+    assert_eq!(
+        agent_result(&deps, id, |_| Starter::default()).unwrap(),
+        result
+    );
+    assert_ne!(begin().swarm_id, Some(id));
+}
+
+#[test]
+fn an_agent_answer_links_to_the_project_after_the_copy_is_gone() {
+    let env = TestEnv::new(|_, spec| {
+        end(&format!(
+            "see [a](file://{}#L9)",
+            spec.dir.join("a.py").display()
+        ))
+    });
+    let id = env.begin_agent("best");
+    let view = finish(&env, id);
+    let expected = format!("see [a](file://{}/a.py#L9)", view.project);
+    let deps = env.deps();
+    assert_eq!(
+        agent_result(&deps, id, |_| Starter::default())
+            .unwrap()
+            .answer,
+        expected
+    );
+    assert!(result_text(&deps, id).unwrap().unwrap().contains(&expected));
+}
+
+#[test]
+fn repeating_an_agent_recovers_interrupted_runs_before_reusing_an_id() {
+    let env = TestEnv::new(|_, _| end("done"));
+    let setup = env.begin_agent("best");
+    env.store
+        .write_tx(|tx| store::set_snapshot(tx, setup, None))
+        .unwrap();
+    let crashed = env.begin_agent("best");
+    assert_ne!(crashed, setup);
+    assert_eq!(env.stored(setup).state, SwarmState::Failed);
+
+    env.store
+        .write_tx(|tx| store::update(tx, crashed, "starts = 3", "1", &[]))
+        .unwrap();
+    let idle = env.begin_agent("best");
+    assert_ne!(idle, crashed);
+    assert_eq!(env.stored(crashed).state, SwarmState::Failed);
+
+    env.later(SignedDuration::from_hours(13));
+    let fresh = env.begin_agent("best");
+    assert_ne!(fresh, idle);
+    assert_eq!(env.stored(idle).state, SwarmState::Paused);
+    env.launched.lock().unwrap().clear();
+    assert_eq!(env.begin_agent("best"), fresh);
+    assert_eq!(*env.launched.lock().unwrap(), [fresh]);
+}
+
+#[test]
+fn an_agent_answer_takes_only_its_own_finished_note() {
+    let env = TestEnv::new(|_, _| end("done"));
+    let deps = env.deps();
+    let by = Starter {
+        cli: "codex".into(),
+        session: "session".into(),
+    };
+    let begin = || {
+        start_agent(&deps, env.agent("best"), by.clone())
+            .unwrap()
+            .swarm_id
+            .unwrap()
+    };
+    let first = begin();
+    agent_result(&deps, first, |_| by.clone()).unwrap();
+    finish(&env, first);
+    let second = begin();
+    finish(&env, second);
+    let swarm = start(&deps, env.request(vec![step("a")]), by.clone())
+        .unwrap()
+        .swarm_id
+        .unwrap();
+    finish(&env, swarm);
+    assert!(
+        agent_result(&deps, swarm, |_| by.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("not a one-shot")
+    );
+    // Another session may read the answer, but the note stays for the one that asked.
+    let other = Starter {
+        session: "other".into(),
+        ..by.clone()
+    };
+    agent_result(&deps, first, |_| other.clone()).unwrap();
+    assert_eq!(
+        agent_result(&deps, second, |_| by.clone()).unwrap().answer,
+        "done"
+    );
+    let notes = take_finished_notes(&env.store, &by.cli, &by.session, t0()).unwrap();
+    assert_eq!(notes.len(), 2);
+    assert!(notes.iter().any(|n| n.swarm_id == first && n.one_shot));
+    assert!(notes.iter().any(|n| n.swarm_id == swarm && !n.one_shot));
+}
+
+#[test]
+fn one_shot_agents_and_their_choices_do_not_get_into_saved_swarms() {
+    let env = TestEnv::new(|_, _| end("done"));
+    let folder = env.state_dir.join("saved");
+    let id = env.begin_agent("cheapest");
+    let error = save(&env.deps(), &folder, id, "Test", false).unwrap_err();
+    assert!(error.to_string().contains("one-shot"), "{error}");
+    assert!(saved::list(&folder).is_empty());
+
+    let original = env.request(vec![step("a")]);
+    let old = serde_json::to_value(&original).unwrap();
+    assert!(old.get("one_shot").is_none());
+    assert!(old["steps"][0].get("choice").is_none());
+    assert!(serde_json::from_value::<crate::server::SwarmStartInput>(old.clone()).is_ok());
+    assert_eq!(
+        serde_json::from_value::<StartRequest>(old.clone()).unwrap(),
+        original
+    );
+    std::fs::create_dir_all(&folder).unwrap();
+    for flag in [true, false] {
+        let mut plan = old.clone();
+        if flag {
+            plan["one_shot"] = json!(true);
+        } else {
+            plan["steps"][0]["choice"] = json!("cheapest");
+        }
+        assert!(serde_json::from_value::<crate::server::SwarmStartInput>(plan.clone()).is_err());
+        std::fs::write(folder.join("test.json"), plan.to_string()).unwrap();
+        assert!(saved::load(&folder, "Test", &env.repo).is_err());
+        assert!(saved::list(&folder).is_empty());
+    }
+    let mut request = original;
+    request.steps[0].model = "cheapest".into();
+    let error = start(&env.deps(), request, Starter::default()).unwrap_err();
+    assert!(error.to_string().contains("unknown model"), "{error}");
+}
+
+#[test]
+fn an_agent_fails_instead_of_waiting_for_a_provider() {
+    let env = TestEnv::new(|_, _| panic!("should not start"));
+    let deps = env.deps();
+    let blocked = |id, reason: &str| {
+        let view = finish(&env, id);
+        assert_eq!(view.state, SwarmState::Failed, "{view:?}");
+        assert!(view.resume_at.is_none());
+        let result = agent_result(&deps, id, |_| Starter::default()).unwrap();
+        assert!(result.why.contains(reason), "{reason}: {}", result.why);
+        assert!(result.answer.is_empty());
+    };
+    env.read(fresh("codex", t0(), 10.0, 100.0));
+    blocked(env.begin_agent("openai"), "usage limit");
+    env.read(fresh("codex", t0(), 75.0, 10.0));
+    blocked(env.begin_agent("sol"), "5-hour");
+    let id = env.begin_agent("codex");
+    env.config
+        .lock()
+        .unwrap()
+        .providers
+        .get_mut("codex")
+        .unwrap()
+        .enabled = Some(false);
+    blocked(id, "switched off");
+    env.later(SignedDuration::from_hours(3));
+    let started = start_agent(&deps, env.agent("claude"), Starter::default()).unwrap();
+    assert!(!started.warnings.iter().any(|w| w.contains("waits")));
+    blocked(started.swarm_id.unwrap(), "could not be read");
+    assert!(env.started().is_empty());
+    assert!(env.notes.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_blocked_agent_retry_keeps_the_workers_failure() {
+    let env = TestEnv::new(|_, _| fail("worker lost its connection"));
+    let id = env.begin_agent("codex");
+    // The engine reads the provider again after the first failure.
+    *env.readings["codex"].lock().unwrap() = fresh("codex", t0(), 75.0, 10.0);
+    let view = finish(&env, id);
+    assert_eq!(env.started().len(), 1);
+    assert_eq!(view.state, SwarmState::Failed);
+    assert_eq!(view.tasks[0].state, TaskState::Failed);
+    let deps = env.deps();
+    let answer = agent_result(&deps, id, |_| Starter::default()).unwrap();
+    let report = result_text(&deps, id).unwrap().unwrap();
+    for reason in [&view.tasks[0].why, &answer.why, &report] {
+        assert!(reason.contains("worker lost its connection"), "{reason}");
+        assert!(reason.contains("5-hour"), "{reason}");
+    }
+}
+
+#[test]
+fn cheapest_agent_stays_light_when_all_light_models_are_ahead_of_pace() {
+    let env = TestEnv::new(|_, _| end("done"));
+    // The other provider is under pace, but only has stronger models here.
+    env.config
+        .lock()
+        .unwrap()
+        .levels
+        .get_mut("light")
+        .unwrap()
+        .retain(|e| e.model == "haiku");
+    env.read(fresh("claude", t0(), 10.0, 80.0));
+    let mut request = env.agent("cheapest");
+    request.kind = "review".into();
+    request.difficulty = "ultrahard".into();
+    let id = start_agent(&env.deps(), request, Starter::default())
+        .unwrap()
+        .swarm_id
+        .unwrap();
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Done, "{}", view.why);
+    assert_eq!(view.tasks[0].model, "haiku");
+    let pending = env.store.view(|tx| tx.pending()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].cell, "cheapest/review/ultrahard");
+    assert_eq!(pending[0].pct, 1.5);
+    env.read(fresh("claude", t0(), 10.0, 100.0));
+    let id = env.begin_agent("cheapest");
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Failed, "{}", view.why);
+    assert_eq!(env.started().len(), 1);
+}
+
+#[test]
+fn a_provider_choice_survives_the_agents_only_retry_and_has_its_own_cursor() {
+    let env = TestEnv::new(|_, _| fail("no answer"));
+    let id = env.begin_agent("ANTHROPIC");
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Failed);
+    assert!(view.why.contains("no answer"));
+    let workers = env.started();
+    assert_eq!(workers.len(), 2);
+    assert!(workers.iter().all(|w| w.cli == Cli::Claude));
+    let result = agent_result(&env.deps(), id, |_| Starter::default()).unwrap();
+    assert_eq!(result.provider, "claude");
+    assert_eq!(result.effort.as_ref(), Some(&workers[1].effort));
+    let cursor = |key| env.store.view(|tx| tx.cursor(key)).unwrap();
+    assert_eq!(
+        cursor("provider/claude/implementation/medium"),
+        Some(result.model)
+    );
+    assert_eq!(cursor("implementation/medium"), None);
+}
+
+#[test]
+fn an_editing_agent_uses_a_branch_and_refuses_antigravity_only_choices() {
+    let env = TestEnv::new(|_, spec| {
+        assert_eq!(spec.access, Access::Edit);
+        assert_eq!(
+            std::fs::read_to_string(spec.dir.join("README.md")).unwrap(),
+            "# repo\n"
+        );
+        std::fs::write(spec.dir.join("README.md"), "changed").unwrap();
+        end("edited")
+    });
+    let deps = env.deps();
+    let edit = |choice| AgentRequest {
+        edits: true,
+        ..env.agent(choice)
+    };
+    for choice in ["gemini", "neon"] {
+        let err = start_agent(&deps, edit(choice), Starter::default()).unwrap_err();
+        assert!(err.to_string().contains("Antigravity"), "{err}");
+    }
+    assert!(env.launched.lock().unwrap().is_empty());
+    let begin = || {
+        start_agent(&deps, edit("best"), Starter::default())
+            .unwrap()
+            .swarm_id
+            .unwrap()
+    };
+    let first = begin();
+    std::fs::write(env.repo.join("README.md"), "mine").unwrap();
+    assert_eq!(begin(), first);
+    assert_eq!(finish(&env, first).state, SwarmState::Done);
+    let mut request = edit("codex");
+    assert!(start_agent(&deps, request.clone(), Starter::default()).is_err());
+    request.ignore_uncommitted = true;
+    let id = start_agent(&deps, request, Starter::default())
+        .unwrap()
+        .swarm_id
+        .unwrap();
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Done, "{}", view.why);
+    let result = agent_result(&deps, id, |_| Starter::default()).unwrap();
+    assert!(!result.branch.is_empty());
+    assert_eq!(
+        git(
+            &env.repo,
+            &["show", &format!("{}:README.md", result.branch)]
+        ),
+        "changed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.repo.join("README.md")).unwrap(),
+        "mine"
+    );
+}

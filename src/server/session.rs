@@ -3,6 +3,7 @@
 
 use crate::hub::Hub;
 use crate::server::ServerError;
+use crate::server::agent::AGENT_TOOL_NAMES;
 use crate::server::settings::SETTINGS_TOOL_NAMES;
 use crate::server::swarm::SWARM_TOOL_NAMES;
 use serde_json::{Map, Value};
@@ -10,13 +11,16 @@ use serde_json::{Map, Value};
 /// A family of tools that is for the user's own session only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UserOnly {
+    Agent,
     Swarm,
     Settings,
 }
 
 impl UserOnly {
     pub(crate) fn of(tool: &str) -> Option<Self> {
-        if SWARM_TOOL_NAMES.contains(&tool) {
+        if AGENT_TOOL_NAMES.contains(&tool) {
+            Some(Self::Agent)
+        } else if SWARM_TOOL_NAMES.contains(&tool) {
             Some(Self::Swarm)
         } else if SETTINGS_TOOL_NAMES.contains(&tool) {
             Some(Self::Settings)
@@ -28,6 +32,7 @@ impl UserOnly {
     /// The tools, and why a worker may not use them, as said in a refusal.
     fn refusal(self) -> (&'static str, &'static str) {
         match self {
+            Self::Agent => ("agent tools", "an agent cannot start another agent"),
             Self::Swarm => ("swarm tools", "a swarm cannot start or control a swarm"),
             Self::Settings => (
                 "settings tools",

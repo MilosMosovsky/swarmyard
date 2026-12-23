@@ -111,6 +111,10 @@ pub(crate) struct Budget<'a> {
     pub others: &'a BTreeMap<String, f64>,
 }
 
+pub(super) fn can_edit(provider: &str) -> bool {
+    provider != "antigravity"
+}
+
 impl Budget<'_> {
     pub fn options(&self, step: &PlanStepSpec) -> Options {
         let cfg = self.input.config;
@@ -146,8 +150,10 @@ impl Budget<'_> {
     pub fn standing(&self, step: &PlanStepSpec, provider: &str) -> Standing {
         let cfg = self.input.config;
         let name = product_name(provider);
-        let for_edits = step.edits && provider == "antigravity";
-        if !cfg.enabled(provider) || Cli::from_provider(provider).is_none() || for_edits {
+        if let Some(why) = cfg.provider_problem(provider) {
+            return Standing::Out(why);
+        }
+        if Cli::from_provider(provider).is_none() || step.edits && !can_edit(provider) {
             return Standing::Out(format!("{name} is not used for this step"));
         }
         let share = self.limits.weekly_share;

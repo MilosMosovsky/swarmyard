@@ -6,9 +6,10 @@
 //! about whether a swarm may start.
 //!
 //! The note also holds which models the user named there, never what they wrote.
-//! An agent may only ask for a model by name when the user did.
+//! An agent may only ask for a model by name when the user did, except where a tool
+//! lets it choose one itself (`check_choice`).
 
-use crate::config::Config;
+use crate::config::{Config, ModelChoice, ModelUse};
 use crate::trigger::Host;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -147,7 +148,7 @@ pub fn latest(state_dir: &Path, host: Host, project: &Path) -> Option<Session> {
 
 /// The model a session of `host` around this project answers with now.
 pub fn model_of(state_dir: &Path, host: Host, project: &Path) -> Option<String> {
-    let (_, session) = latest_near(state_dir, host, project)?;
+    let (_, session) = latest_near(state_dir, host, Some(project))?;
     let mut file = std::fs::File::open(session.transcript?).ok()?;
     let len = file.metadata().ok()?.len();
     file.seek(SeekFrom::Start(len.saturating_sub(TRANSCRIPT_END)))
@@ -161,12 +162,16 @@ pub fn model_of(state_dir: &Path, host: Host, project: &Path) -> Option<String> 
         .filter(|model| model.starts_with("claude-"))
 }
 
-fn latest_near(state_dir: &Path, host: Host, project: &Path) -> Option<(PathBuf, Stored)> {
-    let project = real(project);
+fn latest_near(state_dir: &Path, host: Host, project: Option<&Path>) -> Option<(PathBuf, Stored)> {
+    let project = project.map(real);
     all(&state_dir.join(DIR))
         .filter_map(|(path, stored)| Some((path, stored?)))
         .filter(|(_, s)| s.host == host.as_str())
-        .filter(|(_, s)| project.starts_with(&s.folder) || s.folder.starts_with(&project))
+        .filter(|(_, s)| {
+            project
+                .as_ref()
+                .is_none_or(|p| p.starts_with(&s.folder) || s.folder.starts_with(p))
+        })
         .max_by_key(|(_, s)| s.spoke_ms)
 }
 
@@ -181,16 +186,52 @@ pub fn check_named(
     asked: &[&str],
 ) -> Result<(), String> {
     ensure_named(state_dir, cfg, host, project, asked.iter().copied())?;
-    let (Some(state), Some(host), Some(project)) = (state_dir, host, project) else {
-        return Ok(());
-    };
-    let Some((path, mut session)) = latest_near(state, host, project) else {
-        return Ok(());
-    };
+    let note = project.and_then(|p| latest_near(state_dir?, host?, Some(p)));
+    match left_out(cfg, note, asked) {
+        None => Ok(()),
+        Some(named) => Err(format!(
+            "Nothing was started: the user named {named}, and no step asks for it. If they want it for this work, call again with it as `model` on every step it is for, which is all of them when they named it for the whole job. If they only mentioned it, repeat the same call: it goes through this time"
+        )),
+    }
+}
+
+/// `check_named` for one agent whose model the caller may choose itself. Only a model
+/// that is kept for the user's own word needs that word.
+pub fn check_choice(
+    state_dir: Option<&Path>,
+    cfg: &Config,
+    host: Option<Host>,
+    project: Option<&Path>,
+    choice: &ModelChoice,
+) -> Result<(), String> {
+    let note = state_dir.and_then(|dir| latest_near(dir, host?, project));
+    if let Some((id, model)) = choice.named().and_then(|name| cfg.model_called(name))
+        && model.model_use == ModelUse::OnRequest
+    {
+        if project.is_some() {
+            ensure_named(state_dir, cfg, host, project, std::iter::once(id.as_str()))?;
+        } else {
+            // Without a project only the latest session can speak for this pick.
+            require_mention(id, note.iter().map(|(_, s)| s))?;
+        }
+    }
+    let asked: Vec<&str> = choice.named().into_iter().collect();
+    match left_out(cfg, note, &asked) {
+        None => Ok(()),
+        Some(named) => Err(format!(
+            "Nothing was started: the user named {named}, and this call does not ask for it. If they want it for this work, call again with it as `model`. If they only mentioned it, repeat the same call: it goes through this time"
+        )),
+    }
+}
+
+/// The models the user named since the last plan, when none of them is asked for. Says
+/// so only once.
+fn left_out(cfg: &Config, note: Option<(PathBuf, Stored)>, asked: &[&str]) -> Option<String> {
+    let (path, mut session) = note?;
     let open = std::mem::take(&mut session.open);
     // If this cannot be saved, the same call would be refused for ever.
-    if open.is_empty() || write(&state.join(DIR), &path, &session).is_err() {
-        return Ok(());
+    if open.is_empty() || write(path.parent()?, &path, &session).is_err() {
+        return None;
     }
     let used = (asked.iter())
         .filter_map(|model| cfg.model_called(model))
@@ -198,13 +239,7 @@ pub fn check_named(
     let known: Vec<String> = (open.iter())
         .filter_map(|id| Some(format!("{} (`{id}`)", cfg.models.get(id)?.name)))
         .collect();
-    if used || known.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "Nothing was started: the user named {}, and no step asks for it. If they want it for this work, call again with it as `model` on every step it is for, which is all of them when they named it for the whole job. If they only mentioned it, repeat the same call: it goes through this time",
-        known.join(", ")
-    ))
+    (!used && !known.is_empty()).then(|| known.join(", "))
 }
 
 /// Refuses a model that the user did not name in a session of `host`: one around this
@@ -236,16 +271,24 @@ pub fn ensure_named<'a>(
             of_host.retain(|s| near(s) || Some(s.spoke_ms) == last);
             of_host
         });
-        if said.is_empty() {
-            return Err(format!(
-                "{id} was not used: Swarmyard cannot see here whether the user named it, because its prompt hook did not run in this session. Leave `model` out, and tell the user that their choice was not used and that `swarmyard install` sets the hook up"
-            ));
-        }
-        if !said.iter().any(|s| s.named.contains(id)) {
-            return Err(format!(
-                "{id} was not used: the user did not name it in a message of this session. Leave `model` out so that Swarmyard chooses, or ask the user which model they want"
-            ));
-        }
+        require_mention(id, said.iter())?;
+    }
+    Ok(())
+}
+
+fn require_mention<'a>(
+    id: &str,
+    mut sessions: impl ExactSizeIterator<Item = &'a Stored>,
+) -> Result<(), String> {
+    if sessions.len() == 0 {
+        return Err(format!(
+            "{id} was not used: Swarmyard cannot see here whether the user named it, because its prompt hook did not run in this session. Leave `model` out, and tell the user that their choice was not used and that `swarmyard install` sets the hook up"
+        ));
+    }
+    if !sessions.any(|s| s.named.iter().any(|name| name == id)) {
+        return Err(format!(
+            "{id} was not used: the user did not name it in a message of this session. Leave `model` out so that Swarmyard chooses, or ask the user which model they want"
+        ));
     }
     Ok(())
 }

@@ -16,7 +16,7 @@ use crate::runner::lockdown::{
 };
 use crate::runner::user_mcp::AgyRules;
 use crate::runner::{RunnerError, TempDir};
-use crate::server::hub::hub_tool_names;
+use crate::server::{AGENT_TOOL_NAMES, hub_tool_names};
 use crate::supervise::{Chunk, GRACE, Group, drain, read_output};
 pub use crate::supervise::{ProcessId, end_leftover};
 use serde_json::{Value, json};
@@ -411,11 +411,17 @@ impl CliWorkers {
     }
 }
 
-/// Every other tool our server offers to a worker.
+/// Every other tool our server offers to a worker, and those that start agents. The
+/// server refuses these to a worker, but the user's own settings may allow them.
 fn other_tools() -> Vec<String> {
     hub_tool_names()
         .into_iter()
-        .chain(["status".to_string()])
+        .chain(
+            ["status"]
+                .iter()
+                .chain(AGENT_TOOL_NAMES)
+                .map(|t| (*t).to_string()),
+        )
         .filter(|tool| !MAILBOX.contains(&tool.as_str()))
         .collect()
 }
@@ -1000,6 +1006,9 @@ mod tests {
         for tool in ["mcp__swarmyard__run_close", "Agent", "Task"] {
             assert!(refused.contains(&tool), "{tool}");
         }
+        for tool in AGENT_TOOL_NAMES {
+            assert!(refused.contains(&&*format!("mcp__swarmyard__{tool}")));
+        }
         assert_eq!(values(&args, "--json-schema"), [schema.to_string()]);
         let settings: Value = serde_json::from_str(values(&args, "--settings")[0]).unwrap();
         assert!(settings.get("sandbox").is_none() && settings.get("permissions").is_none());
@@ -1057,6 +1066,11 @@ mod tests {
             .map(|tool| tool.name.to_string())
             .collect();
         let mut known = other_tools();
+        for tool in AGENT_TOOL_NAMES {
+            assert!(known.iter().any(|t| t == tool), "{tool} is not hidden");
+            assert!(!offered.iter().any(|t| t == tool), "{tool} is offered");
+        }
+        known.retain(|t| !AGENT_TOOL_NAMES.contains(&t.as_str()));
         known.extend(MAILBOX.map(String::from));
         offered.sort();
         known.sort();
@@ -1246,6 +1260,9 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","structur
         }
         for rule in ["command(rm)", "mcp(swarmyard/run_close)"] {
             assert!(deny.contains(&json!(rule)), "{rule}");
+        }
+        for tool in AGENT_TOOL_NAMES {
+            assert!(deny.contains(&json!(format!("mcp(swarmyard/{tool})"))));
         }
         let hooks: Value = serde_json::from_str(&s.read("work/app/.agents/hooks.json")).unwrap();
         let refused = hooks["swarmyard-no-agents"]["PreToolUse"][0]["matcher"].clone();

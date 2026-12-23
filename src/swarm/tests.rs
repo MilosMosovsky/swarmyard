@@ -13,6 +13,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst};
 
+mod agents;
 mod edits;
 mod proofs;
 mod shared;
@@ -302,6 +303,25 @@ impl TestEnv {
     fn begin(&self, steps: Vec<PlanStepSpec>) -> i64 {
         let started = start(&self.deps(), self.request(steps), Starter::default()).unwrap();
         started.swarm_id.unwrap()
+    }
+
+    fn agent(&self, choice: &str) -> AgentRequest {
+        AgentRequest {
+            project: self.repo.clone(),
+            name: "Audit".into(),
+            prompt: "Check the module".into(),
+            kind: "implementation".into(),
+            difficulty: "medium".into(),
+            choice: self.config.lock().unwrap().model_choice(choice),
+            ..AgentRequest::default()
+        }
+    }
+
+    fn begin_agent(&self, choice: &str) -> i64 {
+        start_agent(&self.deps(), self.agent(choice), Starter::default())
+            .unwrap()
+            .swarm_id
+            .unwrap()
     }
 
     fn request(&self, steps: Vec<PlanStepSpec>) -> StartRequest {

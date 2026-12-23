@@ -22,9 +22,17 @@ pub const CODEX_MATCHER: &str = "^collaborationspawn_agent$|^spawn_agent$";
 /// Subagent tool matcher for Antigravity (`agy`).
 pub const AGY_MATCHER: &str = "invoke_subagent";
 
-const PLAN_SUFFIX: &str = "swarmyard__plan";
-/// What the server was called before, for sessions that were open when it changed.
-const OLD_PLAN_SUFFIXES: [&str; 2] = ["paceyard__plan", "model-pacer__plan"];
+/// The tools that say which model a subagent gets. `agent_run` starts its own agent
+/// and says nothing about others.
+const PLAN_TOOLS: [&str; 2] = ["plan", "agent_pick"];
+/// The same as Claude Code names them. The last two are what the server was called
+/// before, for sessions that were open when it changed.
+const PLAN_SUFFIXES: [&str; 4] = [
+    "swarmyard__plan",
+    "swarmyard__agent_pick",
+    "paceyard__plan",
+    "model-pacer__plan",
+];
 
 const OFFLINE_NOTE: &str = "The swarmyard MCP server is not running in this session, so this subagent started without pacing. Tell the user pacing was skipped and that `/mcp reconnect swarmyard` restores it.";
 
@@ -480,7 +488,7 @@ struct ClaudeBlock {
 }
 
 fn is_claude_plan_tool(name: &str) -> bool {
-    name.ends_with(PLAN_SUFFIX) || OLD_PLAN_SUFFIXES.iter().any(|old| name.ends_with(old))
+    PLAN_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
 const SWARM_START_SUFFIX: &str = "swarmyard__swarm_start";
@@ -515,10 +523,7 @@ fn claude_scan(file: &mut File) -> std::io::Result<Scan> {
                 answered.insert(id.to_string());
             }
         }
-        let has_call = contains_bytes(line, PLAN_SUFFIX.as_bytes())
-            || OLD_PLAN_SUFFIXES
-                .iter()
-                .any(|old| contains_bytes(line, old.as_bytes()))
+        let has_call = (PLAN_SUFFIXES.iter()).any(|s| contains_bytes(line, s.as_bytes()))
             || contains_bytes(line, SWARM_START_SUFFIX.as_bytes());
         let has_human = contains_bytes(line, br#""human""#);
         if !has_call && !has_human {
@@ -665,7 +670,9 @@ fn codex_scan(file: &mut File) -> std::io::Result<Scan> {
                 });
                 return false;
             }
-            "McpToolCall" if is_codex_server(&item.server) && item.tool == "plan" => {
+            "McpToolCall"
+                if is_codex_server(&item.server) && PLAN_TOOLS.contains(&item.tool.as_str()) =>
+            {
                 scan.planned = true;
             }
             "McpToolCall" if is_codex_server(&item.server) && item.tool == "swarm_start" => {
@@ -730,9 +737,10 @@ fn agy_scan(file: &mut File) -> std::io::Result<Scan> {
                 // Results carry no call id, so plan counts as answered only once
                 // every call of its response has a result.
                 if calls.len() <= results
-                    && calls
-                        .iter()
-                        .any(|tc| is_agy_tool_call(&tc.name, tc.args.as_deref(), "plan"))
+                    && calls.iter().any(|tc| {
+                        (PLAN_TOOLS.iter())
+                            .any(|tool| is_agy_tool_call(&tc.name, tc.args.as_deref(), tool))
+                    })
                 {
                     scan.planned = true;
                 }
@@ -1161,6 +1169,89 @@ mod tests {
             let r = respond(&state(true, None), lines);
             let got = r.get("permissionDecision").map(String::as_str) == Some("deny");
             assert_eq!(got, *deny, "{name}: denied={got}, want {deny}");
+        }
+    }
+
+    #[test]
+    fn an_answered_agent_pick_counts_as_a_plan_and_an_agent_run_does_not() {
+        type Lines = fn(&str) -> [String; 3];
+        // The user's message, a call of the tool, and its answer.
+        let claude: Lines = |tool| {
+            let call = format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"p1","name":"mcp__swarmyard__{tool}"}}]}}}}"#
+            );
+            let answer = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"p1","content":"ok"}]}}"#;
+            [HUMAN.into(), call, answer.into()]
+        };
+        let claude_compacted: Lines = |tool| {
+            let call = format!(
+                r#"{{"type":"call-started","name":"mcp__swarmyard__{tool}","toolUseId":"p1"}}"#
+            );
+            let answer = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"p1","content":"ok"}]}}"#;
+            [HUMAN.into(), call, answer.into()]
+        };
+        // Codex writes a call down only when it has its answer.
+        let codex: Lines = |tool| {
+            let user = r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"go"}]}}}"#;
+            let call = r#"{"type":"response_item","payload":{"type":"custom_tool_call"}}"#;
+            let answer = format!(
+                r#"{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"McpToolCall","server":"swarmyard","tool":"{tool}","status":"completed"}}}}}}"#
+            );
+            [user.into(), call.into(), answer]
+        };
+        let agy: Lines = |tool| {
+            let user = r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"go"}"#;
+            let call = format!(
+                r#"{{"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{{"name":"call_mcp_tool","args":{{"ServerName":"swarmyard","ToolName":"{tool}"}}}}]}}"#
+            );
+            [
+                user.into(),
+                call,
+                r#"{"source":"MODEL","type":"GENERIC"}"#.into(),
+            ]
+        };
+        let agy_eager: Lines = |tool| {
+            let user = r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"go"}"#;
+            let call = format!(
+                r#"{{"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{{"name":"mcp_swarmyard_{tool}","args":{{}}}}]}}"#
+            );
+            [
+                user.into(),
+                call,
+                r#"{"source":"MODEL","type":"GENERIC"}"#.into(),
+            ]
+        };
+        let denied = |host: &str, lines: &[String]| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_transcript(dir.path(), lines);
+            let input = match host {
+                "claude" => json!({"transcript_path": path}).to_string(),
+                "codex" => {
+                    payload_with_fields("codex-spawn.json", &[("transcript_path", json!(path))])
+                }
+                _ => payload_with_fields("agy-spawn.json", &[("transcriptPath", json!(path))]),
+            };
+            run_raw_with(&host_state(host, true, None), &input, empty_env).contains("deny")
+        };
+        for (host, lines) in [
+            ("claude", claude),
+            ("claude", claude_compacted),
+            ("codex", codex),
+            ("agy", agy),
+            ("agy", agy_eager),
+        ] {
+            for tool in ["plan", "agent_pick"] {
+                let [user, call, answer] = lines(tool);
+                let said = [user.clone(), call.clone(), answer.clone()];
+                assert!(!denied(host, &said), "{host}: {tool}");
+                let unanswered = [user.clone(), call.clone()];
+                assert!(denied(host, &unanswered), "{host}: unanswered {tool}");
+                let older = [user.clone(), call, answer, user];
+                assert!(denied(host, &older), "{host}: {tool} for an older message");
+            }
+            for tool in ["agent_run", "agent_result", "status"] {
+                assert!(denied(host, &lines(tool)), "{host}: {tool}");
+            }
         }
     }
 

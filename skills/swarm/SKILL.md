@@ -15,6 +15,8 @@ When the user wants it cheap, keep the plan to kinds that start at the lowest le
 
 Do not use one for a single question, a small edit, or work you can finish faster yourself. If the user only asks what the word means, or the word is part of their subject (a Docker swarm, a file name), answer normally and start nothing. If they say to use Claude's own workflow or your own subagents, do that.
 
+For a single question you want another model to answer, use `agent_run` from the `swarmyard` skill.
+
 Several swarms can run at the same time, also from other sessions. They share the workers of this computer: 4 at once by default, however many swarms there are, so splitting one request into several swarms makes nothing faster. A swarm that finds no free worker waits for one by itself. Each swarm may use 20 workers in total, 2 hours, and 10% of a provider's week by default. Only the user can raise the limits. Use the actual limits in the config or returned by a dry run. Never try to raise them.
 
 ## The plan

@@ -4,6 +4,7 @@
 //! which does all the work. The other functions look at a swarm or tell it what
 //! the user wants.
 
+mod agent;
 mod answer;
 mod autorun;
 mod budget;
@@ -18,6 +19,7 @@ mod report;
 pub mod saved;
 mod store;
 
+pub use agent::{AgentRequest, AgentResult, agent_result, start_agent};
 pub use answer::{Item, Judgement, Verdict};
 pub use budget::SwarmLimits;
 pub use engine::run_engine;
@@ -155,6 +157,19 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
         limits,
         warnings: Vec::new(),
     };
+    let plan_json =
+        serde_json::to_string(request).map_err(|e| SwarmError::Invalid(e.to_string()))?;
+    let running =
+        |tx: &crate::store::Tx<'_>| store::running_with(tx, &request.workspace, &plan_json);
+    // Recover a dead engine before deciding whether there is still an agent
+    // to join. Its checkout may differ from the user's current one.
+    if request.one_shot
+        && let Some(id) = deps.store.view(running)?
+        && revive_one(deps, id, now)?
+    {
+        started.swarm_id = Some(id);
+        return Ok(started);
+    }
     let readings = deps.store.view(|tx| tx.latest_readings())?;
     let state = pace::assess(&pace::Input {
         config: &cfg,
@@ -165,10 +180,11 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
         prefer: Vec::new(),
         exclude: Default::default(),
     });
-    if !state
-        .providers
-        .values()
-        .any(|s| *s == pace::ProviderState::Fresh)
+    if !request.one_shot
+        && !state
+            .providers
+            .values()
+            .any(|s| *s == pace::ProviderState::Fresh)
     {
         let warning = "no provider has a fresh usage reading; the swarm waits until one has";
         started.warnings.push(warning.into());
@@ -191,11 +207,13 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
     revive(deps);
     let mut usage = budget::Usage::new();
     budget::note_first_use(&mut usage, &readings);
-    let plan_json =
-        serde_json::to_string(request).map_err(|e| SwarmError::Invalid(e.to_string()))?;
-    let (held, token) = deps.store.write_tx(|tx| {
-        // Most likely the same call, sent twice.
-        if let Some(same) = store::running_with(tx, &request.workspace, &plan_json)? {
+    let Some((held, token)) = deps.store.write_tx(|tx| {
+        // Two callers may have checked at the same time.
+        if let Some(same) = running(tx)? {
+            if request.one_shot {
+                started.swarm_id = Some(same);
+                return Ok(None);
+            }
             return Err(SwarmError::AlreadyRunning(same));
         }
         let lead = Participant::default();
@@ -215,8 +233,11 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
         // Held before anybody else can see it: it has no files yet.
         let held = Held::claim(deps, run.run_id, Duration::ZERO)?
             .ok_or(SwarmError::AlreadyRunning(run.run_id))?;
-        Ok((held, run.coordinator_token))
-    })?;
+        Ok(Some((held, run.coordinator_token)))
+    })?
+    else {
+        return Ok(started);
+    };
     let id = held.id;
     let dir = git::swarm_dir(&deps.state_dir, id);
     let copy = if edits {
@@ -255,7 +276,9 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
             snapshot.left_out[0]
         ));
     }
-    deps.tell(&format!("Swarm {id} started"), &request.name);
+    if !request.one_shot {
+        deps.tell(&format!("Swarm {id} started"), &request.name);
+    }
     started.swarm_id = Some(id);
     started.coordinator_token = token;
     Ok(started)
@@ -460,29 +483,32 @@ pub fn revive(deps: &SwarmDeps) {
     }
 }
 
-fn revive_one(deps: &SwarmDeps, id: i64, now: Timestamp) -> Result<(), SwarmError> {
+/// True when an engine is already there or was started again.
+fn revive_one(deps: &SwarmDeps, id: i64, now: Timestamp) -> Result<bool, SwarmError> {
     let Some(held) = Held::claim(deps, id, Duration::ZERO)? else {
-        return Ok(()); // Its engine lives.
+        return Ok(true);
     };
     let (swarm, _) = held.load()?;
     let due = match swarm.state {
         SwarmState::Running => true,
         SwarmState::Paused => swarm.resume_at.is_some_and(|t| t <= now),
-        _ => return Ok(()),
+        _ => return Ok(false),
     };
     if due && !swarm.stop_requested {
         if now.duration_since(swarm.progress_at) > UNATTENDED {
-            return held.pause("nothing happened for 12 hours", None);
+            held.pause("nothing happened for 12 hours", None)?;
+            return Ok(false);
         }
         if swarm.state == SwarmState::Paused {
             deps.store.write_tx(|tx| store::resume(tx, id, None))?;
         }
     }
-    if held.may_go_on()? {
-        drop(held);
-        (deps.launch_engine)(id).map_err(SwarmError::Invalid)?;
+    if !held.may_go_on()? {
+        return Ok(false);
     }
-    Ok(())
+    drop(held);
+    (deps.launch_engine)(id).map_err(SwarmError::Invalid)?;
+    Ok(true)
 }
 
 /// Deletes what only the workers of long ended swarms needed. Results and

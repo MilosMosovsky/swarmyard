@@ -131,6 +131,7 @@ pub struct SwarmView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinishedNotice {
     pub swarm_id: i64,
+    pub one_shot: bool,
     pub goal: String,
     pub project: String,
     pub state: SwarmState,
@@ -807,6 +808,21 @@ pub(crate) fn note_progress(tx: &Tx<'_>, id: i64, now: Timestamp) -> Result<(), 
     Ok(())
 }
 
+/// Only the session that started it takes its note.
+pub(super) fn take_note(
+    tx: &Tx<'_>,
+    id: i64,
+    cli: &str,
+    session: &str,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let due = "finished_at IS NOT NULL AND delivered_at IS NULL \
+               AND lead_cli = ?2 AND lead_session = ?3";
+    let values: [&dyn rusqlite::ToSql; 3] = [&now.as_millisecond(), &cli, &session];
+    update(tx, id, "delivered_at = ?1", due, &values)?;
+    Ok(())
+}
+
 pub(crate) fn take_notes(
     tx: &Tx<'_>,
     cli: &str,
@@ -820,10 +836,11 @@ pub(crate) fn take_notes(
                AND delivered_at IS NULL ORDER BY finished_at";
     let found = swarms(tx, due, [cli, session])?;
     for s in &found {
-        update(tx, s.id, "delivered_at = ?1", "1", &[&now.as_millisecond()])?;
+        take_note(tx, s.id, cli, session, now)?;
     }
     let note = |s: Swarm| FinishedNotice {
         swarm_id: s.id,
+        one_shot: super::hold::plan_of(&s).is_ok_and(|p| p.request.one_shot),
         goal: s.goal,
         project: s.project,
         state: s.state,

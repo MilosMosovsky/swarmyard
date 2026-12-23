@@ -1019,10 +1019,53 @@ impl crate::chooser::Chooser for StoppingChooser {
 #[test]
 fn no_worker_starts_after_stop_even_if_it_came_while_choosing_a_model() {
     let env = TestEnv::new(|_, _| end("ok"));
-    env.config.lock().unwrap().chooser.provider = "claude".into();
     let mut review = step("s1");
     review.kind = "review".into();
     let id = env.begin(vec![review]);
+    stop_while_choosing(&env, id);
+}
+
+#[test]
+fn an_agent_tries_another_provider_if_a_reading_expires_during_the_choice() {
+    let env = TestEnv::new(|_, _| end("done"));
+    env.config
+        .lock()
+        .unwrap()
+        .providers
+        .get_mut("claude")
+        .unwrap()
+        .stale_minutes = 1;
+    env.later(SignedDuration::from_secs(59));
+    let id = env.begin_agent("cheapest");
+    let mut deps = env.deps();
+    let clock = Arc::clone(&env.now);
+    let chooser: Arc<dyn crate::chooser::Chooser> =
+        Arc::new(StoppingChooser(Arc::new(move || {
+            *clock.lock().unwrap() += SignedDuration::from_secs(2);
+        })));
+    deps.chooser = Some(Arc::new(move |_| Some(Arc::clone(&chooser))));
+    let view = run_engine(&deps, id).unwrap();
+    assert_eq!(
+        *env.now.lock().unwrap(),
+        t0() + SignedDuration::from_secs(61)
+    );
+    assert_eq!(view.state, SwarmState::Done, "{}", view.why);
+    assert_eq!(env.started().len(), 1);
+    assert_eq!(env.started()[0].cli, Cli::Codex);
+    let pending = env.store.view(|tx| tx.pending()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].provider, "codex");
+}
+
+#[test]
+fn an_agent_stopped_while_choosing_a_model_does_not_count_as_failed() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    let id = env.begin_agent("best");
+    stop_while_choosing(&env, id);
+}
+
+fn stop_while_choosing(env: &TestEnv, id: i64) {
+    env.config.lock().unwrap().chooser.provider = "claude".into();
     let mut deps = env.deps();
     let by_user = env.deps();
     let asked = Arc::new(AtomicUsize::new(0));

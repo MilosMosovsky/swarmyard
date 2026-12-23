@@ -5,7 +5,7 @@
 use crate::cli::collect::read_all_concurrent;
 use crate::config::Config;
 use crate::foreign;
-use crate::pace::{self, Assignment, Step};
+use crate::pace::{self, Assignment};
 use crate::runner::worker::{Access, Cli, RunningWorker, WorkerEnd, WorkerSpec};
 use crate::server::{self, ServerError, ToolMode, plan::assign_with_exclude, plan::plan_input};
 use crate::swarm::budget::{
@@ -15,7 +15,7 @@ use crate::swarm::flow::Flow;
 use crate::swarm::git::{self, Change, Snapshot, swarm_dir};
 use crate::swarm::hold::{Held, may_try_again, plan_of};
 use crate::swarm::plan::{Plan, ReturnType};
-use crate::swarm::store::{self, Swarm, SwarmView, Task, TaskState};
+use crate::swarm::store::{self, Swarm, SwarmState, SwarmView, Task, TaskState};
 use crate::swarm::{SwarmDeps, SwarmError, answer, checks, prompt, report};
 use jiff::{SignedDuration, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +49,7 @@ enum Turn {
 
 enum Refusal {
     Full,
+    Recheck,
     Because(String),
 }
 
@@ -220,7 +221,21 @@ impl<'a> Engine<'a> {
                     let resume_at = blocked.iter().map(|(at, _)| at.unwrap_or(again)).min();
                     let whys: BTreeSet<String> = blocked.into_iter().map(|b| b.1).collect();
                     let whys: Vec<String> = whys.into_iter().collect();
-                    return self.held.pause(&whys.join("; "), resume_at);
+                    let why = whys.join("; ");
+                    if self.plan.request.one_shot {
+                        // The chooser may have been refused because the user stopped it.
+                        if self.held.load()?.0.stop_requested {
+                            continue;
+                        }
+                        if let [task] = tasks.as_slice()
+                            && task.attempt > 0
+                        {
+                            self.give_up(&[(task, why)])?;
+                            continue;
+                        }
+                        return self.held.finish(SwarmState::Failed, &why);
+                    }
+                    return self.held.pause(&why, resume_at);
                 }
             }
         }
@@ -433,6 +448,7 @@ impl<'a> Engine<'a> {
                 Ok(Turn::Again)
             }
             Err(Refusal::Full) => Ok(Turn::Full),
+            Err(Refusal::Recheck) => Ok(Turn::Again),
             Err(Refusal::Because(why)) => {
                 self.choose_again = Instant::now() + CHOOSE_AGAIN;
                 Ok(Turn::Nothing(vec![(None, foreign::reason(&why))]))
@@ -496,16 +512,16 @@ impl<'a> Engine<'a> {
         uses: &BTreeSet<String>,
         could_start: usize,
     ) -> Result<Vec<(Assignment, String)>, Refusal> {
-        let steps: Vec<Step> = (tasks.iter())
-            .map(|t| self.plan.step(&t.step))
-            .map(|s| Step {
-                kind: s.kind.clone(),
-                difficulty: s.difficulty.clone(),
-                model: s.model.clone(),
-                effort: s.effort.clone(),
-            })
-            .collect();
-        let cells = pace::cells(&self.cfg, &steps).map_err(|e| Refusal::Because(e.to_string()))?;
+        let mut steps = Vec::with_capacity(tasks.len());
+        let mut cells = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let step = self.plan.step(&task.step);
+            let cell = step
+                .cell(&self.cfg)
+                .map_err(|e| Refusal::Because(e.to_string()))?;
+            cells.push(cell);
+            steps.push(step.pace_step());
+        }
         let exclude = self
             .cfg
             .providers
@@ -525,7 +541,7 @@ impl<'a> Engine<'a> {
         };
         let refuse = |why: String| Err(ServerError::Message(why));
         let mut chosen = Vec::new();
-        let mut full = false;
+        let mut refusal = None;
         let at_once = self.cfg.swarm.limits.at_once;
         let assigned = assign_with_exclude(
             &deps,
@@ -540,8 +556,8 @@ impl<'a> Engine<'a> {
                 }
                 // Another swarm may have been faster.
                 let now = (self.deps.now)();
-                full = store::places(tx, swarm.id, at_once, could_start, now)? < tasks.len();
-                if full {
+                if store::places(tx, swarm.id, at_once, could_start, now)? < tasks.len() {
+                    refusal = Some(Refusal::Full);
                     return refuse("all agents are at work".into());
                 }
                 store::queue(tx, swarm.id, could_start - tasks.len(), true, now)?;
@@ -556,6 +572,11 @@ impl<'a> Engine<'a> {
                             return refuse(format!("no model is free for {}", step.id));
                         }
                         Standing::Later(_, why) | Standing::Used(why) | Standing::Out(why) => {
+                            // A provider that was free before the choice is now blocked.
+                            // Roll back the pick and check all providers again.
+                            if self.plan.request.one_shot && !model.unavailable {
+                                refusal = Some(Refusal::Recheck);
+                            }
                             return refuse(why);
                         }
                     }
@@ -577,8 +598,7 @@ impl<'a> Engine<'a> {
         );
         match self.runtime.block_on(assigned) {
             Ok(_) => Ok(chosen),
-            Err(_) if full => Err(Refusal::Full),
-            Err(e) => Err(Refusal::Because(e.to_string())),
+            Err(e) => Err(refusal.unwrap_or_else(|| Refusal::Because(e.to_string()))),
         }
     }
 
