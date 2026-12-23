@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.18
+
+### Changed
+
+- **Simple jobs need one call.** `agent_run` now takes `model: auto`, which is also the default, and only needs to know how hard the task is. `difficulty: low`, for work such as classifying, extracting or summarizing, goes to a light model without a task kind.
+- **Every agent learns how to ask one agent.** The global instructions for Claude Code, Codex and Antigravity, the skills and the `instructions` tool now explain it briefly. After the update the app shows a card for this: choose **Update** there, or run `swarmyard sync`.
+
 ## 0.2.17
 
 ### Added

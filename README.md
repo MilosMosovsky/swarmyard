@@ -65,7 +65,7 @@ It adapts as you work. The provider with the most to spare gets the next step, a
 
 The router works without a swarm too. Whenever your agent starts subagents of its own, it asks the router first, and those agents get a shared mailbox. For a hard question, an agent can ask a top model of another company for a [second opinion](docs/configuration.md#routing-table).
 
-For one question or a small job, your agent can also ask Swarmyard to run one agent and return its answer. Let Swarmyard pick by task and quota, ask for a light model, or name a provider or model. See [Ask one agent](docs/reference.md#ask-one-agent) for the MCP tools.
+For one question or a small job, such as classifying or summarizing, your agent makes a single call: it says how hard the task is, Swarmyard picks the model, and the answer comes back. You can also ask for the cheapest model, a provider or one model. See [Ask one agent](docs/reference.md#ask-one-agent).
 
 ### Make it yours
 

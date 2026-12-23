@@ -34,7 +34,16 @@ pub fn dispatch_section() -> &'static str {
 
 /// When and how to ask for a second opinion, for any session and any CLI.
 pub fn advisor_section() -> &'static str {
-    (SWARMYARD_SKILL.split_once("## Ask for a second opinion\n"))
+    section("## Ask for a second opinion\n")
+}
+
+/// How to hand one question or job to one agent, for any session and any CLI.
+pub fn one_agent_section() -> &'static str {
+    section("## Ask one agent\n")
+}
+
+fn section(heading: &str) -> &'static str {
+    (SWARMYARD_SKILL.split_once(heading))
         .and_then(|(_, rest)| rest.split_once("\n## "))
         .map_or("", |(section, _)| section.trim())
 }
@@ -66,6 +75,18 @@ mod tests {
         assert!(text.starts_with("`advise` is the advisor for every session"));
         assert!(text.contains("caller_model") && text.contains("`advice("));
         assert!(!text.contains("\n## "));
+    }
+
+    #[test]
+    fn the_one_agent_section_is_short_and_stands_on_its_own() {
+        let text = one_agent_section();
+        assert!(text.starts_with("`agent_run` hands one question"));
+        for word in ["`difficulty`", "`auto`", "`agent_result`", "`edits: true`"] {
+            assert!(text.contains(word), "{word}");
+        }
+        assert!(!text.contains("\n## "));
+        // Every session of every CLI reads it.
+        assert!(text.len() < 1600, "{}", text.len());
     }
 
     #[test]

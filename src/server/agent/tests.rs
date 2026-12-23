@@ -80,15 +80,15 @@ async fn pick(rig: &Rig, choice: AgentChoiceInput) -> Result<AgentPickResult, Se
 #[test]
 fn what_is_left_out_has_a_default() {
     let cfg = config();
-    let step = |choice: AgentChoiceInput| choice.step(&cfg).unwrap().0;
-    for (model, difficulty) in [
-        ("", "medium"),
-        ("best", "medium"),
-        ("codex", "medium"),
-        ("cheapest", "low"),
+    let step = |choice: AgentChoiceInput| choice.step(&cfg, false).unwrap().0;
+    for (model, difficulty, kind) in [
+        ("", "medium", "research"),
+        ("auto", "medium", "research"),
+        ("codex", "medium", "research"),
+        ("cheapest", "low", "triage"),
     ] {
         let step = step(choice(model));
-        assert_eq!(step.kind, "research", "{model}");
+        assert_eq!(step.kind, kind, "{model}");
         assert_eq!(step.difficulty, difficulty, "{model}");
     }
     let given = step(AgentChoiceInput {
@@ -105,6 +105,38 @@ fn what_is_left_out_has_a_default() {
     assert_eq!(run.choice, AgentChoiceInput::default());
     let result: AgentResultInput = serde_json::from_value(json!({"id": 1})).unwrap();
     assert_eq!(result.wait_seconds, 50.0);
+}
+
+#[test]
+fn how_hard_a_task_is_decides_without_a_kind() {
+    let mut cfg = config();
+    let step = |cfg: &Config, difficulty: &str, edits| {
+        let choice = AgentChoiceInput {
+            difficulty: difficulty.into(),
+            ..choice("auto")
+        };
+        choice.step(cfg, edits).unwrap()
+    };
+    for (difficulty, edits, kind) in [
+        ("low", false, "triage"),
+        ("low", true, "mechanical"),
+        ("medium", false, "research"),
+        ("medium", true, "implementation"),
+        ("ultrahard", false, "research"),
+    ] {
+        assert_eq!(step(&cfg, difficulty, edits).0.kind, kind, "{difficulty}");
+    }
+    // The first choice for simple work is a light model, and for the hardest a strong one.
+    let simple = step(&cfg, "low", false).1.entries;
+    let most = simple.iter().map(|e| e.weight).max().unwrap();
+    for e in simple.iter().filter(|e| e.weight == most) {
+        assert_eq!(e.level, "light", "{}", e.model);
+    }
+    let hardest = step(&cfg, "ultrahard", false).1;
+    assert!(hardest.entries.iter().all(|e| e.level == "frontier"));
+    // Not every config has these kinds.
+    cfg.kinds.remove("triage");
+    assert_eq!(step(&cfg, "low", false).0.kind, "research");
 }
 
 #[test]
@@ -400,7 +432,7 @@ async fn a_pick_starts_nothing_and_is_booked_as_a_plan() {
     assert!(shown["reset_advice"].is_array() && shown.get("token").is_none());
     let noted = picks_of(&as_only_step(&shown));
     assert_eq!(noted.len(), 1);
-    assert_eq!(noted[0].kind, "research");
+    assert_eq!(noted[0].kind, "triage");
     assert_eq!(noted[0].model, picked.assignment.model);
 
     // It works without a project too.

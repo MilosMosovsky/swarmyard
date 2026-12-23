@@ -1210,7 +1210,7 @@ impl Config {
         let asked = asked.trim();
         let word = asked.to_ascii_lowercase();
         match word.as_str() {
-            "" | "best" => return ModelChoice::Best,
+            "" | "auto" | "best" => return ModelChoice::Best,
             "cheapest" => return ModelChoice::Cheapest,
             _ => {}
         }
@@ -2963,7 +2963,7 @@ cells:
     #[test]
     fn agent_choice_recognizes_provider_words_but_a_model_name_wins() {
         let mut cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
-        for word in ["", "best", "  BEST "] {
+        for word in ["", "auto", "Auto ", "best", "  BEST "] {
             assert_eq!(cfg.model_choice(word), ModelChoice::Best);
         }
         assert_eq!(cfg.model_choice("cheapest"), ModelChoice::Cheapest);
