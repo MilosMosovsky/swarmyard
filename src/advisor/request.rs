@@ -388,6 +388,11 @@ kinds:
 
         for &(caller, origin, difficulty, want) in cases {
             let cell = candidate_cell_with(&cfg, caller, "", difficulty, &FakeConfigOps).unwrap();
+            let active = crate::priority::applied(&cfg, "codex");
+            assert_eq!(
+                candidate_cell_with(&active, caller, "", difficulty, &FakeConfigOps).unwrap(),
+                cell
+            );
             assert_eq!(cell.key, format!("advise/{origin}/{difficulty}"));
             let mut got = Vec::new();
             for e in &cell.entries {

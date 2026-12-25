@@ -199,6 +199,8 @@ pub struct ProviderStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct StatusResult {
     pub now: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prioritized: Option<String>,
     /// The provider that gets work first comes first.
     pub providers: Vec<ProviderStatus>,
     pub reset_advice: Vec<Advice>,
@@ -451,7 +453,7 @@ async fn choose(
     if ask.is_empty() {
         return (
             Vec::new(),
-            "rules: no step had more than one tied model under pace".to_string(),
+            "rules: no step had more than one eligible model tied for first".to_string(),
         );
     }
     match chooser.choose(&ask).await {
@@ -550,6 +552,12 @@ fn sort_by_priority(cfg: &Config, providers: &mut [ProviderStatus]) {
         providers[start..start + equal].sort_by(|a, b| rank(a).used.total_cmp(&rank(b).used));
         start += equal;
     }
+    if let Some(first) = providers
+        .iter()
+        .position(|p| cfg.prioritized() == Some(&p.provider))
+    {
+        providers[..=first].rotate_right(1);
+    }
 }
 
 pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
@@ -634,6 +642,7 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
         sort_by_priority(&cfg, &mut providers);
         Ok(StatusResult {
             now,
+            prioritized: cfg.prioritized().map(str::to_owned),
             providers,
             reset_advice,
         })
@@ -866,6 +875,12 @@ mod tests {
         let deps = test_deps(cfg, now, readings, None);
 
         let st = status(&deps).unwrap();
+        assert!(
+            serde_json::to_value(&st)
+                .unwrap()
+                .get("prioritized")
+                .is_none()
+        );
         let codex = st.providers.iter().find(|p| p.provider == "codex").unwrap();
         assert_eq!(codex.quotas.len(), 1);
         let q = &codex.quotas[0];
@@ -901,6 +916,17 @@ mod tests {
             .find(|p| p.provider == "claude")
             .unwrap();
         assert!(claude.quotas.is_empty());
+    }
+
+    #[test]
+    fn status_puts_the_users_provider_first_and_names_it() {
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let now = Timestamp::now();
+        let readings = vec![week_reading("codex", QUOTA_WEEKLY, 20.0, 3.0, now)];
+        let cfg = crate::priority::applied(&cfg, "claude");
+        let st = status(&test_deps(cfg, now, readings, None)).unwrap();
+        assert_eq!(st.providers[0].provider, "claude");
+        assert_eq!(serde_json::to_value(&st).unwrap()["prioritized"], "claude");
     }
 
     #[test]

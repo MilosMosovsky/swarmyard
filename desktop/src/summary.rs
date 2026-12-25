@@ -518,6 +518,7 @@ pub(crate) mod fixtures {
     pub fn status(providers: Vec<ProviderStatus>) -> StatusResult {
         StatusResult {
             now: now(),
+            prioritized: None,
             providers,
             reset_advice: vec![],
         }

@@ -1436,6 +1436,7 @@ pub(crate) mod test_support {
                 }
                 Ok(StatusResult {
                     now,
+                    prioritized: cfg.prioritized().map(str::to_owned),
                     providers,
                     reset_advice,
                 })

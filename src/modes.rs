@@ -158,17 +158,30 @@ pub fn store(tx: &Tx<'_>, active: Option<&Active>) -> Result<(), StoreError> {
         }
         return write(tx, MODE_KEY, a);
     }
+    clear(tx, MODE_KEY)
+}
+
+pub(crate) fn clear(tx: &Tx<'_>, key: &str) -> Result<(), StoreError> {
     tx.conn()
-        .execute("DELETE FROM app_state WHERE key = ?1", [MODE_KEY])?;
+        .execute("DELETE FROM app_state WHERE key = ?1", [key])?;
     Ok(())
+}
+
+pub(crate) fn current(tx: &Tx<'_>, now: Timestamp) -> Result<Option<String>, StoreError> {
+    Ok(stored(tx)?.filter(|a| !a.is_over(now)).map(|a| a.mode))
+}
+
+pub(crate) fn read_state<T>(
+    db: &Path,
+    read: impl FnOnce(&Tx<'_>) -> Result<T, StoreError>,
+) -> Option<T> {
+    Store::open_read_only_or_empty(db).ok()?.view(read).ok()
 }
 
 /// The mode that is on now. A database that is missing, older or busy means the
 /// user's own settings: work must not stop for a mode.
 pub fn now_on(db: &Path, now: Timestamp) -> Option<String> {
-    let store = Store::open_read_only_or_empty(db).ok()?;
-    let active = store.view(stored).ok()??;
-    (!active.is_over(now)).then_some(active.mode)
+    read_state(db, |tx| current(tx, now)).flatten()
 }
 
 #[cfg(test)]

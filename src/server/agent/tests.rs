@@ -162,6 +162,34 @@ fn a_misspelled_field_is_refused_and_the_schema_lists_the_shared_ones() {
 }
 
 #[tokio::test]
+async fn priority_applies_to_automatic_picks_and_yields_to_explicit_choices() {
+    let rig = Rig::new();
+    let mut deps = pick_deps(&rig);
+    let cfg = crate::priority::applied(&config(), "codex");
+    deps.config = crate::server::fixed_config(cfg);
+    for (model, expected) in [
+        ("best", "sol"),
+        ("cheapest", "luna"),
+        ("claude", "sonnet"),
+        ("opus", "opus"),
+    ] {
+        let input = AgentPickInput {
+            choice: choice(model),
+            project: rig.repo.to_string_lossy().into_owned(),
+        };
+        let picked = handle_agent_pick(&deps, CLAUDE, input)
+            .await
+            .unwrap()
+            .assignment;
+        assert_eq!(picked.model, expected, "{model}");
+        assert_eq!(
+            picked.reason.contains("the user prioritized codex"),
+            picked.provider == "codex"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_agent_runs_on_each_kind_of_choice() {
     let cfg = config();
     for (model, provider) in [

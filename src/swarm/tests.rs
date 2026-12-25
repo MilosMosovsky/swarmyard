@@ -1293,6 +1293,28 @@ fn legacy_swarms_retain_the_original_default_limits() {
 }
 
 #[test]
+fn a_running_swarm_follows_a_change_of_priority_between_steps() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    let config = Arc::clone(&env.config);
+    {
+        let mut cfg = config.lock().unwrap();
+        *cfg = crate::priority::applied(&cfg, "claude");
+    }
+    env.on(move |n, _| {
+        if n == 0 {
+            let mut cfg = config.lock().unwrap();
+            *cfg = crate::priority::applied(&cfg, "codex");
+        }
+        end("ok")
+    });
+    let id = env.begin(vec![step("a"), after("b", &["a"])]);
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Done);
+    assert_eq!(view.tasks[0].model, "haiku");
+    assert_eq!(view.tasks[1].model, "luna");
+}
+
+#[test]
 fn a_named_model_is_the_only_one_whatever_the_kind_would_take() {
     let env = TestEnv::new(|_, _| end("done"));
     let named = |id: &str, kind: &str, model: &str| PlanStepSpec {

@@ -172,6 +172,10 @@ fn data_that_was_cut_still_ends_and_the_task_comes_after_it() {
 #[test]
 fn a_swarm_that_used_its_share_ends_instead_of_waiting_forever() {
     let env = TestEnv::new(|_, _| end("ok"));
+    {
+        let mut cfg = env.config.lock().unwrap();
+        *cfg = crate::priority::applied(&cfg, "codex");
+    }
     env.config
         .lock()
         .unwrap()
