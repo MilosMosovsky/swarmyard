@@ -113,6 +113,8 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard update [--check]` | Install the latest release, or only look for it |
 | `swarmyard version` | Print the version (also `--version`) |
 
+In the `status` tool and `swarmyard status --json`, `prioritized` names the provider you starred in the main window. The field is absent when priority is off.
+
 ## Planning your own subagents
 
 An agent that starts its own subagents does not need a swarm. It asks `plan` which model to use for each, and the agents share a mailbox:

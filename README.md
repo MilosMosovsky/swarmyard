@@ -112,6 +112,8 @@ Every subscription has its own weekly limit and its own reset. The app puts them
 
 **What can you do about it?** [Switch the mode](docs/configuration.md#modes). A lower one saves until the next reset, and the app suggests it in time. Burn is for when you have plenty left: stronger models and bigger swarms for a few hours, then it ends by itself.
 
+Click a provider’s star in the main window to put it first until it reaches your reserve, or click it again to turn priority off.
+
 **No surprise bills.** At 95% of a limit a provider gets no more work. Extra usage and credits stay untouched unless you allow them.
 
 <br clear="right">

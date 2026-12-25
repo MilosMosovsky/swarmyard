@@ -41,6 +41,8 @@ For each quota, `swarmyard` checks two numbers:
 
 Inside the winning weight band, the eligible model with the highest needed speed wins. Models within `0.10` of that top speed count as tied and rotate by cursor (or go to the optional AI `chooser`, which sees only those tied models). Because each assigned step adds its `pending_estimates` right away, a multi-step batch lowers the picked provider's needed speed as steps are planned and spreads across providers on its own. When every model in a cell is ahead of pace, `swarmyard` still picks the one with the highest needed speed and attaches a `warning` with when its quota frees up.
 
+Click a provider’s star in the main window to put it first, even when it’s ahead of pace. It gets all the work it can do until it reaches your reserve. Other providers then take over. A model or provider an agent names still takes precedence. Click another star to switch providers or click the same star again to turn priority off.
+
 ## Multiple Claude Code logins
 
 Configure `providers.claude.accounts` with `CLAUDE_CONFIG_DIR`-style paths when you use more than one Claude Code login:
