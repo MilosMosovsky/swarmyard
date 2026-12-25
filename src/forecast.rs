@@ -246,6 +246,7 @@ mod tests {
         StatusResult {
             now: ts(now),
             prioritized: None,
+            priority_state: None,
             reset_advice: Vec::new(),
             providers: vec![ProviderStatus {
                 provider: "claude".into(),

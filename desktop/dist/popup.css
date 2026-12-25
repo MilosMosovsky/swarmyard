@@ -75,6 +75,10 @@ nav button {
   font-weight: 500;
   color: var(--secondary);
 }
+@media (max-width: 350px) {
+  header { gap: 5px; padding-inline: 10px; }
+  nav button { width: 52px; }
+}
 nav button[aria-pressed="true"], nav button[aria-pressed="true"]:hover {
   color: var(--selected-ink);
   background: var(--accent);
@@ -274,7 +278,6 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
 }
 .sky.short .landscape { width: 112px; }
 
-/* A provider: the star sits beside the button that opens the details. */
 .usage, .activity { padding: 2px 0; }
 .usage h2 { font: inherit; letter-spacing: 0; }
 .usage > h2, .usage > .name { position: relative; }

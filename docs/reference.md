@@ -113,7 +113,7 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard update [--check]` | Install the latest release, or only look for it |
 | `swarmyard version` | Print the version (also `--version`) |
 
-In the `status` tool and `swarmyard status --json`, `prioritized` names the provider you starred in the main window. The field is absent when priority is off.
+The `status` tool and `swarmyard status --json` show the starred provider in `prioritized`. Its `priority_state` is `active`, `spent` when all its task models have reached a limit or reserve, or `unavailable` when the provider is disabled or unavailable. Both fields are absent when priority is off.
 
 ## Planning your own subagents
 

@@ -225,9 +225,9 @@ function accountName(provider, account) {
 }
 
 // Why new work stays away from a quota. It shows whether or not the provider is open.
-function held(quota, prioritized, main = false) {
+function held(quota, prioritized) {
   const stopped = Date.parse(quota?.stopped_until);
-  if (main && stopped > now) return note('pause', 'At its limit · Not used until ' + when(stopped));
+  if (stopped > now) return note('pause', 'At its limit · Not used until ' + when(stopped));
   if (prioritized || !quota?.depleted) return null;
   const free = Date.parse(quota.free_at);
   if (free <= now) return null;
@@ -308,22 +308,15 @@ function priorityStar(provider, on) {
   const star = rowAction('priority-' + provider, 'star', 'Prioritize ' + name,
     () => action('set_priority', { provider: on ? null : provider }));
   star.setAttribute('aria-pressed', String(on));
-  star.title = 'Use ' + name + ' first for all work it can do until its quota is used up. '
-    + 'A model an agent asks for by name still runs.' + (on ? ' Click to turn off.' : '');
+  star.title = on ? 'Turn off priority for ' + name
+    : 'Use ' + name + ' first until it reaches your reserve. Named models and providers still take precedence.';
   return star;
 }
 
-// A quota ahead of pace can still take work. Zero speed means nothing is left above the reserve.
-function priorityLabel(quotas, alone) {
-  const spent = quotas.some(q => {
-    if (!['weekly', 'gemini', 'five_hour'].includes(q.quota)) return false;
-    if (Date.parse(q.stopped_until) > now) return true;
-    const [account] = accountsOf(q);
-    return Date.parse(account?.resets_at) > now &&
-      (account.used_pct >= 100 || (q.quota !== 'five_hour' && q.speed === 0));
-  });
-  if (!spent) return 'Prioritized';
-  return alone ? 'Prioritized · used up' : 'Prioritized · used up, others step in';
+function priorityLabel(state) {
+  if (state === 'unavailable') return 'Priority paused';
+  if (state === 'spent') return 'Prioritized · quota used up';
+  return 'Prioritized';
 }
 
 function providerRow(provider, quota, account, open, heat, priority) {
@@ -371,7 +364,7 @@ function providerSection(provider, alone) {
   const judged = verdictOf(provider, quota, account);
   const open = opened.get(provider.provider) ?? alone;
   const prioritized = snapshot.status.prioritized === provider.provider;
-  const priority = prioritized ? priorityLabel(quotas, alone) : '';
+  const priority = prioritized ? priorityLabel(snapshot.status.priority_state) : '';
   const section = el('section', 'usage ' + judged.heat);
   const heading = quota ? providerRow(provider, quota, account, open, judged.heat, priority)
     : providerName(provider.provider, 'h2');
@@ -383,10 +376,10 @@ function providerSection(provider, alone) {
   section.append(heading);
   if (!quota && provider.state === 'fresh') section.append(el('p', 'note', 'No usage data yet'));
   if (provider.state !== 'fresh' || provider.reason) {
-    const state = provider.state === 'stale' ? 'Stale reading' : 'Reading failed';
+    const state = provider.state === 'unavailable' ? 'Unavailable' : provider.state === 'stale' ? 'Stale reading' : 'Reading failed';
     section.append(el('p', 'alert', state + (provider.reason ? ' · ' + provider.reason : '')));
   }
-  const pause = held(quota, prioritized, true);
+  const pause = held(quota, prioritized);
   if (pause) section.append(pause);
 
   const details = group('details');
@@ -508,7 +501,6 @@ function renderPace() {
   renderWelcome();
   if (refresh_error) content.append(el('p', 'alert', 'Refresh failed · ' + refresh_error));
   if (error) content.append(el('p', 'alert', 'Couldn’t read usage · ' + error));
-  // Keep the star reachable even if the selected provider becomes unavailable.
   const visible = (status?.providers || []).filter(p => p.state !== 'unavailable' || p.provider === status.prioritized);
   const known = snapshot.config?.providers || [];
   const none = known.length && known.every(p => p.installed === false);

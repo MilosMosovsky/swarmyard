@@ -343,6 +343,7 @@ mod tests {
             let status = StatusResult {
                 now,
                 prioritized: None,
+                priority_state: None,
                 providers: vec![ProviderStatus {
                     provider: "codex".into(),
                     state: "fresh".into(),

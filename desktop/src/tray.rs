@@ -144,6 +144,22 @@ impl Reading {
     }
 }
 
+#[derive(Default)]
+struct ReadOrder(u64);
+
+impl ReadOrder {
+    fn begin(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+
+    fn finish<T>(&self, epoch: u64, current: &mut T, reading: T) {
+        if self.0 == epoch {
+            *current = reading;
+        }
+    }
+}
+
 pub struct Tray {
     icon: TrayIcon,
     /// What the item shows now; `None` before the first time.
@@ -156,9 +172,7 @@ pub struct Tray {
     refreshing: bool,
     refresh_error: Option<String>,
     autostart: bool,
-    /// Counts refreshes started and finished, so that a poll that read the
-    /// database before one of them is dropped instead of shown after it.
-    epoch: u64,
+    reads: ReadOrder,
     pub popup: PopupState,
     pub live: LiveState,
     /// What waits to be told on the card, the oldest first.
@@ -359,7 +373,6 @@ pub fn start_refresh(app: &AppHandle) {
                 return;
             }
             tray.refreshing = true;
-            tray.epoch += 1;
             if let Err(err) = tray.show(app) {
                 eprintln!("swarmyard-desktop: update the tray: {err}");
             }
@@ -367,12 +380,12 @@ pub fn start_refresh(app: &AppHandle) {
         let app = app.clone();
         std::thread::spawn(move || {
             let outcome = refresh::collect_once();
+            let epoch = lock(&app).reads.begin();
             let reading = Reading::take_and_tell(&app);
             update(&app, move |tray| {
                 tray.refreshing = false;
-                tray.epoch += 1;
                 tray.refresh_error = outcome.err();
-                tray.reading = reading;
+                tray.reads.finish(epoch, &mut tray.reading, reading);
             });
         });
     });
@@ -380,11 +393,11 @@ pub fn start_refresh(app: &AppHandle) {
 
 /// Shows what is on disk now. Call it off the main thread.
 pub fn reread(app: &AppHandle) {
+    let epoch = lock(app).reads.begin();
     let reading = Reading::take();
     let swarms = swarm_view::load_swarms();
     update(app, move |tray| {
-        tray.epoch += 1;
-        tray.reading = reading;
+        tray.reads.finish(epoch, &mut tray.reading, reading);
         tray.swarms = swarms;
     });
 }
@@ -499,23 +512,19 @@ fn poll(app: AppHandle) {
             if mode_over {
                 mode_control::expire(&app);
             }
-            let (epoch, shown, open_swarm, cli_due) = {
+            let (shown, open_swarm, cli_due) = {
                 let tray = lock(&app);
                 let cli_due = tray
                     .cli_checked_at
                     .is_none_or(|at| at.elapsed() >= POLL_INTERVAL);
-                (
-                    tray.epoch,
-                    tray.reading.config_file,
-                    tray.has_open_swarm(),
-                    cli_due,
-                )
+                (tray.reading.config_file, tray.has_open_swarm(), cli_due)
             };
             if FileStamp::of(&swarmyard::config::default_path()) != shown {
                 reread(&app);
                 last_poll = Instant::now();
                 last_swarm = Instant::now();
             } else if last_poll.elapsed() >= POLL_INTERVAL {
+                let epoch = lock(&app).reads.begin();
                 let reading = Reading::take_and_tell(&app);
                 let swarms = swarm_view::revive_and_load_swarms();
                 let clis = cli_due.then(swarm_view::check_clis);
@@ -524,9 +533,7 @@ fn poll(app: AppHandle) {
                 }
                 model_offer::look(&app);
                 update(&app, move |tray| {
-                    if tray.epoch == epoch {
-                        tray.reading = reading;
-                    }
+                    tray.reads.finish(epoch, &mut tray.reading, reading);
                     tray.swarms = swarms;
                     if let Some(check) = clis {
                         tray.set_cli_check(check);
@@ -616,7 +623,7 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
         refreshing: false,
         refresh_error: None,
         autostart: false,
-        epoch: 0,
+        reads: ReadOrder::default(),
         popup: PopupState::new(),
         live: LiveState::new(),
         notices: Vec::new(),
@@ -634,7 +641,20 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::FileStamp;
+    use super::{FileStamp, ReadOrder};
+
+    #[test]
+    fn late_refresh_and_star_reads_cannot_replace_the_latest_choice() {
+        let mut reads = ReadOrder::default();
+        let refresh = reads.begin();
+        let first = reads.begin();
+        let second = reads.begin();
+        let mut shown = None;
+        reads.finish(second, &mut shown, Some("claude"));
+        reads.finish(first, &mut shown, Some("codex"));
+        reads.finish(refresh, &mut shown, None);
+        assert_eq!(shown, Some("claude"));
+    }
 
     #[test]
     fn a_config_saved_by_anyone_gets_another_stamp() {

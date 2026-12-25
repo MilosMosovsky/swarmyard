@@ -90,7 +90,11 @@ pub fn format_status(res: &StatusResult, stdout: &mut dyn Write) -> std::io::Res
     for p in &res.providers {
         let mut line = format!("{}: {}", p.provider, p.state);
         if res.prioritized.as_deref() == Some(&p.provider) {
-            line.push_str(" (prioritized)");
+            line.push_str(match res.priority_state {
+                Some(server::plan::PriorityState::Unavailable) => " (priority paused)",
+                Some(server::plan::PriorityState::Spent) => " (prioritized, quota used)",
+                _ => " (prioritized)",
+            });
         }
         if !p.reason.is_empty() {
             line.push_str(&format!(" ({})", p.reason));
@@ -239,6 +243,7 @@ mod tests {
         let res = StatusResult {
             now,
             prioritized: Some("codex".into()),
+            priority_state: None,
             providers: vec![ProviderStatus {
                 provider: "codex".to_string(),
                 state: "fresh".to_string(),

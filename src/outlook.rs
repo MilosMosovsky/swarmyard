@@ -270,6 +270,7 @@ mod tests {
         let status = StatusResult {
             now: now(),
             prioritized: None,
+            priority_state: None,
             providers,
             reset_advice: vec![],
         };

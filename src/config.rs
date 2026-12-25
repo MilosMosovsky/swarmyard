@@ -1981,8 +1981,9 @@ impl Config {
     /// chosen ones all need a missing CLI, the closest level that has others steps in:
     /// the same or a higher one first, then the strongest below.
     pub fn cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
-        self.installed_cell(kind, difficulty)
-            .map(|cell| crate::priority::raise(self, cell))
+        let cell = self.installed_cell(kind, difficulty)?;
+        let by_level = cell.stand_in || self.custom_cell(kind, difficulty).is_none();
+        Ok(crate::priority::raise(self, cell, by_level))
     }
 
     fn installed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
@@ -2050,6 +2051,7 @@ impl Config {
                 entries,
                 stand_in: false,
             },
+            true,
         ))
     }
 
@@ -2088,6 +2090,15 @@ impl Config {
     }
 
     /// The models for one kind of step as the settings list them.
+    fn custom_cell<'a>(&self, kind: &str, difficulty: &'a str) -> Option<(&'a str, &[Entry])> {
+        let map = self.cells.get(kind)?;
+        if let Some(entries) = map.get(difficulty) {
+            return Some((difficulty, entries));
+        }
+        map.get(DEFAULT_DIFFICULTY)
+            .map(|entries| (DEFAULT_DIFFICULTY, entries.as_slice()))
+    }
+
     fn listed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let by_diff = self.cells.get(kind);
         let min_tier = self.kinds.get(kind);
@@ -2103,21 +2114,12 @@ impl Config {
                 DIFFICULTIES.join(", ")
             )));
         }
-        if let Some(map) = by_diff {
-            if let Some(entries) = map.get(difficulty) {
-                return Ok(Cell {
-                    key: cell_key(kind, difficulty),
-                    stand_in: false,
-                    entries: self.resolve_cell_entries(entries, difficulty),
-                });
-            }
-            if let Some(entries) = map.get(DEFAULT_DIFFICULTY) {
-                return Ok(Cell {
-                    key: cell_key(kind, DEFAULT_DIFFICULTY),
-                    stand_in: false,
-                    entries: self.resolve_cell_entries(entries, difficulty),
-                });
-            }
+        if let Some((key, entries)) = self.custom_cell(kind, difficulty) {
+            return Ok(Cell {
+                key: cell_key(kind, key),
+                stand_in: false,
+                entries: self.resolve_cell_entries(entries, difficulty),
+            });
         }
         if min_tier.is_none() {
             return Err(ConfigError::Message(format!(

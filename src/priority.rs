@@ -36,24 +36,41 @@ pub fn now_on(db: &Path) -> Option<String> {
 
 pub fn applied(cfg: &Config, provider: &str) -> Config {
     let mut out = cfg.clone();
-    out.prioritized = cfg.enabled(provider).then(|| provider.to_owned());
+    out.prioritized = cfg
+        .providers
+        .contains_key(provider)
+        .then(|| provider.to_owned());
     out
 }
 
-/// One band above even the user's starred models.
 const WEIGHT: i32 = i32::MAX;
 
 pub(crate) fn raised(entry: &Entry) -> bool {
     entry.weight == WEIGHT && entry.prioritize
 }
 
-pub(crate) fn raise(cfg: &Config, mut cell: Cell) -> Cell {
+pub(crate) fn provider<'a>(cfg: &'a Config, cell: &Cell) -> Option<&'a str> {
+    cell.entries
+        .iter()
+        .find(|e| raised(e))
+        .map(|e| cfg.models[&e.model].provider.as_str())
+}
+
+pub(crate) fn raise(cfg: &Config, mut cell: Cell, by_level: bool) -> Cell {
     let Some(provider) = cfg.prioritized() else {
         return cell;
     };
+    let first_level = cell
+        .entries
+        .iter()
+        .filter(|e| by_level && cfg.enabled(&cfg.models[&e.model].provider))
+        .max_by_key(|e| e.weight)
+        .map(|e| e.level.clone());
     let matches = |e: &Entry| {
         let m = &cfg.models[&e.model];
-        m.provider == provider && m.model_use == ModelUse::Tasks
+        m.provider == provider
+            && m.model_use == ModelUse::Tasks
+            && first_level.as_ref().is_none_or(|level| e.level == *level)
     };
     let rank = |e: &Entry| (e.prioritize, e.weight);
     let Some(best) = cell.entries.iter().filter(|e| matches(e)).map(rank).max() else {
@@ -120,6 +137,28 @@ mod tests {
         assert_eq!(
             active.cell_for("review", "low", "fable", "").unwrap(),
             cfg.cell_for("review", "low", "fable", "").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_missing_light_model_does_not_promote_a_stronger_one() {
+        let mut cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        cfg.levels
+            .get_mut("light")
+            .unwrap()
+            .retain(|e| e.model != "haiku");
+        let active = applied(&cfg, "claude");
+        assert_eq!(
+            active.cell("exploration", "low").unwrap(),
+            cfg.cell("exploration", "low").unwrap()
+        );
+        assert!(
+            active
+                .cell("implementation", "low")
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| raised(e) && e.model == "sonnet")
         );
     }
 

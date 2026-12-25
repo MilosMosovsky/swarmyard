@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Put one provider first.** Click its star in the main window to move it to the top and give it all the work it can do. When it reaches your reserve, other providers take over. If an agent asks for a model or provider by name, that choice still wins. Click the star again to turn priority off.
+- **Provider priority.** Click a star in the main window to use that provider first until it reaches your reserve. Named models and providers take precedence. Click again to turn priority off.
 
 ## 0.2.18
 

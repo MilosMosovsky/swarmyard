@@ -201,14 +201,19 @@ impl Budget<'_> {
             }
         }
         let cell = step.cell(cfg);
+        let prioritized = cell
+            .as_ref()
+            .is_ok_and(|c| crate::priority::provider(cfg, c) == Some(provider));
         let full = (cell.iter().flat_map(|c| &c.entries))
-            .map(|e| &cfg.models[&e.model])
-            .filter(|m| m.provider == provider)
-            .map(|m| {
-                let full = self
-                    .state
-                    .limit_reached(cfg, provider, &m.quotas, &m.cli_model_id);
-                full.map(|(_, until)| until)
+            .filter(|e| cfg.models[&e.model].provider == provider)
+            .map(|e| {
+                if prioritized {
+                    return pace::select::priority_hold(self.state, cfg, &e.model);
+                }
+                let m = &cfg.models[&e.model];
+                self.state
+                    .limit_reached(cfg, provider, &m.quotas, &m.cli_model_id)
+                    .map(|(_, until)| until)
             })
             .min();
         match full {
