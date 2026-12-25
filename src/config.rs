@@ -2089,7 +2089,7 @@ impl Config {
         )))
     }
 
-    /// The models for one kind of step as the settings list them.
+    /// The user's own list for a kind, and the difficulty it is written under.
     fn custom_cell<'a>(&self, kind: &str, difficulty: &'a str) -> Option<(&'a str, &[Entry])> {
         let map = self.cells.get(kind)?;
         if let Some(entries) = map.get(difficulty) {
@@ -2099,6 +2099,7 @@ impl Config {
             .map(|entries| (DEFAULT_DIFFICULTY, entries.as_slice()))
     }
 
+    /// The models for one kind of step as the settings list them.
     fn listed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let by_diff = self.cells.get(kind);
         let min_tier = self.kinds.get(kind);
