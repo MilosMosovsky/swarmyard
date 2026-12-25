@@ -21,6 +21,7 @@ pub mod modes;
 mod outdated;
 pub mod outlook;
 pub mod pace;
+pub mod priority;
 pub mod profiles;
 pub mod provider;
 pub mod push;

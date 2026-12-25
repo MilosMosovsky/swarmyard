@@ -499,6 +499,27 @@ fn one_engine_for_a_swarm() {
 }
 
 #[test]
+fn a_retry_can_reuse_the_only_provider_above_its_reserve() {
+    let env = TestEnv::new(|n, _| {
+        if n == 0 {
+            Fake::Ends(WorkerEnd::TimedOut)
+        } else {
+            end("ok")
+        }
+    });
+    env.read(fresh("claude", t0(), 10.0, 90.0));
+    {
+        let mut cfg = env.config.lock().unwrap();
+        *cfg = crate::priority::applied(&cfg, "claude");
+    }
+    let id = env.begin(vec![step("a")]);
+    assert_eq!(finish(&env, id).state, SwarmState::Done);
+    let workers = env.started();
+    assert_eq!(workers.len(), 2);
+    assert_eq!(workers[0].cli, workers[1].cli);
+}
+
+#[test]
 fn a_failed_worker_gets_one_more_try_at_another_provider() {
     let env = TestEnv::new(|n, _| match n {
         0 => Fake::Ends(WorkerEnd::TimedOut),
@@ -1290,6 +1311,28 @@ fn legacy_swarms_retain_the_original_default_limits() {
         .unwrap();
     let old = Store::open_read_only(env.store.path()).unwrap();
     assert_eq!(read(&old), limits);
+}
+
+#[test]
+fn a_running_swarm_follows_a_change_of_priority_between_steps() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    let config = Arc::clone(&env.config);
+    {
+        let mut cfg = config.lock().unwrap();
+        *cfg = crate::priority::applied(&cfg, "claude");
+    }
+    env.on(move |n, _| {
+        if n == 0 {
+            let mut cfg = config.lock().unwrap();
+            *cfg = crate::priority::applied(&cfg, "codex");
+        }
+        end("ok")
+    });
+    let id = env.begin(vec![step("a"), after("b", &["a"])]);
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Done);
+    assert_eq!(view.tasks[0].model, "haiku");
+    assert_eq!(view.tasks[1].model, "luna");
 }
 
 #[test]

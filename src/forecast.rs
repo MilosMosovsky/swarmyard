@@ -245,6 +245,8 @@ mod tests {
     fn status(now: &str, accounts: &[(&str, f64, &str)]) -> StatusResult {
         StatusResult {
             now: ts(now),
+            prioritized: None,
+            priority_state: None,
             reset_advice: Vec::new(),
             providers: vec![ProviderStatus {
                 provider: "claude".into(),

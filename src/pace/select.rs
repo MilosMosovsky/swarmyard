@@ -2,6 +2,7 @@
 
 use crate::config::{Cell, Config, ConfigError, Entry, PRIORITY_WEIGHT};
 use crate::pace::{Assessment, Choice, Input, ProviderState, Use, assess};
+use crate::priority;
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -103,10 +104,10 @@ struct ModelState {
     speed: f64,
     depleted: bool,
     /// Nothing but the reserve is left.
-    spent: bool,
+    reserve_until: Option<Timestamp>,
     free_at: Option<Timestamp>,
     /// At a provider limit: running it would need paid usage.
-    limit: bool,
+    limit: Option<Timestamp>,
     why: String,
     basis: String,
 }
@@ -115,11 +116,29 @@ impl ModelState {
     /// A prioritized model need not keep to the pace, only to its quota.
     fn eligible(&self, entry: &Entry) -> bool {
         let ahead = if entry.prioritize {
-            self.spent
+            self.reserve_until.is_some()
         } else {
             self.depleted
         };
-        self.state == ProviderState::Fresh && !ahead && !self.limit
+        self.state == ProviderState::Fresh && !ahead && self.limit.is_none()
+    }
+
+    fn pace_note(&self) -> String {
+        if self.depleted {
+            return format!("{:.1} points ahead of pace", self.ahead);
+        }
+        let speed = format!(
+            "{:.1}x normal speed needed to use it up by the reset",
+            self.speed
+        );
+        if self.ahead > 0.0 {
+            format!(
+                "{speed}; {:.1} points ahead of pace, within slack",
+                self.ahead
+            )
+        } else {
+            format!("{speed}; {:.1} points under pace", self.ahead.abs())
+        }
     }
 }
 
@@ -132,9 +151,9 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
                 ahead: 0.0,
                 speed: 0.0,
                 depleted: false,
-                spent: false,
+                reserve_until: None,
                 free_at: None,
-                limit: false,
+                limit: None,
                 why: as_state
                     .reasons
                     .get(&m.provider)
@@ -149,9 +168,9 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
                 ahead: 0.0,
                 speed: 0.0,
                 depleted: false,
-                spent: false,
+                reserve_until: None,
                 free_at: None,
-                limit: false,
+                limit: None,
                 why: as_state
                     .reasons
                     .get(&m.provider)
@@ -168,9 +187,9 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
         ahead: f64::NEG_INFINITY,
         speed: f64::INFINITY,
         depleted: false,
-        spent: false,
+        reserve_until: None,
         free_at: None,
-        limit: false,
+        limit: None,
         why: String::new(),
         basis: if as_state.providers.get(&m.provider) == Some(&ProviderState::Stale) {
             as_state
@@ -186,7 +205,7 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
     if let Some((quota, until)) =
         as_state.limit_reached(cfg, &m.provider, &m.quotas, &m.cli_model_id)
     {
-        st.limit = true;
+        st.limit = Some(until);
         st.why = format!(
             "{quota} limit, resets {}; more would be paid usage",
             format_rfc3339_utc(Some(until))
@@ -201,9 +220,9 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
                 ahead: 0.0,
                 speed: 0.0,
                 depleted: false,
-                spent: false,
+                reserve_until: None,
                 free_at: None,
-                limit: false,
+                limit: None,
                 why: format!("no {quota} reading"),
                 basis: String::new(),
             };
@@ -214,16 +233,24 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
                 ahead: 0.0,
                 speed: 0.0,
                 depleted: false,
-                spent: false,
+                reserve_until: None,
                 free_at: None,
-                limit: false,
+                limit: None,
                 why: format!("no {quota} reading"),
                 basis: String::new(),
             };
         }
         st.ahead = st.ahead.max(q.ahead);
         st.speed = st.speed.min(q.speed);
-        st.spent |= q.spent();
+        if q.spent() {
+            let reset = q
+                .accounts
+                .iter()
+                .filter(|a| a.pooled)
+                .map(|a| a.resets_at)
+                .min();
+            st.reserve_until = st.reserve_until.max(reset);
+        }
         if q.depleted() {
             st.depleted = true;
             if let Some(t) = q.free_at(as_state.now)
@@ -253,6 +280,11 @@ pub fn cells(cfg: &Config, steps: &[Step]) -> Result<Vec<Cell>, PaceError> {
     Ok(out)
 }
 
+pub(crate) fn priority_hold(state: &Assessment, cfg: &Config, id: &str) -> Option<Timestamp> {
+    let st = eval_model(state, cfg, id);
+    st.limit.or(st.reserve_until)
+}
+
 pub fn plan(input: &Input<'_>, steps: &[Step]) -> Result<Output, PaceError> {
     let resolved = cells(input.config, steps)?;
     plan_cells(input, steps, &resolved)
@@ -278,14 +310,9 @@ pub fn plan_cells(input: &Input<'_>, steps: &[Step], cells: &[Cell]) -> Result<O
         if cell.entries.is_empty() {
             return Err(PaceError::Invalid(format!("empty cell {:?}", cell.key)));
         }
-        let step_opts = options(cfg, &as_state, cell);
-        let mut pref = input.prefer.get(i).cloned().unwrap_or_default();
-        if !pref.model.is_empty() && !step_opts.iter().any(|o| o.model == pref.model) {
-            pref.rejected = true;
-        }
+        let pref = input.prefer.get(i).cloned().unwrap_or_default();
+        let (entry, mut a, step_opts) = pick(cfg, &as_state, cell, &cursors, &pref)?;
         out.options.push(step_opts);
-
-        let (entry, mut a) = pick(cfg, &as_state, cell, &cursors, &pref)?;
         let m = &cfg.models[&entry.model];
         a.kind = s.kind.clone();
         a.difficulty = s.difficulty.clone();
@@ -333,27 +360,26 @@ pub fn plan_cells(input: &Input<'_>, steps: &[Step], cells: &[Cell]) -> Result<O
     Ok(out)
 }
 
-fn options(cfg: &Config, as_state: &Assessment, cell: &Cell) -> Vec<ModelOption> {
-    let mut band = 0;
-    for e in &cell.entries {
-        if e.weight > band && eval_model(as_state, cfg, &e.model).eligible(e) {
-            band = e.weight;
-        }
-    }
-    let mut eligible = Vec::new();
-    let mut max_speed = f64::NEG_INFINITY;
-    for e in &cell.entries {
-        let st = eval_model(as_state, cfg, &e.model);
-        if e.weight != band || !st.eligible(e) {
-            continue;
-        }
-        if st.speed > max_speed {
-            max_speed = st.speed;
-        }
-        eligible.push((e, st));
-    }
+fn options(
+    cfg: &Config,
+    avail: &[&Entry],
+    states: &HashMap<String, ModelState>,
+) -> Vec<ModelOption> {
+    let eligible = avail
+        .iter()
+        .copied()
+        .filter(|e| states[&e.model].eligible(e) && e.weight > 0);
+    let Some(band) = eligible.clone().map(|e| e.weight).max() else {
+        return Vec::new();
+    };
+    let band = eligible.filter(|e| e.weight == band);
+    let max_speed = band
+        .clone()
+        .map(|e| states[&e.model].speed)
+        .fold(f64::NEG_INFINITY, f64::max);
     let mut out = Vec::new();
-    for (e, st) in eligible {
+    for e in band {
+        let st = &states[&e.model];
         if !in_speed_tie(st.speed, max_speed) {
             continue;
         }
@@ -406,12 +432,13 @@ fn pick(
     cell: &Cell,
     cursors: &HashMap<String, String>,
     pref: &Choice,
-) -> Result<(Entry, Assignment), PaceError> {
+) -> Result<(Entry, Assignment, Vec<ModelOption>), PaceError> {
     let mut states: HashMap<String, ModelState> = HashMap::new();
     let mut avail: Vec<&Entry> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut noted: HashSet<String> = HashSet::new();
     let mut stopped = false;
+    let priority = priority::provider(cfg, cell);
 
     let skip = |noted: &mut HashSet<String>,
                 notes: &mut Vec<String>,
@@ -427,27 +454,35 @@ fn pick(
 
     for e in &cell.entries {
         let st = eval_model(as_state, cfg, &e.model);
-        if st.state == ProviderState::Unavailable {
-            skip(&mut noted, &mut notes, e, "unavailable", &st);
-            states.insert(e.model.clone(), st);
+        let provider = &cfg.models[&e.model].provider;
+        if priority == Some(provider.as_str()) && st.reserve_until.is_some() {
+            let reason = format!("only the reserve is left for {provider}");
+            if noted.insert(reason.clone()) {
+                notes.push(reason);
+            }
+            stopped = true;
             continue;
         }
-        if st.limit {
+        if st.state == ProviderState::Unavailable {
+            skip(&mut noted, &mut notes, e, "unavailable", &st);
+            continue;
+        }
+        if st.limit.is_some() {
             skip(&mut noted, &mut notes, e, "at its limit", &st);
             stopped = true;
             continue;
         }
-        if !st.basis.is_empty() {
-            let prov = &cfg.models[&e.model].provider;
-            if noted.insert(prov.clone()) {
-                notes.push(format!("{prov} {}", st.basis));
-            }
+        if !st.basis.is_empty() && noted.insert(provider.clone()) {
+            notes.push(format!("{provider} {}", st.basis));
         }
         states.insert(e.model.clone(), st);
         avail.push(e);
     }
 
-    let note = |notes: &[String], s: String| -> String {
+    let note = |notes: &[String], mut s: String| -> String {
+        if let Some(provider) = priority {
+            s.push_str(&format!("; the user prioritized {provider}"));
+        }
         if notes.is_empty() {
             s
         } else {
@@ -455,8 +490,10 @@ fn pick(
         }
     };
 
+    let step_opts = options(cfg, &avail, &states);
     if !pref.model.is_empty()
         && !pref.rejected
+        && step_opts.iter().any(|o| o.model == pref.model)
         && let Some(&e) = avail
             .iter()
             .filter(|e| e.model == pref.model)
@@ -470,10 +507,10 @@ fn pick(
                 e.model,
                 pref.by,
                 pref.reason,
-                pace_note(states[&e.model].speed, states[&e.model].ahead)
+                states[&e.model].pace_note()
             ),
         );
-        return Ok((e.clone(), a));
+        return Ok((e.clone(), a, step_opts));
     }
     if !pref.model.is_empty() {
         notes.push(format!(
@@ -497,7 +534,7 @@ fn pick(
             "no model in {} can run now; returned the first listed",
             cell.key
         );
-        return Ok((cell.entries[0].clone(), a));
+        return Ok((cell.entries[0].clone(), a, step_opts));
     }
 
     let top = avail.iter().map(|e| e.weight).max().unwrap_or(0);
@@ -519,7 +556,7 @@ fn pick(
             "pacing skipped: no model in the cell has a known usage; first-listed top-band model"
                 .to_string(),
         );
-        return Ok((first_with_weight(&avail, top).clone(), a));
+        return Ok((first_with_weight(&avail, top).clone(), a, step_opts));
     }
 
     let cursor = cursors.get(&cell.key).map(String::as_str).unwrap_or("");
@@ -532,20 +569,16 @@ fn pick(
             } else {
                 format!("band {w}")
             };
-            let pace = if chosen.prioritize && st.depleted {
-                format!("{:.1} points ahead of pace", st.ahead)
-            } else {
-                pace_note(st.speed, st.ahead)
-            };
+            let pace = st.pace_note();
             let mut reason = format!("{}: {pace} ({place})", chosen.model);
             if top == PRIORITY_WEIGHT && !chosen.prioritize {
                 reason.push_str("; nothing but the reserve is left for the prioritized one");
-            } else if w != top {
+            } else if known.iter().any(|e| e.weight > w) {
                 reason.push_str("; higher bands ahead of pace");
             }
             let mut a = empty_assignment();
             a.reason = note(&notes, reason);
-            return Ok((chosen.clone(), a));
+            return Ok((chosen.clone(), a, step_opts));
         }
     }
 
@@ -572,17 +605,7 @@ fn pick(
         st.ahead,
         format_rfc3339_utc(st.free_at)
     );
-    Ok((best.clone(), a))
-}
-
-fn pace_note(speed: f64, ahead: f64) -> String {
-    let speed_text = format!("{speed:.1}x normal speed needed to use it up by the reset");
-    if ahead > 0.0 {
-        format!("{speed_text}; {ahead:.1} points ahead of pace, within slack")
-    } else {
-        let under = if ahead == 0.0 { 0.0 } else { -ahead };
-        format!("{speed_text}; {under:.1} points under pace")
-    }
+    Ok((best.clone(), a, step_opts))
 }
 
 fn format_rfc3339_utc(ts: Option<Timestamp>) -> String {
@@ -1017,6 +1040,97 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
         let (model, reason) = picked(&cfg, 80.0);
         assert_eq!(model, "sonnet");
         assert!(reason.contains("the reserve is left"), "{reason}");
+    }
+
+    #[test]
+    fn the_users_provider_beats_a_star_and_the_chooser_until_its_quota_runs_out() {
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let cfg = priority::applied(&cfg, "claude");
+        let pick = |used| {
+            let mut input = world(
+                &cfg,
+                vec![ok_reading("claude", vec![win("weekly", "1", used, 0.5)])],
+            );
+            input.prefer.push(Choice {
+                model: "astra".into(),
+                by: "chooser".into(),
+                ..Choice::default()
+            });
+            let out = plan(&input, &steps("ui", "low", 1)).unwrap();
+            assert_eq!(out.options[0].len(), 1);
+            assert_eq!(out.options[0][0].model, out.assignments[0].model);
+            out.assignments.into_iter().next().unwrap()
+        };
+        let first = pick(80.0);
+        assert_eq!(first.model, "opus");
+        assert!(first.reason.contains("the user prioritized claude"));
+        assert!(first.reason.contains("ahead of pace"));
+        assert!(first.reason.contains("was not an option"));
+        assert!(first.warning.is_empty());
+        for (used, why) in [(90.0, "reserve"), (100.0, "limit")] {
+            let next = pick(used);
+            assert_eq!(next.model, "astra");
+            assert!(next.reason.contains("the user prioritized claude"));
+            assert!(next.reason.contains(why), "{}", next.reason);
+        }
+        assert_eq!(pick(0.0).model, "opus");
+    }
+
+    #[test]
+    fn a_reserve_without_an_alternative_is_a_limit() {
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let cfg = priority::applied(&cfg, "claude");
+        let mut input = world(
+            &cfg,
+            vec![ok_reading("claude", vec![win("weekly", "1", 90.0, 0.5)])],
+        );
+        input.exclude.extend(["codex".into(), "antigravity".into()]);
+        let err = plan(&input, &steps("exploration", "low", 1)).unwrap_err();
+        assert!(matches!(err, PaceError::AtLimit { .. }));
+        assert!(err.to_string().contains("reserve"));
+    }
+
+    #[test]
+    fn unknown_priority_does_not_hide_higher_bands_ahead_of_pace() {
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let mut cfg = priority::applied(&cfg, "claude");
+        cfg.models.get_mut("sol").unwrap().quotas = vec!["monthly".into()];
+        let mut input = world(
+            &cfg,
+            vec![ok_reading(
+                "codex",
+                vec![win("weekly", "", 80.0, 0.5), win("monthly", "", 10.0, 0.5)],
+            )],
+        );
+        input.readings.remove("claude");
+        let out = plan(&input, &steps("exploration", "low", 1)).unwrap();
+        assert_eq!(out.assignments[0].model, "sol");
+        assert!(
+            out.assignments[0]
+                .reason
+                .contains("higher bands ahead of pace")
+        );
+    }
+
+    #[test]
+    fn a_batch_stays_light_and_stops_at_the_reserve_even_when_others_are_ahead() {
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let mut cfg = priority::applied(&cfg, "claude");
+        cfg.pending_estimates.insert("low".into(), 1.0);
+        let input = world(
+            &cfg,
+            vec![
+                ok_reading("claude", vec![win("weekly", "1", 88.0, 0.5)]),
+                ok_reading("codex", vec![win("weekly", "", 80.0, 0.5)]),
+            ],
+        );
+        let out = plan(&input, &steps("exploration", "low", 3)).unwrap();
+        assert_eq!(out.assignments[0].model, "haiku");
+        assert_eq!(out.assignments[1].model, "haiku");
+        let next = &out.assignments[2];
+        assert_eq!(next.provider, "codex");
+        assert!(next.reason.contains("reserve"));
+        assert!(!next.warning.is_empty());
     }
 
     #[test]

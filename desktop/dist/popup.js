@@ -225,17 +225,17 @@ function accountName(provider, account) {
 }
 
 // Why new work stays away from a quota. It shows whether or not the provider is open.
-function held(quota, main) {
+function held(quota, prioritized) {
   const stopped = Date.parse(quota?.stopped_until);
-  if (main && stopped > now) return note('pause', 'At its limit · Not used until ' + when(stopped));
-  if (!quota?.depleted) return null;
+  if (stopped > now) return note('pause', 'At its limit · Not used until ' + when(stopped));
+  if (prioritized || !quota?.depleted) return null;
   const free = Date.parse(quota.free_at);
   if (free <= now) return null;
   return note('pause', finite(free) ? 'New work goes elsewhere until ' + when(free) : 'New work goes elsewhere for now');
 }
 
 // A further limit of a provider, or the same limit of another account.
-function furtherLimit(provider, quota, account, primary) {
+function furtherLimit(provider, quota, account, primary, pause) {
   const judged = verdictOf(provider, quota, account);
   const estimate = estimateOf(provider, quota, account);
   const outlook = forecast(account, estimate);
@@ -254,7 +254,6 @@ function furtherLimit(provider, quota, account, primary) {
     box.append(bar(account.used_pct, account.line_pct),
       group('row numbers', el('strong', '', usedText(account)), evenUse(account), resets(account)));
   }
-  const pause = primary && held(quota);
   if (pause) box.append(pause);
   return box;
 }
@@ -304,8 +303,23 @@ let mainQuotas = new Set();
 // Which providers the user opened or closed. A provider on its own starts open.
 const opened = new Map();
 
-// The whole row opens the provider. What it says has to be enough without opening it.
-function providerRow(provider, quota, account, open, heat) {
+function priorityStar(provider, on) {
+  const name = label(provider);
+  const star = rowAction('priority-' + provider, 'star', 'Prioritize ' + name,
+    () => action('set_priority', { provider: on ? null : provider }));
+  star.setAttribute('aria-pressed', String(on));
+  star.title = on ? 'Turn off priority for ' + name
+    : 'Use ' + name + ' first until it reaches your reserve. Named models and providers still take precedence.';
+  return star;
+}
+
+function priorityLabel(state) {
+  if (state === 'unavailable') return 'Priority paused';
+  if (state === 'spent') return 'Prioritized · quota used up';
+  return 'Prioritized';
+}
+
+function providerRow(provider, quota, account, open, heat, priority) {
   const key = 'provider-' + provider.provider;
   const head = button(key, 'provider', '', () => {
     opened.set(provider.provider, !open);
@@ -327,13 +341,15 @@ function providerRow(provider, quota, account, open, heat) {
     row.append(...parts);
     return row;
   };
-  head.append(
-    line(providerLogo(provider.provider), el('span', 'title', label(provider.provider)),
-      el('span', 'read', quotaName(quota)), spark, el('strong', '', usedText(account)), icon(open ? 'up' : 'down')),
-    bar(account?.used_pct, account?.line_pct),
-    line(outlook, reset));
+  const name = line(providerLogo(provider.provider), el('span', 'title', label(provider.provider)));
+  if (priority) name.append(el('span', 'first', priority));
+  const use = line(el('span', 'read', quotaName(quota)), spark,
+    el('strong', '', usedText(account)), icon(open ? 'up' : 'down'));
+  const title = line(name, use);
+  title.classList.add('provider-title');
+  head.append(title, bar(account?.used_pct, account?.line_pct), line(outlook, reset));
   outlook.prepend(sign(heat, account));
-  head.setAttribute('aria-label', [label(provider.provider), quotaName(quota), usedText(account),
+  head.setAttribute('aria-label', [label(provider.provider), priority, quotaName(quota), usedText(account),
     outlook.textContent.replace(/(?<!^)in (?=\d)/, ', in '), reset && reset.textContent]
     .filter(Boolean).join(', ').replace(/(\d) h\b/g, '$1 hours'));
   const heading = el('h2');
@@ -347,20 +363,23 @@ function providerSection(provider, alone) {
   const [account] = accountsOf(quota);
   const judged = verdictOf(provider, quota, account);
   const open = opened.get(provider.provider) ?? alone;
+  const prioritized = snapshot.status.prioritized === provider.provider;
+  const priority = prioritized ? priorityLabel(snapshot.status.priority_state) : '';
   const section = el('section', 'usage ' + judged.heat);
-  if (quota) {
-    section.append(providerRow(provider, quota, account, open, judged.heat));
-  } else {
-    const name = providerName(provider.provider, 'h2');
-    name.append(reading(provider.reading_taken_at));
-    section.append(name);
-    if (provider.state === 'fresh') section.append(el('p', 'note', 'No usage data yet'));
+  const heading = quota ? providerRow(provider, quota, account, open, judged.heat, priority)
+    : providerName(provider.provider, 'h2');
+  if (!quota) {
+    if (priority) heading.append(el('span', 'first', priority));
+    heading.append(reading(provider.reading_taken_at));
   }
+  if (!alone || prioritized) heading.append(priorityStar(provider.provider, prioritized));
+  section.append(heading);
+  if (!quota && provider.state === 'fresh') section.append(el('p', 'note', 'No usage data yet'));
   if (provider.state !== 'fresh' || provider.reason) {
-    const state = provider.state === 'stale' ? 'Stale reading' : 'Reading failed';
+    const state = provider.state === 'unavailable' ? 'Unavailable' : provider.state === 'stale' ? 'Stale reading' : 'Reading failed';
     section.append(el('p', 'alert', state + (provider.reason ? ' · ' + provider.reason : '')));
   }
-  const pause = held(quota, true);
+  const pause = held(quota, prioritized);
   if (pause) section.append(pause);
 
   const details = group('details');
@@ -375,7 +394,8 @@ function providerSection(provider, alone) {
     accountsOf(each).forEach((other, i) => {
       if (!index && !i) return;
       const trouble = !other?.inactive && ['warm', 'hot'].includes(verdictOf(provider, each, other).heat);
-      if (open || trouble || (!i && held(each))) details.append(furtherLimit(provider, each, other, !i));
+      const pause = !i && held(each, prioritized);
+      if (open || trouble || pause) details.append(furtherLimit(provider, each, other, !i, pause));
     });
   }
   if (open || !quota) details.append(credits(provider));
@@ -481,8 +501,7 @@ function renderPace() {
   renderWelcome();
   if (refresh_error) content.append(el('p', 'alert', 'Refresh failed · ' + refresh_error));
   if (error) content.append(el('p', 'alert', 'Couldn’t read usage · ' + error));
-  // They arrive with the ones that last first.
-  const visible = (status?.providers || []).filter(p => p.state !== 'unavailable');
+  const visible = (status?.providers || []).filter(p => p.state !== 'unavailable' || p.provider === status.prioritized);
   const known = snapshot.config?.providers || [];
   const none = known.length && known.every(p => p.installed === false);
   if (!visible.length && !error) content.append(el('p', 'empty', none
@@ -1588,6 +1607,8 @@ $('#undo').addEventListener('click', () => save());
 $('#dismiss').addEventListener('click', () => feedback(''));
 
 function render(focus = document.activeElement?.dataset.key, position = main.scrollTop) {
+  const movedStar = view === 'pace' && focus?.startsWith('priority-')
+    && shownPace?.status?.prioritized !== snapshot?.status?.prioritized;
   if (!snapshot?.usage) activity = null;
   const added = at.created && snapshot.config?.kinds?.find(t => !at.created.has(t.kind));
   if (added) {
@@ -1629,6 +1650,7 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
       (target || main).focus({ preventScroll: true });
     }
     main.scrollTop = position;
+    if (movedStar) document.activeElement?.scrollIntoView({ block: 'nearest' });
   }
   resize();
 }

@@ -31,6 +31,7 @@ const COMMANDS: &[&str] = &[
     "offer_accept",
     "offer_close",
     "set_mode",
+    "set_priority",
     "extend_burn",
     "end_mode",
     "set_mode_choice",

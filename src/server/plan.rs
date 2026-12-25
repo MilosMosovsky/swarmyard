@@ -196,10 +196,21 @@ pub struct ProviderStatus {
     pub available_credits: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorityState {
+    Active,
+    Spent,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct StatusResult {
     pub now: Timestamp,
-    /// The provider that gets work first comes first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prioritized: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_state: Option<PriorityState>,
     pub providers: Vec<ProviderStatus>,
     pub reset_advice: Vec<Advice>,
 }
@@ -451,7 +462,7 @@ async fn choose(
     if ask.is_empty() {
         return (
             Vec::new(),
-            "rules: no step had more than one tied model under pace".to_string(),
+            "rules: no step had more than one eligible model tied for first".to_string(),
         );
     }
     match chooser.choose(&ask).await {
@@ -550,6 +561,12 @@ fn sort_by_priority(cfg: &Config, providers: &mut [ProviderStatus]) {
         providers[start..start + equal].sort_by(|a, b| rank(a).used.total_cmp(&rank(b).used));
         start += equal;
     }
+    if let Some(first) = providers
+        .iter()
+        .position(|p| cfg.prioritized.as_deref() == Some(&p.provider))
+    {
+        providers[..=first].rotate_right(1);
+    }
 }
 
 pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
@@ -634,6 +651,23 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
         sort_by_priority(&cfg, &mut providers);
         Ok(StatusResult {
             now,
+            priority_state: cfg.prioritized.as_deref().map(|name| {
+                if as_p.providers.get(name) == Some(&pace::ProviderState::Unavailable) {
+                    return PriorityState::Unavailable;
+                }
+                let hold = cfg
+                    .models
+                    .iter()
+                    .filter(|(_, m)| m.provider == name && m.model_use == config::ModelUse::Tasks)
+                    .map(|(id, _)| pace::select::priority_hold(&as_p, &cfg, id))
+                    .min();
+                match hold {
+                    None => PriorityState::Unavailable,
+                    Some(None) => PriorityState::Active,
+                    Some(Some(_)) => PriorityState::Spent,
+                }
+            }),
+            prioritized: cfg.prioritized.clone(),
             providers,
             reset_advice,
         })
@@ -866,6 +900,12 @@ mod tests {
         let deps = test_deps(cfg, now, readings, None);
 
         let st = status(&deps).unwrap();
+        assert!(
+            serde_json::to_value(&st)
+                .unwrap()
+                .get("prioritized")
+                .is_none()
+        );
         let codex = st.providers.iter().find(|p| p.provider == "codex").unwrap();
         assert_eq!(codex.quotas.len(), 1);
         let q = &codex.quotas[0];
@@ -901,6 +941,69 @@ mod tests {
             .find(|p| p.provider == "claude")
             .unwrap();
         assert!(claude.quotas.is_empty());
+    }
+
+    #[test]
+    fn status_puts_the_users_provider_first_and_names_it() {
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let now = Timestamp::now();
+        let readings = vec![week_reading("codex", QUOTA_WEEKLY, 20.0, 3.0, now)];
+        let cfg = crate::priority::applied(&cfg, "claude");
+        let st = status(&test_deps(cfg, now, readings, None)).unwrap();
+        assert_eq!(st.providers[0].provider, "claude");
+        assert_eq!(serde_json::to_value(&st).unwrap()["prioritized"], "claude");
+    }
+
+    #[test]
+    fn priority_status_uses_the_same_quotas_as_routing() {
+        let now = Timestamp::now();
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let mut cfg = crate::priority::applied(&cfg, "claude");
+        let show = |cfg: &Config, reading| {
+            status(&test_deps(cfg.clone(), now, vec![reading], None)).unwrap()
+        };
+        let mut reading = week_reading("claude", QUOTA_WEEKLY, 20.0, 3.0, now);
+        let mut short = reading.windows[0].clone();
+        short.quota = QUOTA_FIVE_HOUR.into();
+        short.used_pct = 100.0;
+        reading.windows.push(short);
+        assert_eq!(
+            show(&cfg, reading.clone()).priority_state,
+            Some(PriorityState::Spent)
+        );
+        cfg.providers.get_mut("claude").unwrap().allow_paid_usage = true;
+        assert_eq!(
+            show(&cfg, reading.clone()).priority_state,
+            Some(PriorityState::Active)
+        );
+        for m in cfg.models.values_mut().filter(|m| m.provider == "claude") {
+            m.quotas = vec!["monthly".into()];
+        }
+        reading.windows[1].quota = "monthly".into();
+        assert_eq!(
+            show(&cfg, reading.clone()).priority_state,
+            Some(PriorityState::Spent)
+        );
+        reading.windows[1].active = false;
+        assert_eq!(
+            show(&cfg, reading).priority_state,
+            Some(PriorityState::Active)
+        );
+    }
+
+    #[test]
+    fn a_disabled_or_missing_provider_keeps_a_clearable_star() {
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let mut off = cfg.clone();
+        off.providers.get_mut("claude").unwrap().enabled = Some(false);
+        for cfg in [off, cfg.with_missing(["claude".into()].into())] {
+            let cfg = crate::priority::applied(&cfg, "claude");
+            assert_eq!(cfg.prioritized(), None);
+            let st = status(&test_deps(cfg, Timestamp::now(), vec![], None)).unwrap();
+            assert_eq!(st.prioritized.as_deref(), Some("claude"));
+            assert_eq!(st.priority_state, Some(PriorityState::Unavailable));
+            assert_eq!(st.providers[0].provider, "claude");
+        }
     }
 
     #[test]

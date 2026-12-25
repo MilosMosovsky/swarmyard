@@ -203,16 +203,21 @@ pub fn resets_at(p: &ProviderStatus, quota: &str) -> Option<Timestamp> {
     Some(primary_account(q)?.resets_at)
 }
 
-/// Puts the providers that last first, then those likely to run out, those at
-/// their limit, and those with nothing to go by. Equal ones keep the order in
-/// which they get work, so the list follows the colours on the page.
+/// The user's choice goes first, then providers that last, those likely to run
+/// out, those at their limit, and those with nothing to go by. Equal ones keep
+/// the order in which they get work.
 pub fn best_first(status: &mut StatusResult, forecasts: &[Forecast]) {
     let now = status.now;
-    (status.providers).sort_by_cached_key(|p| match assess(p, forecasts, now).outlook.heat() {
-        Heat::Fine => 0,
-        Heat::Warm => 1,
-        Heat::Hot => 2,
-        Heat::Dim => 3,
+    status.providers.sort_by_cached_key(|p| {
+        if status.prioritized.as_deref() == Some(&p.provider) {
+            return 0;
+        }
+        match assess(p, forecasts, now).outlook.heat() {
+            Heat::Fine => 1,
+            Heat::Warm => 2,
+            Heat::Hot => 3,
+            Heat::Dim => 4,
+        }
     });
 }
 
@@ -518,6 +523,8 @@ pub(crate) mod fixtures {
     pub fn status(providers: Vec<ProviderStatus>) -> StatusResult {
         StatusResult {
             now: now(),
+            prioritized: None,
+            priority_state: None,
             providers,
             reset_advice: vec![],
         }
@@ -808,6 +815,7 @@ mod tests {
     fn the_marks_follow_the_menu_bar_order_and_leave_out_what_is_off() {
         let (mut res, forecasts) = real_day();
         res.providers.reverse();
+        res.prioritized = Some("antigravity".into());
         let v = view(&Ok(res), &forecasts, &TimeZone::UTC);
         let brands: Vec<_> = v.marks.iter().map(|m| m.brand).collect();
         assert_eq!(brands, [Brand::Claude, Brand::Codex, Brand::Antigravity]);
@@ -820,12 +828,29 @@ mod tests {
         assert_eq!(brands, [Brand::Codex]);
     }
 
+    fn names(s: &StatusResult) -> String {
+        let names: Vec<_> = s.providers.iter().map(|p| p.provider.as_str()).collect();
+        names.join(" ")
+    }
+
+    #[test]
+    fn priority_beats_heat_until_switched_off() {
+        let (mut res, forecasts) = real_day();
+        res.providers[1].quotas[0].accounts[0].used_pct = 100.0;
+        res.providers[2].state = "stale".into();
+        res.prioritized = Some("codex".into());
+        best_first(&mut res, &forecasts);
+        assert_eq!(names(&res), "codex claude antigravity");
+        res.prioritized = Some("antigravity".into());
+        best_first(&mut res, &forecasts);
+        assert_eq!(names(&res), "antigravity claude codex");
+        res.prioritized = None;
+        best_first(&mut res, &forecasts);
+        assert_eq!(names(&res), "claude codex antigravity");
+    }
+
     #[test]
     fn providers_that_last_come_first() {
-        let names = |s: &StatusResult| {
-            let names: Vec<_> = s.providers.iter().map(|p| p.provider.clone()).collect();
-            names.join(" ")
-        };
         let runs_out = |p, q| forecast(p, q, "", Some("2026-12-21T10:58:00Z"));
         // Work goes to the first two first, but only the last one is likely to last.
         let (mut res, _) = real_day();

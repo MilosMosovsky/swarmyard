@@ -8,9 +8,9 @@ use serde::Serialize;
 use swarmyard::config::{self, Config};
 use swarmyard::forecast::Forecast;
 use swarmyard::modes::{self, Active, By};
-use swarmyard::profiles;
 use swarmyard::server::StatusResult;
 use swarmyard::store::{Store, StoreError, Tx, default_db_path};
+use swarmyard::{priority, profiles};
 use tauri::AppHandle;
 
 const WATCH_KEY: &str = "watch";
@@ -151,6 +151,29 @@ pub fn set(app: &AppHandle, mode: &str, minutes: Option<u32>) -> Result<(), Stri
 /// Back to the user's own settings.
 pub fn end(app: &AppHandle) -> Result<(), String> {
     save(app, None)
+}
+
+pub fn set_priority(app: &AppHandle, provider: Option<String>) -> Result<(), String> {
+    save_priority(&database()?, &settings()?, provider)?;
+    tray::reread(app);
+    Ok(())
+}
+
+fn save_priority(store: &Store, cfg: &Config, provider: Option<String>) -> Result<(), String> {
+    if let Some(name) = &provider
+        && !cfg.enabled(name)
+    {
+        return Err(format!(
+            "Can’t prioritize {name}. This provider isn’t available."
+        ));
+    }
+    let active = provider.map(|provider| priority::Active {
+        provider,
+        since: Timestamp::now(),
+    });
+    store
+        .write_tx(|tx| priority::store(tx, active.as_ref()))
+        .map_err(|e| e.to_string())
 }
 
 /// Another hour of Burn, up to the longest time it may take.
@@ -353,6 +376,22 @@ mod tests {
         assert_eq!(switched("ultra", "ultra", None, By::User), None);
         let on = switched("ultra", "power", None, By::App).unwrap();
         assert_eq!((on.mode.as_str(), on.by), ("power", By::App));
+    }
+
+    #[test]
+    fn priority_can_move_or_be_cleared_but_an_unknown_provider_leaves_it_alone() {
+        let store = Store::open_memory().unwrap();
+        let cfg = Config::from_yaml(swarmyard::config::DEFAULT_YAML, "default").unwrap();
+        let set = |name: &str| save_priority(&store, &cfg, Some(name.into()));
+        let current = || store.view(priority::stored).unwrap().map(|a| a.provider);
+        set("codex").unwrap();
+        assert_eq!(current().as_deref(), Some("codex"));
+        assert!(set("unknown").is_err());
+        assert_eq!(current().as_deref(), Some("codex"));
+        set("claude").unwrap();
+        assert_eq!(current().as_deref(), Some("claude"));
+        save_priority(&store, &cfg, None).unwrap();
+        assert_eq!(current(), None);
     }
 
     #[test]

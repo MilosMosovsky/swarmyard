@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.19
+
+### Added
+
+- **Provider priority.** Click a star in the main window to use that provider first until it reaches your reserve. Named models and providers take precedence. Click again to turn priority off.
+
 ## 0.2.18
 
 ### Changed

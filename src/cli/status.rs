@@ -1,6 +1,6 @@
 //! `swarmyard status [--json]` command: print pools, pace lines, credits, and reset advice.
 
-use crate::cli::{CliEnv, CliError, Flag, parse_flags, resolve_default_db_path};
+use crate::cli::{CliEnv, CliError, Flag, parse_flags};
 use crate::forecast::{self, Forecast};
 use crate::provider::Credit;
 use crate::server::{self, StatusResult};
@@ -42,12 +42,7 @@ pub(crate) fn load_status_with_env(env: &CliEnv) -> Result<StatusResult, CliErro
 
 fn load_with_store(env: &CliEnv) -> Result<(StatusResult, Store), CliError> {
     let cfg = env.load_config()?;
-    let db = if env.db_path.as_os_str().is_empty() {
-        resolve_default_db_path()
-    } else {
-        env.db_path.clone()
-    };
-    let store = Store::open_read_only_or_empty(&db)?;
+    let store = Store::open_read_only_or_empty(env.database())?;
     let deps = env.server_deps(server::fixed_config(cfg), store.clone());
     let status = server::status(&deps).map_err(|e| CliError::Message(format!("status: {e}")))?;
     Ok((status, store))
@@ -94,6 +89,13 @@ pub fn format_status(res: &StatusResult, stdout: &mut dyn Write) -> std::io::Res
     let tz = TimeZone::system();
     for p in &res.providers {
         let mut line = format!("{}: {}", p.provider, p.state);
+        if res.prioritized.as_deref() == Some(&p.provider) {
+            line.push_str(match res.priority_state {
+                Some(server::plan::PriorityState::Unavailable) => " (priority paused)",
+                Some(server::plan::PriorityState::Spent) => " (prioritized, quota used)",
+                _ => " (prioritized)",
+            });
+        }
         if !p.reason.is_empty() {
             line.push_str(&format!(" ({})", p.reason));
         }
@@ -240,6 +242,8 @@ mod tests {
         let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
         let res = StatusResult {
             now,
+            prioritized: Some("codex".into()),
+            priority_state: None,
             providers: vec![ProviderStatus {
                 provider: "codex".to_string(),
                 state: "fresh".to_string(),
@@ -278,7 +282,7 @@ mod tests {
         let mut out = Vec::new();
         format_status(&res, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("codex: fresh, read "));
+        assert!(text.contains("codex: fresh (prioritized), read "));
         assert!(text.contains("weekly (target 100%, pending 1.5): +5.2 vs pace, ahead until "));
         assert!(text.contains("used 80.0%, line 74.8%, resets "));
         assert!(text.contains("credit credit-1: available, expires "));

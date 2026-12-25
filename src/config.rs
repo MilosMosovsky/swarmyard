@@ -558,6 +558,8 @@ pub struct Config {
     /// A lower mode is on: each model thinks a step less.
     #[serde(skip)]
     think_less: bool,
+    #[serde(skip)]
+    pub(crate) prioritized: Option<String>,
     /// Settings in the file that this version does not know.
     #[serde(skip)]
     unknown: Vec<String>,
@@ -1176,6 +1178,7 @@ impl Config {
             advisor_legacy_no_last_resort,
             missing: BTreeSet::new(),
             think_less: false,
+            prioritized: None,
             unknown,
         };
 
@@ -1978,6 +1981,12 @@ impl Config {
     /// chosen ones all need a missing CLI, the closest level that has others steps in:
     /// the same or a higher one first, then the strongest below.
     pub fn cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
+        let cell = self.installed_cell(kind, difficulty)?;
+        let by_level = cell.stand_in || self.custom_cell(kind, difficulty).is_none();
+        Ok(crate::priority::raise(self, cell, by_level))
+    }
+
+    fn installed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let mut cell = self.listed_cell(kind, difficulty)?;
         if cell.entries.is_empty() {
             return Ok(cell);
@@ -2035,11 +2044,15 @@ impl Config {
                 "no model in the light level is installed".into(),
             ));
         }
-        Ok(Cell {
-            key: format!("cheapest/{kind}/{difficulty}"),
-            entries,
-            stand_in: false,
-        })
+        Ok(crate::priority::raise(
+            self,
+            Cell {
+                key: format!("cheapest/{kind}/{difficulty}"),
+                entries,
+                stand_in: false,
+            },
+            true,
+        ))
     }
 
     pub(crate) fn provider_cell(
@@ -2076,6 +2089,16 @@ impl Config {
         )))
     }
 
+    /// The user's own list for a kind, and the difficulty it is written under.
+    fn custom_cell<'a>(&self, kind: &str, difficulty: &'a str) -> Option<(&'a str, &[Entry])> {
+        let map = self.cells.get(kind)?;
+        if let Some(entries) = map.get(difficulty) {
+            return Some((difficulty, entries));
+        }
+        map.get(DEFAULT_DIFFICULTY)
+            .map(|entries| (DEFAULT_DIFFICULTY, entries.as_slice()))
+    }
+
     /// The models for one kind of step as the settings list them.
     fn listed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let by_diff = self.cells.get(kind);
@@ -2092,21 +2115,12 @@ impl Config {
                 DIFFICULTIES.join(", ")
             )));
         }
-        if let Some(map) = by_diff {
-            if let Some(entries) = map.get(difficulty) {
-                return Ok(Cell {
-                    key: cell_key(kind, difficulty),
-                    stand_in: false,
-                    entries: self.resolve_cell_entries(entries, difficulty),
-                });
-            }
-            if let Some(entries) = map.get(DEFAULT_DIFFICULTY) {
-                return Ok(Cell {
-                    key: cell_key(kind, DEFAULT_DIFFICULTY),
-                    stand_in: false,
-                    entries: self.resolve_cell_entries(entries, difficulty),
-                });
-            }
+        if let Some((key, entries)) = self.custom_cell(kind, difficulty) {
+            return Ok(Cell {
+                key: cell_key(kind, key),
+                stand_in: false,
+                entries: self.resolve_cell_entries(entries, difficulty),
+            });
         }
         if min_tier.is_none() {
             return Err(ConfigError::Message(format!(
@@ -2335,6 +2349,10 @@ impl Config {
                 .providers
                 .get(provider)
                 .is_some_and(|p| p.enabled.unwrap_or(false))
+    }
+
+    pub fn prioritized(&self) -> Option<&str> {
+        self.prioritized.as_deref().filter(|p| self.enabled(p))
     }
 
     /// Whether the provider's CLI is on this Mac. True for settings nobody looked it up for.

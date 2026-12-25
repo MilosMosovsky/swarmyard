@@ -256,6 +256,21 @@ fn a_blocked_agent_retry_keeps_the_workers_failure() {
 }
 
 #[test]
+fn an_agent_uses_the_prioritized_provider_unless_a_provider_was_requested() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    {
+        let mut cfg = env.config.lock().unwrap();
+        *cfg = crate::priority::applied(&cfg, "claude");
+    }
+    env.read(fresh("claude", t0(), 10.0, 80.0));
+    for (choice, model) in [("best", "sonnet"), ("cheapest", "haiku"), ("codex", "sol")] {
+        let view = finish(&env, env.begin_agent(choice));
+        assert_eq!(view.state, SwarmState::Done, "{}", view.why);
+        assert_eq!(view.tasks[0].model, model);
+    }
+}
+
+#[test]
 fn cheapest_agent_stays_light_when_all_light_models_are_ahead_of_pace() {
     let env = TestEnv::new(|_, _| end("done"));
     // The other provider is under pace, but only has stronger models here.

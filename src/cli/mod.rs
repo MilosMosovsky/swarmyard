@@ -66,20 +66,31 @@ pub struct CliEnv {
     pub missing: MissingSource,
 }
 
-fn mode_in(db: &Path, now: &Arc<dyn Fn() -> Timestamp + Send + Sync>) -> Option<String> {
-    let default = || resolve_default_db_path();
-    let db = if db.as_os_str().is_empty() {
-        default()
-    } else {
-        db.to_path_buf()
-    };
-    crate::modes::now_on(&db, now())
+#[derive(Default, PartialEq, Eq)]
+struct Switches {
+    mode: Option<String>,
+    priority: Option<String>,
 }
 
-fn with_mode(own: Config, mode: Option<String>) -> Config {
-    match mode {
-        Some(mode) => crate::modes::applied(&own, &mode),
-        None => own,
+impl Switches {
+    fn read(db: &Path, now: Timestamp) -> Self {
+        crate::modes::read_state(db, |tx| {
+            Ok(Self {
+                mode: crate::modes::current(tx, now)?,
+                priority: crate::priority::current(tx)?,
+            })
+        })
+        .unwrap_or_default()
+    }
+
+    fn apply(&self, mut cfg: Config) -> Config {
+        if let Some(mode) = &self.mode {
+            cfg = crate::modes::applied(&cfg, mode);
+        }
+        if let Some(provider) = &self.priority {
+            cfg = crate::priority::applied(&cfg, provider);
+        }
+        cfg
     }
 }
 
@@ -142,12 +153,16 @@ impl CliEnv {
         let adapters: Vec<&str> = self.readers.keys().map(String::as_str).collect();
         cfg.require_adapters(&adapters)
             .map_err(|e| CliError::Message(format!("config {}: {e}", path.display())))?;
-        Ok(with_mode(cfg.with_missing((self.missing)()), self.mode()))
+        let switches = Switches::read(&self.database(), (self.now)());
+        Ok(switches.apply(cfg.with_missing((self.missing)())))
     }
 
-    /// The mode that is on now, over the settings.
-    fn mode(&self) -> Option<String> {
-        mode_in(&self.db_path, &self.now)
+    fn database(&self) -> PathBuf {
+        if self.db_path.as_os_str().is_empty() {
+            resolve_default_db_path()
+        } else {
+            self.db_path.clone()
+        }
     }
 
     /// The settings for a process that outlives an edit of the file, or a CLI being
@@ -166,36 +181,30 @@ impl CliEnv {
             Ok(cfg)
         });
         let missing = Arc::clone(&self.missing);
-        let (db, now) = (self.db_path.clone(), Arc::clone(&self.now));
-        // The file's settings with the mode, and the ones last made from them.
-        type Made = (Arc<Config>, Option<String>, Arc<Config>);
+        let (db, now) = (self.database(), Arc::clone(&self.now));
+        type Made = (Arc<Config>, Switches, Arc<Config>);
         let last: Mutex<Option<Made>> = Mutex::new(None);
         Arc::new(move || {
             let (file, missing) = (reloader.get()?, missing());
-            let mode = mode_in(&db, &now);
+            let switches = Switches::read(&db, now());
             let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((of, with, cfg)) = last.as_ref()
                 && Arc::ptr_eq(of, &file)
-                && *with == mode
+                && *with == switches
                 && *cfg.missing() == missing
             {
                 return Ok(Arc::clone(cfg));
             }
             let own = Config::clone(&file).with_missing(missing);
-            let cfg = Arc::new(with_mode(own, mode.clone()));
-            *last = Some((file, mode, Arc::clone(&cfg)));
+            let cfg = Arc::new(switches.apply(own));
+            *last = Some((file, switches, Arc::clone(&cfg)));
             Ok(cfg)
         })
     }
 
     pub fn open(&self) -> Result<(Config, Store), CliError> {
         let cfg = self.load_config()?;
-        let db = if self.db_path.as_os_str().is_empty() {
-            resolve_default_db_path()
-        } else {
-            self.db_path.clone()
-        };
-        let st = Store::open(&db)?;
+        let st = Store::open(self.database())?;
         Ok((cfg, st))
     }
 
@@ -210,16 +219,8 @@ impl CliEnv {
         } else {
             ToolMode::Full
         };
-        let db_path = if self.db_path.as_os_str().is_empty() {
-            resolve_default_db_path()
-        } else {
-            self.db_path.clone()
-        };
-        let config_path = if self.config_path.as_os_str().is_empty() {
-            resolve_default_config_path()
-        } else {
-            self.config_path.clone()
-        };
+        let db_path = self.database();
+        let config_path = self.config_file();
 
         let state_dir = db_path.parent().map(std::path::Path::to_path_buf);
 
@@ -245,18 +246,8 @@ impl CliEnv {
 
     pub fn runner(&mut self) -> Result<Runner, CliError> {
         let binary = executable_path()?;
-        let db_raw = if self.db_path.as_os_str().is_empty() {
-            resolve_default_db_path()
-        } else {
-            self.db_path.clone()
-        };
-        let cfg_raw = if self.config_path.as_os_str().is_empty() {
-            resolve_default_config_path()
-        } else {
-            self.config_path.clone()
-        };
-        let db_path = abs_path(&db_raw)?;
-        let config_path = abs_path(&cfg_raw)?;
+        let db_path = abs_path(&self.database())?;
+        let config_path = abs_path(&self.config_file())?;
 
         let stdin = std::mem::replace(&mut self.stdin, Box::new(io::empty()));
         let stdout = std::mem::replace(&mut self.stdout, Box::new(io::sink()));
@@ -277,17 +268,7 @@ impl CliEnv {
     }
 
     pub fn start_advisor(&self, job_id: &str) -> Result<(), String> {
-        let db_path = if self.db_path.as_os_str().is_empty() {
-            resolve_default_db_path()
-        } else {
-            self.db_path.clone()
-        };
-        let config_path = if self.config_path.as_os_str().is_empty() {
-            resolve_default_config_path()
-        } else {
-            self.config_path.clone()
-        };
-        advisor::start_advisor_process(&db_path, &config_path, job_id)
+        advisor::start_advisor_process(&self.database(), &self.config_file(), job_id)
     }
 
     pub(crate) fn restore_outputs(
@@ -843,8 +824,33 @@ mod tests {
         assert_eq!(env.load_config().unwrap().swarm.limits.agents, 32);
         assert!(Arc::ptr_eq(&burning, &source().unwrap()));
 
+        let priority = crate::priority::Active {
+            provider: "codex".into(),
+            since,
+        };
+        store
+            .write_tx(|tx| crate::priority::store(tx, Some(&priority)))
+            .unwrap();
+        let active = source().unwrap();
+        assert_eq!(active.prioritized(), Some("codex"));
+        assert_eq!(active.swarm.limits.agents, 32);
+        assert_eq!(env.load_config().unwrap(), *active);
+        assert_eq!(
+            serde_json::to_value(active.as_ref()).unwrap(),
+            serde_json::to_value(burning.as_ref()).unwrap()
+        );
+
         *time.lock().unwrap() = until;
+        assert_eq!(source().unwrap().prioritized(), Some("codex"));
+        store
+            .write_tx(|tx| crate::priority::store(tx, None))
+            .unwrap();
         assert_eq!(source().unwrap(), own);
         assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), yaml);
+        let injected = format!("{yaml}\nprioritized: codex\n");
+        assert_eq!(
+            Config::from_yaml(&injected, "test").unwrap().prioritized(),
+            None
+        );
     }
 }

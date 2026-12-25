@@ -342,6 +342,8 @@ mod tests {
             let resets_at = now.checked_add(SignedDuration::from_hours(120)).unwrap();
             let status = StatusResult {
                 now,
+                prioritized: None,
+                priority_state: None,
                 providers: vec![ProviderStatus {
                     provider: "codex".into(),
                     state: "fresh".into(),

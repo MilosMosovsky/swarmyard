@@ -113,7 +113,7 @@ pub fn all_of(status: &StatusResult, forecasts: &[Forecast]) -> Option<Together>
         .fold(f64::INFINITY, f64::min);
     Some(Together {
         ahead: ahead / tanks.len() as f64,
-        hours_left: (rate > TINY).then(|| left / rate * 24.0),
+        hours_left: (rate > TINY).then_some(left / rate * 24.0),
         room: first_gap(faster).is_none(),
         next_reset: at(next_reset)?,
         gap: first_gap(tanks).and_then(|(from, until)| {
@@ -269,6 +269,8 @@ mod tests {
             .collect();
         let status = StatusResult {
             now: now(),
+            prioritized: None,
+            priority_state: None,
             providers,
             reset_advice: vec![],
         };
