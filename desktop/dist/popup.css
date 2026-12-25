@@ -274,9 +274,21 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
 }
 .sky.short .landscape { width: 112px; }
 
-/* A provider: name and use, the bar, and what comes of it. The row is one button. */
+/* A provider: the star sits beside the button that opens the details. */
 .usage, .activity { padding: 2px 0; }
 .usage h2 { font: inherit; letter-spacing: 0; }
+.usage > h2, .usage > .name { position: relative; }
+.usage .star {
+  position: absolute;
+  top: 4px;
+  right: -5px;
+  width: 28px;
+  height: 28px;
+}
+.usage .star .glyph { width: 17px; height: 17px; }
+.usage .star:focus-visible { outline-offset: -2px; }
+.usage > .name:has(.star), .provider:has(+ .star) .provider-title { padding-right: 28px; }
+.usage .first { white-space: normal; text-wrap: balance; line-height: 15px; letter-spacing: -.2px; }
 .provider {
   display: block;
   width: calc(100% + 18px);
@@ -288,6 +300,8 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
   font-weight: 400;
 }
 .provider.row { display: flex; padding-block: 8px; }
+.provider-title { flex-wrap: wrap; row-gap: 4px; }
+.provider-title > :last-child { flex: 1 1 min-content; }
 .provider:focus-visible { outline-offset: -2px; }
 .provider .logo { width: 18px; height: 18px; }
 .provider .title { font-size: 14px; font-weight: 680; letter-spacing: -.35px; }
@@ -305,7 +319,7 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
   letter-spacing: -.2px;
   white-space: nowrap;
 }
-.provider .forecast { flex: 1; color: var(--tone); }
+.provider .forecast { flex: 1; flex-wrap: wrap; color: var(--tone); }
 .provider .forecast .glyph { width: 14px; height: 14px; color: inherit; }
 .provider .forecast .seal { width: 16px; height: 16px; stroke: none; }
 .seal circle { fill: var(--tone); }
@@ -330,7 +344,7 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
 .usage > .name { padding: 8px 0; }
 
 /* The last day in steps of two hours. What lies above the level is too fast to last. */
-.provider .spark { flex: none; width: 64px; height: 18px; margin-right: 4px; stroke: none; }
+.provider .spark { flex: 0 1 64px; width: 40px; height: 18px; margin-right: 4px; stroke: none; }
 .chart .use { fill: var(--calm); }
 .chart .over { fill: var(--tone); }
 .chart .none { fill: var(--calm); opacity: .7; }

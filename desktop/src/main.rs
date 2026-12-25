@@ -68,6 +68,7 @@ fn main() {
             commands::offer_accept,
             commands::offer_close,
             commands::set_mode,
+            commands::set_priority,
             commands::extend_burn,
             commands::end_mode,
             commands::set_mode_choice,

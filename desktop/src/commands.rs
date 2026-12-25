@@ -192,6 +192,11 @@ pub fn set_mode(app: AppHandle, mode: String, minutes: Option<u32>) -> Result<()
 }
 
 #[tauri::command(async)]
+pub fn set_priority(app: AppHandle, provider: Option<String>) -> Result<(), String> {
+    mode_control::set_priority(&app, provider)
+}
+
+#[tauri::command(async)]
 pub fn extend_burn(app: AppHandle) -> Result<(), String> {
     mode_control::extend(&app)
 }

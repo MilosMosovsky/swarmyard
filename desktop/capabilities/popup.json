@@ -19,6 +19,7 @@
     "allow-clear-usage",
     "allow-export-usage",
     "allow-set-mode",
+    "allow-set-priority",
     "allow-extend-burn",
     "allow-end-mode",
     "allow-set-mode-choice",
