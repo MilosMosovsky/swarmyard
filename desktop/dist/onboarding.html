@@ -10,9 +10,11 @@
   <script defer src="shared.js"></script>
   <script defer src="onboarding.js"></script>
 </head>
-<body>
+<body class="onboarding">
   <header data-tauri-drag-region>
-    <button id="later">Set up later</button>
+    <span class="mark" aria-hidden="true"></span>
+    <strong>Swarmyard</strong>
+    <span id="where"></span>
   </header>
   <main>
     <div id="content"></div>
@@ -20,7 +22,7 @@
   <div id="problem" role="alert" hidden></div>
   <footer>
     <button id="back" hidden>Back</button>
-    <span id="where"></span>
+    <button id="recheck" hidden>Check again</button>
     <button id="next" class="primary">Continue</button>
   </footer>
   <div id="announce" role="status"></div>

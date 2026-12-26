@@ -8,6 +8,7 @@ const reduce = matchMedia('(prefers-reduced-motion: reduce)');
 let entries = new Map();
 let expandedUntil = 0;
 let hovering = false;
+let confirmingOff = false;
 let hoverTimer, deadline;
 let received = false;
 // The card about coding agents that are not set up, and how far setting up is.
@@ -99,7 +100,36 @@ async function closeSetup() {
   if (setup) await invoke('setup_close', { key: setup.clis.length ? setup.key : null });
   setup = null;
   setupStep = 'asked';
+  setupError = '';
   refresh();
+}
+
+function closeAction(click, name = 'Close') {
+  const close = action('close', click);
+  close.setAttribute('aria-label', name);
+  close.append(icon('cross'));
+  return close;
+}
+
+function nudge(title, body, close) {
+  const header = el('header');
+  header.append(group('brand', el('span', 'mark'), 'Swarmyard'));
+  if (close) header.append(close);
+  const section = el('section', 'notice');
+  section.append(header, el('h2', '', title), body);
+  return section;
+}
+
+function choice(classes, text, click) {
+  const button = action(classes, click);
+  button.textContent = text;
+  return button;
+}
+
+function failure(text) {
+  const error = el('p', 'danger', text);
+  error.setAttribute('role', 'alert');
+  return error;
 }
 
 function setupSection() {
@@ -110,37 +140,28 @@ function setupSection() {
   const done = setupStep === 'done';
   const running = setupStep === 'running';
   const title = done ? (yours.length ? 'Almost ready' : 'Swarmyard is ready')
-    : fresh ? 'Set up Swarmyard'
-    : open.length ? 'Swarmyard’s setup is out of date' : 'Swarmyard needs you';
-  const close = action('close', closeSetup);
-  close.setAttribute('aria-label', 'Close');
-  close.append(icon('cross'));
-  const header = el('header');
-  const head = group('goal', el('span', 'mark'), group('copy', el('span', 'title', title)));
-  header.append(head);
-  if (!running) header.append(close);
+    : fresh ? 'Connect your coding apps'
+    : open.length ? 'Update your coding apps' : 'Swarmyard needs your help';
   const body = group('setup');
-  if (done) body.append(el('p', '', 'Close your open sessions and start them again. Then end a request with “just swarm it”.'));
-  else if (fresh) body.append(el('p', '', names(clis) + (clis.length > 1 ? ' don’t' : ' doesn’t') + ' know Swarmyard yet, so swarms can’t start.'));
+  if (done) body.append(el('p', '', 'Restart your open sessions. Then end a request with “just swarm it”.'));
+  else if (fresh) body.append(el('p', '', 'Connect ' + names(clis) + ' to start a swarm.'));
   else if (open.length) body.append(el('p', '', names(open) + (open.length > 1 ? ' need' : ' needs') + ' an update to work with this version.'));
-  for (const cli of yours) if (cli.reason) body.append(el('p', '', hosts[cli.cli].name + ': ' + cli.reason));
-  if (setupError) body.append(el('p', 'danger', setupError));
+  for (const cli of yours) if (cli.reason) body.append(el('p', '', hosts[cli.cli].name + ' — ' + cli.reason));
+  if (setupError) body.append(failure(setupError));
   const buttons = group('buttons');
   if (!done && open.length) {
-    const go = action('primary', runSetup);
+    const label = running ? 'Setting up…' : setupStep === 'failed' ? 'Try again' : fresh ? 'Connect apps' : 'Update';
+    const go = choice('primary', label, runSetup);
     go.disabled = running;
-    if (running) go.append(el('span', 'ring'));
-    go.append(running ? 'Setting up…' : setupStep === 'failed' ? 'Try again' : fresh ? 'Set up' : 'Update');
+    if (running) go.prepend(el('span', 'ring'));
     buttons.append(go);
   }
-  if (done) buttons.append(Object.assign(action('primary', closeSetup), { textContent: 'Got it' }));
+  if (done) buttons.append(choice('primary', 'Got it', closeSetup));
   if (!running && (!done || yours.length)) {
-    buttons.append(Object.assign(action('link', () => invoke('setup_open')), { textContent: open.length ? 'What changes?' : 'Open Swarmyard' }));
+    buttons.append(choice('secondary', fresh || !open.length ? 'Open setup' : 'What changes?', () => invoke('setup_open')));
   }
   body.append(buttons);
-  const section = el('section');
-  section.append(header, body);
-  return section;
+  return nudge(title, body, !running && closeAction(closeSetup));
 }
 
 function acceptOffer(next) {
@@ -199,31 +220,21 @@ function offerSection() {
   const done = offerStep === 'done';
   const running = offerStep === 'running';
   const news = isNews(offer);
-  const header = el('header');
-  header.append(group('goal', providerLogo(offer.provider), group('copy',
-    el('span', 'title', done ? offer.name + ' is in use' : offer.known && !news ? 'Suggested switch: ' + offer.name : offer.company + ' released ' + offer.name.replace(/ (?=\d)/g, '\u00a0')))));
-  if (!running) {
-    const close = action('close', () => closeOffer(false));
-    close.setAttribute('aria-label', done || news ? 'Close' : 'Ask me later');
-    close.append(icon('cross'));
-    header.append(close);
-  }
-  const body = group('setup');
-  body.append(el('p', '', done ? 'New work uses it from now on. Undo is in Config.' : offer.why));
+  const title = done ? offer.name + ' is in use' : offer.known && !news ? 'Switch to ' + offer.name + '?'
+    : offer.company + ' released ' + offer.name;
+  const body = group('setup', el('p', '', done ? 'New work uses it from now on. Undo is in Config.' : offer.why));
   if (!done) body.append(...replaced(offer.changes));
-  if (offerError) body.append(el('p', 'danger', offerError));
+  if (offerError) body.append(failure(offerError));
   const buttons = group('buttons');
-  if (done || news) buttons.append(Object.assign(action('primary', () => closeOffer(false)), { textContent: 'Got it' }));
+  if (done || news) buttons.append(choice('primary', 'Got it', () => closeOffer(false)));
   else {
-    const yes = Object.assign(action('primary', adopt), { textContent: running ? 'Switching…' : 'Switch' });
-    const no = Object.assign(action('link', () => closeOffer(true)), { textContent: 'No, keep mine' });
+    const yes = choice('primary', running ? 'Switching…' : 'Switch', adopt);
+    const no = choice('secondary', 'No, keep mine', () => closeOffer(true));
     yes.disabled = no.disabled = running;
     buttons.append(yes, no);
   }
   body.append(buttons);
-  const section = el('section');
-  section.append(header, body);
-  return section;
+  return nudge(title, body, !running && closeAction(() => closeOffer(false), done || news ? 'Close' : 'Ask me later'));
 }
 
 function acceptModes(next) {
@@ -253,59 +264,51 @@ async function answer(id, yes) {
 
 const strong = (text, tone) => el('b', tone, text);
 
-// The sign, the title, the words, and the answers: yes, no. Without a yes it
-// goes by itself.
 function noticeWords(notice) {
   const { wish, gap, hours_left: hours } = notice;
-  const room = ['There is room again: ', strong(finite(hours) && hours <= 336 ? inHours(hours * 3600000) + ' left' : 'more than 2 weeks', 'fine'), ' at this rate.'];
+  const room = ['At this rate your plans will last ', strong(finite(hours) && hours <= 336 ? inHours(hours * 3600000) : 'more than 2 weeks', 'fine'), '.'];
   const from = Date.parse(gap?.from);
-  const runsOut = verb => ['At this rate all your AI ' + verb + ' ', strong(when(from)), ', ',
-    strong(inHours(Date.parse(gap?.until) - from) + ' before the first reset.', 'warm')];
+  const until = Date.parse(gap?.until);
+  const runsOut = verb => finite(from) && finite(until)
+    ? ['At this rate all your plans ' + verb + ' ', strong(when(from)), ', ',
+      strong(inHours(until - from) + ' before the first reset.', 'warm')]
+    : ['A lighter mode can help your plans last until the next reset.'];
   const save = wish?.why === 'save';
   const to = modeName(wish?.to || notice.to);
   if (notice.kind === 'suggest') {
-    if (save) return [[icon('wait'), 'warm'], 'Switch to ' + to + ' for now?', runsOut('runs out'), 'Switch to ' + to, 'Not now'];
-    if (wish.why === 'room') return [[icon('home')], 'Back to ' + to + '?', room, 'Switch back', 'Stay on ' + modeName(notice.from)];
-    return [[icon('up')], 'Your plans have room for ' + to, ['It uses stronger models and bigger swarms than your own setting.'], 'Switch to ' + to, 'Keep mine'];
+    if (save) return ['Switch to ' + to + ' for now?', runsOut('run out'), 'Switch to ' + to, 'Not now'];
+    if (wish.why === 'room') return ['Back to ' + to + '?', room, 'Switch back', 'Stay on ' + modeName(notice.from)];
+    return ['Room for ' + to, [to + ' uses stronger models and larger swarms. It uses quota faster.'],
+      'Switch to ' + to, 'Keep ' + modeName(notice.from)];
   }
-  if (notice.kind === 'switched') return [[icon('swap')], 'Switched to ' + to, save ? runsOut('would run out') : room, 'Undo', 'OK'];
-  if (notice.kind === 'burn_ended') return [[flame(), 'over', 'check'], 'Burn has ended', ['Back to ', strong(to + '.')]];
+  if (notice.kind === 'switched') return ['Switched to ' + to, save ? runsOut('would run out') : room, 'Undo', 'OK'];
+  if (notice.kind === 'burn_ended') return ['Burn has ended', ['New agents will use ' + to + ' again.']];
   const { name, stand } = notice;
   const limit = Date.parse(notice.limit_at);
   const reset = Date.parse(notice.resets_at);
   const resets = reset > now ? [' Resets in ', strong(inHours(reset - now) + '.')] : [];
-  const logo = (tone, symbol) => [providerLogo(notice.provider), tone, symbol];
-  if (stand === 'lasts') return [logo('fine', 'check'), name + ' lasts again', reset > now
+  if (stand === 'lasts') return [name + ' lasts again', reset > now
     ? ['It should last until the reset in ', strong(inHours(reset - now) + '.', 'fine')] : ['It should last until the reset.']];
-  if (stand === 'at_limit') return [logo('hot', 'cross'), name + ' is at its limit', ['Nothing is left for now.', ...resets]];
-  return [logo('warm', 'wait'), name + ' is likely to run out', [...limit > now
-    ? ['Limit likely ', strong(when(limit) + ', in ' + inHours(limit - now) + '.', 'warm')] : ['It is used faster than it lasts.'], ...resets]];
+  if (stand === 'at_limit') return [name + ' is at its limit', ['Nothing is left for now.', ...resets]];
+  return [name + ' is likely to run out', [...limit > now
+    ? ['Limit likely ', strong(when(limit) + ', in ' + inHours(limit - now) + '.', 'warm')] : ['Usage is faster than the plan allows.'], ...resets]];
 }
 
 function noticeSection(notice) {
-  const [[mark, tone = 'fine', badge], title, words, yes, no] = noticeWords(notice);
-  const close = action('close', () => answer(notice.id, false));
-  close.setAttribute('aria-label', 'Close');
-  close.append(icon('cross'));
-  const sign = group('sign ' + tone, mark);
-  if (badge) sign.append(group('badge', icon(badge)));
-  const header = el('header');
-  header.append(group('goal', sign, group('copy', el('span', 'title', title))), close);
+  const [title, words, yes, no] = noticeWords(notice);
+  const dismiss = () => answer(notice.id, false);
+  const accept = () => answer(notice.id, true);
   const text = el('p');
   text.append(...words);
   const body = group('setup', text);
-  if (noticeError) body.append(el('p', 'danger', noticeError));
-  if (yes) {
-    const on = (classes, text, value) => Object.assign(action(classes, () => answer(notice.id, value)), { textContent: text });
-    if (notice.kind === 'switched') {
-      const undo = on('link undo', yes, true);
-      undo.prepend(icon('undo'));
-      body.append(group('buttons', on('primary', no, false), undo));
-    } else body.append(group('buttons', on('primary', yes, true), on('link', no, false)));
-  }
-  const section = el('section', 'notice');
-  section.append(header, body);
-  return section;
+  if (noticeError) body.append(failure(noticeError));
+  if (notice.kind === 'switched') {
+    const undo = choice('secondary', yes, accept);
+    undo.prepend(icon('undo'));
+    body.append(group('buttons', choice('primary', no, dismiss), undo));
+  } else if (yes) body.append(group('buttons', choice('primary', yes, accept), choice('secondary', no, dismiss)));
+  else body.append(group('buttons', choice('secondary', 'Got it', dismiss)));
+  return nudge(title, body, closeAction(dismiss));
 }
 
 async function changeBurn(command) {
@@ -318,17 +321,22 @@ async function changeBurn(command) {
   refresh();
 }
 
-function burnSection(left) {
-  const title = el('span', 'title', 'Burn · ');
-  title.append(el('span', 'burn-time', inHours(left) + ' left'));
-  const header = el('header');
-  header.append(group('goal', group('sign', flame()), group('copy', title)));
+function shortTime(time) {
+  return weekday.format(time) + ' ' + clock.format(time);
+}
+
+function burnSection(left, alone) {
   const body = group('setup', el('p', '', burnText));
-  if (noticeError && !notices.length) body.append(el('p', 'danger', noticeError));
-  const button = (classes, text, command) => Object.assign(action(classes, () => changeBurn(command)), { textContent: text });
-  body.append(group('buttons', button('burn-button', '+1 hour', 'extend_burn'), button('link', 'Turn off', 'end_mode')));
-  const section = el('section', 'notice');
-  section.append(header, body);
+  if (noticeError && !notices.length) body.append(failure(noticeError));
+  body.append(group('buttons', choice('primary', 'Add 1 hour', () => changeBurn('extend_burn')),
+    choice('secondary', 'Turn off', () => changeBurn('end_mode'))));
+  const collapse = alone && closeAction(() => {
+    clearTimeout(hoverTimer);
+    expandedUntil = 0;
+    present(pill([], left));
+  }, 'Collapse Burn timer');
+  const section = nudge('Burn ends ' + shortTime(now + left), body, collapse);
+  section.querySelector('h2').title = inHours(left) + ' left';
   return section;
 }
 
@@ -336,6 +344,7 @@ function burnSection(left) {
 // keeps sending them, even after the last group has hidden the window.
 function refresh() {
   clearTimeout(deadline);
+  if (confirmingOff) return;
   const time = Date.now();
   const visible = [];
   let until = Infinity;
@@ -364,7 +373,7 @@ function refresh() {
   }
   // What asks stays until it is answered; folded work is one line below it.
   const asks = setup ? setupSection() : notice ? noticeSection(notice) : offer ? offerSection() : null;
-  const burns = burn ? [burnSection(burn)] : [];
+  const burns = burn ? [burnSection(burn, !asks && !visible.length)] : [];
   present(asks ? sheet(visible, !expanded, asks, ...burns)
     : !visible.length && !burn ? null : expanded ? sheet(visible, false, ...burns) : pill(visible, burn));
 }
@@ -420,7 +429,7 @@ function count(agents, state) {
 function activity(items) {
   const running = items.reduce((sum, item) => sum + count(item.agents, 'running'), 0);
   if (items.every(item => item.state === 'paused')) return swarmStates.paused[2];
-  if (running) return running + ' running';
+  if (running) return running + ' working';
   const { checking } = items.find(item => item.checking) || {};
   if (checking) return 'Testing, ' + checking.number + ' of ' + checking.total;
   if (items.some(item => item.waiting && item.agents.length)) return stepStates.waiting[2];
@@ -439,7 +448,9 @@ function levelCounts(items) {
     const number = levels.filter(level => level === tier).length;
     const part = el('span', 'count');
     part.title = number + ' ' + roles[tier];
-    part.append(strength(tier), String(number));
+    part.setAttribute('aria-label', part.title);
+    part.append(strength(tier));
+    if (known.length > 1) part.append(String(number));
     counts.append(part);
   }
   return [counts];
@@ -448,34 +459,38 @@ function levelCounts(items) {
 function pill(entries, burn) {
   const items = entries.map(e => e.item);
   const button = action('face pill', expand);
+  button.setAttribute('aria-expanded', 'false');
   if (burn) {
     button.append(flame(), el('span', 'burn-time', (items.length ? '' : 'Burn · ') + inHours(burn)));
-    if (!items.length) {
-      button.append(icon('down'));
-      return button;
-    }
+    if (!items.length) return button;
     button.append(el('span', 'divider'));
+  } else button.append(el('span', 'mark'));
+  if (!items.some(isOpen)) button.append(summary(items));
+  else {
+    button.append(el('span', 'activity', activity(items)));
+    if (items.every(item => item.state === 'paused')) button.append(icon('pause'));
+    else button.append(...levelCounts(items));
   }
-  const paused = items.every(item => item.state === 'paused');
-  if (!items.some(isOpen)) {
-    button.append(summary(items), icon('down'));
-    return button;
-  }
-  button.append(paused ? icon('pause') : el('span', 'ring'), activity(items), ...levelCounts(items), icon('down'));
   return button;
 }
 
-// One line for all tasks of a project.
 function summary(items) {
   const agents = items.flatMap(item => item.agents);
   const state = ['running', 'paused', 'failed', 'stopped', 'done'].find(s => items.some(item => item.state === s));
-  if (state === 'running') return el('span', 'status good', activity(items));
-  if (state === 'paused' || state === 'stopped') return status(swarmStates[state]);
   const done = count(agents, 'done');
   const failed = count(agents, 'failed');
-  if (state === 'failed' && !failed) return status(swarmStates.failed);
-  const text = [done && done + ' done', failed && failed + ' failed'].filter(Boolean).join(', ');
-  return status(failed ? swarmStates.failed : swarmStates.done, text && el('span', '', text));
+  const line = group('summary');
+  if (state === 'running') line.append(el('span', '', activity(items)));
+  else if (state === 'paused' || state === 'stopped' || (state === 'failed' && !failed) || (!done && !failed)) {
+    line.append(status(swarmStates[state]));
+  }
+  if (done) line.append(el('span', '', done + ' complete'));
+  if (failed) line.append(el('span', 'danger', failed + ' failed'));
+  const finished = Date.parse(items[0].finished_at);
+  if (items.length === 1 && !isOpen(items[0]) && finite(finished)) {
+    line.append(el('span', 'finished', 'Finished ' + shortTime(finished)));
+  }
+  return line;
 }
 
 function agentRow(item, agent, open) {
@@ -483,29 +498,24 @@ function agentRow(item, agent, open) {
   const { provider, model, effort, state, level } = agent;
   const [symbol, tone, name] = stepStates[state];
   const badge = el('span', 'badge ' + state + ' ' + tone);
-  badge.title = name;
-  badge.append(state === 'running' ? el('span', 'ring') : icon(state === 'failed' ? 'you' : symbol));
+  if (state !== 'running') badge.append(icon(state === 'failed' ? 'you' : symbol));
   const logo = providers.includes(provider) ? providerLogo(provider) : el('span', 'mark');
   const task = agent.title?.trim() || 'Agent';
   const called = model || label(provider);
   const hard = effort ? label(effort) + ' effort' : '';
-  const using = el('span', 'model');
-  using.append(el('strong', '', called), hard && ' · ' + hard);
-  using.title = [called, hard].filter(Boolean).join(', ');
+  const using = group('model', logo, el('strong', '', called));
+  if (hard) using.append(el('span', '', hard));
   const start = Date.parse(agent.started_at);
   const end = Date.parse(agent.finished_at || item.finished_at);
-  const elapsed = timed(() => {
-    if (!finite(start) || (!finite(end) && state !== 'running')) return name;
-    return span(Math.max(0, (finite(end) ? end : now) - start));
-  });
-  elapsed.dataset.period = [start, end].join('/');
-  const role = roles[level] ? [el('span', 'role', roles[level])] : [];
-  role[0]?.prepend(strength(level));
+  if (finite(start) && (finite(end) || state === 'running')) {
+    const elapsed = timed(() => span(Math.max(0, (finite(end) ? end : now) - start)));
+    elapsed.dataset.period = [start, end].join('/');
+    using.append(elapsed);
+  }
   row.dataset.key = JSON.stringify([item.kind, item.id, agent.id]);
-  row.title = task;
+  row.title = [task, called, hard, roles[level]].filter(Boolean).join(', ');
   row.setAttribute('aria-label', [task, label(provider), called, hard, roles[level], name].filter(Boolean).join(', '));
-  row.append(group('provider', logo, badge),
-    group('copy', el('span', 'task', task), using), group('facts', elapsed, ...role));
+  row.append(badge, group('copy', el('span', 'task', task), using), el('span', 'state ' + state + ' ' + tone, name));
   return row;
 }
 
@@ -537,20 +547,17 @@ function sectionFor(tasks, folded) {
   const { id, kind, project, project_name: folder } = items[0];
   const goal = action('goal', () => invoke('live_open', { id, kind }));
   goal.title = folder || label(kind);
-  // The only task stands with its project; several each get a heading.
   const [only, ...others] = items.map(item => item.name);
-  const names = group('copy', el('span', 'title', goal.title));
-  if (only && !others.length) names.append(el('span', 'task-name', only));
-  goal.append(el('span', 'mark'), names, summary(items));
-  const close = action('close', () => {
+  goal.append(group('brand', el('span', 'mark'), el('span', 'folder', goal.title)));
+  if (only && !others.length) goal.append(el('span', 'task-name', only));
+  goal.append(summary(items));
+  const close = closeAction(() => {
     for (const { entry } of tasks) {
       const current = entries.get(entry.key);
       if (current) current.closed = true;
     }
     refresh();
-  });
-  close.setAttribute('aria-label', 'Close ' + goal.title);
-  close.append(icon('cross'));
+  }, 'Close ' + goal.title);
   const header = el('header');
   header.dataset.key = project;
   header.append(goal, close);
@@ -579,23 +586,39 @@ function sheet(entries, folded, ...before) {
     if (!projects.has(project)) projects.set(project, []);
     projects.get(project).push({ entry, limit: limits[i] });
   });
+  const finished = entries.length === 1 && !isOpen(entries[0].item) ? entries[0].item : null;
   return group('face sheet', ...before, ...[...projects.values()].map(tasks => sectionFor(tasks, folded)),
-    ...(folded || !entries.length ? [] : [turnOff()]));
+    ...(folded || !entries.length ? [] : [footer(finished)]));
 }
 
-// Two clicks, because only the settings bring the card back.
-let turningOff = false;
+// Keep the window in place while the dialog is open, even if a run ends.
 function turnOff() {
+  confirmingOff = true;
+  clearTimeout(deadline);
+  confirmChange({
+    title: 'Turn off the live card?',
+    description: 'You can turn it on again in Settings.',
+    action: 'Turn off',
+    onConfirm() {
+      confirmingOff = false;
+      invoke('live_off');
+      refresh();
+    },
+    onCancel() {
+      confirmingOff = false;
+      refresh();
+    },
+  });
+}
+
+function footer(finished) {
   const line = group('foot');
-  const set = on => { turningOff = on; refresh(); };
-  if (turningOff) {
-    line.append(el('span', '', 'You can turn it on again in Settings.'),
-      Object.assign(action('link', () => set(false)), { textContent: 'Keep' }),
-      Object.assign(action('link', () => { set(false); invoke('live_off'); }), { textContent: 'Turn off' }));
-  } else {
-    line.append(el('span', '', 'Drag to move'),
-      Object.assign(action('link', () => set(true)), { textContent: 'Turn off card' }));
-  }
+  if (finished) {
+    const { id, kind } = finished;
+    line.classList.add('result');
+    line.append(choice('primary', 'View result', () => invoke('live_open', { id, kind })));
+  } else line.append(el('span', '', 'Drag to move'));
+  line.append(choice('link', 'Turn off card', turnOff));
   return line;
 }
 
@@ -674,7 +697,7 @@ async function change(face) {
   const height = next.offsetHeight;
   const newHeight = back.offsetHeight;
   await resize(Math.max(width, size.width), Math.max(height, size.height));
-  if (pending !== undefined) {
+  if (pending !== undefined || confirmingOff) {
     next.remove();
     return;
   }
@@ -695,6 +718,7 @@ async function change(face) {
   }
   content.replaceChildren(next);
   next.classList.remove('measuring');
+  if (previous && !changedMode) face.scrollTop = previous.scrollTop;
   if (!old) {
     animations.push(motion(next, { opacity: 0, transform: 'translate(12px,-9px)' }, { opacity: 1 }, 260));
   } else if (changedMode) {
@@ -730,7 +754,7 @@ async function present(face) {
       const current = pending;
       pending = undefined;
       await moving;
-      await change(current);
+      if (!confirmingOff) await change(current);
     }
   } finally {
     drawing = false;
