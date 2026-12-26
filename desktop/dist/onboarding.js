@@ -9,32 +9,28 @@ const taglines = {
   frontier: 'The hardest jobs',
 };
 const planNames = { claude: 'Claude', codex: 'ChatGPT', antigravity: 'Gemini' };
-const jobNames = {
-  mechanical: 'Mechanical edits',
-  docs: 'Documentation',
-  ui: 'Interface design',
-  review: 'Code review',
-  scientific: 'Scientific work',
-  critique: 'Visual review',
-  image: 'Images',
-};
 const limitRows = [
-  { key: 'at_once', name: 'Agents at work at once', min: 1, max: 8, step: 1, text: String },
-  { key: 'agents', name: 'Agents in one swarm', min: 1, max: 40, step: 1, text: String },
-  { key: 'hours', name: 'Longest run', min: 0.5, max: 6, step: 0.5, text: hoursText },
-  { key: 'weekly_share', name: 'Most of your week one swarm may use', min: 1, max: 100, step: 5, text: n => n + '%' },
+  { key: 'at_once', name: 'Agents at once', min: 1, max: 8, step: 1, text: String },
+  { key: 'agents', name: 'Agents per swarm', min: 1, max: 40, step: 1, text: String },
+  { key: 'hours', name: 'Time limit', min: 0.5, max: 6, step: 0.5, text: hoursText },
+  { key: 'weekly_share', name: 'Weekly share per provider', min: 1, max: 100, step: 5, text: n => n + '%' },
 ];
 
 const main = $('main');
 const problemBox = $('#problem');
 const backButton = $('#back');
 const nextButton = $('#next');
-const laterButton = $('#later');
+const recheckButton = $('#recheck');
+const laterButton = button('later', 'link', 'Set up later', close);
+laterButton.id = 'later';
+if (window.__TAURI_INTERNALS__ && navigator.platform.startsWith('Mac')) document.body.classList.add('overlay');
 
 let snapshot = null;
 let loads = 0; // only the last one asked for counts
 let page = 0;
 let shownPage = null;
+let detail = '';
+let returnScroll = 0;
 let chosen = ''; // the profile
 let picked = false; // the user chose it, so a new suggestion leaves it alone
 let adjusted = {}; // profile -> what the user changed in it
@@ -58,10 +54,6 @@ function list(items, last = 'and') {
 
 function count(number, one, many) {
   return number + ' ' + (number === 1 ? one : many);
-}
-
-function jobName(kind) {
-  return jobNames[kind] || label(kind);
 }
 
 function agentName(cli) {
@@ -143,7 +135,10 @@ function input(type, key, checked, change) {
   node.type = type;
   node.checked = checked;
   node.dataset.key = key;
-  node.addEventListener('change', () => change(node.checked));
+  node.addEventListener('change', () => {
+    node.focus({ preventScroll: true });
+    change(node.checked);
+  });
   return node;
 }
 
@@ -171,14 +166,28 @@ function unfolding(key, parts, inside) {
     render();
   });
   head.setAttribute('aria-expanded', String(isOpen));
-  head.append(...parts, icon(isOpen ? 'up' : 'down'));
+  head.append(...parts, icon(isOpen ? 'down' : 'next'));
   return isOpen ? group('', head, inside()) : head;
 }
 
-function logoMark() {
-  const mark = el('span', 'mark');
-  mark.setAttribute('aria-hidden', 'true');
-  return mark;
+function hero(title, lead) {
+  const banner = group('hero landscape moon', heading(title), el('p', 'lead', lead));
+  banner.setAttribute('data-tauri-drag-region', '');
+  if (finishing !== 'done' && finishing !== 'working') banner.append(laterButton);
+  return banner;
+}
+
+function openDetail(view) {
+  returnScroll = main.scrollTop;
+  detail = view;
+  render();
+}
+
+function backToPage() {
+  const key = detail;
+  detail = '';
+  render(key);
+  main.scrollTop = returnScroll;
 }
 
 function announce(text) {
@@ -191,13 +200,13 @@ function providerRow(name) {
   const found = installed().find(p => p.name === name);
   const row = group('row' + (found ? '' : ' absent'), providerLogo(name),
     group('grow', el('strong', '', planNames[name]), el('span', 'small', appOf(name))));
-  row.append(el('span', 'value', !found ? 'Not installed' : label(found.plan) || 'Plan not known'));
+  row.append(el('span', 'value', !found ? 'Not installed' : label(found.plan) || 'Plan unknown'));
   return row;
 }
 
 function plansSection() {
   if (!snapshot) return section('Your plans', problem ? el('p', 'hint', 'They could not be read.') : atWork('Looking for your plans…'));
-  const node = section('Your plans', group('rows', ...providers.map(providerRow)));
+  const node = section('Your plans', group('plans', ...providers.map(providerRow)));
   if (!installed().length) {
     const again = button('look-again', 'link', 'Look again', load);
     node.append(el('p', 'hint', 'Install at least one of these apps and sign in. You can also go on and do that later.'), again);
@@ -211,46 +220,61 @@ function changeItem(edit, index) {
     else accepted.delete(index);
     render();
   });
-  const why = el('label', 'why');
-  why.append(tick, el('span', '', edit.why || 'This gets in the way of Swarmyard.'));
+  tick.setAttribute('role', 'switch');
+  const label = el('label', 'row');
+  label.append(el('strong', 'grow path', edit.file),
+    el('span', 'value', tick.checked ? 'Selected' : 'Skipped'), tick);
   const texts = el('dl');
-  texts.append(el('dt', '', 'Now'), el('dd', '', edit.old), el('dt', '', 'After'),
-    edit.new?.trim() ? el('dd', '', edit.new) : el('dd', 'gone', 'This text is taken out.'));
-  return group('change', why, el('p', 'path', edit.file), texts);
+  texts.append(el('dt', '', 'Current rule'), el('dd', '', edit.old),
+    el('dt', '', 'After setup'), el('dd', '', edit.new?.trim() ? edit.new : 'Remove this rule. Other instructions stay unchanged.'));
+  const change = group('change', label, texts);
+  if (edit.why && check.edits.length > 1) change.append(el('p', 'hint said', edit.why));
+  return change;
+}
+
+function reviewPage() {
+  const n = check.edits.length;
+  const lead = n === 1 ? check.edits[0].why || 'One rule prevents Swarmyard from choosing a model.'
+    : n + ' rules prevent Swarmyard from choosing a model.';
+  return [
+    hero('Review your instructions', lead),
+    section(n === 1 ? 'Proposed change' : 'Proposed changes', ...check.edits.map(changeItem)),
+    el('p', 'hint backup', 'Selected changes apply when you finish. Swarmyard keeps a backup of each file.' +
+      (check.by ? ' Checked by ' + check.by + '.' : '')),
+  ];
+}
+
+function reviewButton() {
+  const row = button('review', 'row press', '', () => openDetail('review'));
+  row.append(el('strong', 'grow', 'Agent instructions'),
+    el('span', 'value', accepted.size + ' of ' + count(check.edits.length, 'change', 'changes') + ' selected'), icon('next'));
+  return row;
 }
 
 function checkResult() {
-  const { status: state, message, edits } = check;
-  const by = check.by ? 'Checked by ' + check.by + '.' : '';
-  const said = (...texts) => el('p', 'hint said', texts.filter(Boolean).join(' '));
-  if (state === 'conflicts') {
-    const total = count(edits.length, 'thing to change', 'things to change');
-    const row = unfolding('check', [group('grow', status(['edit', 'attention', total])),
-      el('span', 'value', accepted.size + ' of ' + edits.length + ' selected')],
-    () => group('changes', ...edits.map(changeItem)));
-    return [group('rows', row),
-      said('Selected changes are made when you finish. A backup of each file is kept.', by),
-      button('check-again', 'link', 'Check again', runCheck)];
+  const { status: state, message, by } = check;
+  const heading = el('h2', 'grow', 'Agent instructions');
+  const said = text => el('p', 'hint said', text + (by ? ' Checked by ' + by + '.' : ''));
+  if (state === 'conflicts') return group('check', reviewButton(), said('Review rules that prevent model selection.'));
+  if (state === 'clean') {
+    return group('check', group('row', heading, el('span', 'value', 'No changes'), icon('check')),
+      said('Swarmyard checks for rules that would prevent model selection.'));
   }
-  const again = text => button('check-again', 'link', text, runCheck);
-  if (state === 'clean') return [status(['check', 'good', 'They fit']), said('Nothing to change.', by)];
-  if (state === 'skipped') return [status(['remove', 'quiet', 'Not checked']), said(message), again('Check again')];
-  if (state === 'failed') {
-    return [status(['you', 'attention', 'The check did not finish']),
-      said(message, 'You can go on without it.'), again('Try again')];
+  if (state === 'skipped' || state === 'failed') {
+    const failed = state === 'failed';
+    return group('check', group('row', heading, status(failed ? ['you', 'attention', 'Check failed'] : ['remove', 'quiet', 'Not checked'])),
+      said([message, failed && 'You can continue without checking.'].filter(Boolean).join(' ')),
+      button('check-again', 'link', failed ? 'Try again' : 'Check again', runCheck));
   }
-  const who = snapshot?.picker?.label;
-  return [atWork('Checking…'),
-    said((who ? who + ' looks' : 'Swarmyard looks') + ' for anything that gets in the way. ' +
-      'This can take a minute, and you can go on.')];
+  return group('check', group('row', heading, atWork('Checking…')),
+    said((snapshot?.picker?.label || 'Swarmyard') + ' is checking for rules that prevent model selection. You can continue while it checks.'));
 }
 
 function welcomePage() {
   return [
-    group('hero', logoMark(), heading('Welcome to Swarmyard'),
-      el('p', 'lead', 'Your Claude, ChatGPT and Gemini plans work as one team, and each job goes to the right model.')),
+    hero('Welcome to Swarmyard', 'Share work across your AI plans without juggling limits.'),
     plansSection(),
-    section('Your instructions for coding agents', ...checkResult()),
+    checkResult(),
   ];
 }
 
@@ -259,13 +283,13 @@ function welcomePage() {
 function suggestedReason() {
   const there = installed();
   const large = there.filter(p => p.size >= 2);
-  const from = large.length ? large : there;
   const name = snapshot.profiles.find(p => p.id === snapshot.suggested)?.name;
-  return from.length ? name + ' fits what you have: ' + list(from.map(planOf)) + '.' : 'A careful start until a plan is found.';
+  if (!name) return 'Choose how much of each plan a swarm can use.';
+  if (large.length) return name + ' fits ' + list(large.map(planOf)) + '.';
+  return name + (there.some(p => p.plan) ? ' fits your current plans.' : ' is the default when plan sizes are unknown.');
 }
 
-// The profiles come smallest first, as the levels do, so they share the bars.
-function profileCard(each, index) {
+function profileCard(each) {
   const { at_once, agents: total, hours, weekly_share } = each.limits;
   const radio = input('radio', 'profile-' + each.id, each.id === chosen, () => {
     chosen = each.id;
@@ -273,13 +297,13 @@ function profileCard(each, index) {
     render();
   });
   radio.name = 'profile';
-  const fact = (value, text) => group('fact', el('strong', '', value), el('span', '', text));
-  const card = el('label', 'card');
-  const top = group('card-top', strength(tiers[index]));
-  if (each.id === snapshot.suggested) top.append(el('span', 'tag', 'Suggested'));
-  card.append(radio, top, el('strong', 'card-name', each.name), el('p', 'small', each.about),
-    group('facts', fact(String(at_once), at_once === 1 ? 'agent at once' : 'agents at once'), fact(String(total), 'in one swarm'),
-      fact(hoursText(hours), 'at most'), fact(weekly_share + '%', 'of your week')));
+  const card = el('label', 'row card');
+  card.title = each.about;
+  const facts = group('small facts', el('span', '', at_once + ' at once'), el('span', '', total + ' per swarm'),
+    el('span', '', hoursText(hours)), el('span', '', weekly_share + '% weekly'));
+  card.append(group('grow', el('strong', '', each.name), facts));
+  if (each.id === snapshot.suggested) card.append(el('span', 'value', 'Default'));
+  card.append(radio);
   return card;
 }
 
@@ -300,7 +324,7 @@ function jobsByModel() {
     if (!models) continue;
     const key = models.map(m => m.name).join();
     if (!rows.has(key)) rows.set(key, { models, jobs: [] });
-    rows.get(key).jobs.push(jobName(kind));
+    rows.get(key).jobs.push(taskName(kind));
   }
   return [...rows.values()].map(({ models, jobs }) => group('row tier',
     models.length ? providerLogo(models[0].provider) : icon('you'),
@@ -313,7 +337,7 @@ function jobsByModel() {
 function jobsByLevel() {
   const { kinds } = profile();
   return [...tiers].reverse().map(tier => {
-    const jobs = Object.keys(kinds).filter(kind => kinds[kind] === tier && !ownModels(kind)).map(jobName).sort();
+    const jobs = Object.keys(kinds).filter(kind => kinds[kind] === tier && !ownModels(kind)).map(taskName).sort();
     const models = (snapshot.levels?.[tier] || []).filter(Boolean);
     return group('row tier', strength(tier), group('grow',
       group('tier-name', el('strong', '', roles[tier]), el('span', 'small', models.join(', ') || 'No models yet')),
@@ -324,12 +348,14 @@ function jobsByLevel() {
 function profilePage() {
   const cards = group('cards', ...snapshot.profiles.map(profileCard));
   cards.setAttribute('role', 'radiogroup');
-  cards.setAttribute('aria-label', 'Profile');
+  cards.setAttribute('aria-label', 'Workload');
+  const who = unfolding('assignments', [el('strong', 'grow', 'Who does what'),
+    el('span', 'value', count(Object.keys(profile().kinds).length, 'assignment', 'assignments'))],
+    () => group('breakdown', ...jobsByLevel(), ...jobsByModel()));
   return [
-    heading('How much should it do?'),
-    el('p', 'lead', suggestedReason()),
-    cards,
-    section('Who does what', group('rows', ...jobsByLevel(), ...jobsByModel())),
+    hero('Choose a starting mode', suggestedReason()),
+    section('Workload', cards),
+    group('check', who, el('p', 'hint', 'The weekly limit applies to each provider for a single swarm. Adjust the limits on the next screen.')),
   ];
 }
 
@@ -339,50 +365,48 @@ function fromProfile(text) {
   return el('span', 'differs', profile().name + ': ' + text);
 }
 
-function stepLimit(row, up) {
-  const now = valueOf('limits', row.key) / row.step;
-  const next = (up ? Math.floor(now + 1e-9) + 1 : Math.ceil(now - 1e-9) - 1) * row.step;
-  const value = Math.min(row.max, Math.max(row.min, next));
-  setValue('limits', row.key, value);
-  announce(row.name + ': ' + row.text(value));
-  render();
-}
-
 function limitRow(row) {
   const value = valueOf('limits', row.key);
-  const stepper = (up, atEnd) => {
-    const b = button((up ? 'more-' : 'less-') + row.key, 'step', '', () => { if (!atEnd) stepLimit(row, up); });
-    b.setAttribute('aria-label', (up ? 'Increase: ' : 'Decrease: ') + row.name);
-    b.setAttribute('aria-disabled', String(atEnd));
-    b.append(icon(up ? 'add' : 'remove'));
-    return b;
-  };
-  const name = group('grow', el('span', '', row.name));
+  const select = el('select');
+  select.dataset.key = 'limit-' + row.key;
+  select.setAttribute('aria-label', row.name);
+  const choices = new Set([value, row.min]);
+  for (let i = row.step; i <= row.max; i += row.step) choices.add(i);
+  for (const n of [...choices].sort((a, b) => a - b)) {
+    select.append(new Option(row.text(n), n, false, n === value));
+  }
+  select.addEventListener('change', () => {
+    select.focus({ preventScroll: true });
+    setValue('limits', row.key, Number(select.value));
+    announce(row.name + ' ' + select.selectedOptions[0].text);
+    render();
+  });
+  const name = group('grow', el('strong', '', row.name));
   if (differs('limits', row.key)) name.append(fromProfile(row.text(profile().limits[row.key])));
-  const control = group('stepper', stepper(false, value <= row.min), el('span', 'amount', row.text(value)),
-    stepper(true, value >= row.max));
-  control.setAttribute('role', 'group');
-  control.setAttribute('aria-label', row.name + ': ' + row.text(value));
-  return group('row', name, control);
+  const line = el('label', 'row limit');
+  line.append(name, group('amount', select, icon('down')));
+  return line;
 }
 
 function tierRow(tier) {
   const models = (snapshot.levels?.[tier] || []).filter(Boolean);
-  return group('row tier', strength(tier), group('grow',
-    group('tier-name', el('strong', '', roles[tier]), el('span', 'small', taglines[tier])),
-    el('p', '', models.join(', ') || 'No models yet')));
+  return unfolding('tier-' + tier, [strength(tier), group('grow', el('strong', '', roles[tier]),
+    el('span', 'small', models.join(', ') || 'No models yet'))], () => {
+    const jobs = Object.keys(profile().kinds).filter(kind => !ownModels(kind) && valueOf('kinds', kind) === tier);
+    return el('p', 'tier-info', taglines[tier] + '. ' + (jobs.length ? list(jobs.map(taskName).sort()) : 'No tasks assigned') + '.');
+  });
 }
 
 function jobRow(kind) {
   const level = valueOf('kinds', kind);
-  const name = group('grow', el('span', '', jobName(kind)));
+  const name = group('grow', el('span', '', taskName(kind)));
   const own = ownModels(kind);
   if (own) {
     return group('job own', name, el('span', 'small',
       own.length ? [own[0].name, nextModels(own)].filter(Boolean).join(', ') : 'Needs Codex or Antigravity'));
   }
   const row = group('job', name);
-  let spoken = jobName(kind);
+  let spoken = taskName(kind);
   if (differs('kinds', kind)) {
     const usual = roles[profile().kinds[kind]];
     name.append(fromProfile(usual));
@@ -408,20 +432,20 @@ function jobRow(kind) {
 function jobsTable() {
   const head = group('job job-head', el('span'), ...tiers.map(tier => el('span', '', roles[tier])));
   head.setAttribute('aria-hidden', 'true'); // each choice says its own level
-  // Strongest first, in the profile's order: a row stays put when it changes.
   const { kinds } = profile();
-  const order = Object.keys(kinds).filter(kind => tiers.includes(kinds[kind])).sort((a, b) =>
-    !!ownModels(a) - !!ownModels(b) || tiers.indexOf(kinds[b]) - tiers.indexOf(kinds[a]) || jobName(a).localeCompare(jobName(b), 'en'));
-  return group('jobs', head, ...order.map(jobRow));
+  const order = Object.keys(kinds).filter(kind => tiers.includes(kinds[kind]))
+    .sort((a, b) => taskName(a).localeCompare(taskName(b), 'en'));
+  return [heading('Task assignments'), el('p', 'hint', 'Ultrahard jobs use Frontier unless the task has its own model list.'),
+    group('jobs', head, ...order.map(jobRow))];
 }
 
 function agentRow(cli) {
   const { changes = [], reason, state } = cli;
   const provider = hosts[cli.cli]?.provider;
-  const name = group('grow', el('span', '', agentName(cli)));
+  const name = group('grow', el('strong', '', agentName(cli)));
   if (state === 'needs_you' && reason) name.append(el('span', 'small said', reason));
   const parts = [name, status(state === 'ready' ? ['check', 'good', 'Ready']
-    : state === 'needs_you' ? ['you', 'attention', 'Needs you'] : ['add', 'quiet', 'Will be set up'])];
+    : state === 'needs_you' ? ['you', 'attention', 'Needs you'] : ['add', 'quiet', 'Will connect'])];
   if (provider) parts.unshift(providerLogo(provider));
   if (!changes.length) return group('row', ...parts);
   return unfolding('cli-' + cli.cli, parts, () => {
@@ -432,24 +456,16 @@ function agentRow(cli) {
 }
 
 function instructionsRow() {
-  const name = group('grow', el('span', '', 'Your instructions'));
-  if (check.status === 'conflicts') {
-    const row = button('review', 'row press', '', () => {
-      opened.add('check');
-      page = 0;
-      leaveProblem();
-      render('check');
-    });
-    row.append(name, el('span', 'value', accepted.size + ' of ' + count(check.edits.length, 'change', 'changes')), icon('next'));
-    return row;
-  }
+  if (check.status === 'conflicts') return reviewButton();
+  const name = group('grow', el('strong', '', 'Instructions'));
   const busy = check.status === 'working' || check.status === 'waiting';
   if (busy) name.append(el('span', 'small', 'If you finish now, they stay as they are.'));
-  return group('row', name, busy ? atWork('Checking…') : el('span', 'value', 'No changes'));
+  const result = check.status === 'clean' ? 'No changes' : 'Not checked';
+  return group('row', name, busy ? atWork('Checking…') : el('span', 'value', result));
 }
 
 function setupPage() {
-  const title = group('title-row', heading('Your setup'));
+  const title = group('title-row');
   const current = currentValues();
   if (snapshot.first === false && current.some(([part, key, value]) => valueOf(part, key) !== value)) {
     title.append(button('use-current', 'link', 'Use current settings', () => {
@@ -459,25 +475,23 @@ function setupPage() {
     }));
   }
   if (anyDiffers()) {
-    title.append(button('reset', 'link', 'Reset to profile', () => {
+    title.append(button('reset', 'link', 'Reset to mode', () => {
       delete adjusted[chosen];
       announce('Reset to ' + profile().name + '.');
       render();
     }));
   }
-  const who = snapshot.picker?.label;
   const there = agents();
+  const jobs = button('jobs', 'row press', '', () => openDetail('jobs'));
+  jobs.append(el('strong', 'grow', 'Task assignments'),
+    el('span', 'value', count(Object.keys(profile().kinds).length, 'task', 'tasks')), icon('next'));
   return [
-    title,
-    el('p', 'lead', 'Based on ' + profile().name + '. You can change all of it later in Config.'),
-    section('Limits', group('rows', ...limitRows.map(limitRow))),
-    section('Levels of models', group('rows', ...tiers.map(tierRow)),
-      el('p', 'hint', who ? who + ' picks a model for each job from these levels.' : 'Each job gets a model from these levels.')),
-    section('Which job gets which level', jobsTable(),
-      el('p', 'hint', 'A very hard job always gets the strongest level, unless it has models of its own.')),
-    section('What will be set up', group('rows', ...there.map(agentRow), instructionsRow()),
-      el('p', 'hint', there.length ? 'Swarmyard adds itself to the settings of these apps and keeps a backup.'
-        : 'No coding agent was found on this Mac. Your choices are saved, and you can run setup again later.')),
+    hero('Review your setup', profile().name + ' mode. Change any setting before connecting your apps.'),
+    section('Swarm limits', title, ...limitRows.map(limitRow)),
+    section('Model levels', group('levels', ...tiers.map(tierRow)), jobs),
+    section('Apps to connect', ...there.map(agentRow), instructionsRow(),
+      el('p', 'hint', there.length ? 'Swarmyard backs up settings before connecting each app.'
+        : 'No coding app was found on this Mac. Your choices are saved, and you can run setup again later.')),
   ];
 }
 
@@ -515,25 +529,22 @@ function donePage() {
   const there = agents();
   const ready = there.filter(c => c.state === 'ready');
   const open = there.filter(c => c.state !== 'ready');
-  const parts = [group('hero', logoMark(), heading(!there.length ? 'Your choices are saved' : open.length ? 'Almost ready' : 'Swarmyard is ready'))];
   if (!there.length) {
-    parts[0].append(el('p', 'lead', 'Install ' + list(Object.values(hosts).map(h => h.name), 'or') +
-      ', then choose “Run setup again” in Swarmyard’s settings.'));
-    return parts;
+    return [hero('Your choices are saved', 'Install ' + list(Object.values(hosts).map(h => h.name), 'or') +
+      ', then choose “Run setup again” in Swarmyard’s settings.')];
   }
-  if (ready.length) {
-    parts[0].append(el('p', 'lead', 'Restart the sessions you have open, so they notice it.'));
-  }
-  parts.push(section('Your apps', group('rows', ...there.map(cli => {
+  const parts = [hero(open.length ? 'Almost ready' : 'Your apps are connected',
+    ready.length ? 'Restart open sessions so they pick up Swarmyard.' : 'Check the remaining steps for each app.')];
+  parts.push(section(open.length ? 'Your apps' : 'Connected apps', group('rows', ...there.map(cli => {
     const isReady = cli.state === 'ready';
-    const name = group('grow', el('span', '', agentName(cli)));
+    const name = group('grow', el('strong', '', agentName(cli)));
     if (!isReady) name.append(el('span', 'small said', cli.reason || 'Open Swarmyard to see what is missing.'));
     return group('row', ...(hosts[cli.cli] ? [providerLogo(hosts[cli.cli].provider)] : []), name,
-      status(isReady ? ['check', 'good', 'Ready'] : ['you', 'attention', 'Needs you']));
+      isReady ? group('connected', el('span', 'value', 'Connected'), icon('check')) : status(['you', 'attention', 'Needs you']));
   }))));
   if (ready.length) {
-    parts.push(section('Try one in your project', group('rows', ...examples.map(exampleRow)),
-      el('p', 'hint', '“Just swarm it” at the end starts a swarm. Watch it in the floating card or from the menu bar.')));
+    parts.push(section('Try a request in your project', group('examples', ...examples.map(exampleRow)),
+      el('p', 'hint', 'Add “just swarm it” to a request in your coding app. Follow the run in Swarm.')));
   }
   return parts;
 }
@@ -548,11 +559,12 @@ function find(key) {
 function render(focus) {
   const from = focus || document.activeElement?.dataset?.key;
   const scroll = main.scrollTop;
-  const view = finishing === 'done' ? 'done' : page;
+  const view = finishing === 'done' ? 'done' : detail || page;
   const isNew = view !== shownPage;
   shownPage = view;
-  const parts = [welcomePage, profilePage, setupPage][page];
-  content.replaceChildren(group(isNew ? 'page enter' : 'page', ...(view === 'done' ? donePage() : parts())));
+  const draw = { 0: welcomePage, 1: profilePage, 2: setupPage, review: reviewPage, jobs: jobsTable, done: donePage }[view];
+  document.body.classList.toggle('assigning', view === 'jobs');
+  content.replaceChildren(group(isNew ? 'page enter' : 'page', ...draw()));
   content.inert = finishing === 'working';
   renderFrame();
   main.scrollTop = isNew ? 0 : scroll;
@@ -564,12 +576,13 @@ function render(focus) {
 function renderFrame() {
   const working = finishing === 'working';
   const done = finishing === 'done';
-  backButton.hidden = !page || done;
+  backButton.hidden = !page || done || !!detail;
   backButton.disabled = working;
-  laterButton.hidden = working || done;
+  recheckButton.hidden = detail !== 'review';
   $('#where').textContent = done ? '' : working ? 'This can take up to 30 seconds' : page + 1 + ' of 3';
-  nextButton.replaceChildren(...(working ? [el('span', 'ring'), 'Setting up…']
-    : [done ? 'Done' : problem && (!snapshot || finishing === 'failed') ? 'Try again' : page === 2 ? 'Finish' : 'Continue']));
+  const next = done ? 'Done' : detail === 'jobs' || (detail && page === 2) ? 'Back to setup'
+    : problem && (!snapshot || finishing === 'failed') ? 'Try again' : page === 2 ? 'Finish setup' : 'Continue';
+  nextButton.replaceChildren(...(working ? [el('span', 'ring'), 'Setting up…'] : [next]));
   nextButton.setAttribute('aria-disabled', String(working || (!snapshot && !problem)));
   if (problemBox.textContent !== problem) problemBox.textContent = problem;
   problemBox.hidden = !problem;
@@ -619,6 +632,7 @@ async function load() {
 
 async function runCheck() {
   if (check.status === 'working') return;
+  if (detail === 'review') detail = '';
   check = { status: 'working', edits: [] };
   accepted = new Set();
   redraw();
@@ -664,6 +678,7 @@ async function close() {
     await call('onboarding_close');
     if (finishing === 'done') return; // a new start follows when it is opened again
     page = 0;
+    detail = '';
     leaveProblem();
   } catch (error) {
     problem = String(error);
@@ -681,6 +696,8 @@ function leaveProblem() {
 function forward() {
   if (nextButton.getAttribute('aria-disabled') === 'true') return;
   if (finishing === 'done') return close();
+  if (detail === 'jobs' || (detail && page === 2)) return backToPage();
+  detail = '';
   if (!snapshot) return load();
   if (page === 2) return finish();
   problem = '';
@@ -694,6 +711,7 @@ function reopened() {
   if (finishing === 'done') {
     finishing = '';
     page = 0;
+    copied = -1;
     picked = false;
     adjusted = {};
     opened.clear();
@@ -711,7 +729,7 @@ function seen() {
 }
 
 nextButton.addEventListener('click', forward);
-laterButton.addEventListener('click', close);
+recheckButton.addEventListener('click', runCheck);
 backButton.addEventListener('click', () => {
   page -= 1;
   leaveProblem();
@@ -719,14 +737,15 @@ backButton.addEventListener('click', () => {
 });
 main.addEventListener('scroll', () => document.body.classList.toggle('scrolled', main.scrollTop > 0));
 // Moving the window swallows the release, so only a press on a control counts.
-document.addEventListener('mousedown', event => { pressed = !!event.target.closest('button, label, input'); });
+document.addEventListener('mousedown', event => { pressed = !!event.target.closest('button, label, input, select'); });
 document.addEventListener('mouseup', released);
 window.addEventListener('blur', released);
 document.addEventListener('visibilitychange', seen);
 // Return is the main action, except on a control that uses it itself.
 document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && detail) return backToPage();
   if (event.key !== 'Enter' || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
-  if (event.target.closest?.('button')) return;
+  if (event.target.closest?.('button, select')) return;
   event.preventDefault();
   forward();
 });

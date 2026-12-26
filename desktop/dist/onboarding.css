@@ -1,52 +1,60 @@
-/* The page fills its window. The system rounds the corners. */
-:root { background: var(--surface); }
-body {
-  --side: clamp(24px, 8vw, 52px);
+.onboarding {
+  --side: 22px;
+  --bar: 54px;
   display: flex;
   flex-direction: column;
   height: 100vh;
+  background: var(--surface);
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 1.3;
 }
-button { height: auto; min-height: 28px; }
-
-/* The left end stays free for the window's own buttons. */
-header {
+.onboarding header {
   display: flex;
-  flex: none;
-  justify-content: flex-end;
-  min-height: 40px;
-  padding: 6px 10px 6px 84px;
-  border-bottom: 1px solid transparent;
-}
-.scrolled header { border-color: var(--hairline); }
-#later, #back { color: var(--secondary); }
-#later { font-size: 12px; }
-
-main { flex: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; scroll-padding-block: 12px; }
-.page { padding: 8px var(--side) 28px; }
-.enter { animation: enter .18s ease-out; }
-@keyframes enter { from { opacity: 0; transform: translateY(4px); } }
-
-footer {
-  display: grid;
-  flex: none;
-  grid-template-columns: 1fr auto 1fr;
+  position: absolute;
+  z-index: 2;
+  width: 100%;
+  height: var(--bar);
   align-items: center;
+  padding-inline: var(--side);
   gap: 12px;
-  padding: 12px 20px;
-  border-top: 1px solid var(--hairline);
+  font-size: 15px;
 }
-footer button { min-height: 32px; padding: 0 14px; font-size: 13px; }
-#back { justify-self: start; }
-#where { grid-column: 2; font-size: 12px; color: var(--secondary); text-align: center; }
-#next { grid-column: 3; justify-self: end; min-width: 104px; gap: 7px; }
-#next[aria-disabled="true"] { cursor: default; opacity: .65; }
-
-#problem {
-  flex: none;
+.onboarding header > *, .onboarding .hero > :not(button) { pointer-events: none; }
+/* Leave the system window buttons clear in the macOS overlay title bar. */
+.onboarding.overlay header { padding-left: 84px; }
+.onboarding.scrolled header { background: var(--surface); border-bottom: 1px solid var(--hairline); }
+.onboarding #where { margin-left: auto; font-size: 12px; font-weight: 600; opacity: .85; }
+.onboarding main {
+  min-height: 0;
+  flex: 1;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: calc(var(--bar) + 10px) 10px;
+}
+.onboarding .page { padding: 0 var(--side) 4px; }
+.onboarding .enter { animation: setup-enter .18s ease-out; }
+@keyframes setup-enter { from { opacity: 0; transform: translateY(4px); } }
+.onboarding .hero {
+  position: relative;
+  min-height: 184px;
+  margin-inline: calc(-1 * var(--side));
+  padding: 65px var(--side) 28px;
+  overflow: visible;
+}
+.onboarding h1 { font-size: 26px; font-weight: 650; line-height: 32px; letter-spacing: -.65px; }
+.onboarding h1:focus-visible { outline: none; }
+.onboarding .lead { max-width: 74%; margin-top: 10px; }
+.onboarding .link { min-height: 30px; padding: 0 11px; font-size: 13px; font-weight: 500; color: var(--accent); }
+.onboarding #later { position: absolute; top: calc(100% + 7px); right: var(--side); }
+.onboarding footer { display: flex; padding: 12px var(--side) 26px; gap: 10px; }
+.onboarding footer button { flex: 1; min-height: 38px; border-radius: 9px; font-size: 13px; font-weight: 600; }
+.onboarding footer button:not(.primary):not(:hover) { background: var(--chrome); }
+.onboarding #next { gap: 7px; }
+.onboarding #next[aria-disabled="true"] { cursor: default; opacity: .65; }
+.onboarding #problem {
   max-height: 25vh;
-  margin: 0 20px 12px;
+  flex: none;
+  margin: 0 var(--side);
   padding: 9px 12px;
   overflow: auto;
   border-radius: 8px;
@@ -55,68 +63,55 @@ footer button { min-height: 32px; padding: 0 14px; font-size: 13px; }
   -webkit-user-select: text;
   user-select: text;
 }
-/* Read out, not seen. */
-#announce { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-
-/* Type */
-h1 { font-size: 26px; font-weight: 680; line-height: 1.15; letter-spacing: -.6px; }
-/* It has the focus only so that a screen reader starts there. */
-h1:focus-visible { outline: none; }
-.hero h1 { font-size: 36px; font-weight: 700; letter-spacing: -1.1px; }
-.hero .mark { display: block; width: 42px; height: 42px; margin: 0 0 14px -3px; }
-.lead { max-width: 480px; margin-top: 8px; font-size: 15px; color: var(--secondary); }
-h2 { margin-bottom: 6px; font-size: 13px; font-weight: 620; }
-section { margin-top: 26px; }
-.hint { margin-top: 7px; font-size: 12px; color: var(--secondary); }
-.small { font-size: 12px; color: var(--secondary); }
-.said, .path, dd { -webkit-user-select: text; user-select: text; }
-.link { padding: 0 6px; font-size: 12px; font-weight: 550; color: var(--accent); }
-section > .link { margin: 3px 0 0 -6px; }
-.title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
-.title-row h1 { margin-right: auto; }
-
-/* A panel of rows, as in the app's settings. A highlight stays inside the panel,
-   and the lines end where the text does. */
-.rows, .jobs {
-  padding: 3px;
-  background: var(--chrome);
-  border-radius: 12px;
-  box-shadow: inset 0 0 0 1px var(--hairline);
+.onboarding #announce { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.onboarding h2, .onboarding dt, .onboarding strong {
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+  letter-spacing: -.22px;
 }
-.rows > *, .job { position: relative; }
-.rows > * + *::before, .job + .job::before {
-  content: "";
-  position: absolute;
-  inset: 0 11px auto;
+.onboarding section > h2 { margin-bottom: 7px; }
+.onboarding .hero + section { padding-top: 24px; }
+.onboarding .hero + section > h2 { margin-right: 120px; }
+.onboarding section + section, .onboarding .check, .onboarding .backup {
+  margin-top: 6px;
+  padding-top: 16px;
   border-top: 1px solid var(--hairline);
 }
-.rows > :hover:has(.press:hover)::before, .rows > .press:hover::before,
-.rows > :has(.press:hover) + *::before, .rows > .press:hover + *::before,
-.rows > .press:focus-visible::before, .rows > .press:focus-visible + *::before { border-color: transparent; }
-.row {
+.onboarding .check { padding-top: 6px; }
+.onboarding .hint, .onboarding .small, .onboarding dd, .onboarding .value { color: var(--secondary); }
+.onboarding .hint { margin-top: 4px; }
+.onboarding .small { font-size: 12px; line-height: 16px; }
+.onboarding .said, .onboarding .path, .onboarding dd { -webkit-user-select: text; user-select: text; }
+.onboarding .title-row { display: flex; flex-wrap: wrap; margin-inline: -11px; gap: 6px; }
+.onboarding .row {
   display: flex;
   align-items: center;
   justify-content: flex-start;
   width: 100%;
-  min-height: 40px;
-  padding: 7px 11px;
-  gap: 11px;
+  min-height: 43px;
+  height: auto;
+  padding: 5px 0;
+  gap: 12px;
   border-radius: 9px;
-  line-height: 1.4;
+  line-height: 1.3;
   text-align: left;
   white-space: normal;
 }
-.row > .glyph { width: 12px; color: var(--secondary); }
-.press:focus-visible { outline-offset: -2px; }
-.press:enabled:active { box-shadow: none; }
-.grow { flex: 1; min-width: 0; }
-.grow > span { display: block; }
-.row strong { font-weight: 600; }
-.row strong + .small { display: inline; margin-left: 7px; }
-.value { flex: 0 1 auto; max-width: 50%; color: var(--secondary); text-align: right; }
-.absent .logo { opacity: .45; }
-.absent strong { font-weight: 450; color: var(--secondary); }
-.ring {
+.onboarding .row:is(button, label) { cursor: pointer; margin-inline: -11px; padding-inline: 11px; width: calc(100% + 22px); }
+.onboarding label.row:hover, .onboarding .job label:hover { background: var(--hover); }
+.onboarding .row > .glyph { width: 12px; color: var(--secondary); }
+.onboarding .check .row:not(button) > .glyph, .onboarding .connected .glyph { color: var(--accent); width: 16px; stroke-width: 2.2; }
+.onboarding .connected { display: flex; gap: 16px; align-items: center; }
+.onboarding .grow { flex: 1; min-width: 0; }
+.onboarding .grow > span { display: block; }
+.onboarding .grow > .small { margin-top: 2px; }
+.onboarding .value { flex: 0 1 auto; max-width: 50%; text-align: right; }
+.onboarding .connected .value { max-width: none; }
+.onboarding .plans .row, .onboarding .levels .row { min-height: 60px; }
+.onboarding .absent .logo { opacity: .45; }
+.onboarding .absent strong { color: var(--secondary); }
+.onboarding .ring {
   flex: none;
   width: 13px;
   height: 13px;
@@ -126,102 +121,70 @@ section > .link { margin: 3px 0 0 -6px; }
   border-radius: 50%;
   animation: spin 1.25s linear infinite;
 }
-.primary .ring { border-color: transparent; border-top-color: currentColor; border-right-color: currentColor; }
-ul { margin: 0; padding: 1px 11px 11px 56px; font-size: 12px; color: var(--secondary); }
+.onboarding ul { margin: 0; padding: 1px 11px 11px 44px; color: var(--secondary); }
 
-/* Checkboxes are the system's; radio buttons are the app's own. */
-input {
-  flex: none;
-  width: 17px;
-  height: 17px;
-  margin: 0;
-  cursor: pointer;
-}
-input[type="checkbox"] { accent-color: var(--accent); }
-input[type="radio"] {
+.onboarding input { flex: none; width: 17px; height: 17px; margin: 0; cursor: pointer; appearance: none; -webkit-appearance: none; }
+.onboarding input[type="radio"] { border: 1.5px solid var(--switch); border-radius: 50%; }
+.onboarding input[type="radio"]:checked { border: 5px solid var(--accent); background: var(--selected-ink); }
+.onboarding input[role="switch"] { width: 28px; border-radius: 9px; background: var(--switch); padding: 2px; }
+.onboarding input[role="switch"]:checked { background: var(--accent); }
+.onboarding input[role="switch"]::after { content: ''; display: block; width: 13px; height: 13px; background: white; border-radius: 50%; }
+.onboarding input[role="switch"]:checked::after { margin-left: auto; }
+.onboarding .change + .change { border-top: 1px solid var(--hairline); margin-top: 14px; padding-top: 6px; }
+.onboarding dl { border-top: 1px solid var(--hairline); margin: 6px 0; }
+.onboarding dt { margin-top: 17px; }
+.onboarding dd { margin: 7px 0; white-space: pre-wrap; }
+.onboarding .hint.backup { margin-top: 16px; padding-top: 9px; }
+.onboarding .card { min-height: 78px; }
+.onboarding .facts { display: flex; flex-wrap: wrap; gap: 3px 9px; }
+.onboarding .facts span + span::before { content: '·'; margin-right: 9px; }
+.onboarding .facts span:first-child { font-weight: 600; }
+.onboarding .tier-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+.onboarding .tier-info { margin: 0 0 10px 28px; color: var(--secondary); }
+
+.onboarding .differs { font-size: 12px; font-weight: 500; color: var(--accent); }
+.onboarding .amount { position: relative; }
+.onboarding select {
   appearance: none;
   -webkit-appearance: none;
-  border: 1.5px solid var(--switch);
-  border-radius: 50%;
-}
-input[type="radio"]:checked { border: 5px solid var(--accent); background: var(--selected-ink); }
-
-/* Changes to the user's instructions */
-.change { margin: 0 11px; padding: 12px 0; border-top: 1px solid var(--hairline); }
-.why { display: flex; gap: 10px; font-weight: 550; cursor: pointer; }
-.path { margin: 2px 0 8px 27px; font-size: 12px; color: var(--secondary); }
-dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; margin: 0 0 0 27px; }
-dt { padding-top: 6px; font-size: 12px; color: var(--secondary); }
-dd {
-  margin: 0;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: var(--surface);
-  font: 12px/1.5 ui-monospace, Menlo, monospace;
-  white-space: pre-wrap;
-}
-dt:first-child + dd { color: var(--secondary); }
-dd.gone { font: inherit; font-size: 12px; background: none; padding-inline: 0; color: var(--secondary); }
-
-/* One choice of three */
-.cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 18px 0 22px; }
-.card {
-  position: relative;
-  padding: 14px;
-  border: 1px solid var(--hairline);
-  border-radius: 12px;
-  background: var(--chrome);
+  padding: 0 34px 0 10px;
+  height: 30px;
+  border: none;
+  background: transparent;
   cursor: pointer;
+  font: inherit;
+  color: var(--secondary);
+  text-align: right;
+  text-align-last: right;
 }
-.card:hover { border-color: var(--switch); }
-.card:has(:checked) { border-color: var(--accent); background: var(--tint); box-shadow: inset 0 0 0 1px var(--accent); }
-.card:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
-/* The whole card is the button. */
-.card input { position: absolute; opacity: 0; pointer-events: none; }
-.card-top { display: flex; align-items: center; justify-content: space-between; height: 28px; margin-bottom: 10px; }
-.card-top .strength { width: 28px; height: 28px; }
-.card-name { display: block; font-size: 16px; font-weight: 660; letter-spacing: -.2px; }
-.card .small { min-height: 36px; margin-top: 2px; }
-.card .facts { display: grid; gap: 3px; margin-top: 12px; }
-.fact { display: flex; align-items: baseline; gap: 6px; font-size: 12px; color: var(--secondary); }
-.fact strong { font-size: 13px; font-weight: 640; color: var(--ink); }
-.tag { font-size: 12px; font-weight: 600; color: var(--accent); }
-
-/* Limits and levels */
-.differs { font-size: 12px; font-weight: 500; color: var(--accent); }
-.stepper { display: flex; flex: none; align-items: center; gap: 2px; }
-.amount { min-width: 76px; font-weight: 600; text-align: center; }
-.step { width: 28px; padding: 0; background: var(--hover); }
-.step:enabled:hover { background: var(--track); }
-.step[aria-disabled="true"] { cursor: default; opacity: .4; }
-.tier { align-items: flex-start; }
-.tier .strength { margin-top: 1px; }
-.tier-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
-.tier-name strong + .small { margin: 0; }
-
-.job {
+.onboarding .amount .glyph { position: absolute; top: 9px; right: 7px; width: 12px; color: var(--accent); pointer-events: none; }
+.onboarding.assigning { --bar: 20px; }
+.onboarding.assigning.overlay { --bar: 30px; }
+.onboarding.assigning header > * { display: none; }
+.onboarding.assigning .page { padding-top: calc(var(--bar) + 3px); }
+.onboarding.assigning h1 { font-size: 18px; line-height: 23px; letter-spacing: -.35px; }
+.onboarding .jobs { margin-top: 7px; }
+.onboarding .job {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) repeat(3, 78px);
+  grid-template-columns: minmax(0, 1fr) repeat(3, min(15%, 78px));
   align-items: center;
   min-height: 34px;
+  scroll-margin-top: 30px;
 }
-.job .grow { padding: 5px 8px 5px 11px; }
-.job label { display: flex; align-items: center; justify-content: center; align-self: stretch; cursor: pointer; }
-.job label:hover input:not(:checked) { border-color: var(--accent); }
-.job-head {
+.onboarding .job .grow { padding: 5px 8px 5px 11px; }
+.onboarding .job label { display: grid; place-items: center; align-self: stretch; cursor: pointer; border-radius: 8px; }
+.onboarding .job-head {
   position: sticky;
-  top: 0;
+  top: var(--bar);
   z-index: 1;
-  min-height: 28px;
-  background: var(--chrome);
-  border-radius: 9px 9px 0 0;
+  min-height: 30px;
+  background: var(--surface);
   font-size: 12px;
+  font-weight: 600;
   color: var(--secondary);
   text-align: center;
 }
-
-.copying { position: fixed; opacity: 0; -webkit-user-select: text; user-select: text; }
-
-/* A job with models of its own: they take the place of the choices. */
-.job.own { grid-template-columns: minmax(0, 1fr) auto; padding-right: 11px; }
-.tier > .logo { flex: none; width: 16px; height: 16px; margin-top: 2px; }
+.onboarding .job.own { grid-template-columns: minmax(0, 1fr) minmax(0, 55%); }
+.onboarding .job.own .small { text-align: right; }
+.onboarding .examples .row { width: 100%; margin: 0; min-height: 40px; }
+.onboarding .copying { position: fixed; opacity: 0; -webkit-user-select: text; user-select: text; }
