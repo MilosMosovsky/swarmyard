@@ -252,3 +252,67 @@ function confirmChange({ title, description, action, onConfirm, onCancel, destru
   }, { once: true });
   confirmation.showModal();
 }
+
+function button(key, classes, text, click) {
+  const b = el('button', classes, text);
+  b.dataset.key = key;
+  b.addEventListener('click', () => {
+    b.focus({ preventScroll: true }); // WebKit doesn't focus a clicked button.
+    click();
+  });
+  return b;
+}
+
+function toggle(key, name, checked, click) {
+  const b = button(key, 'toggle', '', click);
+  b.setAttribute('role', 'switch');
+  b.setAttribute('aria-label', name);
+  b.setAttribute('aria-checked', String(checked));
+  b.append(el('span', 'switch'));
+  return b;
+}
+
+// Setup holds this draft until Finish. App settings save it as one undoable edit.
+function cardPicker({ live_card = true, card_style = 'bubble', dock_hover = false }, change) {
+  const update = patch => change({ live_card, card_style, dock_hover, ...patch });
+  const box = el('section', 'card-picker');
+  const name = 'Show agent activity';
+  box.append(group('card-line', el('strong', '', name), toggle('live-card', name, live_card,
+    () => update({ live_card: !live_card }))));
+  if (!live_card) {
+    box.append(el('p', '', 'Runs are still available in Swarm. Burn and setup notices still appear.'));
+    return box;
+  }
+  const docked = card_style !== 'bubble';
+  const option = (key, text, selected, patch) => {
+    const item = button('card-' + key, '', text, () => { if (!selected) update(patch); });
+    item.setAttribute('aria-pressed', String(selected));
+    return item;
+  };
+  const styles = group('card-styles');
+  styles.setAttribute('role', 'group');
+  styles.setAttribute('aria-label', 'Activity style');
+  for (const [id, label, active] of [['bubble', 'Floating bubble', !docked], ['dock', 'Swarm Dock', docked]]) {
+    const style = option(id, label, active, { card_style: id === 'bubble' ? 'bubble' : 'dock_right' });
+    const mini = group('card-mini ' + id, group('card-shape', el('span', 'mark'), el('span', 'card-dot')));
+    mini.setAttribute('aria-hidden', 'true');
+    if (id === 'dock' && card_style === 'dock_left') mini.classList.add('left');
+    style.prepend(mini);
+    styles.append(style);
+  }
+  box.append(styles);
+  if (!docked) {
+    box.append(el('p', '', 'Opens as agents join. Drag the bubble anywhere and hover to see details.'));
+    return box;
+  }
+  const edge = group('card-edge', ...['left', 'right'].map(side =>
+    option(side, side === 'left' ? 'Left' : 'Right', card_style === 'dock_' + side, { card_style: 'dock_' + side })));
+  edge.setAttribute('role', 'group');
+  edge.setAttribute('aria-label', 'Screen edge');
+  box.append(group('card-line', 'Screen edge', edge),
+    group('card-line', 'Open on hover', toggle('dock-hover', 'Open on hover', dock_hover,
+      () => update({ dock_hover: !dock_hover }))),
+    el('p', '', dock_hover ? 'Hover to preview. Click to pin. Drag to move.'
+      : 'Click to open. Drag up or down to move.'));
+  return box;
+}

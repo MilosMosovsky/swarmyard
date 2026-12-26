@@ -134,11 +134,30 @@ def capture(context, view):
     page.locator('[data-key="swarm-18"]').click()
     shoot("run")
     page.close()
-    for key, count, state in [("one", 1, "running"), ("three", 3, "running"), ("done", 6, "done")]:
-        data = dict(now=NOW, groups=[swarm(view, count, state)])
-        page = page_for(context, "live.html", {"live_snapshot": data})
-        images[key] = page.locator(".frame:not(.leaving) .panel").last.screenshot(omit_background=True)
-        page.close()
+    prefs = dict(live_card=True, card_style="dock_right", dock_hover=False)
+    sample = popup({**view, **prefs})
+    sample["modes"].update(auto=True, warn=True)
+    page = page_for(context, "index.html", {"snapshot": sample})
+    page.locator("#config").click()
+    page.locator('[data-key="settings"]').click()
+    page.locator('[data-key="card-right"][aria-pressed="true"]').wait_for()
+    shoot("settings")
+    page.close()
+
+    data = dict(now=NOW, groups=[swarm(view, 3, "running")])
+    page = page_for(context, "live.html", {"live_snapshot": data})
+    page.locator(".pill").wait_for()
+    panel = ".frame:not(.leaving) .panel"
+    images["pill"] = page.locator(panel).screenshot(omit_background=True)
+    page.close()
+    page = page_for(context, "live.html", {"live_snapshot": dict(data, card=prefs)})
+    page.locator(".dock-handle").wait_for()
+    images["handle"] = page.locator(panel).screenshot(omit_background=True)
+    page.locator(".dock-handle").click()
+    page.mouse.move(900, 0)
+    page.locator(".sheet").wait_for()
+    images["open"] = page.locator(panel).screenshot(omit_background=True)
+    page.close()
     return images
 
 
@@ -147,7 +166,8 @@ def write(context, theme, shots, name, keys):
     images = []
     for key in keys:
         src = base64.b64encode(shots[key]).decode("ascii")
-        images.append(f'<img width="408" src="data:image/png;base64,{src}">')
+        width = Image.open(io.BytesIO(shots[key])).width // 2
+        images.append(f'<img class="{key}" width="{width}" src="data:image/png;base64,{src}">')
     sky = (SITE / f"flight-{theme}.svg").as_uri()
     mark = (SITE / "mark.svg").as_uri()
     light = theme == "light"
@@ -158,6 +178,12 @@ def write(context, theme, shots, name, keys):
       main {{ display: inline-flex; flex-direction: column; border-radius: 24px; padding: 38px;
               background: {'#e4edfc' if light else '#1b2840'}; gap: 32px; overflow: hidden }}
       section {{ display: flex; align-items: flex-start; gap: 30px }}
+      .card section {{ display: grid; grid-template-columns: auto auto auto; justify-items: center;
+                       align-items: center; grid-template-rows: 1fr auto auto 1fr; gap: 38px 28px }}
+      .settings {{ grid-area: 1 / 1 / 5 / 2 }}
+      .pill {{ grid-area: 2 / 2; justify-self: end }}
+      .handle {{ grid-area: 2 / 3; justify-self: start }}
+      .open {{ grid-area: 3 / 2 / 4 / 4 }}
       img {{ display: block; filter: drop-shadow(0 10px 14px #06183230) drop-shadow(0 2px 3px #06183218) }}
       .hero {{ background: url('{sky}') center right / cover; padding: 48px 56px 58px }}
       header {{ display: flex; align-items: center; justify-content: center; gap: 12px;
@@ -191,7 +217,7 @@ def main():
                                           device_scale_factor=2, reduced_motion="reduce")
             shots = capture(context, view)
             for name, keys in {"hero": ["pace", "swarm"], "swarm": ["swarm", "run"],
-                               "levels": ["levels"], "pace": ["pace"], "card": ["one", "three", "done"]}.items():
+                               "levels": ["levels"], "pace": ["pace"], "card": ["settings", "pill", "handle", "open"]}.items():
                 write(context, theme, shots, name, keys)
             context.close()
         browser.close()

@@ -231,7 +231,19 @@ pub fn describe(cfg: &Config) -> Vec<Setting> {
         format_entries(&last_resort),
     ));
     out.push(setting("Usage records", on_off(cfg.usage.enabled)));
-    out.push(setting("Floating card", on_off(cfg.app.live_card)));
+    let card = cfg.app.card();
+    let style = match card.card_style {
+        crate::config::CardStyle::Bubble => "Floating bubble",
+        crate::config::CardStyle::DockLeft => "Swarm Dock on the left",
+        crate::config::CardStyle::DockRight => "Swarm Dock on the right",
+    };
+    out.push(setting(
+        "Agent activity",
+        if card.live_card { style } else { "Off" },
+    ));
+    if card.live_card && card.card_style != crate::config::CardStyle::Bubble {
+        out.push(setting("Open dock on hover", on_off(card.dock_hover)));
+    }
     out.push(setting("Automatic updates", on_off(cfg.app.auto_update)));
     out
 }
@@ -426,6 +438,11 @@ pub const CHANGES: &[ChangeKind] = &[
         op: "set_usage_keep_days",
         does: "How many days the local log is kept, from 1 to 3650.",
         example: r#"{"op":"set_usage_keep_days","days":30}"#,
+    },
+    ChangeKind {
+        op: "set_card_style",
+        does: "Choose how to show agent activity (bubble, dock_left or dock_right). The dock opens on click unless dock_hover is on.",
+        example: r#"{"op":"set_card_style","card":{"live_card":true,"card_style":"dock_left","dock_hover":false}}"#,
     },
     ChangeKind {
         op: "set_live_card",

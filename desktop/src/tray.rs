@@ -558,30 +558,35 @@ fn poll(app: AppHandle) {
     });
 }
 
-/// What the live card was last read from: the database files and the switch.
-type LiveSource = ([Option<FileStamp>; 2], bool);
+/// What the live card was last read from: the database files and activity preferences.
+type LiveSource = (
+    [Option<FileStamp>; 2],
+    Option<swarmyard::config::CardPreferences>,
+);
 
 /// Rereads who is at work when the database changed, and while the card has
 /// something to show, because a run also ends by the clock.
 fn follow_live(app: &AppHandle, seen: &mut Option<LiveSource>) {
-    let (config, enabled, busy) = {
+    let (config, busy) = {
         let mut tray = lock(app);
-        let enabled = tray.reading.config.live_card.unwrap_or(false);
+        let enabled = tray.reading.config.card.is_some_and(|card| card.live_card);
         live::sign(&mut tray.live, enabled);
         (
             tray.reading.config.clone(),
-            enabled,
             !tray.live.now.groups.is_empty(),
         )
     };
     // Before reading: a write in between is then noticed as a change.
-    let source = (live::database_files().map(|f| FileStamp::of(&f)), enabled);
+    let source = (
+        live::database_files().map(|f| FileStamp::of(&f)),
+        config.card,
+    );
     if seen.as_ref() == Some(&source) && !busy {
         return;
     }
     *seen = Some(source);
     let now = live::load(&config);
-    on_main(app, move |app| live::update(app, now, enabled));
+    on_main(app, move |app| live::update(app, now, config.card));
 }
 
 /// Opens the popup under the tray item without a click on it.

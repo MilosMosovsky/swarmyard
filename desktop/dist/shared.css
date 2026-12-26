@@ -221,3 +221,56 @@ button svg.flame, .flame { flex: none; width: 13px; height: 16px; fill: currentC
   #confirmation > div { padding-top: 8px; }
   #confirmation button { min-height: 32px; }
 }
+
+.switch {
+  display: block;
+  flex: none;
+  width: 28px;
+  height: 17px;
+  border-radius: 10px;
+  background: var(--switch);
+  padding: 2px;
+  transition: background .15s;
+}
+.switch::after {
+  content: "";
+  display: block;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 2px #0003;
+  transition: transform .15s;
+}
+[aria-checked="true"] .switch { background: var(--accent); }
+[aria-checked="true"] .switch::after { transform: translateX(11px); background: var(--selected-ink); }
+
+.card-picker { padding: 6px 0 15px; border-bottom: 1px solid var(--hairline); margin-bottom: 6px; }
+.card-picker strong { font-size: 15px; font-weight: 600; letter-spacing: -.22px; }
+.card-picker p { color: var(--secondary); line-height: 18px; font-size: 13px; margin-top: 5px; }
+.card-line { display: flex; align-items: center; justify-content: space-between; min-height: 40px; font-weight: 500; font-size: 14px; }
+.card-line .toggle { padding: 4px 8px; margin-right: -8px; }
+.card-styles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 4px 0 11px; }
+.card-styles button {
+  flex-direction: column; height: auto; padding: 4px 4px 10px; gap: 10px;
+  font-size: 13px; font-weight: 550; border-radius: 12px; box-shadow: inset 0 0 0 1px var(--hairline);
+}
+.card-styles button[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--accent); color: var(--accent); }
+.card-mini {
+  width: 100%; height: 66px; padding: 7px; border-radius: 8px;
+  background: var(--sky) right center / cover no-repeat;
+  display: flex; align-items: center; justify-content: flex-end;
+}
+.card-mini.bubble { align-items: flex-start; }
+.card-mini.left { justify-content: flex-start; }
+.card-shape {
+  display: flex; align-items: center; justify-content: center; gap: 7px;
+  background: var(--surface); box-shadow: 0 1px 5px #0003; border-radius: 12px;
+  width: 44px; height: 21px;
+}
+.card-mini.dock .card-shape { width: 21px; height: 40px; flex-direction: column; gap: 5px; }
+.card-shape .mark { width: 11px; height: 11px; margin: 0; }
+.card-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
+.card-edge { display: flex; background: var(--chrome); padding: 3px; border-radius: 9px; }
+.card-edge button { height: 25px; padding-inline: 16px; justify-content: center; font-size: 13px; }
+.card-edge button[aria-pressed="true"] { background: var(--segment); box-shadow: 0 1px 3px #0002; }

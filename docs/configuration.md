@@ -20,7 +20,7 @@ swarmyard config > ~/.config/swarmyard/config.yaml
 - **`descriptions`**: what each kind is for, up to 500 characters. Agents and the chooser read them.
 - **`advisor`**: who gives second opinions: `enabled`, `who` (`other_company` or `any_other_model`), and the lists `normal` and `last_resort`. Without lists, all frontier models are asked, and `on_request` models only as a last resort.
 - **`swarm`**: `weekly_share`, the part of each provider's week one swarm may use (default `10`), `limits` (defaults: `at_once: 4` for all swarms together, `agents: 20` and `hours: 2` for each), and `keywords`, your own words that start a swarm (`add`) and built-in ones you do not want (`off`).
-- **`app`**: `live_card`, whether the floating card appears when agents start (default `true`).
+- **`app`** controls the desktop activity display. Set `live_card: false` to hide agent activity without losing the style. The default is `true`. Choose `card_style: bubble` (default), `dock_left` or `dock_right`. The dock opens on click. Set `dock_hover: true` to also open it on hover.
 - **`usage`** — The local log described under [The local log](#the-local-log): `enabled` (default true), `text` (default true) and `keep_days` (default 90).
 - **`chooser`** — AI tie-breaker, on by default, that picks among models within `0.10` of the highest needed speed (skipped when only one model qualifies). With `provider: auto`, the default, it is the cheapest model of the installed provider where you have the biggest plan (Claude Max: Haiku, ChatGPT Pro: Luna); equal plans go Claude, Codex, Antigravity, and a provider at its limit is passed over. The same happens when the CLI of the named provider is not installed. Or name a `provider` and `cli_model_id` yourself: `antigravity` (`gemini-*` models only), `claude` or `codex`. It never uses premium advisor models, and falls back to rule order if disabled or on failure.
 - **Pacing and reset thresholds** — `pace_slack` (default `2`), `pending_estimates` (`low: 0.2`, `medium: 0.5`, `ultrahard: 1.5`), `providers.claude.reserve` (default `10`), `stale_minutes` (default `75`), and `reset_advice` (`usage_threshold`, `min_hours_to_reset`, `expiry_warning_hours`).
@@ -28,7 +28,7 @@ swarmyard config > ~/.config/swarmyard/config.yaml
 ## Files of other versions
 
 - **Older:** every form since 0.1.0 is read. A week after a version first ran, its server writes an older form in the current one, so that old sessions can end first, and keeps the old file as `config.yaml.old-form`.
-- **Newer, or misspelled:** settings this version does not know are ignored and named in `plan`, `swarmyard status` and `config_show`. A misspelled `enabled`, `reserve`, `use`, `auto_update` or `weekly_share` is an error, and so is an unknown value of a known setting.
+- **Newer, or misspelled:** settings this version does not know are ignored and named in `plan`, `swarmyard status` and `config_show`. A misspelled `enabled`, `reserve`, `use`, `auto_update`, `live_card`, `dock_hover` or `weekly_share` is an error, and so is an unknown value of a known setting.
 
 New settings must therefore be optional, leaving one out must be safe, and a setting must not get a new kind of value: older versions would refuse the file. There is no version number in the file, because versions up to 0.2.8 refuse every setting they do not know.
 

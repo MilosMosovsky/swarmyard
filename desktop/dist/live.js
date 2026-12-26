@@ -7,6 +7,35 @@ const grace = 300;
 const reduce = matchMedia('(prefers-reduced-motion: reduce)');
 let entries = new Map();
 let expandedUntil = 0;
+// A dock never expands because an agent started or changed state.
+let dock = false;
+let hoverEnabled = false;
+let pinned = false;
+let peek = false;
+let tuckTimer;
+let pointerEpoch = 0;
+
+function resetDock() {
+  clearTimeout(tuckTimer);
+  clearTimeout(hoverTimer);
+  pointerEpoch++;
+  pinned = false;
+  peek = false;
+  hovering = false;
+}
+
+function setCard(card) {
+  const edge = card?.card_style;
+  const side = edge === 'dock_left' ? 'left' : edge === 'dock_right' ? 'right' : '';
+  const hover = !!card?.dock_hover;
+  if (side === (document.body.dataset.dock || '') && hover === hoverEnabled) return;
+  resetDock();
+  expandedUntil = 0;
+  dock = !!side;
+  hoverEnabled = hover;
+  if (dock) document.body.dataset.dock = side;
+  else delete document.body.dataset.dock;
+}
 let hovering = false;
 let confirmingOff = false;
 let hoverTimer, deadline;
@@ -37,6 +66,7 @@ async function invoke(command, args) {
 
 function accept(data) {
   received = true;
+  setCard(data.card);
   syncClock(data.now);
   const next = new Map();
   const time = Date.now();
@@ -364,8 +394,10 @@ function refresh() {
     if (end > time) until = Math.min(until, end);
     else if (!hovering) return answer(notice.id, false);
   }
-  const expanded = (visible.length || burn) && (hovering || time < expandedUntil);
-  if (!hovering && expandedUntil > time) until = Math.min(until, expandedUntil);
+  if (dock && !visible.length && (pinned || peek)) resetDock();
+  const useDock = dock && visible.length > 0;
+  const expanded = useDock ? pinned || peek : (visible.length || burn) && (hovering || time < expandedUntil);
+  if (!useDock && !hovering && expandedUntil > time) until = Math.min(until, expandedUntil);
   if (!hovering && finite(until)) deadline = setTimeout(refresh, until - time);
   if (!visible.length && !burn && !notice) {
     hovering = false;
@@ -375,7 +407,8 @@ function refresh() {
   const asks = setup ? setupSection() : notice ? noticeSection(notice) : offer ? offerSection() : null;
   const burns = burn ? [burnSection(burn, !asks && !visible.length)] : [];
   present(asks ? sheet(visible, !expanded, asks, ...burns)
-    : !visible.length && !burn ? null : expanded ? sheet(visible, false, ...burns) : pill(visible, burn));
+    : !visible.length && !burn ? null : expanded ? sheet(visible, false, ...burns)
+    : useDock ? dockHandle(visible, burn) : pill(visible, burn));
 }
 
 function expand() {
@@ -391,21 +424,40 @@ const pointed = () => bridge.core.invoke('live_pointed').catch(() => false);
 let asking = false;
 async function arrive() {
   if (hovering || asking) return;
+  const epoch = pointerEpoch;
   asking = true;
   const here = await pointed();
   asking = false;
-  if (!here) return;
+  if (!here || epoch !== pointerEpoch || moving) return;
   hovering = true;
-  if (setup || offer || notices.length || content.querySelector('.pill')) hoverTimer = setTimeout(expand, 180);
+  clearTimeout(tuckTimer);
+  const handle = content.querySelector('.dock-handle');
+  if (handle) {
+    if (hoverEnabled) hoverTimer = setTimeout(() => {
+      if (!hovering || !handle.isConnected || moving) return;
+      peek = true;
+      refresh();
+    }, 280);
+  } else if (setup || offer || notices.length || content.querySelector('.pill')) {
+    hoverTimer = setTimeout(expand, 180);
+  }
 }
 content.addEventListener('pointerenter', arrive);
 // The pointer can really come after a false report, without entering again.
 content.addEventListener('pointermove', arrive);
 function leave() {
+  pointerEpoch++;
   clearTimeout(hoverTimer);
   if (!hovering) return;
   hovering = false;
-  expandedUntil = Date.now() + grace;
+  if (dock && peek) {
+    tuckTimer = setTimeout(() => {
+      peek = false;
+      refresh();
+    }, 900);
+  } else {
+    expandedUntil = Date.now() + grace;
+  }
   refresh();
 }
 content.addEventListener('pointerleave', () => { if (!moving) leave(); });
@@ -426,8 +478,12 @@ function count(agents, state) {
   return agents.filter(agent => agent.state === state).length;
 }
 
+function runningCount(items) {
+  return items.reduce((sum, item) => sum + count(item.agents, 'running'), 0);
+}
+
 function activity(items) {
-  const running = items.reduce((sum, item) => sum + count(item.agents, 'running'), 0);
+  const running = runningCount(items);
   if (items.every(item => item.state === 'paused')) return swarmStates.paused[2];
   if (running) return running + ' working';
   const { checking } = items.find(item => item.checking) || {};
@@ -454,6 +510,38 @@ function levelCounts(items) {
     counts.append(part);
   }
   return [counts];
+}
+
+function pinDock() {
+  clearTimeout(hoverTimer);
+  clearTimeout(tuckTimer);
+  pinned = true;
+  peek = false;
+  refresh();
+}
+
+function dockHandle(visible, burn) {
+  const items = visible.map(e => e.item);
+  const running = runningCount(items);
+  const failed = items.some(item => item.state === 'failed' || count(item.agents, 'failed'));
+  const paused = items.every(item => item.state === 'paused');
+  const stopped = items.some(item => item.state === 'stopped');
+  const active = items.some(isOpen);
+  const state = failed ? 'Failed' : paused ? 'Paused' : active ? activity(items) : stopped ? 'Stopped' : 'Complete';
+  const handle = action('face dock-handle', pinDock);
+  const label = [state, burn ? 'Burn ' + inHours(burn) : '', 'Click to open', 'Drag to move'].filter(Boolean).join('. ');
+  handle.title = label;
+  handle.setAttribute('aria-label', label);
+  handle.setAttribute('aria-expanded', 'false');
+  handle.append(el('span', 'mark'));
+  if (failed || paused || !active) {
+    handle.append(failed ? el('strong', 'danger', '!') : paused ? icon('pause') : stopped ? icon('stop') : icon('check'));
+  } else {
+    handle.append(el('strong', '', running || '…'));
+  }
+  if (burn) handle.append(flame());
+  else if (active && !paused && !failed) handle.append(el('span', 'card-dot'));
+  return handle;
 }
 
 function pill(entries, burn) {
@@ -620,8 +708,15 @@ function footer(finished) {
     const { id, kind } = finished;
     line.classList.add('result');
     line.append(choice('primary', kind === 'swarm' ? 'View swarm' : 'Open Swarmyard', () => invoke('live_open', { id, kind })));
-  } else line.append(el('span', '', 'Drag to move'));
-  line.append(choice('link', 'Turn off card', turnOff));
+  } else if (!dock) line.append(el('span', '', 'Drag to move'));
+  if (dock) {
+    if (!pinned) line.append(choice('link', 'Pin open', pinDock));
+    line.append(choice('link', 'Collapse', () => {
+      resetDock();
+      refresh();
+    }));
+  }
+  if (!dock || !finished) line.append(choice('link', 'Turn off card', turnOff));
   return line;
 }
 
@@ -695,6 +790,7 @@ async function change(face) {
 
   const back = group('panel');
   const next = group('frame measuring', back, face);
+  if (face.classList.contains('dock-handle')) next.classList.add('compact-dock');
   document.body.append(next);
   const width = next.offsetWidth;
   const height = next.offsetHeight;

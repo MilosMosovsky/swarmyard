@@ -738,25 +738,6 @@ function outdated() {
   return settingsShown() !== shownConfig;
 }
 
-function button(key, classes, text, click) {
-  const b = el('button', classes, text);
-  b.dataset.key = key;
-  b.addEventListener('click', () => {
-    b.focus({ preventScroll: true }); // WebKit doesn't focus a clicked button.
-    click();
-  });
-  return b;
-}
-
-function toggle(key, name, checked, click) {
-  const b = button(key, 'toggle', '', click);
-  b.setAttribute('role', 'switch');
-  b.setAttribute('aria-label', name);
-  b.setAttribute('aria-checked', String(checked));
-  b.append(el('span', 'switch'));
-  return b;
-}
-
 function switchRow(key, name, checked, edit) {
   return group('row ai-switch', el('h3', '', name), toggle(key, name, checked, () => save([edit])));
 }
@@ -1042,7 +1023,7 @@ function renderHome(config) {
       : chooser.provider === 'auto' ? 'Automatic' : current?.label || chooser.cli_model_id));
   }
   if (advisor) settings.append(configRow('advisor', 'Advisor', advisor.enabled ? 'On' : 'Off'));
-  settings.append(configRow('settings', 'App settings', '', 'Floating card, updates and setup'));
+  settings.append(configRow('settings', 'App settings', '', 'Agent activity, updates and setup'));
   content.append(group('cfg-home',
     configHeading('Configuration', total + ' across ' + configCount(companies.size, 'provider')),
     configRow('models', 'Models', '', 'Manage models, effort options and quotas'),
@@ -1057,10 +1038,7 @@ function renderHome(config) {
 function renderAppSettings(config) {
   const settings = group('cfg-settings');
   if (typeof config.live_card === 'boolean') {
-    const card = switchRow('live-card', 'Floating card', config.live_card,
-      { op: 'set_live_card', enabled: !config.live_card });
-    card.title = 'Shows who is at work, on top of other windows. Drag it anywhere.';
-    settings.append(card);
+    settings.append(cardPicker(config, card => save([{ op: 'set_card_style', card }])));
   }
   for (const [choice, name, title] of [
     ['auto', 'Switch modes automatically', 'Switches to a lighter mode when all plans may run out. Never starts Burn.'],

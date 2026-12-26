@@ -105,6 +105,31 @@ pub fn card(
     put.or_else(|| screens.get(primary).map(|s| top_right(s, size)))
 }
 
+/// A dock stays in the work area on its chosen screen, clear of the actual
+/// screen edge. Keep its centre steady as the handle opens into the sheet.
+pub fn dock(
+    screens: &[Screen],
+    primary: usize,
+    centre: Option<(f64, f64)>,
+    size: (f64, f64),
+    left: bool,
+) -> Option<Area> {
+    let saved = centre.and_then(|(x, y)| {
+        screens
+            .iter()
+            .find(|s| s.bounds().contains(x, y))
+            .map(|screen| (screen, y))
+    });
+    let screen = saved.map(|(s, _)| s).or_else(|| screens.get(primary))?;
+    let work = screen.work();
+    let mut area = top_right(screen, size);
+    let gap = MARGIN.min((work.w - area.w) / 2.0);
+    area.x = if left { work.x + gap } else { area.x - gap };
+    let y = saved.map_or(work.y + work.h / 3.0, |(_, y)| y);
+    area.y = (y - area.h / 2.0).clamp(work.y, (work.bottom() - area.h).max(work.y));
+    Some(area)
+}
+
 /// Whether a window has the size it should, but for the rounding to pixels.
 pub fn same_size(is: (f64, f64), wanted: (f64, f64)) -> bool {
     (is.0 - wanted.0).abs() <= 1.0 && (is.1 - wanted.1).abs() <= 1.0
@@ -440,6 +465,23 @@ mod tests {
         assert_eq!(card(&[], 0, Some((900.0, 200.0)), (388.0, 201.0)), None);
         assert!(!same_size((1.0, 1.0), (388.0, 201.0)));
         assert!(same_size((388.5, 200.5), (388.0, 201.0)));
+    }
+
+    #[test]
+    fn dock_keeps_its_side_and_centre_without_covering_the_screen_edge() {
+        let displays = [laptop(), external(-1920.0)];
+        let handle = dock(&displays, 0, None, (52.0, 94.0), false).unwrap();
+        let sheet = dock(&displays, 0, None, (436.0, 360.0), false).unwrap();
+        assert_eq!(handle.right(), 1512.0 - MARGIN);
+        assert_eq!(handle.right(), sheet.right());
+        assert!((handle.y + handle.h / 2.0 - sheet.y - sheet.h / 2.0).abs() < 0.01);
+        let saved = Some((-400.0, 26.0));
+        let other = dock(&displays, 0, saved, (436.0, 360.0), true).unwrap();
+        assert_eq!(other.x, -1920.0 + MARGIN);
+        assert_eq!(other.y, 24.0);
+        let fallback = dock(&displays[..1], 0, saved, (436.0, 360.0), false).unwrap();
+        assert_eq!(fallback, sheet);
+        assert!(dock(&[], 0, saved, (42.0, 80.0), true).is_none());
     }
 
     #[test]

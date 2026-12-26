@@ -96,7 +96,7 @@ When no provider has room, the swarm pauses, says why and when it goes on, and t
 
 ## Watching and stopping
 
-The floating card shows every worker as it joins, with its level, model and effort. Drag it where you want it, or turn it off at its bottom or in Config. The app's **Swarm** page has the steps, the models, and buttons to pause and stop. In a terminal:
+Choose **Floating bubble** or **Swarm Dock** during setup or in **Config → App settings**. The bubble expands as agents join. The dock stays compact until you click it. With **Open on hover** enabled, you can also hover to see agents and choose **Pin open** to keep the panel visible. Choose **Collapse** to put it away. Drag the dock vertically or onto another display. Turn off **Show agent activity** to hide both styles while keeping setup and Burn notices. The app's **Swarm** page has the steps, the models, and buttons to pause and stop. In a terminal:
 
 ```sh
 swarmyard swarm list

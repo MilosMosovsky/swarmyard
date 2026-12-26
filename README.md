@@ -92,11 +92,13 @@ You do not need all three providers. Swarmyard finds what is installed and uses 
 
 ## See who is working
 
-A card opens when agents join, folds into a small pill after a few seconds, and opens again when one joins or finishes. Click an agent to see its step.
+Choose how to follow agents during setup or in **Config → App settings**. The **Floating bubble** opens as agents join or finish and folds back after a few seconds. Drag it anywhere.
+
+**Swarm Dock** keeps the agent count on the left or right edge of your screen. Drag it up or down to leave room for other apps. Click to open it, or enable **Open on hover** for a temporary look. Click an agent to see its step.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/card-dark.webp">
-  <img alt="The live card three times: one agent running, three running, six done" src="assets/readme/card-light.webp" width="900">
+  <img alt="Agent activity settings, the floating bubble, and Swarm Dock before and after opening it" src="assets/readme/card-light.webp" width="900">
 </picture>
 
 ## Know if you will run out

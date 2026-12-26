@@ -1898,3 +1898,41 @@ fn an_older_form_waits_until_old_sessions_ended() {
     upgrade_form(&path, &store, start + SignedDuration::from_hours(7 * 24));
     assert!(!unchanged());
 }
+
+#[test]
+fn dock_preferences_preserve_the_old_switch_and_undo_together() {
+    use crate::config::{CardPreferences, CardStyle};
+    let text = format!("{BLOCK}app:\n  live_card: false # quiet\n  auto_update: false\n");
+    let f = fixture(&text);
+    let initial = f.cfg().app;
+    assert!(!initial.live_card);
+    assert_eq!(initial.card_style, CardStyle::Bubble);
+    assert!(!initial.dock_hover);
+    let changed = f.edit(r#"{"op":"set_card_style","card":{"live_card":true,"card_style":"dock_left","dock_hover":true}}"#).unwrap();
+    assert!(changed.contains("# quiet"));
+    let cfg = f.cfg();
+    assert!(!cfg.app.auto_update);
+    assert_eq!(
+        cfg.app.card(),
+        CardPreferences {
+            live_card: true,
+            card_style: CardStyle::DockLeft,
+            dock_hover: true
+        }
+    );
+    undo(&f.path).unwrap();
+    assert_eq!(f.text(), text);
+}
+
+#[test]
+fn setup_saves_the_dock_with_the_profile_and_later_profile_changes_keep_it() {
+    use crate::config::CardStyle;
+    let f = fixture(BLOCK);
+    f.edit(r#"{"op":"apply_profile","profile":"power","card":{"live_card":true,"card_style":"dock_right","dock_hover":false}}"#).unwrap();
+    assert_eq!(f.cfg().app.card().card_style, CardStyle::DockRight);
+    f.edit(r#"{"op":"set_live_card","enabled":false}"#).unwrap();
+    f.edit(r#"{"op":"apply_profile","profile":"occasional"}"#)
+        .unwrap();
+    assert!(!f.cfg().app.card().live_card);
+    assert_eq!(f.cfg().app.card().card_style, CardStyle::DockRight);
+}

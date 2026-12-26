@@ -191,3 +191,32 @@
   border-right-color: currentColor;
   animation: spin 1.25s linear infinite;
 }
+
+/* Only the handle and a small shadow fit in the resting native window. */
+.live[data-dock] .frame {
+  top: 50%;
+  translate: 0 -50%;
+  transform-origin: center right;
+}
+.live[data-dock="left"] .frame { left: 0; right: auto; transform-origin: center left; }
+.live .compact-dock { padding: 4px; }
+.live .compact-dock .panel {
+  border-radius: 21px;
+  filter: drop-shadow(0 1px 2px #0002);
+}
+.live .dock-handle {
+  flex-direction: column;
+  width: 42px;
+  min-height: 78px;
+  height: auto;
+  padding: 12px 0;
+  gap: 8px;
+  border-radius: 21px;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.live .dock-handle .mark { margin: 0; }
+.live .dock-handle .danger { color: var(--danger); }
+.live .dock-handle .card-dot { width: 6px; height: 6px; box-shadow: 0 0 0 3px var(--tint); }
+.live[data-dock] .foot { gap: 6px; }
+.live[data-dock] .foot:not(.result) .link:last-child { margin-left: auto; color: var(--secondary); }
