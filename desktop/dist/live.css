@@ -47,7 +47,8 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.live .close {
+.live header:has(.minimize) .brand { padding-right: 134px; }
+.live .close, .live .minimize {
   position: absolute;
   top: -1px;
   right: -5px;
@@ -57,8 +58,16 @@
   border-radius: 50%;
   color: var(--secondary);
 }
-.live .close:hover { color: var(--ink); }
-.live .close .glyph { stroke-width: 2; }
+.live .minimize {
+  width: auto;
+  padding-inline: 8px;
+  font-size: 12px;
+  gap: 4px;
+  border-radius: 7px;
+}
+.live header:has(.close) .minimize { right: 27px; }
+.live :is(.close, .minimize):hover { color: var(--ink); }
+.live :is(.close, .minimize) .glyph { stroke-width: 2; }
 .live .goal, .live .name, .live .agent {
   height: auto;
   width: calc(100% + 22px);
@@ -86,25 +95,12 @@
 .live .work + .work { border-top: 1px solid var(--hairline); }
 .live .name { padding-block: 8px; line-height: 18px; font-size: 15px; font-weight: 600; }
 .live .agent { min-height: 51px; gap: 12px; margin-block: 4px; padding-block: 7px; }
-.live .badge {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--tone) 14%, transparent);
-  color: var(--tone);
-  margin-bottom: 16px;
-}
-.live .badge .glyph { width: 13px; height: 13px; stroke-width: 2.2; }
-.live .running.badge::before { content: ''; width: 7px; height: 7px; background: currentColor; border-radius: 50%; }
 .live .done.good { --tone: #117653; }
 @media (prefers-color-scheme: dark) {
   .live .done.good { --tone: #83dcc2; }
 }
 .live .state { flex: none; color: var(--tone); font-size: 12px; font-weight: 550; text-align: right; line-height: 20px; }
-.live .state .timed { display: block; color: var(--secondary); font-weight: 400; line-height: 17px; }
+.live .state .timed { display: block; margin-top: 3px; color: var(--secondary); font-weight: 400; line-height: 17px; }
 .live .copy { min-width: 0; flex: 1; }
 .live .task { display: block; line-height: 20px; font-size: 14px; font-weight: 600; letter-spacing: -.15px; }
 .live .model {
@@ -112,13 +108,54 @@
   align-items: center;
   gap: 6px;
   line-height: 17px;
+  margin-top: 3px;
   color: var(--secondary);
   font-size: 12px;
 }
-.live .model .logo, .live .model .mark { width: 13px; height: 13px; }
+.live .project-face {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  background: color-mix(in srgb, var(--project) 26%, var(--surface));
+  color: color-mix(in srgb, var(--project) 28%, var(--ink));
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 650;
+}
+.live .provider-badge {
+  position: absolute;
+  bottom: -5px;
+  left: -5px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--surface);
+}
+.live .provider-badge .logo { width: 13px; height: 13px; }
+.live .state-label { display: flex; align-items: center; justify-content: flex-end; gap: 5px; }
 .live .model strong { font-weight: 550; }
-.live .model span:not(.mark) { flex: none; }
-.live .model span:not(.mark)::before { content: '·'; margin-right: 6px; }
+.live .model .tier, .live .model .effort {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  line-height: 16px;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 500;
+}
+.live .model .tier { margin-left: 2px; }
+.live .model .strength { width: 12px; height: 12px; }
+.live .model .effort {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--chrome);
+}
 .live .more { margin-left: 17px; font-weight: 500; color: var(--accent); }
 .live .foot {
   display: flex;
@@ -191,3 +228,32 @@
   border-right-color: currentColor;
   animation: spin 1.25s linear infinite;
 }
+
+/* Only the handle and a small shadow fit in the resting native window. */
+.live[data-dock] .frame {
+  top: 50%;
+  translate: 0 -50%;
+  transform-origin: center right;
+}
+.live[data-dock="left"] .frame { left: 0; right: auto; transform-origin: center left; }
+.live .compact-dock { padding: 4px; }
+.live .compact-dock .panel {
+  border-radius: 21px;
+  filter: drop-shadow(0 1px 2px #0002);
+}
+.live .dock-handle {
+  flex-direction: column;
+  width: 42px;
+  min-height: 78px;
+  height: auto;
+  padding: 12px 0;
+  gap: 8px;
+  border-radius: 21px;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.live .dock-handle .mark { margin: 0; }
+.live .dock-handle .danger { color: var(--danger); }
+.live .dock-handle .card-dot { width: 6px; height: 6px; box-shadow: 0 0 0 3px var(--tint); }
+.live[data-dock] .foot { gap: 6px; }
+.live[data-dock] .foot:not(.result) .link:last-child { margin-left: auto; color: var(--secondary); }

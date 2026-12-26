@@ -497,21 +497,53 @@ impl Default for UsageConfig {
     }
 }
 
-/// The menu bar app (`app:`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppConfig {
-    /// Show a small card while agents are at work.
-    #[serde(default = "yes")]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CardStyle {
+    #[default]
+    Bubble,
+    DockLeft,
+    DockRight,
+}
+
+/// Turning off agent activity keeps the last style and interaction choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CardPreferences {
     pub live_card: bool,
+    pub card_style: CardStyle,
+    pub dock_hover: bool,
+}
+
+/// Keep these fields explicit so serde_ignored sees misspelled app settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub live_card: bool,
+    pub card_style: CardStyle,
+    pub dock_hover: bool,
     /// Install new releases of the app and of the command by themselves.
-    #[serde(default = "yes")]
     pub auto_update: bool,
+}
+
+impl AppConfig {
+    pub fn card(&self) -> CardPreferences {
+        CardPreferences {
+            live_card: self.live_card,
+            card_style: self.card_style,
+            dock_hover: self.dock_hover,
+        }
+    }
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             live_card: true,
+            card_style: CardStyle::Bubble,
+            dock_hover: false,
             auto_update: true,
         }
     }
@@ -593,9 +625,18 @@ fn entries_of(raw: Option<Vec<RawModelEntry>>) -> Vec<ModelEntry> {
 /// a typo. Any other unknown setting only gets a note.
 fn misspelled_switch(path: &str) -> Option<String> {
     let name = path.rsplit('.').next().unwrap_or(path);
-    (["enabled", "reserve", "use", "auto_update", "weekly_share"].iter())
-        .find(|known| typos(name, known) <= if known.len() < 5 { 1 } else { 2 })
-        .map(|known| format!("{path}: did you mean {known}?"))
+    ([
+        "enabled",
+        "reserve",
+        "use",
+        "auto_update",
+        "live_card",
+        "dock_hover",
+        "weekly_share",
+    ]
+    .iter())
+    .find(|known| typos(name, known) <= if known.len() < 5 { 1 } else { 2 })
+    .map(|known| format!("{path}: did you mean {known}?"))
 }
 
 /// How many letters to add, remove or change to get from one word to the other.
@@ -3616,6 +3657,8 @@ chooser:
             "advisor:\n  enable: false\n",
             "usage:\n  enabeld: false\n",
             "app:\n  autoupdate: false\n",
+            "app:\n  livecard: false\n",
+            "app:\n  dockhover: true\n",
             "usage:\n  enabled: maybe\n",
             "advisor:\n  models:\n    astra: perhaps\n",
         ] {

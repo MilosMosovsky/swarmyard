@@ -13,7 +13,7 @@ use crate::usage_view;
 use std::collections::BTreeMap;
 use swarmyard::config_edit::{self, ConfigEdit};
 use swarmyard::instructions_check::Check;
-use swarmyard::live::{GroupKind, Live};
+use swarmyard::live::GroupKind;
 use swarmyard::model_updates::Offer;
 use swarmyard::profiles::Limits;
 use tauri::AppHandle;
@@ -21,6 +21,12 @@ use tauri::AppHandle;
 #[tauri::command]
 pub fn snapshot(app: AppHandle) -> Snapshot {
     tray::current(&app)
+}
+
+#[tauri::command(async)]
+pub fn live_output(app: AppHandle) -> Result<crate::output::Output, String> {
+    let windows = tray::lock(&app).output_windows();
+    crate::output::read(&windows)
 }
 
 /// Starts one collection. Progress arrives as snapshots.
@@ -142,8 +148,8 @@ pub fn clear_usage(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn live_snapshot(app: AppHandle) -> Live {
-    tray::lock(&app).live.now.clone()
+pub fn live_snapshot(app: AppHandle) -> live::Snapshot {
+    tray::lock(&app).live.snapshot()
 }
 
 #[tauri::command]
@@ -243,9 +249,10 @@ pub fn onboarding_finish(
     profile: String,
     limits: Option<Limits>,
     kinds: Option<BTreeMap<String, String>>,
+    card: Option<swarmyard::config::CardPreferences>,
     edits: Vec<usize>,
 ) -> Result<(), String> {
-    onboarding::finish(&app, &profile, limits, kinds, &edits)
+    onboarding::finish(&app, &profile, limits, kinds, card, &edits)
 }
 
 /// Hides the welcome window and remembers that it was shown.

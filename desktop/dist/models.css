@@ -226,6 +226,6 @@ button.model-row .model-dots { fill: currentColor; stroke: none; }
 .model-advisor .ai-switch + .model-setting { margin: 0; }
 .model-advisor ~ .model-list .model-row { min-height: 39px; }
 
-#content > :is(.model-actions, .model-manual, .model-routing, .model-list, .model-setting, .model-group):last-child {
+#content > :is(.model-actions, .model-manual, .model-routing, .model-list, .model-setting, .model-group, .model-options):last-child {
   margin-bottom: 18px;
 }

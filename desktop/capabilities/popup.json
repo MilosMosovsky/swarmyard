@@ -4,6 +4,7 @@
   "windows": ["popup"],
   "permissions": [
     "allow-snapshot",
+    "allow-live-output",
     "allow-refresh",
     "allow-set-autostart",
     "allow-resize",

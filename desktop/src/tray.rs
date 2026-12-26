@@ -2,8 +2,8 @@
 //!
 //! `Tray` is the only owner of that state. It changes on the main thread only.
 //!
-//! The item shows one icon per provider, coloured by how likely the provider is
-//! to run out (`summary` decides, `menubar` draws), or the Swarmyard mark when
+//! The item shows one icon per provider, coloured like its primary usage bar
+//! (`summary` decides, `menubar` draws), or the Swarmyard mark when
 //! there is nothing to show.
 //!
 //! The icon has no menu. macOS opens an attached menu by itself, on any button,
@@ -106,6 +106,7 @@ struct Reading {
     config_file: Option<FileStamp>,
     status: Result<StatusResult, String>,
     forecasts: Vec<Forecast>,
+    output_windows: crate::output::Windows,
     config: ConfigView,
     swarm_weekly_share: Option<f64>,
     swarm_keywords: KeywordsView,
@@ -118,15 +119,20 @@ impl Reading {
         let path = swarmyard::config::default_path();
         // Before the content: a save in between is then noticed as a change.
         let config_file = FileStamp::of(&path);
-        let (status, forecasts) = match status::load_status_and_forecasts() {
-            Ok((status, forecasts)) => (Ok(status), forecasts),
-            Err(err) => (Err(err.to_string()), Vec::new()),
+        let (status, forecasts, output_windows) = match status::load_status_and_history() {
+            Ok((status, history)) => {
+                let forecasts = swarmyard::forecast::forecasts(&status, &history);
+                let windows = crate::output::windows(&status, &history);
+                (Ok(status), forecasts, windows)
+            }
+            Err(err) => (Err(err.to_string()), Vec::new(), Default::default()),
         };
         let loaded = config_view::load_all(&path);
         Self {
             config_file,
             status,
             forecasts,
+            output_windows,
             config: loaded.view,
             swarm_weekly_share: loaded.swarm_weekly_share,
             swarm_keywords: loaded.swarm_keywords,
@@ -184,6 +190,10 @@ pub struct Tray {
 }
 
 impl Tray {
+    pub fn output_windows(&self) -> crate::output::Windows {
+        self.reading.output_windows.clone()
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let (status, error) = match &self.reading.status {
             Ok(res) => {
@@ -558,30 +568,35 @@ fn poll(app: AppHandle) {
     });
 }
 
-/// What the live card was last read from: the database files and the switch.
-type LiveSource = ([Option<FileStamp>; 2], bool);
+/// What the live card was last read from: the database files and activity preferences.
+type LiveSource = (
+    [Option<FileStamp>; 2],
+    Option<swarmyard::config::CardPreferences>,
+);
 
 /// Rereads who is at work when the database changed, and while the card has
 /// something to show, because a run also ends by the clock.
 fn follow_live(app: &AppHandle, seen: &mut Option<LiveSource>) {
-    let (config, enabled, busy) = {
+    let (config, busy) = {
         let mut tray = lock(app);
-        let enabled = tray.reading.config.live_card.unwrap_or(false);
+        let enabled = tray.reading.config.card.is_some_and(|card| card.live_card);
         live::sign(&mut tray.live, enabled);
         (
             tray.reading.config.clone(),
-            enabled,
             !tray.live.now.groups.is_empty(),
         )
     };
     // Before reading: a write in between is then noticed as a change.
-    let source = (live::database_files().map(|f| FileStamp::of(&f)), enabled);
+    let source = (
+        live::database_files().map(|f| FileStamp::of(&f)),
+        config.card,
+    );
     if seen.as_ref() == Some(&source) && !busy {
         return;
     }
     *seen = Some(source);
     let now = live::load(&config);
-    on_main(app, move |app| live::update(app, now, enabled));
+    on_main(app, move |app| live::update(app, now, config.card));
 }
 
 /// Opens the popup under the tray item without a click on it.

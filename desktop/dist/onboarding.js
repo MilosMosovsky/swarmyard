@@ -32,6 +32,7 @@ let shownPage = null;
 let detail = '';
 let returnScroll = 0;
 let chosen = ''; // the profile
+let chosenCard = null;
 let picked = false; // the user chose it, so a new suggestion leaves it alone
 let adjusted = {}; // profile -> what the user changed in it
 let check = { status: 'waiting', edits: [] };
@@ -122,16 +123,6 @@ function currentValues() {
 }
 
 // --- Parts
-
-function button(key, classes, text, click) {
-  const b = el('button', classes, text);
-  b.dataset.key = key;
-  b.addEventListener('click', () => {
-    b.focus({ preventScroll: true }); // WebKit doesn't focus a clicked button.
-    click();
-  });
-  return b;
-}
 
 function input(type, key, checked, change) {
   const node = el('input');
@@ -491,6 +482,10 @@ function setupPage() {
     el('span', 'value', count(Object.keys(profile().kinds).length, 'task', 'tasks')), icon('next'));
   return [
     hero('Review your setup', profile().name + ' mode. Change any setting before connecting your apps.'),
+    cardPicker(chosenCard || snapshot.card || {}, card => {
+      chosenCard = card;
+      render();
+    }),
     section('Swarm limits', title, ...limitRows.map(limitRow)),
     section('Model levels', group('levels', ...tiers.map(tierRow)), jobs),
     section('Apps to connect', ...there.map(agentRow), instructionsRow(),
@@ -663,7 +658,7 @@ async function finish() {
   nextButton.focus({ preventScroll: true }); // the page itself is locked now
   const limits = Object.fromEntries(limitRows.map(row => [row.key, valueOf('limits', row.key)]));
   try {
-    await call('onboarding_finish', { profile: chosen, limits, kinds: { ...changesOf('kinds') },
+    await call('onboarding_finish', { profile: chosen, card: chosenCard, limits, kinds: { ...changesOf('kinds') },
       edits: check.status === 'conflicts' ? selectedEdits() : [] });
   } catch (error) {
     finishing = 'failed';
@@ -717,6 +712,7 @@ function reopened() {
     page = 0;
     copied = -1;
     picked = false;
+    chosenCard = null;
     adjusted = {};
     opened.clear();
     skipped.clear();

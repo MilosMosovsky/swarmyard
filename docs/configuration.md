@@ -20,7 +20,7 @@ swarmyard config > ~/.config/swarmyard/config.yaml
 - **`descriptions`**: what each kind is for, up to 500 characters. Agents and the chooser read them.
 - **`advisor`**: who gives second opinions: `enabled`, `who` (`other_company` or `any_other_model`), and the lists `normal` and `last_resort`. Without lists, all frontier models are asked, and `on_request` models only as a last resort.
 - **`swarm`**: `weekly_share`, the part of each provider's week one swarm may use (default `10`), `limits` (defaults: `at_once: 4` for all swarms together, `agents: 20` and `hours: 2` for each), and `keywords`, your own words that start a swarm (`add`) and built-in ones you do not want (`off`).
-- **`app`**: `live_card`, whether the floating card appears when agents start (default `true`).
+- **`app`** controls the desktop activity display. Set `live_card: false` to hide agent activity without losing the style. The default is `true`. Choose `card_style: bubble` (default), `dock_left` or `dock_right`. The dock opens on click. Set `dock_hover: true` to also open it on hover.
 - **`usage`** — The local log described under [The local log](#the-local-log): `enabled` (default true), `text` (default true) and `keep_days` (default 90).
 - **`chooser`** — AI tie-breaker, on by default, that picks among models within `0.10` of the highest needed speed (skipped when only one model qualifies). With `provider: auto`, the default, it is the cheapest model of the installed provider where you have the biggest plan (Claude Max: Haiku, ChatGPT Pro: Luna); equal plans go Claude, Codex, Antigravity, and a provider at its limit is passed over. The same happens when the CLI of the named provider is not installed. Or name a `provider` and `cli_model_id` yourself: `antigravity` (`gemini-*` models only), `claude` or `codex`. It never uses premium advisor models, and falls back to rule order if disabled or on failure.
 - **Pacing and reset thresholds** — `pace_slack` (default `2`), `pending_estimates` (`low: 0.2`, `medium: 0.5`, `ultrahard: 1.5`), `providers.claude.reserve` (default `10`), `stale_minutes` (default `75`), and `reset_advice` (`usage_threshold`, `min_hours_to_reset`, `expiry_warning_hours`).
@@ -28,7 +28,7 @@ swarmyard config > ~/.config/swarmyard/config.yaml
 ## Files of other versions
 
 - **Older:** every form since 0.1.0 is read. A week after a version first ran, its server writes an older form in the current one, so that old sessions can end first, and keeps the old file as `config.yaml.old-form`.
-- **Newer, or misspelled:** settings this version does not know are ignored and named in `plan`, `swarmyard status` and `config_show`. A misspelled `enabled`, `reserve`, `use`, `auto_update` or `weekly_share` is an error, and so is an unknown value of a known setting.
+- **Newer, or misspelled:** settings this version does not know are ignored and named in `plan`, `swarmyard status` and `config_show`. A misspelled `enabled`, `reserve`, `use`, `auto_update`, `live_card`, `dock_hover` or `weekly_share` is an error, and so is an unknown value of a known setting.
 
 New settings must therefore be optional, leaving one out must be safe, and a setting must not get a new kind of value: older versions would refuse the file. There is no version number in the file, because versions up to 0.2.8 refuse every setting they do not know.
 
@@ -95,6 +95,18 @@ Each release brings the newest models in its default config. Your own config doe
 Some models need no switch: Claude Code's `opus` and `sonnet` move to the newest version by themselves. Then the card only tells you, once.
 
 The card comes only when the provider is in use and its CLI offers the model to you. You can also ask your agent; the change is called `adopt_model`. What replaces what is in [`config/model-updates.json`](../config/model-updates.json). The choice of models uses benchmarks by [Artificial Analysis](https://artificialanalysis.ai/).
+
+## Live output
+
+The sky on **Usage** shows the estimated rate in output tokens per hour. It updates every second while the overview is visible. The app weights the last 60 seconds of reports linearly, giving the newest second 60 times the weight of the oldest. That smooths out batches and lets the rate fall to zero after a quiet minute. New or resumed session files can take up to 10 seconds to appear.
+
+**Target** is an estimate of the hourly average that would use the remaining long-term quota by reset. It assumes similar work spread around the clock. A short burst above target is fine. Models, input size, caching and activity on other devices can change the relationship between local output and quota use. Shorter limits can still interrupt work. The estimate has no effect on provider selection or routing.
+
+For each provider, Swarmyard matches local output to the change between two quota readings in the same reset window over the last 12 hours. It requires a fresh, single default account, at least an hour of history and a rise of at least two percentage points without a drop. It divides measured output by the points used, multiplies by the points left, then divides by the hours left at the latest reading. The combined target adds those estimates only when all providers with output in the last hour have a target. It can take a few seconds to calculate on first open.
+
+Click the sky to see each target and the actual counts for the last minute and hour. The app reads recent output counts from local Codex session files in `~/.codex/sessions` and Claude Code project files in `~/.claude/projects`. It respects `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set for the desktop app. The count includes all projects in those folders. Antigravity, remote sessions without local logs and other account folders are outside its scope.
+
+Each bar shows one minute of reported output, with the most recent minute on the right. Counts can arrive in batches. Input and cached input are excluded. The app keeps counters and identifiers in memory, sends only totals to the popup and stops polling when you leave the Usage overview or close the popup. This feature does not write to the local activity log or affect routing.
 
 ## The local log
 

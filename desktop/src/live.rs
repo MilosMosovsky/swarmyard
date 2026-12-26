@@ -1,7 +1,7 @@
 //! The live card: a small window of its own that shows who is at work.
 //!
 //! The page decides what is seen and how long; this side gives it the data,
-//! the place under the menu bar, and shows the window when a group starts. It
+//! a position on the chosen screen, and shows the window when a group starts. It
 //! never takes the focus from what the user is doing.
 
 use crate::config_view::ConfigView;
@@ -12,6 +12,7 @@ use crate::{placement, popup, tray};
 use jiff::Timestamp;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use swarmyard::config::{CardPreferences, CardStyle};
 use swarmyard::live::{Group, GroupKind, Live};
 use swarmyard::model_updates::Offer;
 use swarmyard::store::{Store, default_db_path};
@@ -37,7 +38,17 @@ const LONGEST_DRAG: Duration = Duration::from_secs(60);
 
 type Size = (f64, f64);
 
+#[derive(Clone, serde::Serialize)]
+pub struct Snapshot {
+    #[serde(flatten)]
+    live: Live,
+    card: CardPreferences,
+}
+
 pub struct LiveState {
+    card: CardPreferences,
+    /// Screen point at the centre of the dock. Never overwrites the free bubble position.
+    dock: Option<(f64, f64)>,
     pub now: Live,
     /// A coding agent that is not set up. Told even when the live card is off.
     pub setup: Option<SetupCard>,
@@ -55,8 +66,17 @@ pub struct LiveState {
 }
 
 impl LiveState {
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            live: self.now.clone(),
+            card: self.card,
+        }
+    }
+
     pub fn new() -> Self {
         Self {
+            card: swarmyard::config::AppConfig::default().card(),
+            dock: read_corner(&dock_file()),
             now: nothing(),
             setup: None,
             offer: None,
@@ -163,39 +183,39 @@ fn starts(before: &[Group], after: &[Group]) -> bool {
 }
 
 /// Takes a new reading to the page, and shows the window when a group starts.
-pub fn update(app: &AppHandle, live: Live, enabled: bool) {
-    let (show, hide) = {
+pub fn update(app: &AppHandle, live: Live, prefs: Option<CardPreferences>) {
+    let (show, hide, changed, snapshot) = {
         let mut tray = tray::lock(app);
         let state = &mut tray.live;
-        if !enabled {
-            // Forget what was known: switched on again, the card shows at once.
-            state.now = nothing();
-            (false, std::mem::take(&mut state.shown) && !state.asks())
-        } else {
-            let show = starts(&state.now.groups, &live.groups);
-            if !show && state.now.groups == live.groups {
-                return;
-            }
-            state.now = live.clone();
-            state.shown |= show;
-            (show, false)
+        let card = prefs.unwrap_or(CardPreferences {
+            live_card: false,
+            ..state.card
+        });
+        let changed = state.card != card;
+        state.card = card;
+        let live = if card.live_card { live } else { nothing() };
+        if !changed && state.now.groups == live.groups {
+            return;
         }
+        let show = starts(&state.now.groups, &live.groups);
+        let hide = !card.live_card && std::mem::take(&mut state.shown) && !state.asks();
+        state.now = live;
+        state.shown |= show;
+        (show, hide, changed, state.snapshot())
     };
     let Some(window) = window(app) else { return };
     if hide {
         let _ = window.hide();
     }
-    if !enabled {
-        return;
-    }
-    if let Err(err) = app.emit_to(LABEL, EVENT, live) {
+    // Send empty groups too, so a later setup question cannot revive an old run.
+    if let Err(err) = app.emit_to(LABEL, EVENT, snapshot) {
         eprintln!("swarmyard-desktop: send the live card: {err}");
     }
-    if show {
+    if show || changed {
         place(app, &window);
-        if let Err(err) = window.show() {
-            eprintln!("swarmyard-desktop: show the live card: {err}");
-        }
+    }
+    if show && let Err(err) = window.show() {
+        eprintln!("swarmyard-desktop: show the live card: {err}");
     }
 }
 
@@ -343,14 +363,20 @@ pub fn settle(app: &AppHandle) {
     }
 }
 
-/// Where the user put the card, else top right under the menu bar of the main screen.
+/// The dock uses its own screen and height. The bubble remembers a free corner.
 fn area_for(app: &AppHandle) -> Option<Area> {
     let (screens, primary) = popup::screens(app);
-    let (wanted, corner) = {
-        let live = &tray::lock(app).live;
-        (live.size, live.corner)
-    };
-    placement::card(&screens, primary, corner, wanted)
+    let live = &tray::lock(app).live;
+    match live.card.card_style {
+        CardStyle::Bubble => placement::card(&screens, primary, live.corner, live.size),
+        side => placement::dock(
+            &screens,
+            primary,
+            live.dock,
+            live.size,
+            side == CardStyle::DockLeft,
+        ),
+    }
 }
 
 /// Does nothing while there is no screen; `settle` makes up for it.
@@ -413,9 +439,15 @@ pub fn drag(app: &AppHandle) {
     }
     let (x, y) = (from.x + last.x - start.x, from.y + last.y - start.y);
     let (screens, primary) = popup::screens(app);
-    let corner = placement::dropped(&screens, primary, Area { x, y, ..from });
-    tray::lock(app).live.corner = corner;
-    save_corner(&corner_file(), corner);
+    if tray::lock(app).live.card.card_style == CardStyle::Bubble {
+        let corner = placement::dropped(&screens, primary, Area { x, y, ..from });
+        tray::lock(app).live.corner = corner;
+        save_corner(&corner_file(), corner);
+    } else {
+        let centre = Some((x + from.w / 2.0, y + from.h / 2.0));
+        tray::lock(app).live.dock = centre;
+        save_corner(&dock_file(), centre);
+    }
     tray::on_main(app, move |app| place(app, &window));
 }
 
@@ -423,7 +455,11 @@ fn corner_file() -> PathBuf {
     default_db_path().with_file_name("card-place.json")
 }
 
-/// The top right corner of the card where the user left it.
+fn dock_file() -> PathBuf {
+    default_db_path().with_file_name("dock-place.json")
+}
+
+/// A remembered bubble corner or dock centre.
 fn read_corner(file: &Path) -> Option<(f64, f64)> {
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }

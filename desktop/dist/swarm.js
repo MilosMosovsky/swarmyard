@@ -359,8 +359,7 @@ function wasInterrupted(task) {
 function stepEntry(task, stopped) {
   const interrupted = stopped && wasInterrupted(task);
   const [symbol, tone, name] = interrupted ? swarmStates.stopped : stepStates[task.state] || ['you', 'quiet', task.state];
-  const mark = el('span', 'run-mark');
-  if (!interrupted && !['running', 'waiting'].includes(task.state)) mark.append(icon(symbol));
+  const mark = stepMark(interrupted ? 'stopped' : task.state, symbol);
   const meta = group('run-meta');
   if (providers.includes(task.provider)) {
     const logo = providerLogo(task.provider);

@@ -37,6 +37,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSAccessibility",
     "NSAccessibilityProtocols",
     "NSApplication",
+    "NSAppearance",
     "NSBezierPath",
     "NSButton",
     "NSColor",
@@ -60,8 +61,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 # What the tests need to draw into a bitmap, in a light or a dark appearance.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "NSAppearance",
     "NSBitmapImageRep",
+    "NSColorSpace",
     "NSGraphics",
     "NSGraphicsContext",
     "NSImageRep",

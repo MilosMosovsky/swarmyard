@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use swarmyard::config::{Config, PROVIDER_ORDER, TIERS};
+use swarmyard::config::{CardPreferences, Config, PROVIDER_ORDER, TIERS};
 use swarmyard::config_edit::{self, ConfigEdit};
 use swarmyard::install::CliSync;
 use swarmyard::installed;
@@ -286,6 +286,7 @@ pub struct Snapshot {
     pub version: &'static str,
     /// Never closed or finished before on this computer.
     pub first: bool,
+    pub card: CardPreferences,
     pub providers: Vec<ProviderView>,
     pub suggested: &'static str,
     pub profiles: &'static [Profile],
@@ -398,6 +399,7 @@ fn snapshot_of(
     Snapshot {
         version: swarmyard::VERSION,
         first,
+        card: cfg.app.card(),
         providers: providers_of(cfg, readings),
         suggested: profiles::suggest(cfg, readings),
         profiles: profiles::all(),
@@ -548,8 +550,10 @@ fn apply_settings(
     profile: &str,
     limits: Option<Limits>,
     kinds: Option<BTreeMap<String, String>>,
+    card: Option<CardPreferences>,
 ) -> Result<(), String> {
-    let key = serde_json::to_string(&(profile, &limits, &kinds)).map_err(|e| e.to_string())?;
+    let key =
+        serde_json::to_string(&(profile, &limits, &kinds, card)).map_err(|e| e.to_string())?;
     if work().saved.as_deref() == Some(&key) {
         return Ok(());
     }
@@ -557,6 +561,7 @@ fn apply_settings(
         profile: profile.to_string(),
         limits,
         kinds,
+        card,
     };
     config_edit::apply(&swarmyard::config::default_path(), &edit)?;
     work().saved = Some(key);
@@ -588,6 +593,7 @@ pub fn finish(
     profile: &str,
     limits: Option<Limits>,
     kinds: Option<BTreeMap<String, String>>,
+    card: Option<CardPreferences>,
     edits: &[usize],
 ) -> Result<(), String> {
     let _busy = Busy::take()?;
@@ -595,7 +601,7 @@ pub fn finish(
     if let Err(err) = apply_instructions(edits) {
         problems.push(sentence("Your instructions were left as they are", &err));
     }
-    if let Err(err) = apply_settings(app, profile, limits, kinds) {
+    if let Err(err) = apply_settings(app, profile, limits, kinds, card) {
         problems.push(sentence("Your settings could not be saved", &err));
     }
     if let Err(err) = setup_agents(app) {

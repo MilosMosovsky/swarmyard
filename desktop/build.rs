@@ -3,6 +3,7 @@
 /// `onboarding.json` to the welcome window.
 const COMMANDS: &[&str] = &[
     "snapshot",
+    "live_output",
     "refresh",
     "set_autostart",
     "resize",

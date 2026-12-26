@@ -188,3 +188,4 @@
 .onboarding .job.own .small { text-align: right; }
 .onboarding .examples .row { width: 100%; margin: 0; min-height: 40px; }
 .onboarding .copying { position: fixed; opacity: 0; -webkit-user-select: text; user-select: text; }
+.onboarding .hero + .card-picker { padding-top: 40px; border-bottom: none; }

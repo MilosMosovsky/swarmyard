@@ -45,7 +45,7 @@ main:focus-visible { outline-offset: -2px; }
 
 main { min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
 #content { display: flow-root; padding: 0 21px; }
-#content[data-scene]:not([data-detail]) { background-position: center -50px; }
+#content[data-scene]:not([data-detail]) { --origin: -50px; }
 section { padding: 15px 0; }
 section + section { border-top: 1px solid var(--hairline); }
 .row { justify-content: space-between; gap: 6px; }
@@ -84,29 +84,6 @@ h2 { font-size: 14px; font-weight: 620; letter-spacing: -.15px; }
 .advice strong { display: block; margin-bottom: 2px; }
 .empty { color: var(--secondary); padding: 27px 0; text-align: center; }
 #content > .alert:last-child { margin-bottom: 12px; }
-
-.switch {
-  display: block;
-  flex: none;
-  width: 28px;
-  height: 17px;
-  border-radius: 10px;
-  background: var(--switch);
-  padding: 2px;
-  transition: background .15s;
-}
-.switch::after {
-  content: "";
-  display: block;
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  background: white;
-  box-shadow: 0 1px 2px #0003;
-  transition: transform .15s;
-}
-[aria-checked="true"] .switch { background: var(--accent); }
-[aria-checked="true"] .switch::after { transform: translateX(11px); background: var(--selected-ink); }
 
 @media (prefers-reduced-motion: reduce) {
   #refresh[aria-busy="true"] svg { display: none; }

@@ -144,6 +144,7 @@ pub enum ConfigEdit {
         profile: String,
         limits: Option<crate::profiles::Limits>,
         kinds: Option<BTreeMap<String, String>>,
+        card: Option<crate::config::CardPreferences>,
     },
     /// Put a newly released model in the places of the one it replaces. `update`
     /// is an ID from the list that comes with this version.
@@ -190,7 +191,11 @@ pub enum ConfigEdit {
     SetAutoUpdate {
         enabled: bool,
     },
-    /// Whether the app shows a card while agents are at work.
+    /// The activity display and its interaction settings, changed in one undo.
+    SetCardStyle {
+        card: crate::config::CardPreferences,
+    },
+    /// Toggle activity without changing how it is shown.
     SetLiveCard {
         enabled: bool,
     },
@@ -495,6 +500,7 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
             profile,
             limits,
             kinds,
+            card,
         } => {
             let profile = crate::profiles::all()
                 .iter()
@@ -530,6 +536,9 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
                 cfg,
                 raw,
             )?);
+            if let Some(card) = card {
+                plans.extend(plan(&ConfigEdit::SetCardStyle { card: *card }, cfg, raw)?);
+            }
             let names = cfg.kind_names();
             for (kind, tier) in &profile.kinds {
                 if names.contains(kind) {
@@ -617,6 +626,31 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
             }])
         }
         ConfigEdit::SetAutoUpdate { enabled } => Ok(vec![flag(&["app", "auto_update"], *enabled)]),
+        ConfigEdit::SetCardStyle { card } => {
+            let previous = cfg.app.card();
+            let mut plans = Vec::new();
+            if previous.live_card != card.live_card {
+                plans.extend(plan(
+                    &ConfigEdit::SetLiveCard {
+                        enabled: card.live_card,
+                    },
+                    cfg,
+                    raw,
+                )?);
+            }
+            if previous.card_style != card.card_style {
+                plans.push(Plan {
+                    path: vec![s("app"), s("card_style")],
+                    leaf: Leaf::Scalar(
+                        serde_json::to_string(&card.card_style).map_err(|e| e.to_string())?,
+                    ),
+                });
+            }
+            if previous.dock_hover != card.dock_hover {
+                plans.push(flag(&["app", "dock_hover"], card.dock_hover));
+            }
+            Ok(plans)
+        }
         ConfigEdit::SetLiveCard { enabled } => Ok(vec![flag(&["app", "live_card"], *enabled)]),
     }
 }

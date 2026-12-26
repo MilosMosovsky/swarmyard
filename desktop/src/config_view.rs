@@ -33,7 +33,8 @@ pub struct ConfigView {
     /// Whether the last change made in the app can be taken back.
     pub can_undo: bool,
     /// Whether the live card shows; `None` while the file cannot be read.
-    pub live_card: Option<bool>,
+    #[serde(flatten)]
+    pub card: Option<swarmyard::config::CardPreferences>,
     pub auto_update: Option<bool>,
 }
 
@@ -380,7 +381,7 @@ fn from_config(path: String, cfg: &Config) -> ConfigView {
         suggested_models: Vec::new(),
         pace_slack: cfg.pace_slack,
         can_undo: false,
-        live_card: Some(cfg.app.live_card),
+        card: Some(cfg.app.card()),
         auto_update: Some(cfg.app.auto_update),
     }
 }
@@ -956,6 +957,8 @@ advisor:
             "pace_slack",
             "can_undo",
             "live_card",
+            "card_style",
+            "dock_hover",
             "auto_update",
         ] {
             assert!(obj.contains_key(key), "{key}");

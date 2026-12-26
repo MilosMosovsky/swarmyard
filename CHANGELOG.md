@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.1
+
+### Added
+
+- **Live output.** The sky on Usage shows estimated output tokens per hour from local Codex and Claude Code sessions, updated every second. When enough quota readings match, Target estimates the average rate you can sustain until reset. Click the sky for the last hour of output and each provider’s target.
+- **Swarm Dock.** Choose the floating bubble or a dock on either edge of your screen during setup or in Config → App settings. Drag the dock vertically and choose whether it opens on hover.
+
+### Changed
+
+- **Usage** warns when you could lose access across all plans. Each provider shows its own forecast, the local reset date and time, and the hours remaining. The menu bar and popup use the same pace colors.
+- **Live activity** shows the provider on the project tile, with progress beside the status. Minimize all keeps activity compact as agents join or finish.
+
+### Fixed
+
+- Reopening the popup returns to Usage and preserves unsaved forms. Model options now leave room below the removal button.
+
 ## 0.3.0
 
 ### Changed
