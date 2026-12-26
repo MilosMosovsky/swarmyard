@@ -201,7 +201,7 @@ function weeklyOutlook(plans, together, pending) {
     const first = Math.min(...plans.map(p => p.warning.paused));
     return usageHero('All plans at their limit', 'No quota left', 'First plan back ' + calendarTime(first), '', true);
   }
-  if (!together || together.providers.length !== plans.length || !finite(together.pct_per_day)) {
+  if (!together || together.providers.length !== plans.length) {
     return usageHero('AI access', 'Measuring pace', 'More readings needed for a forecast.');
   }
 
@@ -211,20 +211,19 @@ function weeklyOutlook(plans, together, pending) {
   const back = gap ? 'First plan back ' + calendarTime(until) : '';
   if (gap && from <= now) return usageHero('All plans at their limit', 'No quota left', back, '', true);
 
-  const rate = together.pct_per_day;
-  const daily = rate > 0 && rate < .1 ? '<0.1' : Number(rate.toFixed(1));
-  const pace = daily + '% of combined quota per day';
   if (together.provisional) {
     const available = plans.filter(p => !p.warning?.paused).length;
     return usageHero('AI access now', available + (available === 1 ? ' plan' : ' plans'),
-      'Early pace · ' + daily + '% per day');
+      'Still measuring usage');
   }
   if (gap) {
-    const hero = usageHero('AI access may pause', usageTime(from), back, '', true);
-    return group('', hero, el('p', 'usage-combined usage-divider',
-      'At ' + daily + '% per day across all plans, even switching providers may leave you without AI.'));
+    return usageHero('AI access may pause', usageTime(from), back, '', true);
   }
-  return usageHero(title, 'On track', pace);
+  const lasting = plans.filter(p => !p.warning?.paused && p.estimate && !(p.limit < p.reset));
+  const summary = lasting.length === plans.length ? 'All plans should last until reset'
+    : lasting.length === 1 ? label(lasting[0].provider.provider) + ' should last until reset'
+    : lasting.length ? lasting.length + ' plans should last until reset' : 'Resets should keep you covered';
+  return usageHero(title, 'On track', summary);
 }
 
 let outputPanel = null;
@@ -447,9 +446,9 @@ function usageInfo(together) {
     dialog.append(el('p', '', 'Blue means well below pace, yellow near pace, orange above pace and red at the limit.'));
     if (!together) return;
     const reset = Date.parse(together.next_reset);
-    dialog.append(el('h3', '', 'Combined pace'),
-      el('p', '', 'Each plan counts equally. The outlook includes resets and moves work to other plans when one runs out. The bars show each plan at its own pace.'),
-      el('p', '', 'We use the last day of activity when available, even across a reset. Otherwise we use the average since reset.'));
+    dialog.append(el('h3', '', 'AI access'),
+      el('p', '', 'Each plan uses its own recent pace and reset time. We warn you if all plans may be out of quota at the same time.'),
+      el('p', '', 'If you switch providers, the forecast adjusts as new usage comes in.'));
     if (together.provisional) dialog.append(el('p', '', 'Some plans have little history. It’s too early to predict a gap in access.'));
     if (reset > now) dialog.append(el('p', '', 'Next reset ' + calendarTime(reset)));
   });

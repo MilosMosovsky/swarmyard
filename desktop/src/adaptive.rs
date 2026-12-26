@@ -56,15 +56,10 @@ pub enum Notice {
         /// The mode it leaves.
         from: String,
         gap: Option<Gap>,
-        hours_left: Option<f64>,
         next_reset: Timestamp,
     },
     /// The app switched by itself.
-    Switched {
-        wish: Wish,
-        gap: Option<Gap>,
-        hours_left: Option<f64>,
-    },
+    Switched { wish: Wish, gap: Option<Gap> },
     Provider {
         provider: String,
         name: String,
@@ -216,11 +211,7 @@ fn advise(
     let by_hand = seen.active.is_some_and(|a| a.by == By::User);
     if seen.auto && !upgrade && !by_hand {
         out.switch = Some(wish.to.clone());
-        out.notices.push(Notice::Switched {
-            wish,
-            gap: all.gap,
-            hours_left: all.hours_left,
-        });
+        out.notices.push(Notice::Switched { wish, gap: all.gap });
         return;
     }
     let from = seen.active.map_or(seen.home, |a| &a.mode).to_string();
@@ -228,7 +219,6 @@ fn advise(
         wish,
         from,
         gap: all.gap,
-        hours_left: all.hours_left,
         next_reset: all.next_reset,
     });
 }

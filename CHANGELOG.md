@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2
+
+### Fixed
+
+- **Usage** now forecasts each plan at its own pace. One provider running out no longer increases the predicted usage of other providers. The app warns about lost access only when all plans may be unavailable at once.
+- Mode suggestions and automatic switches use the same forecast.
+
 ## 0.3.1
 
 ### Added

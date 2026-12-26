@@ -1,12 +1,7 @@
-//! All providers together: does the work keep going at today's rate, or is there
-//! a time when every one of them is used up?
-//!
-//! Plays the coming week forward. Each provider is used at its own rate. When one
-//! is empty its work moves to the others, and it is full again at its reset. A
-//! percent of one provider's week counts as much as a percent of another's, as
-//! nobody publishes how large the plans are.
+//! Forecast availability for each plan at its own pace. The only thing we
+//! combine across providers is time: when is there no plan available?
 
-use crate::forecast::Forecast;
+use crate::forecast::{Forecast, limit_at};
 use crate::provider::antigravity::QUOTA_GEMINI;
 use crate::provider::claude::QUOTA_FIVE_HOUR;
 use crate::provider::{QUOTA_WEEKLY, product_name};
@@ -14,26 +9,16 @@ use crate::server::{AccountStatus, ProviderStatus, QuotaStatus, StatusResult};
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
-const HORIZON_DAYS: f64 = 7.0;
+const WEEK: SignedDuration = SignedDuration::from_hours(7 * 24);
 /// A shorter time without any provider is within the error of the estimate.
-const SHORTEST_GAP_DAYS: f64 = 3.0 / 24.0;
-const DAY_SECS: f64 = 86_400.0;
-/// Below this a tank counts as empty, and two moments as one.
-const TINY: f64 = 1e-9;
+const SHORTEST_GAP: SignedDuration = SignedDuration::from_hours(3);
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Together {
-    /// Points above (+) or below (-) even use, averaged over the providers.
-    pub ahead: f64,
-    /// Daily share of the combined quota, counting each plan equally.
-    pub pct_per_day: f64,
     /// At least one plan has only a short sample or no measured rate.
     pub provisional: bool,
     /// The first time when every provider is used up.
     pub gap: Option<Gap>,
-    /// How long everything left lasts at today's rate of all providers, without
-    /// counting any reset. `None` when nothing is being used.
-    pub hours_left: Option<f64>,
     /// Whether it lasts with time to spare: also at a faster rate than today's.
     pub room: bool,
     /// When the first provider is full again.
@@ -49,13 +34,12 @@ pub struct Gap {
     pub until: Timestamp,
 }
 
-struct Tank {
+struct Plan {
+    available_from: Timestamp,
+    limit: Timestamp,
+    reset: Timestamp,
     left: f64,
-    /// Percent of the week per day.
-    rate: f64,
-    refill_in: f64,
-    /// A full 5-hour window stops the provider although its week has room.
-    blocked_for: f64,
+    daily: f64,
 }
 
 /// Use this much faster than today must still last for there to be room.
@@ -69,68 +53,49 @@ pub fn together(status: &StatusResult, forecasts: &[Forecast]) -> Option<Togethe
 
 /// As [`together`], also for someone with a single provider.
 pub fn all_of(status: &StatusResult, forecasts: &[Forecast]) -> Option<Together> {
-    let days = |t: Timestamp| t.duration_since(status.now).as_secs_f64() / DAY_SECS;
-    let mut tanks = Vec::new();
+    let mut plans = Vec::new();
     let mut providers = Vec::new();
-    let (mut ahead, mut measured) = (0.0, false);
+    let mut measured = false;
     let mut provisional = false;
     for p in status.providers.iter().filter(|p| p.state == "fresh") {
         let Some((q, a)) = week(p) else { continue };
         if !a.used_pct.is_finite() || !a.line_pct.is_finite() || a.resets_at <= status.now {
             continue;
         }
-        let rate = forecasts
+        let forecast = forecasts
             .iter()
-            .find(|f| f.provider == p.provider && f.quota == q.quota && f.account == a.account)
-            .map(|f| f.daily_pace(a.used_pct));
-        measured |= rate.is_some();
-        let (rate, early) = rate.unwrap_or((0.0, true));
-        provisional |= early;
-        ahead += a.used_pct - a.line_pct;
+            .find(|f| f.provider == p.provider && f.quota == q.quota && f.account == a.account);
+        measured |= forecast.is_some();
+        provisional |= forecast.is_none_or(|f| f.provisional(a.used_pct));
         providers.push(product_name(&p.provider).to_string());
-        let blocked_for = quota(p, QUOTA_FIVE_HOUR)
+        let available_from = quota(p, QUOTA_FIVE_HOUR)
             .and_then(account)
             .filter(|a| a.used_pct >= 100.0)
-            .map_or(0.0, |a| days(a.resets_at).max(0.0));
-        tanks.push(Tank {
+            .map_or(status.now, |a| a.resets_at.max(status.now));
+        plans.push(Plan {
+            available_from,
+            // Use exactly the limit time shown on this provider's row.
+            limit: if a.used_pct >= 100.0 {
+                status.now
+            } else {
+                forecast
+                    .and_then(|f| f.hits_limit_at)
+                    .unwrap_or(a.resets_at)
+            },
+            reset: a.resets_at,
             left: (100.0 - a.used_pct).max(0.0),
-            rate: rate.max(0.0),
-            refill_in: days(a.resets_at),
-            blocked_for,
+            daily: forecast.map_or(0.0, |f| f.pct_per_day),
         });
     }
     if !measured {
         return None;
     }
-    let at = |d: f64| {
-        SignedDuration::try_from_secs_f64(d * DAY_SECS)
-            .ok()
-            .and_then(|d| status.now.checked_add(d).ok())
-    };
-    let left: f64 = tanks.iter().map(|t| t.left).sum();
-    let rate: f64 = tanks.iter().map(|t| t.rate).sum();
-    let faster = tanks.iter().map(|t| Tank {
-        rate: t.rate * ROOM,
-        ..*t
-    });
-    let faster = faster.collect();
-    let next_reset = tanks
-        .iter()
-        .map(|t| t.refill_in)
-        .fold(f64::INFINITY, f64::min);
+    let gap = first_gap(&plans, status.now, 1.0);
     Some(Together {
-        ahead: ahead / tanks.len() as f64,
-        pct_per_day: rate / tanks.len() as f64,
         provisional,
-        hours_left: (rate > TINY).then_some(left / rate * 24.0),
-        room: first_gap(faster).is_none(),
-        next_reset: at(next_reset)?,
-        gap: first_gap(tanks).and_then(|(from, until)| {
-            Some(Gap {
-                from: at(from)?,
-                until: at(until)?,
-            })
-        }),
+        room: !provisional && gap.is_none() && first_gap(&plans, status.now, ROOM).is_none(),
+        next_reset: plans.iter().map(|plan| plan.reset).min()?,
+        gap,
         providers,
     })
 }
@@ -152,57 +117,40 @@ fn account(q: &QuotaStatus) -> Option<&AccountStatus> {
         .min_by(|a, b| a.ahead.total_cmp(&b.ahead))
 }
 
-/// In days from now.
-fn first_gap(mut tanks: Vec<Tank>) -> Option<(f64, f64)> {
-    let mut now = 0.0;
-    while now < HORIZON_DAYS {
-        for t in &mut tanks {
-            if t.refill_in <= now + TINY {
-                t.left = 100.0;
-                t.refill_in = f64::INFINITY;
-            }
-        }
-        let open = |t: &Tank| t.left > TINY && t.blocked_for <= now + TINY;
-        let back = |t: &Tank| {
-            if t.left > TINY {
-                t.blocked_for
-            } else {
-                t.refill_in.max(t.blocked_for)
-            }
+/// Merge the intervals covered by each plan, before and after its next reset.
+/// Once every known reset has passed we have no reliable time for a return.
+fn first_gap(plans: &[Plan], now: Timestamp, speed: f64) -> Option<Gap> {
+    let horizon = now.checked_add(WEEK).ok()?;
+    let mut coverage = Vec::new();
+    for plan in plans {
+        let rate = plan.daily * speed;
+        let limit = if speed == 1.0 {
+            plan.limit
+        } else {
+            limit_at(now, plan.left, rate)
+                .unwrap_or(plan.limit)
+                .min(plan.limit)
         };
-        let working = tanks.iter().filter(|t| open(t)).count();
-        let next_back = tanks
-            .iter()
-            .filter(|t| !open(t))
-            .map(back)
-            .fold(f64::INFINITY, f64::min);
-        if working == 0 {
-            // Already out is a fact, not an estimate, so it has no tolerance.
-            if now == 0.0 || next_back - now >= SHORTEST_GAP_DAYS {
-                return next_back.is_finite().then_some((now, next_back));
-            }
-            now = next_back;
+        coverage.push((plan.available_from, limit));
+        coverage.push((
+            plan.reset.max(plan.available_from),
+            limit_at(plan.reset, 100.0, rate).unwrap_or(Timestamp::MAX),
+        ));
+    }
+    coverage.sort_unstable();
+    let mut from = now;
+    for (start, end) in coverage {
+        if start >= end {
             continue;
         }
-        let moved: f64 = tanks.iter().filter(|t| !open(t)).map(|t| t.rate).sum();
-        let extra = moved / working as f64;
-        let mut next = next_back.min(HORIZON_DAYS);
-        for t in &tanks {
-            if t.refill_in > now {
-                next = next.min(t.refill_in);
-            }
-            if open(t) && t.rate + extra > 0.0 {
-                next = next.min(now + t.left / (t.rate + extra));
-            }
+        if from >= horizon {
+            break;
         }
-        let next = next.max(now + TINY);
-        for t in tanks.iter_mut().filter(|t| open(t)) {
-            t.left -= (t.rate + extra) * (next - now);
-            if t.left < 1e-6 {
-                t.left = 0.0;
-            }
+        // Already out is a fact, so it has no tolerance.
+        if start > from && (from == now || start.duration_since(from) >= SHORTEST_GAP) {
+            return Some(Gap { from, until: start });
         }
-        now = next;
+        from = from.max(end);
     }
     None
 }
@@ -265,13 +213,15 @@ mod tests {
             .collect();
         let forecasts = cases
             .iter()
-            .map(|&(name, .., rate)| Forecast {
+            .map(|&(name, used, _, reset, rate)| Forecast {
                 provider: name.into(),
                 quota: week_of(name).into(),
                 account: String::new(),
                 basis: Basis::Last24h,
                 pct_per_day: rate,
-                hits_limit_at: None,
+                hits_limit_at: (rate > 0.0)
+                    .then(|| hours(((100.0 - used) * 24.0 / rate).round() as i64))
+                    .filter(|&t| t < hours(reset)),
                 projected_pct_at_reset: 0.0,
                 recent: vec![],
             })
@@ -296,34 +246,30 @@ mod tests {
     }
 
     #[test]
-    fn ahead_is_the_average_of_the_providers() {
-        let (s, f) = world(&[
-            ("claude", 10.0, 40.0, 96, 5.0),
-            ("codex", 60.0, 50.0, 72, 5.0),
+    fn a_busy_provider_leaves_other_plans_unchanged() {
+        let (s, mut f) = world(&[
+            ("antigravity", 7.27, 70.0, 49, 5.8),
+            ("claude", 9.0, 46.0, 81, 8.0),
+            ("codex", 17.0, 3.4, 162, 70.6),
         ]);
+        f[2].basis = Basis::WindowAverage;
+        f[2].recent = vec![Some(53.0 / 12.0); 12];
         let t = together(&s, &f).unwrap();
-        assert!((t.ahead + 10.0).abs() < 1e-9);
+        assert!(!t.provisional);
         assert_eq!(t.gap, None);
-        assert_eq!(t.providers.len(), 2);
+        assert_eq!(t.next_reset, hours(49));
+        assert_eq!(t.providers.len(), 3);
     }
 
     #[test]
-    fn what_is_left_lasts_this_long_at_the_rate_of_all() {
-        // 42 + 64 + 37 points left, 62 used per day.
-        let (s, f) = world(&[
-            ("antigravity", 58.0, 69.0, 52, 24.0),
-            ("claude", 36.0, 44.0, 85, 29.0),
-            ("codex", 63.0, 64.0, 61, 9.0),
-        ]);
-        let t = together(&s, &f).unwrap();
-        assert!((t.hours_left.unwrap() - 143.0 / 62.0 * 24.0).abs() < 1e-9);
-        assert_eq!(t.next_reset, hours(52));
-
-        let (s, f) = world(&[
-            ("claude", 5.0, 40.0, 96, 0.0),
-            ("codex", 9.0, 50.0, 72, 0.0),
-        ]);
-        assert_eq!(together(&s, &f).unwrap().hours_left, None);
+    fn one_idle_provider_keeps_access_open() {
+        assert_eq!(
+            gap(&[
+                ("claude", 9.0, 46.0, 81, 0.0),
+                ("codex", 99.0, 3.4, 162, 95.0),
+            ]),
+            None
+        );
     }
 
     #[test]
@@ -338,14 +284,12 @@ mod tests {
         f[2].recent[11] = Some(7.0);
         let early = together(&s, &f).unwrap();
         assert!(early.provisional);
-        assert!(early.gap.is_some());
-        assert_eq!(early.pct_per_day, 29.5);
+        assert!(!early.room);
 
         f[2].recent[..11].fill(Some(0.5));
         let full = together(&s, &f).unwrap();
         assert!(!full.provisional);
         assert_eq!(full.gap, None);
-        assert_eq!(full.pct_per_day, 8.0);
         assert_eq!(f[2].pct_per_day, 77.0);
     }
 
@@ -365,26 +309,44 @@ mod tests {
     }
 
     #[test]
-    fn one_running_out_is_no_gap_while_the_other_can_take_over() {
+    fn a_larger_allowance_on_one_plan_can_prevent_a_gap() {
+        let at_rate = |rate| {
+            gap(&[
+                ("claude", 40.0, 40.0, 120, rate),
+                ("codex", 80.0, 50.0, 96, 20.0),
+            ])
+        };
+        assert_eq!(at_rate(20.0), Some((72, 96)));
+        assert_eq!(at_rate(10.0), None);
+    }
+
+    #[test]
+    fn no_gap_when_another_provider_lasts_at_its_own_pace() {
+        // Codex runs out after 24 h. Claude keeps using 5% per day.
         assert_eq!(
             gap(&[
-                ("claude", 5.0, 40.0, 96, 2.0),
-                ("codex", 90.0, 50.0, 96, 10.0),
+                ("claude", 45.0, 40.0, 120, 5.0),
+                ("codex", 80.0, 50.0, 96, 20.0),
             ]),
             None
         );
     }
 
     #[test]
-    fn work_moves_to_the_others_and_empties_them_sooner() {
-        // Codex is out after 24 h. Claude then has 50% left and takes 20% + 5%
-        // a day: out 48 h later, where alone it would have lasted 10 days more.
+    fn a_gap_starts_when_the_last_provider_hits_its_own_limit() {
+        let (s, mut f) = world(&[
+            ("claude", 40.0, 40.0, 120, 20.0),
+            ("codex", 80.0, 50.0, 96, 20.0),
+        ]);
+        // The last reading was half an hour ago.
+        let limit = hours(72) - SignedDuration::from_mins(30);
+        f[0].hits_limit_at = Some(limit);
         assert_eq!(
-            gap(&[
-                ("claude", 45.0, 40.0, 120, 5.0),
-                ("codex", 80.0, 50.0, 96, 20.0),
-            ]),
-            Some((72, 96))
+            together(&s, &f).unwrap().gap,
+            Some(Gap {
+                from: limit,
+                until: hours(96)
+            })
         );
     }
 
@@ -392,7 +354,7 @@ mod tests {
     fn a_reset_before_the_end_prevents_the_gap() {
         assert_eq!(
             gap(&[
-                ("claude", 45.0, 40.0, 120, 5.0),
+                ("claude", 40.0, 40.0, 120, 20.0),
                 ("codex", 80.0, 50.0, 60, 20.0),
             ]),
             None
@@ -414,8 +376,8 @@ mod tests {
                 ("claude", 50.0, 0.0, 24, 50.0),
                 ("codex", 50.0, 0.0, 150, 50.0),
             ]),
-            Some((48, 150)),
-            "Claude is full again after a day, then empties in one more with both loads"
+            Some((72, 150)),
+            "Claude is full again after a day, then lasts two more days at its own pace"
         );
     }
 
