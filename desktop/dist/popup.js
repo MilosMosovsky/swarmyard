@@ -946,10 +946,38 @@ function lineup(config, where) {
 }
 
 function levelRow(config, tier) {
-  const row = button('level-' + tier, 'line level-row', '', () => openPage({ page: 'level', tier }));
-  row.append(symbol(tier), el('strong', '', label(tier)),
-    el('span', 'tagline', taglines[tier]), icon('next'), lineup(config, tier));
+  const tagline = {
+    light: 'Quick edits and simple checks',
+    standard: 'Everyday coding and research',
+    frontier: 'Complex decisions and reviews',
+  };
+  const entries = levelEntries(config, tier).filter(p => shown(config, p));
+  const row = configRow('level-' + tier, label(tier), configCount(new Set(entries.map(p => p.model)).size, 'model'),
+    tagline[tier], () => openPage({ page: 'level', tier }));
+  row.prepend(symbol(tier));
   return row;
+}
+
+function configCount(n, noun) {
+  return n + ' ' + noun + (n === 1 ? '' : 's');
+}
+
+function configLabel(name, detail) {
+  const text = el('span', 'cfg-label', name);
+  if (detail) text.append(el('span', 'cfg-detail', detail));
+  return text;
+}
+
+function configRow(key, name, value, detail, click = () => openPage({ page: key })) {
+  const row = button(key, 'cfg-row', '', click);
+  row.append(configLabel(name, detail));
+  if (value) row.append(el('span', 'cfg-value', value));
+  row.append(icon('next'));
+  return row;
+}
+
+function configHeading(title, caption) {
+  return group('cfg-heading', el('h2', '', title), el('p', '', caption));
 }
 
 function setLevel(kind, level) {
@@ -968,27 +996,37 @@ function picker(mark, value, menu) {
   return group('level', drawn, menu);
 }
 
-// Two targets: the name opens the task, its level is a menu.
+// The name opens the task. Its level remains a native quick-change menu.
 function taskRow(config, task) {
   const { kind } = task;
   const level = levelOf(task);
   const own = level === 'own';
-  const names = own ? (ownList(task) || []).filter(p => shown(config, p)).map(p => findModel(config, p.model)?.name || p.model) : [];
-  const value = own ? names.slice(0, 2).join(', ') + (names.length > 2 ? ' +' + (names.length - 2) : '') || 'Own list' : label(level);
-  const open = button('task-' + kind, 'task', '', () => openTask(kind));
-  const name = el('span', 'identity', taskName(kind));
-  name.append(icon('next'));
   const special = exceptions(task);
-  if (special.length) name.append(el('span', 'detail', 'Own list: ' + special.join(', ')));
-  open.append(name);
+  const name = taskName(kind);
+  const open = button('task-' + kind, 'cfg-open', '', () => openTask(kind));
+  open.append(configLabel(name, special.length ? 'Custom for ' + list(special) + ' jobs' : ''));
   open.title = taskHint(task);
-  const menu = select('set-' + kind, 'Level for ' + taskName(kind),
-    [...tiers.map(tier => [tier, label(tier)]), ['own', own ? 'Own list: ' + value : 'Own list…']],
+  const menu = select('set-' + kind, 'Level for ' + name,
+    [...tiers.map(tier => [tier, label(tier)]), ['own', own ? 'Custom' : 'Custom list…']],
     level, next => setLevel(kind, next));
-  menu.title = own ? value : 'Change level';
-  const row = group('task-row', open, picker(symbol(level), value, menu));
+  menu.title = own ? order(config, ownList(task) || []) || 'Custom list' : 'Change level';
+  const row = group('task-row cfg-task', open, menu, icon('next'));
   row.setAttribute('role', 'listitem');
   return row;
+}
+
+function renderTasks(config, head) {
+  head.append(button('add', 'link', 'Add task', openNewTask));
+  const tasks = sortedTasks(config);
+  if (!tasks.length) content.append(el('p', 'empty', 'No tasks yet.'));
+  for (const [custom, title] of [[true, 'Custom model lists'], [false, 'Assigned by level']]) {
+    const rows = tasks.filter(task => (levelOf(task) === 'own') === custom);
+    if (!rows.length) continue;
+    const box = group('cfg-tasks', ...rows.map(task => taskRow(config, task)));
+    box.setAttribute('role', 'list');
+    box.setAttribute('aria-label', title);
+    content.append(group('cfg-section', el('h3', '', title), box));
+  }
 }
 
 function section(title, caption, action) {
@@ -997,81 +1035,74 @@ function section(title, caption, action) {
   return row;
 }
 
-function setting(key, name, value, logo) {
-  const row = button(key, 'line', '', () => openPage({ page: key }));
-  row.append(el('span', 'identity', name));
-  if (providers.includes(logo)) row.append(providerLogo(logo));
-  row.append(el('span', 'muted', value), icon('next'));
-  return row;
-}
-
 function fileRow(config) {
   const edit = button('file', 'link', 'Open file', () => action('open_config'));
   edit.append(icon('edit'));
-  return group('row file', el('span', 'path', config?.path), edit);
+  return group('cfg-file', el('span', 'said', config?.path), edit);
 }
 
 function renderHome(config) {
-  const tasks = group('list', ...sortedTasks(config).map(task => taskRow(config, task)));
-  tasks.setAttribute('role', 'list');
-  tasks.setAttribute('aria-label', 'Tasks');
-  const models = button('models', 'link', 'Models (' + catalog(config).length + ')', () => openPage({ page: 'models' }));
-  models.append(icon('next'));
-  content.append(section('Levels', '', models),
-    group('list', ...tiers.map(tier => levelRow(config, tier))),
-    section('Tasks', 'and the level each starts at', addLink('add', 'Add task', openNewTask)));
-  content.append(config.kinds?.length ? tasks : el('p', 'empty', 'No tasks yet.'));
+  content.dataset.scene = 'moon';
+  const models = catalog(config);
+  const total = configCount(models.length, 'model');
+  const companies = new Set(models.map(m => m.provider).filter(Boolean));
+  const tasks = config.kinds || [];
+  const custom = tasks.filter(task => levelOf(task) === 'own').length;
+  const installed = config.providers.filter(p => isHere(config, p.name));
+  const enabled = installed.filter(p => p.enabled).length;
   const { chooser, advisor } = config;
-  const settings = group('list settings');
+  const settings = group('cfg-section cfg-preferences', el('h3', '', 'Preferences'),
+    configRow('providers', 'Providers', !installed.length ? 'None installed'
+      : enabled === installed.length ? enabled + ' connected' : enabled + ' of ' + installed.length + ' on'));
+  if (chooser) {
+    const current = chooser.options.find(option => isChosen(chooser, option));
+    const active = chooser.enabled && (chooser.found || isHere(config, chooser.provider));
+    settings.append(configRow('chooser', 'Pacer AI', !active ? 'Off'
+      : chooser.provider === 'auto' ? 'Automatic' : current?.label || chooser.cli_model_id));
+  }
+  if (advisor) settings.append(configRow('advisor', 'Advisor', advisor.enabled ? 'On' : 'Off'));
+  settings.append(configRow('settings', 'App settings', '', 'Floating card, updates and setup'));
+  content.append(group('cfg-home',
+    configHeading('Configuration', total + ' across ' + configCount(companies.size, 'provider')),
+    configRow('models', 'Models', total, 'Add models or edit their quotas'),
+    group('cfg-section cfg-levels', el('h3', '', 'Choose models by task difficulty'),
+      ...tiers.map(tier => levelRow(config, tier)),
+      configRow('tasks', 'Task assignments', configCount(tasks.length, 'task'),
+        custom ? configCount(custom, 'custom list') + (custom === 1 ? ' overrides' : ' override') + ' these levels'
+          : 'Choose models for individual tasks')),
+    settings));
+}
+
+function renderAppSettings(config) {
+  const settings = group('cfg-settings');
   if (typeof config.live_card === 'boolean') {
-    const card = toggle('live-card', 'Floating card', config.live_card,
-      () => save([{ op: 'set_live_card', enabled: !config.live_card }]));
-    card.className = 'line';
+    const card = switchRow('live-card', 'Floating card', config.live_card,
+      { op: 'set_live_card', enabled: !config.live_card });
     card.title = 'Shows who is at work, on top of other windows. Drag it anywhere.';
-    card.prepend(el('span', 'identity', 'Floating card'));
     settings.append(card);
   }
   for (const [choice, name, title] of [
-    ['auto', 'Switch modes automatically', 'Saves when all your AI is likely to run out, and goes back when there is room. Never starts Burn.'],
-    ['warn', 'Tell me when the pace changes', 'A card when a provider is likely to run out, and when it lasts again.'],
+    ['auto', 'Switch modes automatically', 'Switches to Save when all plans are likely to run out. Never starts Burn.'],
+    ['warn', 'Tell me when the pace changes', 'Shows a card when a provider is likely to run out and when it recovers.'],
   ]) {
     const on = snapshot.modes?.[choice];
     if (typeof on !== 'boolean') continue;
-    const row = toggle('modes-' + choice, name, on, () => action('set_mode_choice', { choice, on: !on }));
-    row.className = 'line';
+    const control = toggle('modes-' + choice, name, on, () => action('set_mode_choice', { choice, on: !on }));
+    const row = group('row ai-switch', el('h3', '', name), control);
     row.title = title;
-    row.prepend(el('span', 'identity', name));
     settings.append(row);
   }
-  if (chooser) {
-    const current = chooser.options?.find(option => isChosen(chooser, option));
-    const { found } = chooser;
-    const picks = chooser.enabled && (found || isHere(config, chooser.provider));
-    settings.append(setting('chooser', 'Pacer AI', !picks ? 'Off'
-      : found ? 'Automatic, ' + found.label : current?.label || chooser.cli_model_id, picks && (found || chooser).provider));
-  }
-  if (advisor) settings.append(setting('advisor', 'Advisor', advisor.enabled ? 'On' : 'Off'));
   if (typeof config.auto_update === 'boolean') {
-    const updates = toggle('auto-update', 'Automatic updates', config.auto_update,
-      () => save([{ op: 'set_auto_update', enabled: !config.auto_update }]));
-    updates.className = 'line';
-    updates.prepend(el('span', 'identity', 'Automatic updates'));
+    const updates = switchRow('auto-update', 'Automatic updates', config.auto_update,
+      { op: 'set_auto_update', enabled: !config.auto_update });
     updates.title = 'Swarmyard ' + snapshot.version;
     settings.append(updates);
   }
-  const here = (config.providers || []).filter(p => isHere(config, p.name));
-  const count = here.length;
-  const on = here.filter(p => p.enabled).length || 0;
-  settings.append(setting('providers', 'Providers',
-    !count ? 'None installed' : on === count ? 'All on' : on + ' of ' + count + ' on'));
-  // Opens its own window, so the mark is the one of "Open file".
-  const again = button('onboarding', 'line', '', () => action('onboarding_open'));
-  again.append(el('span', 'identity', 'Run setup again'), icon('edit'));
-  settings.append(again);
-  content.append(settings, el('p', 'chat-hint said', 'You can also change settings in chat.'), fileRow(config));
+  const again = button('onboarding', 'cfg-row', '', () => action('onboarding_open'));
+  again.append(configLabel('Run setup again'), icon('edit'));
+  content.append(settings, again, group('cfg-section', el('h3', '', 'Configuration file'),
+    fileRow(config), hint('You can also change settings in chat.')));
 }
-
-// --- Models
 
 // --- Changing a task's level
 
@@ -1087,50 +1118,69 @@ function moveEdits(task, tier) {
 
 function moveTask(task, tier, options) {
   const special = exceptions(task);
-  const lists = ownList(task) ? '. Its own list was removed'
-    : special.length ? '. Its own list for ' + list(special) + ' jobs stays' : '';
+  const lists = ownList(task) ? '. Its custom list was removed'
+    : special.length ? '. Custom choices for ' + list(special) + ' jobs stay in use' : '';
   save(moveEdits(task, tier), { ...options, text: taskName(task.kind) + ' now uses ' + label(tier) + lists });
 }
 
 // --- Choosing who does a task
 
 function choice(key, mark, name, detail, chosen, click) {
-  const row = button(key, 'choice', '', () => { if (!chosen) click(); });
+  const row = button(key, 'choice cfg-choice', '', () => { if (!chosen) click(); });
   row.setAttribute('aria-pressed', String(chosen));
-  const text = el('span', 'identity', name);
-  if (detail) text.append(el('span', 'detail', detail));
-  row.append(el('span', 'radio'), text);
   if (mark) row.append(mark);
+  const text = typeof name === 'string' ? configLabel(name, detail) : name;
+  if (text.classList.contains('cfg-label')) text.classList.add('identity');
+  row.append(text, el('span', 'radio'));
   return row;
 }
 
-function choices(question, ...rows) {
-  const title = el('h3', '', question);
-  title.id = 'question';
-  const box = group('choices', ...rows);
+function choiceGroup(question, rows) {
+  const box = group('choices cfg-choices', ...rows);
   box.setAttribute('role', 'group');
-  box.setAttribute('aria-labelledby', title.id);
-  content.append(group('section-title', title), box);
+  box.setAttribute('aria-label', question);
+  return box;
 }
 
-function result(config, title, text, tier) {
-  const box = group('result', el('h3', '', title), el('p', '', text));
-  if (tier) {
-    const entries = levelEntries(config, tier);
-    const models = group('members');
-    for (const pick of entries.slice(0, at.allEntries ? undefined : 4)) {
+function choices(question, ...rows) {
+  content.append(el('h3', 'cfg-question', question), choiceGroup(question, rows));
+}
+
+function levelSummary(config, tier) {
+  const entries = levelEntries(config, tier).filter(p => shown(config, p));
+  const names = entries.slice(0, 2).map(p => findModel(config, p.model)?.name || p.model);
+  if (entries.length > 2) names.push((entries.length - 2) + ' more');
+  return list(names) || 'No models yet';
+}
+
+function taskRouting(config, tier) {
+  const rule = levelRule(config, tier);
+  const entries = levelEntries(config, tier).filter(p => shown(config, p));
+  if (!entries.length) return content.append(hint(rule));
+  const show = button('show-models', 'cfg-row', '', () => {
+    at.allEntries = !at.allEntries;
+    render('show-models');
+  });
+  show.setAttribute('aria-expanded', String(!!at.allEntries));
+  show.append(configLabel(label(tier) + ' models', rule), icon(at.allEntries ? 'up' : 'down'));
+  const box = group('cfg-section cfg-routing', show);
+  if (at.allEntries) {
+    for (const pick of entries) {
       const model = findModel(config, pick.model);
-      if (model) models.append(group('member', providerName(model.provider, 'span', model.name),
-        el('span', 'fixed', entryEffort(config, pick))));
+      const identity = model ? modelIdentity(model) : configLabel(pick.model, 'Not configured');
+      box.append(group('cfg-member', identity, el('span', 'cfg-value', entryEffort(config, pick))));
     }
-    if (models.childElementCount) box.append(models);
-    if (entries.length > 4) box.append(button('show-models', 'link more', at.allEntries ? 'Show less' : 'Show all ' + entries.length,
-      () => { at.allEntries = !at.allEntries; render('show-models'); }));
   }
   content.append(box);
 }
 
-// The one question on a task page, also used for a new task.
+function renderCustomOrder(config, slot, picks, empty) {
+  listEditor(config, slot, 'Custom order');
+  if (!picks.length) content.append(hint(empty));
+  else if (!picks.some(p => canWork(config, p)) || picks.length === 1) content.append(hint(listRule(config, picks)));
+}
+
+// The same model choices apply when adding and editing a task.
 function renderQuestion(config, task) {
   const creating = at.page === 'add';
   const saved = levelOf(task);
@@ -1146,54 +1196,38 @@ function renderQuestion(config, task) {
       render();
     } else moveTask(task, tier, { done: () => { at.own = undefined; } });
   };
-  choices('Which models may do this?',
-    ...tiers.map(tier => choice('use-' + tier, symbol(tier), label(tier),
-      order(config, levelEntries(config, tier), ', ') || 'No models yet', !own && task.min_tier === tier, () => pick(tier))),
-    choice('use-own', symbol('own'), 'Own list', 'Choose the exact models and their order', own, () => {
+  choices('Models for this task',
+    ...tiers.map(tier => choice('use-' + tier, null, label(tier),
+      levelSummary(config, tier), !own && task.min_tier === tier, () => pick(tier))),
+    choice('use-own', null, 'Custom list', 'Choose individual models and their order', own, () => {
       at.own = true;
       render();
     }));
   if (at.modelError) content.append(fieldError(at.modelError));
-  const scope = covered(task);
-  const title = !exceptions(task).length ? 'What happens'
-    : scope.length ? 'What happens with jobs rated ' + list(scope) : 'Not used now';
+  const overridden = !creating && !covered(task).length;
+  if (overridden) content.append(hint('Each difficulty has its own list.'));
   if (!own) {
-    result(config, title, scope.length ? levelRule(config, task.min_tier)
-      : 'Low, medium and ultrahard jobs all have their own list below.', scope.length && task.min_tier);
+    if (!overridden) taskRouting(config, task.min_tier);
     return;
   }
-  const picks = ownList(task) || [];
-  result(config, picks.length ? title : 'Add the first model', picks.length ? listRule(config, picks)
-    : creating || saved === 'own' ? 'Add models in the order they should be tried.'
-      : label(saved) + ' keeps doing this until you add one.');
-  listEditor(config, 'default');
+  renderCustomOrder(config, 'default', ownList(task) || [], creating || saved === 'own'
+    ? 'Add models in the order they should be tried.' : label(saved) + ' stays in use until you add a model.');
 }
 
 function renderRatings(config, task) {
-  const opened = !!at.ratings;
-  const head = button('ratings', 'line', '', () => {
-    at.ratings = !opened;
-    render('ratings');
-    if (at.ratings) content.querySelector('.ratings')?.scrollIntoView({ block: 'nearest' });
-  });
-  head.setAttribute('aria-expanded', String(opened));
-  const text = el('span', 'identity', 'Different models for easy or hard jobs?');
-  text.append(el('span', 'detail', ratingSummary(config, task)));
-  head.append(text, icon(opened ? 'up' : 'down'));
-  const box = group('list ratings', head);
-  if (opened) {
-    const grouped = levelOf(task) !== 'own';
-    box.append(hint('Your coding agent rates each job low, medium or ultrahard. You can give a rating its own list.' +
-      (grouped ? ' Without one, ultrahard jobs always go to Frontier.' : '')));
-    for (const rating of ratings) {
-      const picks = ownList(task, rating);
-      const row = button('rating-' + rating, 'line', '', () => openPage({ page: 'rating', kind: task.kind, rating }));
-      row.append(el('span', 'identity', label(rating)), el('span', picks ? 'set' : 'muted',
-        picks ? order(config, picks) : grouped && rating === 'ultrahard' ? 'Frontier' : 'Same as above'), icon('next'));
-      box.append(row);
-    }
+  const grouped = levelOf(task) !== 'own';
+  const text = taskHint(task);
+  if (text) content.append(el('p', 'cfg-intro', text));
+  content.append(configHeading(taskName(task.kind), 'Set a model list for each difficulty.'));
+  for (const rating of ratings) {
+    const picks = ownList(task, rating);
+    content.append(configRow('rating-' + rating, label(rating),
+      picks ? 'Custom list' : grouped && rating === 'ultrahard' ? 'Frontier' : 'Same list',
+      picks ? order(config, picks) : '', () => openPage({ page: 'rating', kind: task.kind, rating })));
   }
-  content.append(box);
+  content.append(el('p', 'cfg-note', 'Your coding agent rates each job. ' + (grouped
+    ? 'Unless you choose a custom list, ultrahard jobs use Frontier. Other jobs use the task’s level.'
+    : 'Unless you choose a different list, all jobs use the task’s normal order.')));
 }
 
 function renderRating(config, task, rating) {
@@ -1201,28 +1235,24 @@ function renderRating(config, task, rating) {
   const own = at.own || !!picks.length;
   const base = ownList(task);
   const tier = base ? null : rating === 'ultrahard' ? 'frontier' : task.min_tier;
-  content.append(hint('For ' + taskName(task.kind) + ' jobs your coding agent rates ' + rating + '.'));
-  choices('Which models may do these?',
-    choice('same', tier && symbol(tier), tier ? label(tier) : 'Same as other jobs',
-      tier ? rating === 'ultrahard' && task.min_tier !== tier ? 'Ultrahard jobs go here by default' : 'Same as other jobs'
-        : base ? order(config, base) : '', !own, () => {
-        if (picks.length) changeList(config, rating, [], 'same');
-        else {
-          at.own = undefined;
-          render();
-        }
-      }),
-    choice('use-own', symbol('own'), 'Own list', 'Choose the exact models and their order', own, () => {
-      at.own = true;
-      render();
-    }));
-  if (!own) {
-    result(config, 'What happens', tier ? levelRule(config, tier) : listRule(config, base || []), tier);
-    return;
-  }
-  result(config, picks.length ? 'What happens' : 'Add the first model', picks.length ? listRule(config, picks)
-    : 'Nothing changes until you add one.');
-  listEditor(config, rating);
+  const same = choice('same', null, tier ? label(tier) : 'Same as other jobs',
+    tier ? rating === 'ultrahard' && task.min_tier !== tier ? 'Ultrahard jobs go here by default' : levelSummary(config, tier)
+      : base ? order(config, base) : 'No default models', !own, () => {
+      if (picks.length) changeList(config, rating, [], 'same');
+      else {
+        at.own = undefined;
+        render();
+      }
+    });
+  const custom = choice('use-own', null, 'Custom list', 'Select models and their order', own, () => {
+    at.own = true;
+    render();
+  });
+  content.append(el('p', 'cfg-intro', 'For ' + taskName(task.kind) + ' jobs rated ' + rating + ' by your agent.'),
+    choiceGroup('Models for ' + rating + ' jobs', [same, custom]));
+  if (own) renderCustomOrder(config, rating, picks, 'Nothing changes until you add a model.');
+  else if (tier) taskRouting(config, tier);
+  else content.append(el('p', 'cfg-note', listRule(config, base || [])));
 }
 
 // --- Name, description, create, remove
@@ -1244,14 +1274,14 @@ function taskField(key, title, placeholder) {
   const caption = el('label', '', title);
   caption.htmlFor = field.id;
   const head = group('row', caption);
-  const box = group('task-field', head, field);
+  const box = group('task-field cfg-field', head, field);
   const count = el('span', 'muted');
   if (multiline) {
-    field.rows = at.page === 'add' ? 2 : 5;
+    field.rows = at.page === 'add' ? 2 : 1;
     field.maxLength = 500;
     count.textContent = field.value.length + ' / 500';
     head.append(count);
-    const help = el('p', 'field-hint', 'Coding agents read this to decide when a step fits this task.');
+    const help = el('p', 'field-hint', 'Your agent uses this description to match work to the task. Limit 500 characters.');
     help.id = 'description-hint';
     field.setAttribute('aria-describedby', help.id);
     box.append(help);
@@ -1269,7 +1299,10 @@ function taskField(key, title, placeholder) {
   box.append(error);
   field.addEventListener('input', () => {
     draft[key] = field.value;
-    if (multiline) count.textContent = field.value.length + ' / 500';
+    if (multiline) {
+      count.textContent = field.value.length + ' / 500';
+      resize();
+    }
     if (!error.hidden) {
       draft.error = null;
       error.hidden = true;
@@ -1327,60 +1360,52 @@ function cancelDescription() {
   render('edit-description', 0);
 }
 
-function renderDescription(task) {
+function renderDescription(task, head) {
   if (at.draft) {
-    content.append(taskField('description', 'Description', taskNames[task.kind]?.[1] || 'When should agents use this task?'),
-      group('row description-actions', button('cancel', 'link', 'Cancel', cancelDescription),
-        button('save-description', 'primary', 'Save description', saveDescription)));
+    head.append(button('save-description', 'link', 'Save', saveDescription));
+    content.append(taskField('description', taskName(task.kind), taskNames[task.kind]?.[1] || 'When should agents use this task?'));
     return;
   }
   const text = taskHint(task);
-  const edit = button('edit-description', 'link', text ? 'Edit' : 'Add description', () => {
+  const edit = button('edit-description', 'link', text ? 'Edit' : 'Add details', () => {
     at.draft = { description: task.description || '' };
-    at.confirming = false;
     if (!rejected) message = '';
     render('description', 0);
   });
   edit.setAttribute('aria-label', text ? 'Edit description' : 'Add description');
-  const row = group('row task-description');
-  if (text) row.append(el('p', '', text));
-  row.append(edit);
-  content.append(row);
+  head.append(edit);
+  if (text) content.append(el('p', 'cfg-intro', text));
 }
 
-function confirmRemoval(key) {
-  const page = editPage();
-  const focus = key ? 'cancel-removal' : page.confirming;
-  delete page.issue;
-  page.allow = false;
-  page.confirming = key;
-  render(focus);
-  content.querySelector('.removal')?.scrollIntoView({ block: 'nearest' });
+function removalButton(key, action, question, explanation, confirm) {
+  return button(key, 'destructive', action, () => {
+    const page = editPage();
+    confirmChange({
+      title: question, description: explanation, action,
+      onConfirm: () => {
+        if (page !== editPage() || saving) return;
+        controlFor(key)?.focus({ preventScroll: true });
+        confirm();
+      },
+    });
+  });
 }
 
 function renderRemoval(key, action, question, explanation, confirm) {
-  const row = group('removal');
-  if (editPage().confirming) {
-    row.append(el('h3', '', question), hint(explanation),
-      group('row', button('cancel-removal', 'link', 'Cancel', () => confirmRemoval(false)),
-        button('confirm-removal', 'destructive', action, confirm)));
-  } else {
-    const remove = button(key, 'destructive', action, () => confirmRemoval(key));
-    remove.prepend(icon('trash'));
-    row.append(remove);
-  }
-  content.append(row);
+  content.append(group('removal cfg-removal', removalButton(key, action, question, explanation, confirm)));
 }
 
 function renderTaskRemoval(task) {
-  if (at.draft) return;
   renderRemoval('remove-task', 'Remove task', 'Remove “' + taskName(task.kind) + '”?',
     'This removes the task and its model choices. You can undo this change.', () => {
-      const tasks = sortedTasks(snapshot.config);
-      const index = tasks.findIndex(t => t.kind === task.kind);
-      const next = tasks[index + 1] || tasks[index - 1];
+      const tasks = snapshot.config ? sortedTasks(snapshot.config) : [];
+      const current = tasks.find(t => t.kind === task.kind);
+      if (!unchanged(task, current)) return;
+      const peers = tasks.filter(t => (levelOf(t) === 'own') === (levelOf(task) === 'own'));
+      const index = peers.indexOf(current);
+      const next = peers[index + 1] || peers[index - 1] || tasks.find(t => t !== current);
       save([{ op: 'remove_kind', kind: task.kind }],
-        { done: leave, focus: next && 'task-' + next.kind, text: taskName(task.kind) + ' removed' });
+        { done: leave, focus: next ? 'task-' + next.kind : 'add', text: taskName(task.kind) + ' removed' });
     });
 }
 
@@ -1391,25 +1416,33 @@ function isChosen(chooser, option) {
 }
 
 function renderChooser(chooser) {
-  const { enabled } = chooser;
-  content.append(switchRow('enable-chooser', 'Let AI pick between models', enabled,
+  if (!chooser) return content.append(hint('Pacer AI is unavailable.'));
+  const { enabled, found } = chooser;
+  content.append(group('cfg-settings', switchRow('enable-chooser', 'Let AI choose a model', enabled,
     { op: 'set_chooser_enabled', enabled: !enabled }),
-    hint('When several models may do a job and aren’t used too fast, Pacer AI picks one. If it’s off or fails, they take turns.'));
-  choices('Which AI picks?', ...(chooser.options || []).filter(o => isHere(snapshot.config, o.provider)).map(option => {
-    const { provider, cli_model_id } = option;
-    const row = choice('choice-' + provider + '-' + cli_model_id, null, '', '', isChosen(chooser, option), () =>
+    hint('When several models have quota to spare, Pacer AI picks one. If it’s off or unavailable, they take turns.')));
+  const options = chooser.options.filter(o => isHere(snapshot.config, o.provider));
+  choices('Who decides?', ...options.map(option => {
+    const { provider, cli_model_id, label: name } = option;
+    const auto = provider === 'auto';
+    const effort = provider === 'antigravity' && name.match(/ \((low|medium|high|xhigh|max|auto)\)$/);
+    const identity = auto ? configLabel(name, 'Cheapest model on your largest plan')
+      : modelIdentity(effort ? { ...option, label: name.slice(0, effort.index) } : option);
+    const row = choice('choice-' + provider + '-' + cli_model_id, null, identity, '', isChosen(chooser, option), () =>
       save([{ op: 'set_chooser_model', provider, cli_model_id }]));
-    row.lastChild.replaceWith(provider === 'auto' ? el('span', 'identity', option.label) : modelIdentity(option));
+    if (effort) row.lastChild.before(el('span', 'cfg-value', effortName(effort[1])));
     return row;
   }));
-  content.append(hint('Automatic uses the cheapest model where you have the biggest plan' +
-    (chooser.found ? ', now ' + chooser.found.label : '') + '. Each pick uses a little of that provider’s quota.'));
+  if (!options.length) content.append(hint('No models available.'));
+  content.append(el('p', 'cfg-note', (found ? 'Currently using ' + found.label + '. ' : '') +
+    'Each pick uses a little of the selected plan’s quota.'));
 }
 
 function renderProviders(config) {
-  content.append(hint('Reserve part of each weekly quota for your own sessions. You can set aside up to 90%.'));
-  for (const p of config.providers || []) {
-    if (!isHere(config, p.name)) continue;
+  content.append(configHeading('Weekly reserves', 'Keep part of each plan for your own sessions.'));
+  const installed = config.providers.filter(p => isHere(config, p.name));
+  if (!installed.length) return content.append(el('p', 'empty', 'No providers installed.'));
+  for (const p of installed) {
     const name = label(p.name);
     const enabled = toggle('enable-' + p.name, name, p.enabled, () =>
       save([{ op: 'set_provider_enabled', provider: p.name, enabled: !p.enabled }]));
@@ -1426,25 +1459,23 @@ function renderProviders(config) {
         field.value = p.reserve;
         feedback('Enter a reserve from 0 to 90%.', true);
       } else if (field.valueAsNumber !== p.reserve) {
-        save([{ op: 'set_reserve', provider: p.name, reserve: field.valueAsNumber }]);
+        save([{ op: 'set_reserve', provider: p.name, reserve: field.valueAsNumber }], { errorKey: field.dataset.key });
       }
     });
     field.addEventListener('keydown', e => {
-      if (e.key === 'Enter') field.blur();
+      if (e.key === 'Enter' && !e.isComposing) field.blur();
     });
-    content.append(group('provider-settings',
-      group('row', providerName(p.name, 'h3'), enabled),
-      group('row', el('span', 'caption', 'Reserve'), group('reserve', field, el('span', '', '%')))));
+    content.append(group('row cfg-provider', el('span', '', name), enabled,
+      group('cfg-reserve', field, el('span', '', '%'))));
   }
-  if (config.pace_slack > 0) {
-    content.append(hint('A provider may run ' + config.pace_slack + '% too fast before others take over.'));
-  }
+  content.append(el('p', 'cfg-note', 'Reserve up to 90% per provider.' + (config.pace_slack > 0
+    ? ' Swarmyard can go ' + config.pace_slack + '% over pace before switching providers.' : '')));
 }
 
 // --- Activity
 
 function activityPeriod(usage) {
-  return 'Last ' + (usage.days || 7) + ' days';
+  return 'Last ' + configCount(usage.days || 7, 'day');
 }
 
 // Pace owns this page independently of the Config and Swarm navigation stacks.
@@ -1457,114 +1488,91 @@ function backToPace() {
   render('activity', top);
 }
 
-function activityTable(key, title, columns, items, draw) {
-  const table = el('table', key);
-  table.setAttribute('aria-label', title);
-  const header = table.createTHead().insertRow();
-  for (const name of columns) {
-    const cell = el('th', '', name);
-    cell.scope = 'col';
-    header.append(cell);
-  }
-  const body = table.createTBody();
-  for (const item of items) draw(body.insertRow(), item);
-  return table;
+function activityRow(name, detail, value, provider) {
+  const row = el('li', 'cfg-activity-row');
+  if (providers.includes(provider)) {
+    const logo = providerLogo(provider);
+    logo.alt = label(provider);
+    row.append(logo);
+  } else if (provider) detail = label(provider) + ' • ' + detail;
+  row.append(configLabel(name, detail), el('span', 'cfg-value', value));
+  return row;
 }
 
-function taskActivity(row, pick) {
-  const name = el('th', '', taskName(pick.kind));
-  name.scope = 'row';
-  row.append(name);
-  const model = providerName(pick.provider, 'span', findModel(snapshot.config, pick.model)?.name || words(pick.model));
-  const logo = model.querySelector('img');
-  if (logo) logo.alt = logo.title = label(pick.provider);
-  row.insertCell().append(model);
-  row.insertCell().textContent = pick.count;
+function activityList(title, rows) {
+  const list = el('ul', 'cfg-activity-list');
+  list.setAttribute('aria-label', title);
+  list.setAttribute('role', 'list');
+  list.append(...rows);
+  return list;
 }
 
-function toolActivity(row, item) {
-  const name = el('th', '', label(item.tool));
-  name.scope = 'row';
-  row.append(name);
-  row.insertCell().textContent = item.calls;
-  row.insertCell().textContent = item.failed ?? 0;
-}
-
-function hasRecords(usage) {
-  return usage.calls || usage.tools?.length || usage.picks?.length;
-}
-
-function activityTotal(usage) {
-  const tools = (usage.tools || []).filter(Boolean);
-  if (!usage.calls && !tools.length) return null;
-  const sum = key => tools.reduce((total, item) => total + (item[key] ?? 0), 0);
-  const calls = usage.calls ?? sum('calls');
-  const failed = usage.failed ?? sum('failed');
-  const total = el('span', 'call-count', calls + (calls === 1 ? ' call' : ' calls'));
-  if (failed) total.append(' ', el('span', 'pill failed', failed + ' failed'));
-  return total;
-}
-
-function activityCounts(box, usage) {
-  // Each list ranks individual rows, including each task/model combination.
+function activityCounts(usage) {
   const tools = (usage.tools || []).filter(Boolean).sort((a, b) => b.calls - a.calls);
   const picks = (usage.picks || []).filter(Boolean).sort((a, b) => b.count - a.count);
-  const total = activityTotal(usage);
-  if (total) box.append(total);
-  if (tools.length) box.append(activityTable('tools', 'Tool calls',
-    ['Tool', 'Calls', 'Failed'], tools, toolActivity));
-  if (picks.length) box.append(group('list assignments', activityTable('tasks', 'Work by task and model',
-    ['Task', 'Model', 'Times'], picks, taskActivity)));
+  const unknown = (usage.unknown_kinds || []).filter(Boolean);
+  const calls = usage.calls ?? tools.reduce((total, item) => total + item.calls, 0);
+  const period = activityPeriod(usage);
+  if (calls || tools.length) {
+    const heading = configHeading(configCount(calls, 'call'), period);
+    if (usage.failed) heading.lastChild.append(el('span', 'cfg-failed', configCount(usage.failed, 'failure')));
+    content.append(heading);
+  } else if (!usage.error && !picks.length && !unknown.length) {
+    content.append(el('p', 'empty', 'No activity recorded in the ' + period.toLowerCase() + '.'));
+  } else if (picks.length || unknown.length) content.append(hint(period));
+  if (tools.length) {
+    const names = { agent_pick: 'Model selection', advise: 'Second opinions' };
+    content.append(activityList('Tool calls', tools.map(item => {
+      const row = activityRow(Object.hasOwn(names, item.tool) ? names[item.tool] : label(item.tool),
+        item.failed ? configCount(item.failed, 'failure') : 'No failures', configCount(item.calls, 'call'));
+      row.title = item.tool;
+      if (item.failed) row.classList.add('cfg-failed');
+      return row;
+    })));
+  }
+  if (picks.length) content.append(group('cfg-section',
+    el('h3', '', 'Model selections'), activityList('Selections by task and model', picks.map(pick =>
+      activityRow(taskName(pick.kind), findModel(snapshot.config, pick.model)?.name || words(pick.model),
+        pick.count, pick.provider)))));
+  if (unknown.length) content.append(group('cfg-section',
+    el('h3', '', 'Unknown tasks'), activityList('Unknown tasks', unknown.map(item =>
+      activityRow(item.kind, '', configCount(item.calls, 'call')))),
+    hint('Agents requested tasks that aren’t in your settings, so no model was selected.')));
 }
 
 function activityPreview(usage) {
-  const box = el('section', 'activity');
-  const records = hasRecords(usage);
-  const period = activityPeriod(usage);
-  const open = button('activity', 'provider row', '', () => {
+  const open = button('activity', 'link', 'Activity', () => {
     activity = { top: main.scrollTop };
     render('title', 0);
   });
-  const counts = records && activityTotal(usage);
-  open.append(icon('pulse'), el('span', 'title', 'Activity'),
-    el('span', 'read', records ? period : usage.error ? 'Records unavailable'
-      : usage.enabled === false ? 'Recording off' : 'None in the ' + period.toLowerCase()),
-    counts || '', icon('next'));
-  box.append(open);
-  return box;
+  open.prepend(icon('pulse'));
+  open.title = usage.error ? 'Records unavailable' : usage.enabled === false ? 'Recording off' : activityPeriod(usage);
+  return open;
 }
 
 function renderActivity(usage) {
-  const head = subhead('Activity', 'Back to Usage', backToPace);
-  head.append(el('span', 'caption', activityPeriod(usage)));
+  const head = subhead('Activity', 'Usage', backToPace);
+  head.classList.add('cfg-activity-head');
   const { enabled, error } = usage;
   if (error) content.append(el('p', 'alert', error));
-  if (hasRecords(usage)) activityCounts(content, usage);
-  else if (!error) content.append(el('p', 'empty', 'No activity recorded in the ' + activityPeriod(usage).toLowerCase() + '.'));
-  const unknown = (usage.unknown_kinds || []).filter(Boolean);
-  if (unknown.length) content.append(group('unknown-kinds',
-    activityTable('tools', 'Task kinds Swarmyard doesn’t know', ['Unknown task', 'Calls'], unknown, unknownActivity),
-    hint('Agents asked for these kinds of work, which your settings don’t have, so they got no model.')));
+  activityCounts(usage);
   const keep = usage.keep_days || 90;
-  const keeps = KEEP_DAYS.some(([days]) => days === keep) ? KEEP_DAYS : [...KEEP_DAYS, [keep, keep + ' days']].sort((a, b) => a[0] - b[0]);
+  const keeps = KEEP_DAYS.some(([days]) => days === keep) ? KEEP_DAYS
+    : [...KEEP_DAYS, [keep, configCount(keep, 'day')]].sort((a, b) => a[0] - b[0]);
   const menu = select('keep-days', 'Keep the log for', keeps.map(([days, text]) => [String(days), text]), String(keep),
     days => save([{ op: 'set_usage_keep_days', days: Number(days) }]));
-  const settings = group('records', switchRow('keep-records', 'Keep a log', enabled,
-    { op: 'set_usage_enabled', enabled: !enabled }));
-  if (enabled) settings.append(switchRow('keep-texts', 'Include what was asked and answered', !!usage.text,
+  const settings = group('cfg-section cfg-history', el('h3', '', 'Local history'),
+    switchRow('keep-records', 'Keep a log', enabled, { op: 'set_usage_enabled', enabled: !enabled }));
+  if (enabled) settings.append(switchRow('keep-texts', 'Include prompts and responses', !!usage.text,
     { op: 'set_usage_text', enabled: !usage.text }));
   settings.append(group('row ai-switch', el('h3', '', 'Keep for'),
     picker(null, keeps.find(([days]) => days === keep)[1], menu)),
-    hint('The log stays on this Mac' + (usage.db_bytes ? ' in a database of ' + sizeText(usage.db_bytes) : '') +
-      '. Tokens are never kept.'));
-  content.append(settings);
-  const exporting = button('export-log', 'link', 'Export log…', exportLog);
-  exporting.prepend(icon('share'));
-  content.append(group('records', exporting,
-    hint('Writes the log to a file on your Desktop, to read or to send when someone asks for feedback. '
-      + (usage.text ? 'It includes your prompts, so read it first.' : 'It has what was chosen, not what was asked.'))));
-  renderRemoval('delete-records', 'Delete log', 'Delete the whole log?',
-    'This permanently deletes the log on this Mac. You can’t undo this.', clearUsage);
+    hint('Saved on this Mac without tokens' + (usage.db_bytes ? ' (' + sizeText(usage.db_bytes) + ')' : '') +
+      '. Exports include model choices and any saved prompts and responses.'));
+  const exporting = button('export-log', 'cfg-export', 'Export to Desktop', exportLog);
+  const remove = removalButton('delete-records', 'Delete log', 'Delete all activity?',
+    'Permanently delete the log on this Mac. You can’t undo this.', clearUsage);
+  content.append(settings, group('cfg-log-actions', exporting, remove));
 }
 
 const KEEP_DAYS = [[7, '1 week'], [30, '30 days'], [90, '90 days'], [180, '6 months'], [365, '1 year']];
@@ -1580,13 +1588,6 @@ function sizeText(bytes) {
   return unit ? size.toFixed(1) + ' ' + units[unit] : bytes + ' bytes';
 }
 
-function unknownActivity(row, item) {
-  const name = el('th', '', item.kind);
-  name.scope = 'row';
-  row.append(name);
-  row.insertCell().textContent = item.calls;
-}
-
 function exportLog() {
   return runChange(async () => {
     const path = await bridge.core.invoke('export_usage', {});
@@ -1594,25 +1595,38 @@ function exportLog() {
   }, { undoable: false, progress: 'Exporting…', focus: 'export-log' });
 }
 
-function pageTitle() {
-  if (at.page === 'level') return label(at.tier);
-  if (at.page === 'models') return 'Models';
-  if (at.page === 'suggestions') return 'Add model';
-  if (at.page === 'model') return at.original ? 'Edit model' : 'New model';
-  if (at.page === 'pick') return tiers.includes(at.slot) ? 'Add to ' + label(at.slot)
-    : at.slot === 'last_resort' ? 'Last resort' : at.slot === 'normal' ? 'Ask first' : 'Add to list';
-  if (at.page === 'task') return taskName(at.kind);
-  if (at.page === 'rating') return label(at.rating) + ' jobs';
-  return { add: 'Add task', chooser: 'Pacer AI', advisor: 'Advisor', providers: 'Providers' }[at.page];
+function pageTitle(page = at) {
+  if (page.page === 'level') return label(page.tier);
+  if (page.page === 'model') return page.original ? 'Edit model' : 'New model';
+  if (page.page === 'pick') return tiers.includes(page.slot) ? 'Add to ' + label(page.slot)
+    : page.slot === 'last_resort' ? 'Last resort' : page.slot === 'normal' ? 'Ask first' : 'Add to list';
+  if (page.page === 'task' && !page.draft) return taskName(page.kind);
+  if (page.page === 'rating') return label(page.rating) + ' jobs';
+  return {
+    home: 'Config', models: 'Models', suggestions: 'Add model', assigned: 'Assigned to',
+    options: 'Model options', effort: 'Effort', settings: 'App settings', tasks: 'Tasks',
+    task: 'Description', ratings: 'Difficulty', add: 'Add task', chooser: 'Pacer AI',
+    advisor: 'Advisor', providers: 'Providers',
+  }[page.page];
+}
+
+function configBackLabel() {
+  const parent = trail.at(-1);
+  if (!parent || ['options', 'effort', 'assigned'].includes(at.page)) return 'Back';
+  if (parent.page === 'task') return 'Task';
+  if (parent.page === 'suggestions') return 'Suggestions';
+  return pageTitle(parent) || 'Back';
 }
 
 function subhead(name, text, goBack) {
+  content.dataset.detail = 'true';
   const previous = button('back', 'link', text, goBack);
   previous.prepend(icon('back'));
+  if (text !== 'Cancel' && text !== 'Back') previous.setAttribute('aria-label', 'Back to ' + text);
   const title = el('h2', '', name);
   title.dataset.key = 'title';
   title.tabIndex = -1;
-  const head = group('row subhead', previous, title);
+  const head = group('row subhead config-head', previous, title);
   content.append(head);
   return head;
 }
@@ -1624,28 +1638,37 @@ function renderConfig() {
     return;
   }
   if (at.page === 'home') return renderHome(config);
-  const head = subhead(pageTitle(), 'Back', back);
-  const task = config.kinds?.find(t => t.kind === at.kind);
-  if (at.page === 'add') {
-    head.append(button('create', 'primary', 'Create task', createTask));
+  const editing = at.page === 'task' && at.draft;
+  const head = subhead(pageTitle(), editing ? 'Cancel' : configBackLabel(), editing ? cancelDescription : back);
+  const task = config.kinds.find(t => t.kind === at.kind);
+  if (at.page === 'tasks') renderTasks(config, head);
+  else if (at.page === 'add') {
+    head.append(button('create', 'link', 'Create task', createTask));
     renderNewTask(config);
-  } else if (at.page === 'level') {
-    head.querySelector('h2').prepend(symbol(at.tier));
-    renderLevel(config, at.tier, head);
-  } else if (at.page === 'models') renderModels(config, head);
+  } else if (at.page === 'level') renderLevel(config, at.tier, head);
+  else if (at.page === 'models') renderModels(config, head);
   else if (at.page === 'suggestions') renderSuggestions(config, head);
   else if (at.page === 'model') renderModel(config, head);
   else if (at.page === 'pick') renderPicker(config, head);
+  else if (at.page === 'options') renderModelOptions(config);
+  else if (at.page === 'effort') renderEffort(config);
+  else if (at.page === 'assigned') renderAssigned(config);
+  else if (at.page === 'settings') renderAppSettings(config);
   else if (at.page === 'providers') renderProviders(config);
   else if (at.page === 'advisor') renderAdvisor(config);
-  else if (at.page === 'chooser') {
-    if (config.chooser) renderChooser(config.chooser);
-  } else if (!task) content.append(el('p', 'empty', 'This task is no longer configured.'));
+  else if (at.page === 'chooser') renderChooser(config.chooser);
+  else if (!task) content.append(el('p', 'empty', 'This task is no longer configured.'));
+  else if (at.page === 'ratings') renderRatings(config, task);
   else if (at.page === 'rating') renderRating(config, task, at.rating);
   else {
-    renderDescription(task);
+    renderDescription(task, head);
+    if (editing) return;
     renderQuestion(config, task);
-    renderRatings(config, task);
+    const count = exceptions(task).length;
+    const ratingsRow = configRow('ratings', 'By difficulty', count ? configCount(count, 'override') : 'No overrides',
+      '', () => openPage({ page: 'ratings', kind: task.kind }));
+    ratingsRow.title = ratingSummary(config, task);
+    content.append(group('cfg-section cfg-difficulty', ratingsRow));
     renderTaskRemoval(task);
   }
 }
