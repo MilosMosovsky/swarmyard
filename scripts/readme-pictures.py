@@ -1,117 +1,196 @@
-#!/usr/bin/env python3
-"""Puts the app's own pages, as they look now, into the pictures of the README.
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["playwright", "Pillow"]
+# ///
+"""Render every README picture from desktop/dist with synthetic account data.
 
-Run it on a Mac with Chrome and Pillow after model names or the look of the live
-card or the Config page changed: scripts/readme-pictures.py [folder for drafts]
-
-It replaces the card in hero-*.webp and card-*.webp and the page in
-levels-*.webp, at the place where the old one is. The rest of the pictures
-stays. Everything shown is made up. Look at the results before you commit them.
+Run scripts/readme-pictures.py [output directory] on macOS with Chrome.
+Only the default routing table comes from Rust. No installed agent is queried.
 """
-import json, os, re, shutil, subprocess, sys, tempfile
-from concurrent.futures import ThreadPoolExecutor
+import base64
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import tomllib
+from datetime import datetime, timedelta
 from pathlib import Path
-from PIL import Image, ImageChops, ImageStat
+
+from PIL import Image
+from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
-PICTURES = ROOT / "assets/readme"
-CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-OUT = Path(sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp())
-NOW = "2026-12-18T09:41:00Z"
+SITE = ROOT / "desktop/dist"
+PICTURES = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "assets/readme"
+NOW = "2026-12-26T16:55:00Z"
+
+
+def timestamp(minutes):
+    return (datetime.fromisoformat(NOW) + timedelta(minutes=minutes)).isoformat()
 
 
 def settings():
-    file = OUT / "view.json"
-    subprocess.run(
-        ["cargo", "test", "-q", "--locked", "-p", "swarmyard-desktop", "--", "--ignored", "write_the_view"],
-        cwd=ROOT, env={**os.environ, "SWARMYARD_VIEW": str(file)}, check=True, stdout=subprocess.DEVNULL)
-    return json.loads(file.read_text())
+    with tempfile.TemporaryDirectory() as tmp:
+        file = Path(tmp) / "view.json"
+        subprocess.run(
+            ["cargo", "test", "-q", "--locked", "-p", "swarmyard-desktop", "--", "--ignored", "write_the_view"],
+            cwd=ROOT, env={**os.environ, "SWARMYARD_VIEW": str(file)}, check=True, stdout=subprocess.DEVNULL)
+        return json.loads(file.read_text())
 
 
 def swarm(view, count, state):
-    """The same made-up swarm in every picture, with the names of the default config."""
     names = {m["id"]: m["name"] for m in view["models"]}
     rows = [
-        ("Find: missing checks", "claude", "opus", "medium", "frontier", 125),
-        ("Find: token handling", "codex", "astra", "high", "frontier", 99),
-        ("Find: race conditions", "antigravity", "helium", "xhigh", "frontier", 73),
-        ("Check: session cookie never expires", "codex", "astra", "high", "frontier", 65),
-        ("Check: refresh token is logged", "claude", "opus", "medium", "frontier", 40),
-        ("Report", "claude", "sonnet", "medium", "standard", 20),
+        ("Check the login form", "claude", "opus"),
+        ("Review session expiry", "codex", "astra"),
+        ("Test password resets", "antigravity", "helium"),
+        ("Check the findings", "claude", "sonnet"),
+        ("Verify the fixes", "codex", "sol"),
+        ("Write the report", "claude", "opus"),
     ][:count]
-    ago = lambda s: f"2026-12-18T09:{40 - s // 60:02}:{(60 - s % 60) % 60:02}Z" if s % 60 else f"2026-12-18T09:{41 - s // 60:02}:00Z"
     ended = NOW if state == "done" else None
     agents = [
-        dict(id=i, title=t, provider=p, model=names[m], effort=e, level=l, state=state, started_at=ago(s), finished_at=ended)
-        for i, (t, p, m, e, l, s) in enumerate(rows, 1)
+        dict(id=i, title=t, provider=p, model=names[m], effort="high", level="frontier", state=state,
+             started_at=timestamp(-6 + i), finished_at=ended)
+        for i, (t, p, m) in enumerate(rows)
     ]
-    group = dict(id=18, kind="swarm", project="/code/shop-api", project_name="shop-api", name="Audit the login",
-                 state=state, started_at=ago(125), finished_at=ended, planned=count, checking=None, agents=agents)
-    return dict(now=NOW, groups=[group])
+    return dict(id=18, kind="swarm", project="/code/shop-api", project_name="shop-api", name="Audit the login",
+                state=state, started_at=timestamp(-6), finished_at=ended, planned=count, checking=None, agents=agents)
 
 
-def shoot(name, page, answers, size, dark, then=""):
-    """A picture of one page of the app, with these answers in place of the app's."""
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        site = Path(tmp) / "dist"
-        shutil.copytree(ROOT / "desktop/dist", site)
-        mock = """<script>{const answers=%s;window.__TAURI__={core:{invoke:async c=>answers[c]??null},event:{listen:async()=>()=>{}}};
-          addEventListener('DOMContentLoaded',()=>setTimeout(()=>{%s},400));}</script>""" % (json.dumps(answers), then)
-        html = re.sub(r'<meta http-equiv="Content-Security-Policy"[^>]*>', "", (site / page).read_text())
-        (site / page).write_text(html.replace("<head>", "<head>" + mock, 1))
-        file = OUT / f"{name}-{'dark' if dark else 'light'}.png"
-        subprocess.run(
-            [CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--force-prefers-reduced-motion",
-             "--allow-file-access-from-files", f"--user-data-dir={tmp}/profile", "--virtual-time-budget=2500",
-             "--window-size=%d,%d" % size, "--force-device-scale-factor=2", "--default-background-color=00000000",
-             f"--blink-settings=preferredColorScheme={0 if dark else 1}", f"--screenshot={file}", (site / page).as_uri()],
-            capture_output=True, timeout=50, check=True)
-        image = Image.open(file).convert("RGBA")
-    # Without the shadow around it: that is in the picture already.
-    solid = image.getchannel("A").point(lambda a: 255 if a == 255 else 0)
-    return image.crop(solid.getbbox())
+def popup(view):
+    providers, verdicts, forecasts = [], [], []
+    for provider, used, projected, hours, trend in [
+        ("claude", 36, 67, 75, "to_spare"),
+        ("antigravity", 23, 83, 102, "on_track"),
+        ("codex", 57, 134, 88, "too_fast"),
+    ]:
+        quota = "gemini" if provider == "antigravity" else "weekly"
+        line = 100 * (1 - hours / 168)
+        account = dict(account="", used_pct=used, line_pct=line, ahead=used-line, resets_at=timestamp(60*hours))
+        limits = dict(quota=quota, target_pct=100, pending_pct=0, depleted=False, accounts=[account])
+        providers.append(dict(provider=provider, state="fresh", reading_taken_at=NOW, quotas=[limits]))
+        key = dict(provider=provider, quota=quota, account="")
+        verdicts.append(dict(**key, heat="warm" if projected > 100 else "fine", trend=trend, off=used-line))
+        rate = (projected-used)*24/hours
+        forecasts.append(dict(**key, basis="last_24h", projected_pct_at_reset=projected, pct_per_day=rate,
+                              hits_limit_at=timestamp(round(1440*(100-used)/rate)) if projected > 100 else None,
+                              recent=[rate*f/100 for f in [8, 3, 0, 0, 0, 2, 8, 14, 17, 15, 23, 10]]))
+    providers[-1]["credits"] = [dict(id="reset", status="available", expires_at=timestamp(460))]
+    run = swarm(view, 3, "running")
+    tasks = [dict(step=a["title"], round=1, state=state, provider=a["provider"], model=a["model"])
+             for a, state in zip(run["agents"], ["done", "running", "waiting"])]
+    current = dict(id=18, project=run["project"], goal=run["name"], started_at=run["started_at"],
+                   state="running", done=1, total=3, tasks=tasks, change=5, opened=True)
+    previous = dict(current, id=17, state="done", done=3, goal="Update the shopping cart", opened=False,
+                    tasks=[dict(t, state="done") for t in tasks], started_at=timestamp(-28),
+                    finished_at=timestamp(-10), result_path="/code/shop-api/result.md")
+    clis = [dict(cli=cli, state="ready", changes=[], notes=[]) for cli in ("claude", "codex", "agy")]
+    profiles = json.loads((ROOT / "config/profiles.json").read_text())
+    return dict(
+        config=view, version=tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"],
+        status=dict(now=NOW, providers=providers), autostart=True, verdicts=verdicts, forecasts=forecasts,
+        together=dict(ahead=-3, room=True, gap=None, hours_left=110, next_reset=timestamp(4500),
+                      providers=["Claude", "Antigravity", "Codex"]),
+        modes=dict(all=profiles + [dict(id="burn", name="Burn")], home="power"),
+        usage=dict(enabled=True, calls=48, tools=[], picks=[], days=7),
+        swarm=dict(swarms=[current, previous], clis=clis, weekly_share=10,
+                   keywords=dict(built_in=[dict(word="swarm", strength="strong", on=True)], added=[])))
 
 
-def put(picture, new, near):
-    """Lays `new` over the old one, which is within a few pixels of `near`."""
-    def off(at):
-        old = picture.crop((*at, at[0] + new.width, at[1] + new.height))
-        return sum(ImageStat.Stat(ImageChops.difference(old, new.convert("RGB"))).mean)
-    x, y = near
-    at = min(((a, b) for a in range(x - 8, x + 9) for b in range(y - 8, y + 9)), key=off)
-    print(f"  at {at}, size {new.size}, difference {off(at):.1f}")
-    picture.paste(new, at, new.getchannel("A").point(lambda a: 255 if a == 255 else 0))
+def page_for(context, file, answers):
+    page = context.new_page()
+    page.set_default_timeout(5000)
+    page.add_init_script("""{
+      const data = %s;
+      window.__TAURI__ = {core:{invoke:async name=>data[name]??null},event:{listen:async()=>()=>{}}};
+    }""" % json.dumps(answers))
+    page.goto((SITE / file).as_uri())
+    return page
 
 
-def replace(name, parts):
-    for dark in (True, False):
-        file = PICTURES / f"{name}-{'dark' if dark else 'light'}.webp"
-        old = Image.open(file).convert("RGBA")
-        picture = old.convert("RGB")
-        print(file.name)
-        for images, near in parts:
-            put(picture, images[dark], near)
-        picture.putalpha(old.getchannel("A"))
-        picture.save(file, quality=90, method=6)
+def capture(context, view):
+    images = {}
+    page = page_for(context, "index.html", {"snapshot": popup(view)})
+
+    def shoot(key):
+        page.mouse.move(900, 0)
+        page.evaluate("document.activeElement?.blur()")
+        panel = page.locator("#panel")
+        assert panel.evaluate("e => e.scrollWidth <= e.clientWidth && e.querySelector('main').scrollHeight <= e.querySelector('main').clientHeight + 1")
+        images[key] = panel.screenshot(omit_background=True)
+
+    page.get_by_text("Claude", exact=True).first.wait_for()
+    shoot("pace")
+    page.locator("#config").click()
+    page.get_by_text("Models", exact=True).first.wait_for()
+    shoot("levels")
+    page.locator("#swarm").click()
+    page.get_by_text("Audit the login", exact=True).first.wait_for()
+    shoot("swarm")
+    page.evaluate("openSwarm(18)")
+    shoot("run")
+    page.close()
+    for key, count, state in [("one", 1, "running"), ("three", 3, "running"), ("done", 6, "done")]:
+        data = dict(now=NOW, groups=[swarm(view, count, state)])
+        page = page_for(context, "live.html", {"live_snapshot": data})
+        images[key] = page.locator(".frame:not(.leaving) .panel").last.screenshot(omit_background=True)
+        page.close()
+    return images
+
+
+def write(context, theme, shots, name, keys):
+    # Lay out fresh, full-size captures. Each panel keeps its own natural height.
+    images = []
+    for key in keys:
+        src = base64.b64encode(shots[key]).decode("ascii")
+        images.append(f'<img width="408" src="data:image/png;base64,{src}">')
+    sky = (SITE / f"flight-{theme}.svg").as_uri()
+    mark = (SITE / "mark.svg").as_uri()
+    light = theme == "light"
+    page = context.new_page()
+    page.goto((SITE / "index.html").as_uri())
+    page.set_content(f"""<style>
+      * {{ box-sizing: border-box }}
+      body {{ margin: 0 }}
+      main {{ display: inline-flex; flex-direction: column; border-radius: 24px; padding: 38px;
+              background: {'#e4edfc' if light else '#1b2840'}; gap: 32px; overflow: hidden }}
+      section {{ display: flex; align-items: flex-start; gap: 30px }}
+      img {{ display: block; filter: drop-shadow(0 10px 14px #06183230) drop-shadow(0 2px 3px #06183218) }}
+      .hero {{ background: url('{sky}') center right / cover; padding: 48px 56px 58px }}
+      header {{ display: flex; align-items: center; justify-content: center; gap: 12px;
+                font: 650 38px -apple-system, system-ui; letter-spacing: -1.6px;
+                color: {'#162846' if light else '#fff'} }}
+      i {{ width: 43px; height: 43px; background: {'#365cd5' if light else '#91baff'};
+           mask: url('{mark}') center / contain no-repeat }}
+    </style><main class="{name}">
+      {'<header><i></i>Swarmyard</header>' if name == 'hero' else ''}
+      <section>{''.join(images)}</section>
+    </main>""")
+    raw = page.locator("main").screenshot(omit_background=True)
+    image = Image.open(io.BytesIO(raw))
+    image.save(PICTURES / f"{name}-{theme}.webp", quality=94, method=6)
+    page.close()
 
 
 def main():
     view = settings()
-    page = {"snapshot": dict(version="", autostart=True, status=None, forecasts=[], verdicts=[], usage=None, swarm=None, config=view)}
-    config = "[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Config').click();document.activeElement.blur()"
-    jobs = {
-        "one": ("live.html", {"live_snapshot": swarm(view, 1, "running")}, (560, 460)),
-        "three": ("live.html", {"live_snapshot": swarm(view, 3, "running")}, (560, 460)),
-        "done": ("live.html", {"live_snapshot": swarm(view, 6, "done")}, (560, 460)),
-        "levels": ("index.html", page, (360, 820), config),
-    }
-    with ThreadPoolExecutor(4) as pool:
-        wait = {(n, d): pool.submit(shoot, n, *j[:3], d, *j[3:]) for n, j in jobs.items() for d in (True, False)}
-        shots = {n: {d: wait[n, d].result() for d in (True, False)} for n in jobs}
-    small = {d: i.resize((round(i.width * .71429), round(i.height * .71429)), Image.LANCZOS) for d, i in shots["three"].items()}
-    replace("card", [(shots["one"], (70, 82)), (shots["three"], (850, 82)), (shots["done"], (1630, 82))])
-    replace("levels", [(shots["levels"], (82, 76))])
-    replace("hero", [(small, (1656, 366))])
+    PICTURES.mkdir(exist_ok=True, parents=True)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel="chrome", args=["--allow-file-access-from-files"])
+        for theme in ("light", "dark"):
+            context = browser.new_context(color_scheme=theme, timezone_id="Europe/Bratislava",
+                                          viewport={"width": 1500, "height": 1250},
+                                          device_scale_factor=2, reduced_motion="reduce")
+            shots = capture(context, view)
+            for name, keys in {"hero": ["pace", "swarm"], "swarm": ["swarm", "run"],
+                               "levels": ["levels"], "pace": ["pace"], "card": ["one", "three", "done"]}.items():
+                write(context, theme, shots, name, keys)
+            context.close()
+        browser.close()
 
 
 if __name__ == "__main__":

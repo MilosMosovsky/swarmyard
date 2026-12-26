@@ -680,7 +680,7 @@ function levelRule(config, tier) {
   if (first !== tier) return label(first) + ' takes these tasks until ' + label(tier) + ' has a model in use.';
   const leads = prioritized(config, levelEntries(config, tier));
   if (leads) return leads + ' Then pace decides.' + (next ? ' If all are used too fast, ' + label(next) + ' steps in.' : '');
-  return 'Models with some to spare go first.' + (next ? ' If all are used too fast, ' + label(next) + ' steps in.' : '');
+  return next ? label(next) + ' takes over when these models are over pace.' : 'Models with quota to spare go first.';
 }
 
 function listRule(config, picks) {
@@ -1623,6 +1623,8 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
   if (snapshot) {
     const entry = document.activeElement?.closest('.picked')?.dataset.entry;
     content.replaceChildren();
+    delete content.dataset.scene;
+    delete content.dataset.detail;
     tick();
     if (view === 'pace') {
       shownPace = snapshot;
@@ -1634,6 +1636,10 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
       shownConfig = settingsShown();
       renderConfig();
     }
+    const header = $('header');
+    header.hidden = content.dataset.detail === 'true';
+    if (content.dataset.scene && !header.hidden) header.dataset.scene = content.dataset.scene;
+    else delete header.dataset.scene;
     if (editPage()) showIssue();
     if (saving || (view === 'config' && at.created)) lockEditor();
     else if (focus) {
@@ -1656,7 +1662,7 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
 }
 
 function fieldActive() {
-  return document.activeElement?.matches('#content input, #content textarea, #content select[data-open]');
+  return confirmation.open || document.activeElement?.matches('#content input, #content textarea, #content select[data-open]');
 }
 
 function accept(data) {
@@ -1724,10 +1730,50 @@ for (const tab of document.querySelectorAll('nav button')) {
   });
 }
 
+const options = $('#options');
+const more = $('#more');
+confirmation.addEventListener('close', () => queueMicrotask(catchUp));
+
+function closeOverlays() {
+  if (options.open) options.close();
+  if (confirmation.open) confirmation.close();
+}
+
+// A confirmation is tied to the visible run, model or task. Cancel it when
+// the popup loses focus or another window asks to open a different run.
+addEventListener('blur', () => {
+  if (!document.hasFocus()) closeOverlays();
+});
+dismissOnBackdrop(options);
+
+more.addEventListener('click', () => {
+  for (const id of ['providers', 'chooser']) {
+    $('#' + id + '-page').hidden = !snapshot?.config?.[id] || !!snapshot.config.error;
+  }
+  more.setAttribute('aria-expanded', 'true');
+  options.showModal();
+});
+options.addEventListener('close', () => more.setAttribute('aria-expanded', 'false'));
+for (const page of ['providers', 'chooser']) {
+  const item = $('#' + page + '-page');
+  item.append(icon('next'));
+  item.addEventListener('click', () => {
+    options.close();
+    $('#config').click();
+    openPage({ page });
+  });
+}
+$('#setup-again').addEventListener('click', () => {
+  options.close();
+  action('onboarding_open');
+});
+
 // A click on the live card leads to its swarm.
 function showSwarm(id) {
+  closeOverlays();
   if (view !== 'swarm') $('#swarm').click();
-  if (snapshot?.swarm.swarms.some(s => s.id === id)) openSwarm(id);
+  if (id == null) return openConnectedApps();
+  if (snapshot?.swarm?.swarms?.some(s => s.id === id)) openSwarm(id);
 }
 
 // Measure unconstrained content even when the host clips the window to the screen.
@@ -1802,10 +1848,11 @@ update.addEventListener('click', async () => {
       say('Updating to ' + version + '…');
       await bridge.core.invoke('install_update'); // ends with a restart
     }
-    say('Up to date: ' + snapshot.version);
+    say('Up to date · ' + snapshot.version);
     setTimeout(() => { if (!updating) say('Check for updates'); }, 6000);
   } catch (error) {
     say('Check for updates');
+    options.close();
     report(error);
   }
   update.removeAttribute('aria-busy');
@@ -1817,17 +1864,15 @@ document.addEventListener('keydown', event => {
   if (event.key === 'Enter' && event.repeat) event.preventDefault();
   if (event.key === 'Escape' && !event.isComposing) {
     event.preventDefault();
+    if (options.open || confirmation.open) return closeOverlays();
     if (editPage() && saving) return;
     if (view === 'pace' && activity) {
-      if (activity.confirming) confirmRemoval(false);
-      else backToPace();
+      backToPace();
       return;
     }
     if (view === 'swarm' ? swarmEscape() : view === 'pace' && closeRow()) return;
     if (view !== 'config') action('hide');
-    else if (at.confirming) confirmRemoval(false);
     else if (at.page === 'task' && at.draft) cancelDescription();
-    else if (at.allow) allowTasks(false);
     else if (at.page !== 'home') back();
     else action('hide');
   }
@@ -1841,6 +1886,7 @@ async function start() {
   }
   try {
     await bridge.event.listen('snapshot', event => accept(event.payload));
+    await bridge.event.listen('popup-hidden', closeOverlays);
     await bridge.event.listen('open-swarm', event => showSwarm(event.payload));
     await bridge.event.listen('open-setup', () => showSwarm(null));
   } catch (error) {
@@ -1853,7 +1899,7 @@ async function start() {
     if (!snapshot) accept({ error: String(error) });
   }
   setInterval(() => {
-    if (!document.hidden && view === 'pace' && !activity && !pressed && snapshot?.status) render();
+    if (!document.hidden && view === 'pace' && !activity && !pressed && !fieldActive() && snapshot?.status) render();
   }, 60000);
   setInterval(() => {
     if (document.hidden || view !== 'swarm' || !snapshot) return;

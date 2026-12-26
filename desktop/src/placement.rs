@@ -5,7 +5,7 @@
 //! screen each belongs to, so the one job of `locate` is to find that factor.
 
 /// Width of the popup in logical points.
-pub const WIDTH: f64 = 360.0;
+pub const WIDTH: f64 = 408.0;
 /// Smallest and largest height the page may ask for.
 pub const MIN_HEIGHT: f64 = 120.0;
 pub const MAX_HEIGHT: f64 = 2000.0;
@@ -302,7 +302,7 @@ mod tests {
         assert_eq!(anchor.item.w, 30.0);
         assert_eq!(anchor.item.h, 24.0);
         let p = place(anchor, 400.0);
-        assert_eq!(p.x, 1015.0 - 180.0);
+        assert_eq!(p.x, 1015.0 - WIDTH / 2.0);
         // The usable area starts at 38 points, below the item.
         assert_eq!(p.y, 38.0);
         assert_eq!(p.height, 400.0);
@@ -312,7 +312,7 @@ mod tests {
     fn stays_inside_the_screen_edges() {
         let screens = [laptop()];
         let right = place(anchor_at(&screens, 1490.0, 2.0, 1500.0), 300.0);
-        assert_eq!(right.x, 1512.0 - 8.0 - 360.0);
+        assert_eq!(right.x, 1512.0 - 8.0 - WIDTH);
         let left = place(anchor_at(&screens, 2.0, 2.0, 10.0), 300.0);
         assert_eq!(left.x, 8.0);
     }
@@ -326,7 +326,7 @@ mod tests {
         assert_eq!(anchor.item.x, 2000.0);
         assert_eq!(anchor.work.x, 1512.0);
         let p = place(anchor, 400.0);
-        assert_eq!(p.x, 2015.0 - 180.0);
+        assert_eq!(p.x, 2015.0 - WIDTH / 2.0);
         assert_eq!(p.y, 28.0);
     }
 
@@ -334,10 +334,10 @@ mod tests {
     fn a_screen_at_negative_coordinates() {
         let screens = [laptop(), external(-1920.0)];
         let p = place(anchor_at(&screens, -300.0, 1.0, -290.0), 400.0);
-        assert_eq!(p.x, -285.0 - 180.0);
+        assert_eq!(p.x, -285.0 - WIDTH / 2.0);
         // Near the right edge it stays on that screen, not on the laptop.
         let p = place(anchor_at(&screens, -20.0, 1.0, -10.0), 400.0);
-        assert_eq!(p.x, -8.0 - 360.0);
+        assert_eq!(p.x, -8.0 - WIDTH);
         // And near the left edge.
         let p = place(anchor_at(&screens, -1915.0, 1.0, -1905.0), 400.0);
         assert_eq!(p.x, -1920.0 + 8.0);
@@ -355,7 +355,7 @@ mod tests {
         let anchor = anchor_at(&[laptop(), second], -500.0, 2.0, -490.0);
         assert_eq!(anchor.item.x, -500.0);
         assert_eq!(anchor.work.x, -1280.0);
-        assert_eq!(place(anchor, 400.0).x, -485.0 - 180.0);
+        assert_eq!(place(anchor, 400.0).x, -485.0 - WIDTH / 2.0);
     }
 
     #[test]
@@ -384,7 +384,7 @@ mod tests {
         let anchor = locate(&[laptop()], 0, click).unwrap();
         assert_eq!((anchor.item.x, anchor.item.y), (1400.0, 38.0));
         let p = place(anchor, 400.0);
-        assert_eq!(p.x, 1512.0 - 8.0 - 360.0);
+        assert_eq!(p.x, 1512.0 - 8.0 - WIDTH);
         assert_eq!(p.y, 42.0);
     }
 
@@ -397,7 +397,7 @@ mod tests {
         };
         let anchor = locate(&[laptop()], 0, click).unwrap();
         let p = place(anchor, 400.0);
-        assert_eq!(p.x, 1512.0 - 8.0 - 360.0);
+        assert_eq!(p.x, 1512.0 - 8.0 - WIDTH);
         assert_eq!(locate(&[], 0, click), None);
     }
 

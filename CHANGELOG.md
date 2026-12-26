@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+### Changed
+
+- **Usage** shows the weekly outlook, current usage, the forecast at reset and exact local reset times together. Open a provider for details or change priority without leaving the overview.
+- **Swarm** shows the active step, the model doing the work and what’s waiting. Stop and disconnect confirmations keep the affected run or apps visible.
+- **Config** groups models by provider and shows where they’re assigned. Review suggested models, enter a model manually and select every quota that applies.
+- **Setup and live cards** share the new light and dark appearance. Open the **…** menu for login settings, updates and Quit.
+
 ## 0.2.19
 
 ### Added

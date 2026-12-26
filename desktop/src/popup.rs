@@ -9,8 +9,8 @@ use crate::placement::{self, Click, Placement, Screen, WIDTH};
 use crate::tray;
 use std::time::{Duration, Instant};
 use tauri::{
-    AppHandle, Manager, Monitor, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, Emitter, Manager, Monitor, PhysicalPosition, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
 
 pub const LABEL: &str = "popup";
@@ -167,10 +167,17 @@ fn apply(window: &WebviewWindow, placed: Placement) {
     }
 }
 
+// This webview survives between openings, including when a tray click
+// hides it before the page receives its blur event.
+fn dismiss(window: &WebviewWindow) {
+    let _ = window.emit("popup-hidden", ());
+    let _ = window.hide();
+}
+
 pub fn hide(app: &AppHandle) {
     tray::lock(app).popup.open = false;
     if let Some(window) = window(app) {
-        let _ = window.hide();
+        dismiss(&window);
     }
 }
 
@@ -185,7 +192,7 @@ fn blurred(app: &AppHandle) {
         was_open
     };
     if was_open && let Some(window) = window(app) {
-        let _ = window.hide();
+        dismiss(&window);
     }
 }
 
