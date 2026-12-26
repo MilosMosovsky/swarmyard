@@ -231,6 +231,23 @@ let outputPanel = null;
 let popupVisible = document.hasFocus();
 let outputWatch;
 
+function outputTarget(data) {
+  if (!data || data.partial || data.estimating) return null;
+  let total = null;
+  for (const id of ['codex', 'claude']) {
+    if (!finite(data[id])) continue;
+    const target = data.targets?.[id];
+    // Never compare two providers' output with just one provider's budget.
+    if (!finite(target) && data[id] > 0) return null;
+    if (finite(target)) total = (total ?? 0) + target;
+  }
+  return total;
+}
+
+function shortTarget(value) {
+  return '≈' + value.toLocaleString('en', { notation: 'compact', maximumSignificantDigits: 3 }) + '/h';
+}
+
 function drawOutput(panel, data) {
   if (!data || (!finite(data.codex) && !finite(data.claude))) {
     panel.textContent = !data || data.partial ? 'Couldn’t read local output. Retrying…' :
@@ -245,8 +262,12 @@ function drawOutput(panel, data) {
     group('', el('strong', '', count(sum)), ' tokens in the last hour'),
     group('', el('strong', '', count(recent)), ' in the last minute'));
   const sources = group('output-sources');
+  sources.append(el('span', '', 'Provider'), el('span', '', 'Last hour'), el('span', '', 'Est. target'));
   for (const id of ['codex', 'claude']) {
-    if (finite(data[id])) sources.append(group('name', providerLogo(id), hosts[id].name, el('strong', '', count(data[id]))));
+    if (!finite(data[id])) continue;
+    const target = data.targets?.[id];
+    sources.append(group('name', providerLogo(id), hosts[id].name), el('strong', '', count(data[id])),
+      el('strong', '', finite(target) ? shortTarget(target) : '—'));
   }
   const chart = svg('svg', { class: 'output-chart', viewBox: '0 0 360 36', 'aria-hidden': true });
   const peak = Math.max(1, ...minutes);
@@ -260,7 +281,11 @@ function drawOutput(panel, data) {
     chart.append(bar);
   });
   panel.replaceChildren(totals, chart, sources);
-  if (partial) panel.append(el('p', 'output-note', 'Partial count. Some session logs were unreadable.'));
+  const note = partial ? 'Partial count. Some session logs were unreadable.' :
+    data.estimating ? 'Matching local output to quota readings…' :
+    finite(outputTarget(data)) ? 'Targets spread remaining quota evenly to each reset, assuming similar work. Shorter limits can still apply.' :
+    'A combined target needs matching output and quota changes for each active provider.';
+  panel.append(el('p', 'output-note', note));
 }
 
 function paintRate(toggle, data) {
@@ -276,11 +301,17 @@ function paintRate(toggle, data) {
       motion(number, { opacity: .8, transform: 'translateY(2px)' }, { opacity: 1, transform: 'none' }, 180);
     }
   }
+  const target = available ? outputTarget(data) : null;
+  const budget = toggle.querySelector('.output-target');
+  budget.hidden = !finite(target);
+  budget.textContent = finite(target) ? 'Target ' + shortTarget(target) : '';
   toggle.classList.toggle('flowing', rate > 0);
   const reading = available ? formatted + ' tokens per hour' : data === undefined ? 'Reading local sessions' : 'No reading';
-  toggle.setAttribute('aria-label', 'Live output, ' + reading + (data?.partial ? ', partial count' : ''));
+  const comparison = finite(target) ? ', estimated target ' + target.toLocaleString('en') + ' tokens per hour' : '';
+  toggle.setAttribute('aria-label', 'Live output, ' + reading + comparison + (data?.partial ? ', partial count' : ''));
   const hint = (data?.partial ? 'Partial count. ' : '') +
-    'Estimated hourly output from the last 60 seconds of local Codex and Claude Code activity. Newer reports count more.';
+    'Output pace over the last 60 seconds of local Codex and Claude Code activity.' +
+    (finite(target) ? ' The target estimates what you can average until reset. It is not a provider limit.' : '');
   if (toggle.title !== hint) toggle.title = hint;
 }
 
@@ -311,7 +342,7 @@ function updateChart() {
   const data = outputWatch?.data;
   if (data === undefined) return;
   // Leave the chart and its hovered bar in place when only the rate changed.
-  const key = JSON.stringify([data?.codex, data?.claude, data?.minutes, data?.partial]);
+  const key = JSON.stringify([data?.codex, data?.claude, data?.minutes, data?.partial, data?.targets, data?.estimating]);
   if (outputWatch.chart === key) return;
   outputWatch.chart = key;
   drawOutput(outputPanel, data);
@@ -344,7 +375,7 @@ function addOutlook(page, outlook) {
   toggle.setAttribute('aria-expanded', String(!!outputPanel));
   const units = el('span', 'output-units');
   units.append(icon('pulse'), 'tokens/h', icon('down'));
-  toggle.append(group('output-readout', el('span', 'output-rate'), units));
+  toggle.append(group('output-readout', el('span', 'output-rate'), units, el('span', 'output-target')));
   paintRate(toggle, outputWatch?.data);
   hero.append(toggle);
   page.append(outlook);

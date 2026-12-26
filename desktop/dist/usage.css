@@ -110,6 +110,13 @@
   font-variant-numeric: tabular-nums;
 }
 .output-rate.long { font-size: 17px; }
+.output-readout:has(.output-target:not([hidden])) { height: 74px; top: 4px; }
+.output-target {
+  position: relative;
+  font-size: 12px;
+  font-weight: 550;
+  margin-top: 1px;
+}
 .output-units {
   position: relative;
   display: flex;
@@ -125,14 +132,20 @@
 .output-toggle:hover .output-units svg:last-child { color: var(--usage-blue); }
 .live-output { padding-block: 12px; color: var(--secondary); }
 .live-output strong { color: var(--ink); }
-.output-totals, .output-sources { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 16px; }
-.output-totals { justify-content: space-between; }
+.output-totals { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 16px; justify-content: space-between; }
+.output-sources {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 5px 20px;
+}
+.output-sources > :not(:nth-child(3n+1)) { text-align: right; }
 .output-totals strong { font-size: 14px; letter-spacing: -.3px; }
 .output-chart { display: block; width: 100%; margin: 10px 0; fill: var(--accent); }
 .output-chart rect.idle { fill: var(--switch); }
 .output-chart rect:hover { fill: var(--ink); }
 .output-sources .logo { width: 14px; height: 14px; }
-.output-note { margin-top: 6px; }
+.output-note { margin-top: 9px; }
 
 .usage-page .usage-back {
   display: grid;

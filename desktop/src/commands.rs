@@ -24,8 +24,9 @@ pub fn snapshot(app: AppHandle) -> Snapshot {
 }
 
 #[tauri::command(async)]
-pub fn live_output() -> Result<crate::output::Output, String> {
-    crate::output::read()
+pub fn live_output(app: AppHandle) -> Result<crate::output::Output, String> {
+    let windows = tray::lock(&app).output_windows();
+    crate::output::read(&windows)
 }
 
 /// Starts one collection. Progress arrives as snapshots.

@@ -38,6 +38,7 @@ def check(context, snapshot):
             if (command !== "live_output") return invoke(command, args);
             window.polls++;
             return {codex: 125000, claude: 75000, minutes: [...Array(58).fill(0), 196000, 4000],
+                targets: polls === 1 ? {codex: 200000} : {codex: 200000, claude: 400000},
                 per_hour: polls === 1 ? 250000 : 242000};
         };
         popupShown();
@@ -46,7 +47,10 @@ def check(context, snapshot):
     expect(toggle).to_have_attribute("aria-expanded", "false")
     rate = toggle.locator(".output-rate")
     expect(rate).to_have_text("250,000")
+    expect(toggle.locator(".output-target")).to_be_hidden()
     expect(rate).to_have_text("242,000", timeout=1800)
+    expect(toggle.locator(".output-target")).to_have_text("Target ≈600K/h")
+    assert page.evaluate("shortTarget(600000000)") == "≈600M/h"
     assert rate.evaluate("""n => {
         const rect = n.getBoundingClientRect();
         const hero = n.closest('.usage-hero').getBoundingClientRect();
@@ -58,6 +62,8 @@ def check(context, snapshot):
     expect(panel).to_contain_text("4,000 in the last minute")
     expect(panel.locator(".output-chart rect")).to_have_count(60)
     expect(panel.locator(".output-sources")).to_contain_text("125,000")
+    expect(panel.locator(".output-sources")).to_contain_text("≈200K/h")
+    expect(panel.locator(".output-sources")).to_contain_text("≈400K/h")
     page.evaluate("render()")
     expect(panel).to_be_visible()
     expect(rate).to_have_text("242,000")

@@ -80,8 +80,12 @@ pub fn forecasts(status: &StatusResult, history: &[Reading]) -> Vec<Forecast> {
     out
 }
 
-/// Reads the history `forecasts` needs from the store.
 pub fn load(store: &Store, status: &StatusResult) -> Result<Vec<Forecast>, StoreError> {
+    Ok(forecasts(status, &history(store, status)?))
+}
+
+/// Reads the history used by both quota forecasts and local output targets.
+pub(crate) fn history(store: &Store, status: &StatusResult) -> Result<Vec<Reading>, StoreError> {
     let oldest = status
         .providers
         .iter()
@@ -89,8 +93,7 @@ pub fn load(store: &Store, status: &StatusResult) -> Result<Vec<Forecast>, Store
         .min()
         .unwrap_or(status.now);
     let since = oldest.checked_sub(RECENT).unwrap_or(oldest);
-    let history = store.view(|tx| tx.readings_since(since))?;
-    Ok(forecasts(status, &history))
+    store.view(|tx| tx.readings_since(since))
 }
 
 struct Point {
@@ -98,13 +101,12 @@ struct Point {
     used: f64,
 }
 
-fn forecast_account(
-    now: Timestamp,
+fn window_points(
     provider: &str,
     quota: &str,
     a: &crate::server::AccountStatus,
     history: &[Reading],
-) -> Option<Forecast> {
+) -> (SignedDuration, Vec<Point>) {
     let mut length = SignedDuration::ZERO;
     let mut points: Vec<Point> = Vec::new();
     for r in history.iter().filter(|r| r.provider == provider) {
@@ -124,6 +126,38 @@ fn forecast_account(
     }
     points.sort_by_key(|p| p.read_at);
     points.dedup_by_key(|p| p.read_at);
+    (length, points)
+}
+
+/// Matched endpoints for converting observed local output to quota usage.
+/// Never extrapolate from a reset, a falling meter, or a single rounded point.
+pub fn measured_usage(
+    provider: &str,
+    quota: &str,
+    a: &crate::server::AccountStatus,
+    history: &[Reading],
+    since: Timestamp,
+) -> Option<(Timestamp, Timestamp, f64)> {
+    let (_, points) = window_points(provider, quota, a, history);
+    let first = points.iter().position(|p| p.read_at >= since)?;
+    let points = &points[first..];
+    let (start, end) = (points.first()?, points.last()?);
+    let delta = end.used - start.used;
+    (end.read_at.duration_since(start.read_at) >= SignedDuration::from_hours(1)
+        && end.used == a.used_pct
+        && delta >= 2.0
+        && points.windows(2).all(|p| p[0].used <= p[1].used))
+    .then_some((start.read_at, end.read_at, delta))
+}
+
+fn forecast_account(
+    now: Timestamp,
+    provider: &str,
+    quota: &str,
+    a: &crate::server::AccountStatus,
+    history: &[Reading],
+) -> Option<Forecast> {
+    let (length, points) = window_points(provider, quota, a, history);
     let last = points.last()?;
     // Measure from when the provider measured, so an old reading is not stretched.
     let (t0, used) = (last.read_at, last.used);
@@ -316,6 +350,29 @@ mod tests {
 
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-6, "{a} != {b}");
+    }
+
+    #[test]
+    fn output_conversion_requires_a_measured_change_in_one_window() {
+        let start = "2026-12-18T10:00:00Z";
+        let st = status(NOW, &[("", 40.0, RESET)]);
+        let a = &st.providers[0].quotas[0].accounts[0];
+        let measure =
+            |history: &[Reading]| measured_usage("claude", "weekly", a, history, ts(start));
+        let mut h = series(&[(start, 36.0), (NOW, 40.0)]);
+        assert_eq!(measure(&h), Some((ts(start), ts(NOW), 4.0)));
+        h[0].windows[0].resets_at = ts(NOW);
+        assert!(measure(&h).is_none());
+        assert!(measure(&series(&[(start, 39.0), (NOW, 40.0)])).is_none());
+        assert!(measure(&series(&[("2026-12-18T11:40:00Z", 35.0), (NOW, 40.0)])).is_none());
+        assert!(
+            measure(&series(&[
+                (start, 36.0),
+                ("2026-12-18T11:00:00Z", 32.0),
+                (NOW, 40.0)
+            ]))
+            .is_none()
+        );
     }
 
     #[test]

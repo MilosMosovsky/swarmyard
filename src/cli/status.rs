@@ -31,9 +31,17 @@ pub fn load_status(
 
 /// The status and the limit forecasts, read from the same store.
 pub fn load_status_and_forecasts() -> Result<(StatusResult, Vec<Forecast>), CliError> {
-    let (status, store) = load_with_store(&CliEnv::new_default())?;
-    let forecasts = forecast::load(&store, &status)?;
+    let (status, history) = load_status_and_history()?;
+    let forecasts = forecast::forecasts(&status, &history);
     Ok((status, forecasts))
+}
+
+/// Desktop consumers share the same history for forecasts and output estimates.
+pub fn load_status_and_history() -> Result<(StatusResult, Vec<crate::provider::Reading>), CliError>
+{
+    let (status, store) = load_with_store(&CliEnv::new_default())?;
+    let history = forecast::history(&store, &status)?;
+    Ok((status, history))
 }
 
 pub(crate) fn load_status_with_env(env: &CliEnv) -> Result<StatusResult, CliError> {

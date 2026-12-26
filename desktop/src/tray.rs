@@ -106,6 +106,7 @@ struct Reading {
     config_file: Option<FileStamp>,
     status: Result<StatusResult, String>,
     forecasts: Vec<Forecast>,
+    output_windows: crate::output::Windows,
     config: ConfigView,
     swarm_weekly_share: Option<f64>,
     swarm_keywords: KeywordsView,
@@ -118,15 +119,20 @@ impl Reading {
         let path = swarmyard::config::default_path();
         // Before the content: a save in between is then noticed as a change.
         let config_file = FileStamp::of(&path);
-        let (status, forecasts) = match status::load_status_and_forecasts() {
-            Ok((status, forecasts)) => (Ok(status), forecasts),
-            Err(err) => (Err(err.to_string()), Vec::new()),
+        let (status, forecasts, output_windows) = match status::load_status_and_history() {
+            Ok((status, history)) => {
+                let forecasts = swarmyard::forecast::forecasts(&status, &history);
+                let windows = crate::output::windows(&status, &history);
+                (Ok(status), forecasts, windows)
+            }
+            Err(err) => (Err(err.to_string()), Vec::new(), Default::default()),
         };
         let loaded = config_view::load_all(&path);
         Self {
             config_file,
             status,
             forecasts,
+            output_windows,
             config: loaded.view,
             swarm_weekly_share: loaded.swarm_weekly_share,
             swarm_keywords: loaded.swarm_keywords,
@@ -184,6 +190,10 @@ pub struct Tray {
 }
 
 impl Tray {
+    pub fn output_windows(&self) -> crate::output::Windows {
+        self.reading.output_windows.clone()
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let (status, error) = match &self.reading.status {
             Ok(res) => {
