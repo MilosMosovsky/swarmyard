@@ -103,7 +103,8 @@
 @media (prefers-color-scheme: dark) {
   .live .done.good { --tone: #83dcc2; }
 }
-.live .state { flex: none; color: var(--tone); font-size: 12px; font-weight: 550; }
+.live .state { flex: none; color: var(--tone); font-size: 12px; font-weight: 550; text-align: right; line-height: 20px; }
+.live .state .timed { display: block; color: var(--secondary); font-weight: 400; line-height: 17px; }
 .live .copy { min-width: 0; flex: 1; }
 .live .task { display: block; line-height: 20px; font-size: 14px; font-weight: 600; letter-spacing: -.15px; }
 .live .model {

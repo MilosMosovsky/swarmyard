@@ -348,3 +348,6 @@
 @media (max-width: 330px) {
   .usage-page .usage-options { grid-template-columns: 1fr 1fr; }
 }
+
+.usage-start { padding-block: 18px; display: flex; gap: 12px; }
+.usage-start button { flex: 1; height: 38px; }

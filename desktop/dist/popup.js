@@ -99,8 +99,14 @@ function quotaReading(provider, quota, account) {
 function usagePlan(provider) {
   const [primary, ...extra] = orderedQuotas(provider).flatMap(quota =>
     accountsOf(quota).map(account => quotaReading(provider, quota, account)));
-  const shortPause = extra.find(p => p.quota.quota === 'five_hour' && !p.account?.inactive && p.paused);
-  return { ...(primary || quotaReading(provider)), extra, shortPause };
+  // The weekly bar always describes its own window. The headline also
+  // accounts for a short window that can interrupt the whole provider.
+  const plan = primary || quotaReading(provider);
+  const windows = [plan, ...extra.filter(p => p.quota.quota === 'five_hour' && !p.account?.inactive)];
+  const pause = windows.filter(p => p.paused).sort((a, b) => b.paused - a.paused)[0];
+  const warning = pause || windows.filter(p => p.risk)
+    .sort((a, b) => (a.limit || Infinity) - (b.limit || Infinity))[0];
+  return { ...plan, extra, warning };
 }
 
 function forecastText(plan, detail = false) {
@@ -110,7 +116,7 @@ function forecastText(plan, detail = false) {
   if (reset <= now) return 'Waiting for a new reading';
   if (risk && finite(limit)) {
     if (limit <= now) return 'Limit may be reached';
-    if (budget) return detail ? 'Budget ' + (budget * 12).toFixed(1) + '% per day'
+    if (budget && reset - now >= 86400000) return detail ? 'Budget ' + (budget * 12).toFixed(1) + '% per day'
       : 'Stay under ' + (budget * 12).toFixed(1) + '% a day';
     return 'May run out ' + usageTime(limit);
   }
@@ -171,14 +177,10 @@ function lastReading(plan) {
 
 function weeklyOutlook(plans, together, period) {
   const stale = plans.find(p => p.stale);
-  const atRisk = plans.filter(p => p.risk);
-  const safe = plans.filter(p => !p.risk && !p.shortPause && p.estimate?.hits_limit_at === null);
+  const atRisk = plans.filter(p => p.warning);
+  const safe = plans.filter(p => !p.warning && p.estimate?.hits_limit_at === null);
   const heading = period ? period + ' outlook' : 'Usage outlook';
   if (stale) return usageHero(heading, 'Partial data', lastReading(stale));
-  const blocked = plans.filter(p => p.shortPause && !p.paused);
-  if (blocked.length && !atRisk.length) return usageHero('5-hour limit reached',
-    blocked.length + (blocked.length === 1 ? ' plan paused' : ' plans paused'),
-    label(blocked[0].provider.provider) + ' resumes ' + usageTime(blocked[0].shortPause.paused));
   if (atRisk.length) {
     const count = atRisk.length;
     const summary = safe.length ? list(safe.map(p => label(p.provider.provider))) +
@@ -216,8 +218,8 @@ document.addEventListener('keydown', event => {
 }, true);
 
 function usageWarning(plan, together) {
-  const { provider, paused, limit, reset } = plan;
-  const name = label(provider.provider);
+  const { provider, paused, limit, reset, quota } = plan.warning;
+  const name = label(provider.provider) + (quota?.quota === 'five_hour' ? ' 5-hour quota' : '');
   const gap = reset - limit;
   const predicted = limit > now && gap > 0;
   const text = paused ? name + ' paused until ' + usageTime(paused)
@@ -227,7 +229,7 @@ function usageWarning(plan, together) {
   message.append(el('strong', 'usage-warning', text));
   if (!paused && predicted) {
     const hours = inHours(gap).replace(' h', 'h');
-    if (together && !together.gap) message.append(el('span', 'usage-cover', 'Other plans may cover the ' + hours + ' gap before reset.'));
+    if (quota?.quota !== 'five_hour' && together && !together.gap) message.append(el('span', 'usage-cover', 'Other plans may cover the ' + hours + ' gap before reset.'));
     else message.append(', ' + hours + ' before reset.');
   }
   row.append(message, icon('next'));
@@ -262,15 +264,8 @@ function usageDialog(title, type, fill) {
   dialog.addEventListener('keydown', event => {
     if (event.key === 'Escape') event.stopPropagation();
   });
-  dialog.addEventListener('click', event => {
-    if (event.target !== dialog) return;
-    const rect = dialog.getBoundingClientRect();
-    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) close();
-  });
-  const blur = () => { if (!document.hasFocus()) close(); };
-  window.addEventListener('blur', blur);
+  dismissOnBackdrop(dialog);
   dialog.addEventListener('close', () => {
-    window.removeEventListener('blur', blur);
     choosingBurn = false;
     dialog.remove();
     const current = [...content.querySelectorAll('[data-key]')].find(node => node.dataset.key === key);
@@ -477,7 +472,6 @@ function furtherLimits(plan, detail) {
   const rows = [];
   const seen = new Set([plan.quota]);
   for (const other of plan.extra) {
-    if (detail && other === plan.shortPause && !plan.paused && !plan.stale && !accountText(other)) continue;
     const { quota, account, reset, risk } = other;
     const pause = seen.has(quota) ? '' : held(other);
     seen.add(quota);
@@ -528,12 +522,11 @@ function detailHeader({ provider }) {
 }
 
 function detailOutlook(plan) {
-  const { provider, risk, paused, stale, limit, period, reset, budget } = plan;
+  const { provider, risk, paused, stale, limit, period, reset, budget } = plan.warning || plan;
   const name = label(provider.provider);
-  const resume = paused || plan.shortPause?.paused;
   const resetLabel = finite(reset) ? resetTime(reset).textContent : lastReading(plan);
   if (stale) return usageHero('Usage outlook', 'Partial data', lastReading(plan));
-  if (resume) return usageHero((paused ? period : '5-hour') + ' limit reached', 'Paused', name + ' resumes ' + usageTime(resume), '', true);
+  if (paused) return usageHero(period + ' limit reached', 'Paused', name + ' resumes ' + usageTime(paused), '', true);
   if (limit > now && limit < reset) {
     const gap = inHours(reset - limit).replace(' h', ' hours').replace(' min', ' minutes');
     return usageHero(period + ' quota may run out', usageTime(limit), resetLabel + ', ' + gap + ' later', '', true);
@@ -575,7 +568,7 @@ function detailUsage(plan) {
   if (account) {
     const target = paceTarget(plan);
     section.append(usageBar(plan, true), group('usage-meta', target, forecastLabel(plan, true)));
-    if (plan.paused || plan.stale || plan.shortPause) {
+    if (plan.paused || plan.stale || plan.extra.includes(plan.warning)) {
       section.append(resetTime(plan.reset));
     }
   }
@@ -673,7 +666,9 @@ function renderPace() {
     content.dataset.detail = 'true';
     return renderActivity(usage);
   }
-  const plans = (status?.providers || []).filter(p => p.state !== 'unavailable' || p.provider === status.prioritized).map(usagePlan);
+  const pending = p => p.state === 'unknown' && p.reason === 'no reading yet';
+  const visible = (status?.providers || []).filter(p => p.state !== 'unavailable' || p.provider === status.prioritized);
+  const plans = visible.filter(p => !pending(p)).map(usagePlan);
   const detail = plans.find(p => p.provider.provider === usageDetail?.name);
   const period = plans.length && plans.every(p => p.period === plans[0].period) ? plans[0].period : '';
   const page = group('usage-page');
@@ -686,7 +681,17 @@ function renderPace() {
     if (plans.length) {
       const together = plans.length > 1 ? snapshot.together : null;
       page.append(weeklyOutlook(plans, together, period), combinedGap(together));
-      for (const plan of plans) if (plan.risk) page.append(usageWarning(plan, together));
+      for (const plan of plans) if (plan.warning) page.append(usageWarning(plan, together));
+    }
+    if (!plans.length && !error) {
+      const known = snapshot.config?.providers || [];
+      const none = known.length && known.every(p => p.installed === false);
+      page.append(usageHero('Usage', 'No readings yet', none ? 'Install a coding app to see usage.' : 'Refresh after signing in to your coding app.'));
+      const retry = button('read-usage', 'primary', 'Refresh usage', () => refresh.click());
+      retry.disabled = requesting || !!snapshot.refreshing;
+      const actions = group('usage-start', retry);
+      if (known.length) actions.append(button('read-providers', 'usage-link', 'Providers', () => openSetting('providers')));
+      page.append(actions);
     }
     renderWelcome();
   }
@@ -694,12 +699,6 @@ function renderPace() {
   content.append(body);
   if (refresh_error) body.append(el('p', 'alert', 'Refresh failed. ' + refresh_error));
   if (error) body.append(el('p', 'alert', 'Couldn’t read usage. ' + error));
-  if (!plans.length && !error) {
-    const known = snapshot.config?.providers || [];
-    const none = known.length && known.every(p => p.installed === false);
-    body.append(el('p', 'empty', none ? 'Install Claude Code, Codex or Antigravity. It shows up here by itself.'
-      : 'No readings yet. Refresh to check usage.'));
-  }
   if (detail) {
     body.append(detailUsage(detail), usageHistory(detail, plans));
     const extra = group('usage-extras usage-divider', ...furtherLimits(detail, true),
@@ -708,13 +707,15 @@ function renderPace() {
   } else if (plans.length) {
     body.append(usageHeading(plans, snapshot.together, period), ...plans.map(plan => usageRow(plan, period)));
   }
+  if (plans.length && !detail) {
+    for (const p of visible.filter(pending)) body.append(el('p', 'usage-note', label(p.provider) + ' has no readings yet.'));
+  }
   if (plans.length && modes) body.append(modePicker(modes));
   body.append(usageFooter(detail ? [detail] : plans, usage));
 }
 
 // The coding agent gives every job one of these ratings.
 const ratings = ['low', 'medium', 'ultrahard'];
-const taglines = { light: 'Cheap and fast', standard: 'Everyday work', frontier: 'The strongest' };
 // The open page with everything open on it, and the pages behind it. Keeping
 // this out of the DOM lets a new snapshot redraw the page as the user left it.
 let at = { page: 'home' };
@@ -925,26 +926,6 @@ function symbol(where) {
   return where === 'own' ? icon('list') : strength(where);
 }
 
-function lineup(config, where) {
-  const row = el('span', 'lineup');
-  const entries = levelEntries(config, where).filter(e => shown(config, e));
-  for (const pick of entries.slice(0, 4)) {
-    const model = findModel(config, pick.model);
-    const item = el('span', canWork(config, pick) ? '' : 'idle');
-    if (providers.includes(model?.provider)) item.append(providerLogo(model.provider));
-    const name = el('span', 'short-name', model?.name || pick.model);
-    const effort = pick.effort && pick.effort !== 'auto' ? effortName(pick.effort) : '';
-    name.title = name.textContent + (effort ? ' · ' + effort : '');
-    item.append(name);
-    if (effort) item.append(el('span', 'muted', effort));
-    if (item.className) item.append('Off');
-    row.append(item);
-  }
-  if (entries.length > 4) row.append(el('span', 'muted', '+' + (entries.length - 4) + ' more'));
-  if (!entries.length) row.append('No models yet');
-  return row;
-}
-
 function levelRow(config, tier) {
   const tagline = {
     light: 'Quick edits and simple checks',
@@ -1064,7 +1045,7 @@ function renderHome(config) {
   settings.append(configRow('settings', 'App settings', '', 'Floating card, updates and setup'));
   content.append(group('cfg-home',
     configHeading('Configuration', total + ' across ' + configCount(companies.size, 'provider')),
-    configRow('models', 'Models', total, 'Add models or edit their quotas'),
+    configRow('models', 'Models', '', 'Manage models, effort options and quotas'),
     group('cfg-section cfg-levels', el('h3', '', 'Choose models by task difficulty'),
       ...tiers.map(tier => levelRow(config, tier)),
       configRow('tasks', 'Task assignments', configCount(tasks.length, 'task'),
@@ -1082,7 +1063,7 @@ function renderAppSettings(config) {
     settings.append(card);
   }
   for (const [choice, name, title] of [
-    ['auto', 'Switch modes automatically', 'Switches to Save when all plans are likely to run out. Never starts Burn.'],
+    ['auto', 'Switch modes automatically', 'Switches to a lighter mode when all plans may run out. Never starts Burn.'],
     ['warn', 'Tell me when the pace changes', 'Shows a card when a provider is likely to run out and when it recovers.'],
   ]) {
     const on = snapshot.modes?.[choice];
@@ -1723,7 +1704,7 @@ function showIssue() {
   const issue = editPage().issue;
   if (!issue) return;
   const control = controlFor(issue.key);
-  const target = control?.closest('.task-field, .item, .task-row, .ai-switch, .choice, .line, .row, .subhead') || control;
+  const target = control?.closest('.task-field, .model-setting, .task-row, .ai-switch, .choice, .cfg-row, .row, .subhead') || control;
   const error = fieldError(issue.message);
   error.classList.add('edit-error');
   error.id = 'edit-error';
@@ -1735,7 +1716,7 @@ function showIssue() {
 function revealControl() {
   const error = content.querySelector('.edit-error');
   const current = document.activeElement;
-  const row = current?.closest('.item, .line, .task-row, .confirm-use, .removal');
+  const row = current?.closest('.model-setting, .cfg-row, .task-row, .removal');
   const target = error || row || (content.contains(current) && current);
   if (target) target.scrollIntoView({ block: 'nearest' });
 }
@@ -1773,10 +1754,8 @@ function save(edits, options) {
 }
 
 function clearUsage() {
-  const page = activity;
   return runChange(() => bridge.core.invoke('clear_usage', {}), {
     undoable: false, progress: 'Deleting…', text: 'Records deleted', focus: 'keep-records',
-    done: () => { page.confirming = false; },
   });
 }
 
@@ -1955,6 +1934,7 @@ const more = $('#more');
 confirmation.addEventListener('close', () => queueMicrotask(catchUp));
 
 function closeOverlays() {
+  document.querySelector('.usage-dialog[open]')?.close();
   if (options.open) options.close();
   if (confirmation.open) confirmation.close();
 }
@@ -1974,14 +1954,15 @@ more.addEventListener('click', () => {
   options.showModal();
 });
 options.addEventListener('close', () => more.setAttribute('aria-expanded', 'false'));
+function openSetting(page) {
+  options.close();
+  $('#config').click();
+  openPage({ page });
+}
 for (const page of ['providers', 'chooser']) {
   const item = $('#' + page + '-page');
   item.append(icon('next'));
-  item.addEventListener('click', () => {
-    options.close();
-    $('#config').click();
-    openPage({ page });
-  });
+  item.addEventListener('click', () => openSetting(page));
 }
 $('#setup-again').addEventListener('click', () => {
   options.close();
@@ -2024,6 +2005,7 @@ function controls() {
   const busy = requesting || !!snapshot?.refreshing;
   // Disabling a keyboard-focused button would drop focus onto the document.
   refresh.disabled = busy && document.activeElement !== refresh;
+  if ($('#read-usage')) $('#read-usage').disabled = busy;
   refresh.setAttribute('aria-disabled', String(busy));
   refresh.setAttribute('aria-busy', String(busy));
   refresh.title = busy ? 'Refreshing…' : 'Refresh usage';

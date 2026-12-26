@@ -103,7 +103,7 @@ def popup(view):
 
 def page_for(context, file, answers):
     page = context.new_page()
-    page.set_default_timeout(5000)
+    page.set_default_timeout(18000)
     page.add_init_script("""{
       const data = %s;
       window.__TAURI__ = {core:{invoke:async name=>data[name]??null},event:{listen:async()=>()=>{}}};
@@ -126,12 +126,12 @@ def capture(context, view):
     page.get_by_text("Claude", exact=True).first.wait_for()
     shoot("pace")
     page.locator("#config").click()
-    page.get_by_text("Models", exact=True).first.wait_for()
+    page.locator('[data-key="models"]').wait_for()
     shoot("levels")
     page.locator("#swarm").click()
-    page.get_by_text("Audit the login", exact=True).first.wait_for()
+    page.locator('[data-key="swarm-18"]').wait_for()
     shoot("swarm")
-    page.evaluate("openSwarm(18)")
+    page.locator('[data-key="swarm-18"]').click()
     shoot("run")
     page.close()
     for key, count, state in [("one", 1, "running"), ("three", 3, "running"), ("done", 6, "done")]:

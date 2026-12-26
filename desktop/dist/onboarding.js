@@ -35,7 +35,10 @@ let chosen = ''; // the profile
 let picked = false; // the user chose it, so a new suggestion leaves it alone
 let adjusted = {}; // profile -> what the user changed in it
 let check = { status: 'waiting', edits: [] };
-let accepted = new Set(); // indexes into check.edits
+// The checker can reorder its results, or fail between two successful checks.
+const skipped = new Set();
+const editKey = edit => JSON.stringify([edit.file, edit.old, edit.new]);
+const selectedEdits = () => check.edits.flatMap((edit, i) => skipped.has(editKey(edit)) ? [] : [i]);
 const opened = new Set(); // the rows that are unfolded
 let finishing = ''; // '', 'working', 'failed', 'done'
 let problem = '';
@@ -215,9 +218,9 @@ function plansSection() {
 }
 
 function changeItem(edit, index) {
-  const tick = input('checkbox', 'edit-' + index, accepted.has(index), on => {
-    if (on) accepted.add(index);
-    else accepted.delete(index);
+  const tick = input('checkbox', 'edit-' + index, !skipped.has(editKey(edit)), on => {
+    if (on) skipped.delete(editKey(edit));
+    else skipped.add(editKey(edit));
     render();
   });
   tick.setAttribute('role', 'switch');
@@ -233,6 +236,7 @@ function changeItem(edit, index) {
 }
 
 function reviewPage() {
+  if (check.status === 'working') return [hero('Review your instructions', 'Checking for changes…')];
   const n = check.edits.length;
   const lead = n === 1 ? check.edits[0].why || 'One rule prevents Swarmyard from choosing a model.'
     : n + ' rules prevent Swarmyard from choosing a model.';
@@ -247,7 +251,7 @@ function reviewPage() {
 function reviewButton() {
   const row = button('review', 'row press', '', () => openDetail('review'));
   row.append(el('strong', 'grow', 'Agent instructions'),
-    el('span', 'value', accepted.size + ' of ' + count(check.edits.length, 'change', 'changes') + ' selected'), icon('next'));
+    el('span', 'value', selectedEdits().length + ' of ' + count(check.edits.length, 'change', 'changes') + ' selected'), icon('next'));
   return row;
 }
 
@@ -299,8 +303,8 @@ function profileCard(each) {
   radio.name = 'profile';
   const card = el('label', 'row card');
   card.title = each.about;
-  const facts = group('small facts', el('span', '', at_once + ' at once'), el('span', '', total + ' per swarm'),
-    el('span', '', hoursText(hours)), el('span', '', weekly_share + '% weekly'));
+  const facts = group('small facts', el('span', '', at_once + ' at once, ' + total + ' per swarm'),
+    el('span', '', hoursText(hours) + ' · ' + weekly_share + '% weekly'));
   card.append(group('grow', el('strong', '', each.name), facts));
   if (each.id === snapshot.suggested) card.append(el('span', 'value', 'Default'));
   card.append(radio);
@@ -579,11 +583,13 @@ function renderFrame() {
   backButton.hidden = !page || done || !!detail;
   backButton.disabled = working;
   recheckButton.hidden = detail !== 'review';
+  recheckButton.disabled = check.status === 'working';
   $('#where').textContent = done ? '' : working ? 'This can take up to 30 seconds' : page + 1 + ' of 3';
   const next = done ? 'Done' : detail === 'jobs' || (detail && page === 2) ? 'Back to setup'
     : problem && (!snapshot || finishing === 'failed') ? 'Try again' : page === 2 ? 'Finish setup' : 'Continue';
   nextButton.replaceChildren(...(working ? [el('span', 'ring'), 'Setting up…'] : [next]));
-  nextButton.setAttribute('aria-disabled', String(working || (!snapshot && !problem)));
+  nextButton.setAttribute('aria-disabled', String(working || (!snapshot && !problem)
+    || (detail === 'review' && check.status === 'working')));
   if (problemBox.textContent !== problem) problemBox.textContent = problem;
   problemBox.hidden = !problem;
 }
@@ -632,9 +638,7 @@ async function load() {
 
 async function runCheck() {
   if (check.status === 'working') return;
-  if (detail === 'review') detail = '';
   check = { status: 'working', edits: [] };
-  accepted = new Set();
   redraw();
   try {
     const got = await call('onboarding_check');
@@ -643,7 +647,7 @@ async function runCheck() {
   } catch (error) {
     check = { status: 'failed', message: String(error), edits: [] };
   }
-  if (check.status === 'conflicts') accepted = new Set(check.edits.keys());
+  if (detail === 'review' && check.status !== 'conflicts') detail = '';
   announce({
     clean: 'Your instructions fit.',
     conflicts: 'Your instructions: ' + count(check.edits.length, 'thing to change', 'things to change') + '.',
@@ -660,7 +664,7 @@ async function finish() {
   const limits = Object.fromEntries(limitRows.map(row => [row.key, valueOf('limits', row.key)]));
   try {
     await call('onboarding_finish', { profile: chosen, limits, kinds: { ...changesOf('kinds') },
-      edits: check.status === 'conflicts' ? [...accepted].sort((a, b) => a - b) : [] });
+      edits: check.status === 'conflicts' ? selectedEdits() : [] });
   } catch (error) {
     finishing = 'failed';
     problem = String(error);
@@ -715,6 +719,7 @@ function reopened() {
     picked = false;
     adjusted = {};
     opened.clear();
+    skipped.clear();
     if (check.status !== 'working') check = { status: 'waiting', edits: [] };
   }
   leaveProblem();

@@ -589,6 +589,7 @@ function renderModelUse(model) {
         title: 'Allow automatic tasks for ' + (model.name || model.id) + '?',
         description: 'The pacer can use this model for tasks once you assign it. This change takes effect immediately.',
         action: 'Allow tasks',
+        destructive: false,
         onConfirm: () => {
           if (!unchanged(model, findModel(snapshot.config, model.id))) return;
           save([{ op: 'edit_model', model: model.id, use: 'tasks' }], {

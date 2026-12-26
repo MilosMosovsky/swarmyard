@@ -504,18 +504,21 @@ function agentRow(item, agent, open) {
   const called = model || label(provider);
   const hard = effort ? label(effort) + ' effort' : '';
   const using = group('model', logo, el('strong', '', called));
+  const status = el('span', 'state ' + state + ' ' + tone, name);
   if (hard) using.append(el('span', '', hard));
   const start = Date.parse(agent.started_at);
   const end = Date.parse(agent.finished_at || item.finished_at);
   if (finite(start) && (finite(end) || state === 'running')) {
     const elapsed = timed(() => span(Math.max(0, (finite(end) ? end : now) - start)));
     elapsed.dataset.period = [start, end].join('/');
-    using.append(elapsed);
+    elapsed.id = ['duration', item.kind, item.id, agent.id].join('-');
+    row.setAttribute('aria-describedby', elapsed.id);
+    status.append(elapsed);
   }
   row.dataset.key = JSON.stringify([item.kind, item.id, agent.id]);
   row.title = [task, called, hard, roles[level]].filter(Boolean).join(', ');
   row.setAttribute('aria-label', [task, label(provider), called, hard, roles[level], name].filter(Boolean).join(', '));
-  row.append(badge, group('copy', el('span', 'task', task), using), el('span', 'state ' + state + ' ' + tone, name));
+  row.append(badge, group('copy', el('span', 'task', task), using), status);
   return row;
 }
 
@@ -616,7 +619,7 @@ function footer(finished) {
   if (finished) {
     const { id, kind } = finished;
     line.classList.add('result');
-    line.append(choice('primary', 'View result', () => invoke('live_open', { id, kind })));
+    line.append(choice('primary', kind === 'swarm' ? 'View swarm' : 'Open Swarmyard', () => invoke('live_open', { id, kind })));
   } else line.append(el('span', '', 'Drag to move'));
   line.append(choice('link', 'Turn off card', turnOff));
   return line;
