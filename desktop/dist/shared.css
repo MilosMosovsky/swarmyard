@@ -1,6 +1,7 @@
 :root {
   --sky: url(moon-light.svg);
   --flight: url(flight-light.svg);
+  --sun: url(warn-light.svg);
   color-scheme: light dark;
   --surface: #fbfbfd;
   --chrome: #f0f3f9;
@@ -33,6 +34,7 @@
   :root {
     --sky: url(moon-dark.svg);
     --flight: url(flight-dark.svg);
+    --sun: url(warn-dark.svg);
     --surface: #141820;
     --chrome: #1f2634;
     --ink: #f3f6fc;
@@ -146,6 +148,7 @@ button svg.flame, .flame { flex: none; width: 13px; height: 16px; fill: currentC
 .landscape, header[data-scene], #content[data-scene] {
   background: var(--sky) center top / 100% auto no-repeat;
 }
+.landscape.day, [data-scene="day"] { --sky: var(--sun); }
 .landscape.flight, [data-scene="flight"] { --sky: var(--flight); }
 
 /* The native window has transparent corners. Keep the scrim inside the panel. */

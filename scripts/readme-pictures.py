@@ -152,8 +152,7 @@ def write(context, theme, shots, name, keys):
     mark = (SITE / "mark.svg").as_uri()
     light = theme == "light"
     page = context.new_page()
-    page.goto((SITE / "index.html").as_uri())
-    page.set_content(f"""<style>
+    scene = f"""<!doctype html><meta charset="utf-8"><style>
       * {{ box-sizing: border-box }}
       body {{ margin: 0 }}
       main {{ display: inline-flex; flex-direction: column; border-radius: 24px; padding: 38px;
@@ -169,8 +168,13 @@ def write(context, theme, shots, name, keys):
     </style><main class="{name}">
       {'<header><i></i>Swarmyard</header>' if name == 'hero' else ''}
       <section>{''.join(images)}</section>
-    </main>""")
-    raw = page.locator("main").screenshot(omit_background=True)
+    </main>"""
+    with tempfile.TemporaryDirectory() as tmp:
+        layout = Path(tmp) / "picture.html"
+        layout.write_text(scene)
+        page.goto(layout.as_uri())
+        assert page.evaluate("Array.from(document.images).every(i => i.naturalWidth > 0)")
+        raw = page.locator("main").screenshot(omit_background=True)
     image = Image.open(io.BytesIO(raw))
     image.save(PICTURES / f"{name}-{theme}.webp", quality=94, method=6)
     page.close()
