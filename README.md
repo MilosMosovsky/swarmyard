@@ -112,7 +112,7 @@ Choose how to follow agents during setup or in **Config → App settings**. The 
 
 Open **Usage** to see whether you’ll have AI access over the next seven days. The combined forecast counts plans equally and moves work to the remaining plans as each one runs out. It uses recent activity across resets when available. A short sample is marked as an early estimate.
 
-**See live output.** Click the sky on **Usage** to see how many output tokens local Codex and Claude Code sessions reported in the last hour and the last minute. Each bar covers one minute. Counts update every five seconds while open, as the tools report them. This includes work outside Swarmyard. [How it’s counted →](docs/configuration.md#live-output)
+**See live output.** The number over the sky on **Usage** estimates output tokens per hour from the last minute of local Codex and Claude Code activity. It updates every second and includes work outside Swarmyard. Click the sky for actual totals over the last hour and minute, plus a breakdown by provider. [How it’s counted →](docs/configuration.md#live-output)
 
 **Read the forecast.** The solid part of a bar is usage so far. The lighter part estimates additional use by reset. If you’re likely to hit 100% sooner, the row shows when. Open a provider to compare your current pace with the daily budget that would last until reset. The clock shows the local reset date and time, with a countdown from now.
 

@@ -154,6 +154,8 @@ pub fn show(app: &AppHandle, click: Click) {
     tray::refresh_swarms_async(app);
     if let Err(err) = window.show().and_then(|()| window.set_focus()) {
         eprintln!("swarmyard-desktop: show the popup: {err}");
+    } else {
+        let _ = window.emit("popup-shown", ());
     }
 }
 

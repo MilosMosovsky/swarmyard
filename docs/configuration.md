@@ -98,9 +98,11 @@ The card comes only when the provider is in use and its CLI offers the model to 
 
 ## Live output
 
-Click the sky on **Usage** to open or close **Live output**. The app reads recent output counts from local Codex session files in `~/.codex/sessions` and Claude Code project files in `~/.claude/projects`. It respects `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set for the desktop app. The count includes all projects in those folders. Antigravity, remote sessions without local logs and other account folders are outside its scope.
+The sky on **Usage** shows the estimated rate in output tokens per hour. It updates every second while the overview is visible. The app weights the last 60 seconds of reports linearly, giving the newest second 60 times the weight of the oldest. That smooths out batches and lets the rate fall to zero after a quiet minute. New or resumed session files can take up to 10 seconds to appear.
 
-Each bar shows one minute of reported output, with the most recent minute on the right. Counts can arrive in batches. Input and cached input are excluded. The app keeps counters and identifiers in memory, sends only totals to the popup and stops polling when you leave this view. This feature does not write to the local activity log or affect routing.
+Click the sky to see the actual counts for the last minute and hour. The app reads recent output counts from local Codex session files in `~/.codex/sessions` and Claude Code project files in `~/.claude/projects`. It respects `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set for the desktop app. The count includes all projects in those folders. Antigravity, remote sessions without local logs and other account folders are outside its scope.
+
+Each bar shows one minute of reported output, with the most recent minute on the right. Counts can arrive in batches. Input and cached input are excluded. The app keeps counters and identifiers in memory, sends only totals to the popup and stops polling when you leave the Usage overview or close the popup. This feature does not write to the local activity log or affect routing.
 
 ## The local log
 

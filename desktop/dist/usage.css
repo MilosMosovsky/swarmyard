@@ -70,18 +70,59 @@
 }
 
 .usage-hero.interactive { position: relative; }
-.usage-hero.interactive h2 { display: flex; align-items: center; gap: 6px; }
+.usage-hero.interactive :is(h2, .usage-headline) { max-width: calc(100% - 128px); }
 .usage-hero .output-toggle {
+  position: absolute;
+  inset: 0 -12px;
+  height: auto;
+  padding: 0;
+  justify-content: flex-end;
+}
+.usage-hero .output-toggle:enabled:is(:hover, :active) { background: transparent; box-shadow: none; }
+.output-readout {
+  position: absolute;
+  right: 13px;
+  top: 12px;
+  width: 130px;
+  text-shadow: 0 1px 5px var(--surface);
+  height: 58px;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 1px;
+  color: var(--usage-hero);
+  border-radius: 14px;
+}
+.output-readout::before {
+  content: '';
+  position: absolute;
+  inset: -12px -30px -19px;
+  background: radial-gradient(ellipse 52% 50% at center,
+    color-mix(in srgb, var(--surface) 80%, transparent) 10%,
+    color-mix(in srgb, var(--surface) 65%, transparent) 44%, transparent);
+}
+.output-rate {
+  position: relative;
+  font-size: 22px;
+  line-height: 26px;
+  font-weight: 650;
+  letter-spacing: -.75px;
+  font-variant-numeric: tabular-nums;
+}
+.output-rate.long { font-size: 17px; }
+.output-units {
+  position: relative;
+  display: flex;
+  align-items: center;
   gap: 4px;
-  padding-inline: 8px;
-  margin-block: -4px;
-  color: var(--usage-text);
   font-size: 12px;
   font-weight: 550;
 }
-.usage-hero .output-toggle::after { content: ''; position: absolute; inset: 0 -12px; }
-.output-toggle svg:last-child { width: 11px; }
-.output-toggle[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.output-units svg:last-child { width: 11px; }
+.output-toggle[aria-expanded=true] .output-units svg:last-child { transform: rotate(180deg); }
+.output-toggle.flowing .output-units svg:first-child { color: var(--usage-blue); }
+.output-toggle:hover .output-readout { background: color-mix(in srgb, var(--surface) 28%, transparent); }
+.output-toggle:hover .output-units svg:last-child { color: var(--usage-blue); }
 .live-output { padding-block: 12px; color: var(--secondary); }
 .live-output strong { color: var(--ink); }
 .output-totals, .output-sources { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 16px; }
@@ -367,7 +408,9 @@
 .usage-dialog .usage-durations button:nth-child(4) { grid-column: 1 / -1; }
 
 @media (max-width: 380px) {
-  .usage-hero .output-toggle { font-size: 0; gap: 1px; }
+  .output-readout { width: 108px; top: 5px; }
+  .output-rate { font-size: 19px; }
+  .usage-hero.interactive :is(h2, .usage-headline) { max-width: calc(100% - 108px); }
 }
 
 @media (max-width: 365px) {

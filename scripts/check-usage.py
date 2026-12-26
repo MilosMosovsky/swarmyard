@@ -31,16 +31,27 @@ def check(context, snapshot):
         return color('.logo') === color('.usage-track') && row.scrollWidth <= row.clientWidth;
     }""")
     page.evaluate("""() => {
+        popupHidden();
         const invoke = bridge.core.invoke;
         window.polls = 0;
         bridge.core.invoke = async (command, args) => {
             if (command !== "live_output") return invoke(command, args);
             window.polls++;
-            return {codex: 125000, claude: 75000, minutes: [...Array(58).fill(0), 196000, 4000]};
+            return {codex: 125000, claude: 75000, minutes: [...Array(58).fill(0), 196000, 4000],
+                per_hour: polls === 1 ? 250000 : 242000};
         };
+        popupShown();
     }""")
     toggle = page.get_by_role("button", name="Live output", exact=False)
     expect(toggle).to_have_attribute("aria-expanded", "false")
+    rate = toggle.locator(".output-rate")
+    expect(rate).to_have_text("250,000")
+    expect(rate).to_have_text("242,000", timeout=1800)
+    assert rate.evaluate("""n => {
+        const rect = n.getBoundingClientRect();
+        const hero = n.closest('.usage-hero').getBoundingClientRect();
+        return rect.left > hero.left + hero.width / 2 && rect.right <= hero.right && rect.bottom < hero.bottom;
+    }""")
     hero.click(position={"x": 290, "y": 45})
     panel = page.locator(".live-output")
     expect(panel).to_contain_text("200,000 tokens in the last hour")
@@ -49,7 +60,7 @@ def check(context, snapshot):
     expect(panel.locator(".output-sources")).to_contain_text("125,000")
     page.evaluate("render()")
     expect(panel).to_be_visible()
-    assert page.evaluate("polls") == 1
+    expect(rate).to_have_text("242,000")
     page.keyboard.press("Escape")
     expect(panel).to_have_count(0)
     toggle.press("Enter")
@@ -65,12 +76,17 @@ def check(context, snapshot):
     page.evaluate("s => accept(s)", snapshot)
     expect(hero).to_contain_text("AI access may pause")
     expect(hero).to_contain_text("Wed 22:57")
+    page.evaluate("popupShown()")
     toggle.click()
     expect(hero).to_contain_text("Wed 22:57")
     expect(panel).to_be_visible()
     page.evaluate("popupHidden()")
     expect(panel).to_have_count(0)
-    page.evaluate("bridge.core.invoke = async () => ({codex: null, claude: null})")
+    stopped = page.evaluate("polls")
+    page.wait_for_timeout(1100)
+    assert page.evaluate("polls") == stopped
+    page.evaluate("bridge.core.invoke = async () => ({codex: null, claude: null}); popupShown()")
+    expect(rate).to_have_text("—")
     toggle.click()
     expect(panel).to_contain_text("No local Codex or Claude Code session logs found.")
     page.locator("#config").click()

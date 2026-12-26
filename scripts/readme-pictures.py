@@ -120,7 +120,10 @@ def page_for(context, file, answers):
 
 def capture(context, view):
     images = {}
-    page = page_for(context, "index.html", {"snapshot": popup(view)})
+    page = page_for(context, "index.html", {"snapshot": popup(view), "live_output": {
+        "codex": 146000, "claude": 54000, "minutes": [3300] * 59 + [5300], "per_hour": 318000,
+    }})
+    page.locator(".output-toggle.flowing").wait_for()
 
     def shoot(key):
         page.mouse.move(900, 0)

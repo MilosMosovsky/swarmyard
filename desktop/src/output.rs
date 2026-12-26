@@ -17,6 +17,7 @@ pub struct Output {
     codex: Option<u64>,
     claude: Option<u64>,
     minutes: Vec<u64>,
+    per_hour: u64,
     partial: bool,
 }
 
@@ -136,18 +137,20 @@ impl Tail {
                 line.clear();
                 // Tool attachments can be large. Bound the scratch buffer.
                 const MAX_LINE: u64 = 16 * 1024 * 1024;
-                let n = (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)?;
-                if n as u64 == MAX_LINE && !line.ends_with(b"\n") {
-                    return Err(io::Error::from(io::ErrorKind::InvalidData));
-                }
-                if !line.ends_with(b"\n") {
+                let mut size = (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)? as u64;
+                if line.ends_with(b"\n") {
+                    if let Some(report) = event(source, &line) {
+                        added.push(report);
+                    }
+                } else if size == MAX_LINE {
+                    // Oversized context snapshots aren't usage reports. Skip
+                    // them without losing the reports on either side.
+                    size += reader.skip_until(b'\n')? as u64;
+                } else {
                     break;
                 }
-                pos += n as u64;
+                pos += size;
                 next = next.max(pos);
-                if let Some(report) = event(source, &line) {
-                    added.push(report);
-                }
             }
             added[first..].reverse();
             if added.last().is_some_and(|e| e.at.as_second() <= cutoff) {
@@ -173,6 +176,7 @@ impl Tail {
 #[derive(Default)]
 struct Meter {
     files: HashMap<PathBuf, Tail>,
+    last_scan: Option<i64>,
 }
 
 impl Meter {
@@ -182,6 +186,14 @@ impl Meter {
             minutes: vec![0; 60],
             ..Output::default()
         };
+        // Follow active files every second. Discover new or resumed sessions
+        // separately so each tick doesn't stat years of archived logs.
+        let discover = self
+            .last_scan
+            .is_none_or(|last| !(0..10).contains(&(now - last)));
+        if discover {
+            self.last_scan = Some(now);
+        }
         let mut keep = HashSet::new();
         let mut reports = HashMap::new();
         for (source, root) in roots {
@@ -194,9 +206,20 @@ impl Meter {
                 Ok(true) => {}
             }
             let mut files = Vec::new();
-            if collect(&root, 3, cutoff, &mut files).is_err() {
-                output.partial = true;
-                continue;
+            if discover {
+                if collect(&root, 3, cutoff, &mut files).is_err() {
+                    self.last_scan = None;
+                    output.partial = true;
+                    continue;
+                }
+            } else {
+                for path in self.files.keys().filter(|path| path.starts_with(&root)) {
+                    match path.symlink_metadata() {
+                        Ok(meta) if meta.is_file() => files.push((path.clone(), meta.len())),
+                        Err(err) if err.kind() != io::ErrorKind::NotFound => output.partial = true,
+                        _ => {}
+                    }
+                }
             }
             let total = match source {
                 Source::Codex => &mut output.codex,
@@ -228,8 +251,15 @@ impl Meter {
                 }
             }
         }
+        // A weighted mean over the last minute smooths batched reports.
+        // Weights 60, 59, …, 1 sum to 1830. A steady 1 token/s gives 3600/h.
+        let mut weighted = 0u128;
         for e in reports.values() {
-            let index = 59 - ((now - e.at.as_second()) / 60) as usize;
+            let age = now - e.at.as_second();
+            if age < 60 {
+                weighted += u128::from(e.tokens) * (60 - age) as u128;
+            }
+            let index = 59 - (age / 60) as usize;
             output.minutes[index] += e.tokens;
             let total = match e.key {
                 Key::Codex(..) => &mut output.codex,
@@ -237,6 +267,7 @@ impl Meter {
             };
             *total.get_or_insert(0) += e.tokens;
         }
+        output.per_hour = ((weighted * 3600 + 915) / 1830) as u64;
         output
     }
 }
@@ -319,7 +350,7 @@ mod tests {
             .unwrap()
             .as_second();
         let mut meter = Meter::default();
-        assert_eq!(meter.sample(roots.clone(), now).claude, None);
+        assert_eq!(meter.sample(roots.clone(), now - 10).claude, None);
         let agents = roots[1].1.join("project/session/subagents");
         fs::create_dir_all(&agents).unwrap();
         fs::create_dir_all(&roots[0].1).unwrap();
@@ -332,7 +363,7 @@ mod tests {
         writeln!(log, "{}", codex(before, 100, 99)).unwrap();
         writeln!(log, "{}", codex(first, 100, 99)).unwrap();
         writeln!(log, "{}", codex(first, 106, 6)).unwrap();
-        writeln!(log, "{}", "x".repeat(BLOCK as usize + 7)).unwrap();
+        writeln!(log, "{}", "x".repeat(16 * 1024 * 1024 + 7)).unwrap();
         write!(log, "{next}").unwrap();
         let claude_log = format!(
             "{}\n{}\n{}\n",
@@ -347,9 +378,16 @@ mod tests {
         assert_eq!((sample.minutes[0], sample.minutes[59]), (6, 7));
         writeln!(log).unwrap();
         writeln!(log, "{}", codex("2026-01-01T11:59:59Z", 116, 10)).unwrap();
-        assert_eq!(meter.sample(roots.clone(), now).minutes[59], 17);
+        let tick = meter.sample(roots.clone(), now);
+        assert_eq!(tick.minutes[59], 17);
+        assert_eq!(tick.per_hour, 1940);
+        let later = meter.sample(roots.clone(), now + 1);
+        assert_eq!(later.per_hour, 1906);
+        assert_eq!(later.minutes, tick.minutes);
         assert_eq!(meter.sample(roots.clone(), now + 5).codex, Some(10));
-        assert_eq!(meter.sample(roots.clone(), now + 60).minutes[59], 0);
+        let idle = meter.sample(roots.clone(), now + 60);
+        assert_eq!(idle.minutes[59], 0);
+        assert_eq!(idle.per_hour, 0);
         fs::write(file, b"").unwrap();
         assert_eq!(meter.sample(roots.clone(), now + 65).codex, Some(0));
         assert_eq!(meter.sample(roots, now + 3600).claude, Some(0));

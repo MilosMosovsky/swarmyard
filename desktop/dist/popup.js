@@ -228,7 +228,8 @@ function weeklyOutlook(plans, together, pending) {
 }
 
 let outputPanel = null;
-let outputTimer;
+let popupVisible = document.hasFocus();
+let outputWatch;
 
 function drawOutput(panel, data) {
   if (!data || (!finite(data.codex) && !finite(data.claude))) {
@@ -262,19 +263,63 @@ function drawOutput(panel, data) {
   if (partial) panel.append(el('p', 'output-note', 'Partial count. Some session logs were unreadable.'));
 }
 
-async function refreshOutput(panel) {
-  if (panel !== outputPanel) return;
-  if (!document.hidden) {
-    const data = await bridge.core.invoke('live_output').catch(() => null);
-    if (panel !== outputPanel) return;
-    drawOutput(panel, data);
-    resize();
+function paintRate(toggle, data) {
+  const available = finite(data?.per_hour) && (finite(data.codex) || finite(data.claude));
+  const rate = available ? data.per_hour : null;
+  const formatted = available ? (data.partial ? '≥' : '') + rate.toLocaleString('en') : data === undefined ? '…' : '—';
+  const number = toggle.querySelector('.output-rate');
+  const previous = number.textContent;
+  if (previous !== formatted) {
+    number.textContent = formatted;
+    number.classList.toggle('long', formatted.length > 9);
+    if (available && previous && !reduce.matches) {
+      motion(number, { opacity: .8, transform: 'translateY(2px)' }, { opacity: 1, transform: 'none' }, 180);
+    }
   }
-  outputTimer = setTimeout(() => refreshOutput(panel), 5000);
+  toggle.classList.toggle('flowing', rate > 0);
+  const reading = available ? formatted + ' tokens per hour' : data === undefined ? 'Reading local sessions' : 'No reading';
+  toggle.setAttribute('aria-label', 'Live output, ' + reading + (data?.partial ? ', partial count' : ''));
+  const hint = (data?.partial ? 'Partial count. ' : '') +
+    'Estimated hourly output from the last 60 seconds of local Codex and Claude Code activity. Newer reports count more.';
+  if (toggle.title !== hint) toggle.title = hint;
+}
+
+function syncOutput() {
+  const toggle = $('.output-toggle');
+  if (!popupVisible || document.hidden || !toggle) {
+    clearInterval(outputWatch?.timer);
+    outputWatch = null;
+    return;
+  }
+  if (outputWatch) return;
+  const watch = outputWatch = {};
+  async function sample() {
+    if (watch.pending) return;
+    watch.pending = true;
+    const data = await bridge.core.invoke('live_output').catch(() => null);
+    if (watch !== outputWatch) return;
+    watch.pending = false;
+    paintRate($('.output-toggle'), data);
+    watch.data = data;
+    if (outputPanel) updateChart();
+  }
+  watch.timer = setInterval(sample, 1000);
+  sample();
+}
+
+function updateChart() {
+  const data = outputWatch?.data;
+  if (data === undefined) return;
+  // Leave the chart and its hovered bar in place when only the rate changed.
+  const key = JSON.stringify([data?.codex, data?.claude, data?.minutes, data?.partial]);
+  if (outputWatch.chart === key) return;
+  outputWatch.chart = key;
+  drawOutput(outputPanel, data);
+  resize();
 }
 
 function closeOutput() {
-  clearTimeout(outputTimer);
+  if (outputWatch) outputWatch.chart = null;
   outputPanel?.remove();
   outputPanel = null;
 }
@@ -282,7 +327,7 @@ function closeOutput() {
 function addOutlook(page, outlook) {
   const hero = outlook.matches('.usage-hero') ? outlook : outlook.querySelector('.usage-hero');
   hero.classList.add('interactive');
-  const toggle = button('output', 'output-toggle', 'Live output', () => {
+  const toggle = button('output', 'output-toggle', '', () => {
     if (outputPanel) closeOutput();
     else {
       outputPanel = group('live-output usage-divider', 'Reading local output…');
@@ -290,18 +335,18 @@ function addOutlook(page, outlook) {
       outputPanel.setAttribute('role', 'region');
       outputPanel.setAttribute('aria-label', 'Local output tokens');
       outlook.after(outputPanel);
+      updateChart();
       motion(outputPanel, { opacity: 0, transform: 'translateY(-4px)' }, { opacity: 1, transform: 'none' }, 160);
-      refreshOutput(outputPanel);
     }
     toggle.setAttribute('aria-expanded', String(!!outputPanel));
     resize();
   });
-  toggle.title = 'Output tokens reported by local Codex and Claude Code sessions';
-  toggle.setAttribute('aria-label', 'Live output from local Codex and Claude Code sessions');
   toggle.setAttribute('aria-expanded', String(!!outputPanel));
-  toggle.prepend(icon('pulse'));
-  toggle.append(icon('down'));
-  hero.querySelector('h2').append(toggle);
+  const units = el('span', 'output-units');
+  units.append(icon('pulse'), 'tokens/h', icon('down'));
+  toggle.append(group('output-readout', el('span', 'output-rate'), units));
+  paintRate(toggle, outputWatch?.data);
+  hero.append(toggle);
   page.append(outlook);
   if (outputPanel) page.append(outputPanel);
 }
@@ -1911,6 +1956,7 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
       renderConfig();
     }
     if (outputPanel && !outputPanel.isConnected) closeOutput();
+    syncOutput();
     const header = $('header');
     header.hidden = content.dataset.detail === 'true';
     if (content.dataset.scene && !header.hidden) header.dataset.scene = content.dataset.scene;
@@ -2020,7 +2066,14 @@ for (const tab of document.querySelectorAll('nav button')) {
 
 // The native popup hides without unloading the webview. A live-card deep
 // link can still open its run after this reset. Keep unsaved forms intact.
+function popupShown() {
+  popupVisible = true;
+  syncOutput();
+}
+
 function popupHidden() {
+  popupVisible = false;
+  syncOutput();
   closeOutput();
   closeOverlays();
   lastClick = null;
@@ -2197,6 +2250,8 @@ async function start() {
   try {
     await bridge.event.listen('snapshot', event => accept(event.payload));
     await bridge.event.listen('popup-hidden', popupHidden);
+    await bridge.event.listen('popup-shown', popupShown);
+    document.addEventListener('visibilitychange', syncOutput);
     await bridge.event.listen('open-swarm', event => showSwarm(event.payload));
     await bridge.event.listen('open-setup', () => showSwarm(null));
   } catch (error) {
