@@ -11,6 +11,7 @@ mod menubar;
 mod mode_control;
 mod model_offer;
 mod onboarding;
+mod output;
 mod placement;
 mod popup;
 mod refresh;
@@ -40,6 +41,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             commands::snapshot,
+            commands::live_output,
             commands::refresh,
             commands::set_autostart,
             commands::resize,

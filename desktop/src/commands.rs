@@ -23,6 +23,11 @@ pub fn snapshot(app: AppHandle) -> Snapshot {
     tray::current(&app)
 }
 
+#[tauri::command(async)]
+pub fn live_output() -> Result<crate::output::Output, String> {
+    crate::output::read()
+}
+
 /// Starts one collection. Progress arrives as snapshots.
 #[tauri::command]
 pub fn refresh(app: AppHandle) {

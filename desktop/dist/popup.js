@@ -227,6 +227,85 @@ function weeklyOutlook(plans, together, pending) {
   return usageHero(title, 'On track', pace);
 }
 
+let outputPanel = null;
+let outputTimer;
+
+function drawOutput(panel, data) {
+  if (!data || (!finite(data.codex) && !finite(data.claude))) {
+    panel.textContent = !data || data.partial ? 'Couldn’t read local output. Retrying…' :
+      'No local Codex or Claude Code session logs found.';
+    return;
+  }
+  const { minutes, partial } = data;
+  const count = n => n.toLocaleString('en');
+  const sum = minutes.reduce((a, b) => a + b, 0);
+  const recent = minutes.at(-1);
+  const totals = group('output-totals',
+    group('', el('strong', '', count(sum)), ' tokens in the last hour'),
+    group('', el('strong', '', count(recent)), ' in the last minute'));
+  const sources = group('output-sources');
+  for (const id of ['codex', 'claude']) {
+    if (finite(data[id])) sources.append(group('name', providerLogo(id), hosts[id].name, el('strong', '', count(data[id]))));
+  }
+  const chart = svg('svg', { class: 'output-chart', viewBox: '0 0 360 36', 'aria-hidden': true });
+  const peak = Math.max(1, ...minutes);
+  minutes.forEach((value, i) => {
+    const height = value ? Math.max(2, 36 * value / peak) : 1;
+    const bar = svg('rect', { x: 6 * i + 1, y: 36 - height, width: 4, height, rx: 1.5 });
+    if (!value) bar.classList.add('idle');
+    const title = svg('title', {});
+    title.textContent = count(value) + ' output tokens ' + (i === 59 ? 'in the last minute' : (60 - i) + '–' + (59 - i) + ' minutes ago');
+    bar.append(title);
+    chart.append(bar);
+  });
+  panel.replaceChildren(totals, chart, sources);
+  if (partial) panel.append(el('p', 'output-note', 'Partial count. Some session logs were unreadable.'));
+}
+
+async function refreshOutput(panel) {
+  if (panel !== outputPanel) return;
+  if (!document.hidden) {
+    const data = await bridge.core.invoke('live_output').catch(() => null);
+    if (panel !== outputPanel) return;
+    drawOutput(panel, data);
+    resize();
+  }
+  outputTimer = setTimeout(() => refreshOutput(panel), 5000);
+}
+
+function closeOutput() {
+  clearTimeout(outputTimer);
+  outputPanel?.remove();
+  outputPanel = null;
+}
+
+function addOutlook(page, outlook) {
+  const hero = outlook.matches('.usage-hero') ? outlook : outlook.querySelector('.usage-hero');
+  hero.classList.add('interactive');
+  const toggle = button('output', 'output-toggle', 'Live output', () => {
+    if (outputPanel) closeOutput();
+    else {
+      outputPanel = group('live-output usage-divider', 'Reading local output…');
+      outputPanel.id = 'live-output';
+      outputPanel.setAttribute('role', 'region');
+      outputPanel.setAttribute('aria-label', 'Local output tokens');
+      outlook.after(outputPanel);
+      motion(outputPanel, { opacity: 0, transform: 'translateY(-4px)' }, { opacity: 1, transform: 'none' }, 160);
+      refreshOutput(outputPanel);
+    }
+    toggle.setAttribute('aria-expanded', String(!!outputPanel));
+    resize();
+  });
+  toggle.title = 'Output tokens reported by local Codex and Claude Code sessions';
+  toggle.setAttribute('aria-label', 'Live output from local Codex and Claude Code sessions');
+  toggle.setAttribute('aria-expanded', String(!!outputPanel));
+  toggle.prepend(icon('pulse'));
+  toggle.append(icon('down'));
+  hero.querySelector('h2').append(toggle);
+  page.append(outlook);
+  if (outputPanel) page.append(outputPanel);
+}
+
 let usageDetail = null;
 
 function openProvider(plan) {
@@ -699,12 +778,12 @@ function renderPace() {
     usageDetail = null;
     if (plans.length) {
       const together = plans.length > 1 ? snapshot.together : null;
-      page.append(weeklyOutlook(plans, together, visible.some(pending)));
+      addOutlook(page, weeklyOutlook(plans, together, visible.some(pending)));
     }
     if (!plans.length && !error) {
       const known = snapshot.config?.providers || [];
       const none = known.length && known.every(p => p.installed === false);
-      page.append(usageHero('Usage', 'No readings yet', none ? 'Install a coding app to see usage.' : 'Refresh after signing in to your coding app.'));
+      addOutlook(page, usageHero('Usage', 'No readings yet', none ? 'Install a coding app to see usage.' : 'Refresh after signing in to your coding app.'));
       const retry = button('read-usage', 'primary', 'Refresh usage', () => refresh.click());
       retry.disabled = requesting || !!snapshot.refreshing;
       const actions = group('usage-start', retry);
@@ -1831,6 +1910,7 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
       shownConfig = settingsShown();
       renderConfig();
     }
+    if (outputPanel && !outputPanel.isConnected) closeOutput();
     const header = $('header');
     header.hidden = content.dataset.detail === 'true';
     if (content.dataset.scene && !header.hidden) header.dataset.scene = content.dataset.scene;
@@ -1941,6 +2021,7 @@ for (const tab of document.querySelectorAll('nav button')) {
 // The native popup hides without unloading the webview. A live-card deep
 // link can still open its run after this reset. Keep unsaved forms intact.
 function popupHidden() {
+  closeOutput();
   closeOverlays();
   lastClick = null;
   pressed = false;
@@ -2099,6 +2180,7 @@ document.addEventListener('keydown', event => {
       return;
     }
     if (view === 'swarm' ? swarmEscape() : view === 'pace' && closeRow()) return;
+    if (outputPanel) return $('.output-toggle').click();
     if (view !== 'config') action('hide');
     else if (at.page === 'task' && at.draft) cancelDescription();
     else if (at.page !== 'home') back();

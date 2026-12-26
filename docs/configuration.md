@@ -96,6 +96,12 @@ Some models need no switch: Claude Code's `opus` and `sonnet` move to the newest
 
 The card comes only when the provider is in use and its CLI offers the model to you. You can also ask your agent; the change is called `adopt_model`. What replaces what is in [`config/model-updates.json`](../config/model-updates.json). The choice of models uses benchmarks by [Artificial Analysis](https://artificialanalysis.ai/).
 
+## Live output
+
+Click the sky on **Usage** to open or close **Live output**. The app reads recent output counts from local Codex session files in `~/.codex/sessions` and Claude Code project files in `~/.claude/projects`. It respects `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set for the desktop app. The count includes all projects in those folders. Antigravity, remote sessions without local logs and other account folders are outside its scope.
+
+Each bar shows one minute of reported output, with the most recent minute on the right. Counts can arrive in batches. Input and cached input are excluded. The app keeps counters and identifiers in memory, sends only totals to the popup and stops polling when you leave this view. This feature does not write to the local activity log or affect routing.
+
 ## The local log
 
 Swarmyard logs every call of its MCP tools in its database on your Mac, so you can see what it decided, and send the log to whoever asked for feedback. Nothing is sent anywhere by itself.

@@ -100,7 +100,14 @@ def check_dock(context, view, card):
     expect(page.locator(".effort").first).to_have_text("High effort")
     assert page.locator(".agent").evaluate_all('''rows => {
         const center = node => node.getBoundingClientRect().top + node.offsetHeight / 2;
-        return rows.every(row => Math.abs(center(row) - center(row.querySelector(".step-mark"))) < 1);
+        return rows.every(row => {
+            const tile = row.querySelector(".project-face");
+            const face = tile.getBoundingClientRect();
+            const logo = tile.querySelector(".provider-badge .logo").getBoundingClientRect();
+            const label = row.querySelector(".state-label");
+            return Math.abs(center(row) - center(tile)) < 1 && logo.left < face.left && logo.bottom > face.bottom
+                && Math.abs(center(label) - center(label.querySelector(".step-mark"))) < 1;
+        });
     }''')
     page.get_by_role("button", name="Minimize all").click()
     live["groups"][0]["agents"][1]["state"] = "done"

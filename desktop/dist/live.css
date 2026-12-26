@@ -112,7 +112,32 @@
   color: var(--secondary);
   font-size: 12px;
 }
-.live .model .logo, .live .model .mark { width: 13px; height: 13px; }
+.live .project-face {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  background: color-mix(in srgb, var(--project) 26%, var(--surface));
+  color: color-mix(in srgb, var(--project) 28%, var(--ink));
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 650;
+}
+.live .provider-badge {
+  position: absolute;
+  bottom: -5px;
+  left: -5px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--surface);
+}
+.live .provider-badge .logo { width: 13px; height: 13px; }
+.live .state-label { display: flex; align-items: center; justify-content: flex-end; gap: 5px; }
 .live .model strong { font-weight: 550; }
 .live .model .tier, .live .model .effort {
   display: inline-flex;

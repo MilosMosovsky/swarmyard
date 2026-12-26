@@ -69,6 +69,30 @@
   font-variant-numeric: proportional-nums;
 }
 
+.usage-hero.interactive { position: relative; }
+.usage-hero.interactive h2 { display: flex; align-items: center; gap: 6px; }
+.usage-hero .output-toggle {
+  gap: 4px;
+  padding-inline: 8px;
+  margin-block: -4px;
+  color: var(--usage-text);
+  font-size: 12px;
+  font-weight: 550;
+}
+.usage-hero .output-toggle::after { content: ''; position: absolute; inset: 0 -12px; }
+.output-toggle svg:last-child { width: 11px; }
+.output-toggle[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.live-output { padding-block: 12px; color: var(--secondary); }
+.live-output strong { color: var(--ink); }
+.output-totals, .output-sources { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 16px; }
+.output-totals { justify-content: space-between; }
+.output-totals strong { font-size: 14px; letter-spacing: -.3px; }
+.output-chart { display: block; width: 100%; margin: 10px 0; fill: var(--accent); }
+.output-chart rect.idle { fill: var(--switch); }
+.output-chart rect:hover { fill: var(--ink); }
+.output-sources .logo { width: 14px; height: 14px; }
+.output-note { margin-top: 6px; }
+
 .usage-page .usage-back {
   display: grid;
   grid-template-columns: 1fr auto 1fr;
@@ -341,6 +365,10 @@
 .usage-dialog .usage-durations { display: grid; grid-template-columns: repeat(3, 1fr); margin-top: 13px; gap: 8px; }
 .usage-dialog .usage-durations button { height: auto; min-height: 34px; padding: 5px 6px; }
 .usage-dialog .usage-durations button:nth-child(4) { grid-column: 1 / -1; }
+
+@media (max-width: 380px) {
+  .usage-hero .output-toggle { font-size: 0; gap: 1px; }
+}
 
 @media (max-width: 365px) {
   .usage-page .usage-options button { gap: 3px; font-size: 12px; }

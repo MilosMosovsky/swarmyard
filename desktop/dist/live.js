@@ -598,18 +598,34 @@ function summary(items) {
   return line;
 }
 
+// Keep project identity stable across agents and status changes.
+function projectFace(item, provider) {
+  const name = item.project_name || item.project?.split('/').pop() || label(item.kind);
+  const words = name.replace(/([a-z])([A-Z])/g, '$1 $2').match(/[\p{L}\p{N}]+/gu) || [];
+  const initials = words.length > 1 ? [...words[0]][0] + [...words[1]][0] : [...name].slice(0, 2).join('');
+  const colors = ['#52ba82', '#45b4b1', '#b6aa51', '#6689db', '#8bbb58', '#7b9fbb', '#409ddd', '#3cb4ce'];
+  let index = 0;
+  for (const char of item.project || name) index = (index * 3 + char.charCodeAt(0)) % colors.length;
+  const tile = el('span', 'project-face', initials.toUpperCase());
+  tile.style.setProperty('--project', colors[index]);
+  tile.setAttribute('aria-hidden', 'true');
+  if (providers.includes(provider)) {
+    const badge = el('span', 'provider-badge');
+    badge.append(providerLogo(provider));
+    tile.append(badge);
+  }
+  return tile;
+}
+
 function agentRow(item, agent, open) {
   const row = action('agent', open);
   const { provider, model, effort, state, level } = agent;
   const [symbol, tone, name] = stepStates[state];
-  const badge = stepMark(state, symbol);
-  badge.classList.add(tone);
-  const logo = providers.includes(provider) ? providerLogo(provider) : el('span', 'mark');
   const task = agent.title?.trim() || 'Agent';
   const called = model || label(provider);
   const hard = effort ? label(effort) + ' effort' : '';
-  const using = group('model', logo, el('strong', '', called));
-  const status = el('span', 'state ' + state + ' ' + tone, name);
+  const using = group('model', el('strong', '', called));
+  const status = group('state ' + state + ' ' + tone, group('state-label', stepMark(state, symbol), name));
   if (roles[level]) {
     const tier = el('span', 'tier');
     tier.append(strength(level), roles[level]);
@@ -626,9 +642,9 @@ function agentRow(item, agent, open) {
     status.append(elapsed);
   }
   row.dataset.key = JSON.stringify([item.kind, item.id, agent.id]);
-  row.title = [task, called, hard, roles[level]].filter(Boolean).join(', ');
+  row.title = [task, label(provider), called, hard, roles[level]].filter(Boolean).join(', ');
   row.setAttribute('aria-label', [task, label(provider), called, hard, roles[level], name].filter(Boolean).join(', '));
-  row.append(badge, group('copy', el('span', 'task', task), using), status);
+  row.append(projectFace(item, provider), group('copy', el('span', 'task', task), using), status);
   return row;
 }
 

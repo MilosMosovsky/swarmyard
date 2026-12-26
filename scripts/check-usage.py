@@ -30,7 +30,32 @@ def check(context, snapshot):
         const color = selector => getComputedStyle(row.querySelector(selector)).color;
         return color('.logo') === color('.usage-track') && row.scrollWidth <= row.clientWidth;
     }""")
+    page.evaluate("""() => {
+        const invoke = bridge.core.invoke;
+        window.polls = 0;
+        bridge.core.invoke = async (command, args) => {
+            if (command !== "live_output") return invoke(command, args);
+            window.polls++;
+            return {codex: 125000, claude: 75000, minutes: [...Array(58).fill(0), 196000, 4000]};
+        };
+    }""")
+    toggle = page.get_by_role("button", name="Live output", exact=False)
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    hero.click(position={"x": 290, "y": 45})
+    panel = page.locator(".live-output")
+    expect(panel).to_contain_text("200,000 tokens in the last hour")
+    expect(panel).to_contain_text("4,000 in the last minute")
+    expect(panel.locator(".output-chart rect")).to_have_count(60)
+    expect(panel.locator(".output-sources")).to_contain_text("125,000")
+    page.evaluate("render()")
+    expect(panel).to_be_visible()
+    assert page.evaluate("polls") == 1
+    page.keyboard.press("Escape")
+    expect(panel).to_have_count(0)
+    toggle.press("Enter")
+    expect(panel).to_be_visible()
     row.click()
+    expect(panel).to_have_count(0)
     expect(page.locator(".usage-detail")).to_contain_text("12.8% of this quota a day")
     page.evaluate("popupHidden()")
     snapshot["together"].update(gap={"from": "2026-12-30T21:57:00Z", "until": reset}, provisional=True)
@@ -40,6 +65,14 @@ def check(context, snapshot):
     page.evaluate("s => accept(s)", snapshot)
     expect(hero).to_contain_text("AI access may pause")
     expect(hero).to_contain_text("Wed 22:57")
+    toggle.click()
+    expect(hero).to_contain_text("Wed 22:57")
+    expect(panel).to_be_visible()
+    page.evaluate("popupHidden()")
+    expect(panel).to_have_count(0)
+    page.evaluate("bridge.core.invoke = async () => ({codex: null, claude: null})")
+    toggle.click()
+    expect(panel).to_contain_text("No local Codex or Claude Code session logs found.")
     page.locator("#config").click()
     page.locator('[data-key="level-light"]').click()
     page.locator('.picked').first.click()
