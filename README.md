@@ -110,7 +110,7 @@ Choose how to follow agents during setup or in **Config → App settings**. The 
   <img align="right" alt="Weekly outlook, current and projected usage by provider, exact reset days and times, and mode controls" src="assets/readme/pace-light.webp" width="330">
 </picture>
 
-Open **Usage** to see whether you’ll have AI access over the next seven days. The combined forecast counts plans equally and moves work to the remaining plans as each one runs out. It uses recent activity across resets when available. A short sample is marked as an early estimate.
+Open **Usage** to see whether you’ll have AI access over the next seven days. Swarmyard projects each plan at its own pace and checks its reset time. You’ll see an access warning only if all plans could be out of quota at the same time. When you switch providers, new readings update the forecast.
 
 **See live output.** The number over the sky on **Usage** estimates output tokens per hour from the last minute of local Codex and Claude Code activity. It updates every second and includes work outside Swarmyard. When enough readings match, **Target** estimates how many output tokens per hour would stretch your remaining quota to reset. Click the sky for actual totals and each provider’s target. [How it’s counted →](docs/configuration.md#live-output)
 

@@ -46,21 +46,11 @@ pub struct Forecast {
 }
 
 impl Forecast {
-    /// For the combined outlook, a busy first hour after one reset should not
-    /// be projected onto every other plan. Use the day across that reset when
-    /// available. A short window on its own is only a provisional rate.
-    pub(crate) fn daily_pace(&self, used: f64) -> (f64, bool) {
-        if self.basis == Basis::WindowAverage {
-            if self.recent.len() == STEPS
-                && let Some(day) = self.recent.iter().copied().sum::<Option<f64>>()
-            {
-                return (day, false);
-            }
-            if used < self.pct_per_day * MIN_RECENT_SPAN.as_secs_f64() / DAY_SECS {
-                return (self.pct_per_day, true);
-            }
-        }
-        (self.pct_per_day, false)
+    /// Avoid acting on a burst just after reset when we lack a day of readings.
+    pub(crate) fn provisional(&self, used: f64) -> bool {
+        self.basis == Basis::WindowAverage
+            && used < self.pct_per_day * MIN_RECENT_SPAN.as_secs_f64() / DAY_SECS
+            && (self.recent.len() != STEPS || self.recent.iter().any(Option::is_none))
     }
 }
 
@@ -150,6 +140,18 @@ pub fn measured_usage(
     .then_some((start.read_at, end.read_at, delta))
 }
 
+/// When a given amount of this quota would be consumed at its own rate.
+pub(crate) fn limit_at(start: Timestamp, left: f64, daily: f64) -> Option<Timestamp> {
+    if left <= 0.0 {
+        return Some(start);
+    }
+    if daily <= 0.0 {
+        return None;
+    }
+    let duration = SignedDuration::try_from_secs_f64(left / daily * DAY_SECS).ok()?;
+    start.checked_add(duration).ok()
+}
+
 fn forecast_account(
     now: Timestamp,
     provider: &str,
@@ -188,15 +190,10 @@ fn forecast_account(
     let projected = used + rate * to_reset_days;
     let hits_limit_at = if used >= 100.0 {
         Some(now)
-    } else if rate > 0.0 {
-        let secs = (100.0 - used) / rate * DAY_SECS;
-        SignedDuration::try_from_secs_f64(secs)
-            .ok()
-            .and_then(|d| t0.checked_add(d).ok())
+    } else {
+        limit_at(t0, 100.0 - used, rate)
             .filter(|&t| a.resets_at.duration_since(t) > length / CLOSE_TO_RESET)
             .map(|t| t.max(now))
-    } else {
-        None
     };
     Some(Forecast {
         provider: provider.to_string(),

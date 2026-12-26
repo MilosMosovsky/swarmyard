@@ -173,7 +173,6 @@
   border-radius: 9px;
 }
 
-.usage-page .usage-combined { padding-block: 11px; color: var(--secondary); }
 .usage-page .usage-heading { display: flex; align-items: center; min-height: 49px; }
 .usage-page .usage-heading h2 { font-size: 13px; letter-spacing: -.2px; }
 .usage-page .usage-info { width: 31px; color: var(--secondary); }

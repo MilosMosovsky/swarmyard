@@ -98,8 +98,7 @@ def popup(view):
     return dict(
         config=view, version=tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"],
         status=dict(now=NOW, providers=providers), autostart=True, verdicts=verdicts, forecasts=forecasts,
-        together=dict(ahead=-3, room=True, gap=None, hours_left=110, next_reset=timestamp(4500),
-                      pct_per_day=sum(f["pct_per_day"] for f in forecasts) / len(forecasts), provisional=False,
+        together=dict(room=True, gap=None, next_reset=timestamp(4500), provisional=False,
                       providers=["Claude", "Antigravity", "Codex"]),
         modes=dict(all=profiles + [dict(id="burn", name="Burn")], home="power"),
         usage=dict(enabled=True, calls=48, tools=[], picks=[], days=7),

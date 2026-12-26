@@ -112,7 +112,7 @@ In the popup, the refresh button takes one reading, **Open at login** starts the
 
 The app rereads the swarmyard database every minute. It does not collect on a schedule, so keep the `swarmyard collect` job from above.
 
-The **Usage** page starts with one line for all providers together: whether they last at the rate you use them now, or when none would be left and when the first one is back. It assumes that the work of a provider that runs out moves to the others, and counts every plan as equally large.
+The **Usage** page forecasts the next seven days using each plan’s own usage history and resets. A provider can reach its limit while you still have access through another plan. Only overlapping outages trigger an access warning. If you move work to another provider, the forecast adjusts when that provider reports the new usage.
 
 To build it yourself, run `cargo install tauri-cli --locked` and `cd desktop && cargo tauri build --bundles app`, and move `target/release/bundle/macos/Swarmyard.app` to `/Applications`.
 

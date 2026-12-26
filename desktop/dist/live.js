@@ -297,8 +297,8 @@ async function answer(id, yes) {
 const strong = (text, tone) => el('b', tone, text);
 
 function noticeWords(notice) {
-  const { wish, gap, hours_left: hours } = notice;
-  const room = ['At this rate your plans will last ', strong(finite(hours) && hours <= 336 ? inHours(hours * 3600000) : 'more than 2 weeks', 'fine'), '.'];
+  const { wish, gap } = notice;
+  const room = ['At current rates, you should have AI access for the next 7 days.'];
   const from = Date.parse(gap?.from);
   const until = Date.parse(gap?.until);
   const runsOut = verb => finite(from) && finite(until)

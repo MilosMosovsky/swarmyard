@@ -24,6 +24,10 @@ def check(context, snapshot):
     hero = page.locator(".usage-hero")
     row = page.locator('[data-key="provider-codex"]')
     expect(hero).to_contain_text("On track")
+    expect(hero).to_contain_text("2 plans should last until reset")
+    page.get_by_role("button", name="About the usage forecast").click()
+    expect(page.get_by_role("dialog")).to_contain_text("Each plan uses its own recent pace")
+    page.keyboard.press("Escape")
     expect(row).to_contain_text("May hit 100% Sun 10:06")
     expect(row.locator("time")).to_have_attribute("title", "Resets Sat 2 Jan 07:21 (in 165h)")
     assert row.evaluate("""row => {
@@ -77,7 +81,7 @@ def check(context, snapshot):
     page.evaluate("popupHidden()")
     snapshot["together"].update(gap={"from": "2026-12-30T21:57:00Z", "until": reset}, provisional=True)
     page.evaluate("s => accept(s)", snapshot)
-    expect(hero).to_contain_text("Early pace")
+    expect(hero).to_contain_text("Still measuring usage")
     snapshot["together"]["provisional"] = False
     page.evaluate("s => accept(s)", snapshot)
     expect(hero).to_contain_text("AI access may pause")
