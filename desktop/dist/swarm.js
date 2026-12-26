@@ -3,7 +3,6 @@
 // The Swarm tab. popup.js draws it through renderSwarm() and lends it the
 // shared parts. This file loads before popup.js.
 
-// What each coding agent is called, and the provider whose icon it has.
 const shares = [5, 10, 20, 30];
 // icon, colour and words. The icon and the words each tell the state alone.
 const setupStates = {
@@ -12,9 +11,7 @@ const setupStates = {
   needs_you: ['you', 'attention', 'Needs you'],
 };
 
-// What is open on this tab: `id` of a swarm's page, `cli` of a row, `setup` when
-// the ready list is unfolded, `confirming` a swarm's id or 'remove'.
-let place = {};
+let place = { page: 'overview' };
 let restart = []; // the agents just set up, until the user has read the note
 const busy = new Map(); // commands under way: what they change -> what they do
 const stopping = new Set(); // told to stop, and still winding down
@@ -26,7 +23,7 @@ function sentence(text) {
 }
 
 function folder(path) {
-  const node = el('span', 'folder', path.split('/').filter(Boolean).at(-1) || path);
+  const node = el('span', 'run-folder', path.split('/').filter(Boolean).at(-1) || path);
   node.title = path;
   return node;
 }
@@ -93,13 +90,58 @@ function control(swarm, action) {
     () => { if (action === 'stop') stopping.add(swarm.id); });
 }
 
-function ask(what, focus) {
-  place.confirming = what;
-  render(focus);
-  content.querySelector('.removal')?.scrollIntoView({ block: 'nearest' });
+// --- Navigation
+
+function visitSwarm(next) {
+  place.top = main.scrollTop;
+  place.focus = document.activeElement?.dataset.key;
+  delete place.issue;
+  place = { ...next, parent: place };
+  if (!rejected) message = '';
+  render('title', 0);
 }
 
-// --- Set up
+function leaveSwarm() {
+  place = place.parent;
+  render(place.focus, place.top);
+}
+
+// A live card may jump straight into a different run while a subpage is open.
+function openSwarm(id) {
+  if (place.parent) place = { page: 'overview' };
+  visitSwarm({ page: 'run', id });
+  place.parent.focus = 'swarm-' + id;
+}
+
+function openSwarmSettings() {
+  visitSwarm({ page: 'settings' });
+}
+
+function openConnectedApps() {
+  if (place.page === 'apps') return;
+  if (place.page === 'run') place = { page: 'overview' };
+  else if (place.page === 'keywords') place = place.parent;
+  visitSwarm({ page: 'apps' });
+  place.parent.focus = 'setup';
+}
+
+function swarmHeader(title, run = false) {
+  content.dataset.detail = 'true';
+  const back = button('back', 'run-back', place.parent.page === 'settings' ? 'Settings' : 'Swarm', leaveSwarm);
+  back.prepend(icon('back'));
+  const heading = el('h2', '', title);
+  heading.dataset.key = 'title';
+  heading.tabIndex = -1;
+  return group('run-head' + (run ? ' run-number' : ''), back, heading);
+}
+
+function swarmLink(key, title, detail, click) {
+  const link = button(key, 'run-row', '', click);
+  link.append(el('span', 'run-label', title), el('span', 'run-value', detail), icon('next'));
+  return link;
+}
+
+// --- Coding apps
 
 function names(clis, last) {
   return list(clis.map(c => hosts[c.cli]?.name || c.cli), last);
@@ -113,364 +155,395 @@ function setupRow(data, cli, states, settable, verb) {
   const { name, provider } = hosts[cli.cli] || { name: cli.cli };
   const opened = place.cli === cli.cli;
   const key = 'cli-' + cli.cli;
-  const row = button(key, 'line setup-row', '', () => {
+  const row = button(key, 'run-row run-app', '', () => {
     place.cli = opened ? null : cli.cli;
     render(key);
-    content.querySelector('.mover')?.scrollIntoView({ block: 'nearest' });
+    content.querySelector('.run-app-details')?.scrollIntoView({ block: 'nearest' });
   });
   row.setAttribute('aria-expanded', String(opened));
   if (provider) row.append(providerLogo(provider));
-  row.append(el('span', 'identity', name), status(states[cli.state] || ['you', 'quiet', cli.state]),
-    icon(opened ? 'up' : 'down'));
+  const state = states[cli.state] || ['you', 'quiet', cli.state];
+  row.append(el('span', 'run-label', name));
+  if (cli.state === 'ready') row.append(el('span', 'run-value', state[2]));
+  else row.append(status(state));
+  row.append(icon(opened ? 'down' : 'next'));
   if (!opened) {
-    if (cli.state === 'needs_you' && cli.reason) row.append(el('span', 'excerpt', sentence(cli.reason)));
+    if (cli.state === 'needs_you' && cli.reason) row.append(el('span', 'run-excerpt', sentence(cli.reason)));
     return row;
   }
 
-  const panel = group('mover');
+  const panel = group('run-app-details');
   const { changes = [], notes = [] } = cli;
-  if (cli.state === 'ready') panel.append(el('p', '', 'Everything is in place.'));
-  else if (cli.reason && (cli.state !== 'out_of_date' || !changes.length)) panel.append(el('p', 'said', cli.reason));
+  if (cli.state === 'ready' && !notes.length) panel.append(el('p', '', name + ' is ready for swarms.'));
+  else if (cli.reason && (cli.state !== 'out_of_date' || !changes.length)) panel.append(el('p', '', cli.reason));
   if (changes.length) panel.append(el('h4', '', 'What will change'), bullets(changes));
   if (notes.length) panel.append(el('h4', '', 'Good to know'), bullets(notes));
   const stuck = cli.state === 'needs_you' && !changes.length;
   if (stuck || (changes.length && settable.length > 1)) {
-    panel.append(commandButton('sync-' + cli.cli, 'target', stuck ? 'Try again' : verb + ' only ' + name,
+    panel.append(commandButton('sync-' + cli.cli, 'run-button', stuck ? 'Try again' : verb + ' only ' + name,
       working(data) && 'One moment…', () => sync([cli], cli.cli)));
   }
   return group('', row, panel);
 }
 
 function bullets(texts) {
-  const box = el('ul', 'said');
+  const box = el('ul');
   box.append(...texts.map(text => el('li', '', text)));
   return box;
 }
 
 function renderSetup(data, fresh) {
   const settable = data.clis.filter(c => c.state === 'out_of_date' || (c.state === 'needs_you' && c.changes?.length));
-  // Nothing was ever set up as far as we can tell, so there is nothing to update.
   const states = fresh ? { ...setupStates, out_of_date: ['update', 'attention', 'Not set up'] } : setupStates;
-  content.append(section(fresh ? 'Set up Swarmyard' : 'Set up', ''));
-  if (fresh) {
-    content.append(hint('Connect the coding agents on this Mac. They then share the work: each job goes to a model with room left, and a swarm puts several on one request.'));
-  }
+  const ready = data.clis.every(c => c.state === 'ready');
+  const title = ready ? 'Ready for swarms' : fresh ? 'Set up Swarmyard' : 'Coding apps';
+  const box = group('run-setup', el('h3', '', title));
+  if (fresh) box.append(el('p', 'run-note', 'Connect the coding apps on this Mac to share work between agents.'));
   const verb = fresh ? 'Set up' : 'Update';
-  content.append(group('list', ...data.clis.map(cli => setupRow(data, cli, states, settable, verb))));
+  box.append(...data.clis.map(cli => setupRow(data, cli, states, settable, verb)));
   if (settable.length) {
-    const waiting = working(data) && (busy.get('setup') === 'remove' ? 'Removing…' : 'Setting up…');
-    const all = commandButton('sync', 'primary wide', verb + ' ' + together(settable), waiting, () => sync(settable));
+    const waiting = working(data) && (busy.get('setup') === 'remove' ? 'Disconnecting…' : 'Setting up…');
+    const all = commandButton('sync', 'primary run-button', verb + ' ' + together(settable), waiting, () => sync(settable));
     if (waiting) all.prepend(icon('wait'));
-    content.append(all, hint(waiting ? 'This can take up to 30 seconds.'
-      : (fresh ? 'Swarmyard adds itself to their settings and keeps a backup. ' : '') + 'Click a row to see what changes.'));
+    box.append(all, el('p', 'run-note', waiting ? 'This can take up to 30 seconds.'
+      : (fresh ? 'Swarmyard backs up your settings before changing them. ' : '') + 'Select an app to see what changes.'));
   }
-}
-
-function renderReady(data, ready) {
-  const opened = !!place.setup;
-  const head = button('setup', 'line setup-row', '', () => {
-    place.setup = !opened;
-    place.cli = null;
-    render('setup');
-    if (place.setup) content.querySelector('.removal')?.scrollIntoView({ block: 'nearest' });
-  });
-  head.setAttribute('aria-expanded', String(opened));
-  head.append(el('span', 'identity', 'Set up'), status(['check', 'good', label(together(ready)) + ' ready']),
-    icon(opened ? 'up' : 'down'));
-  const noted = data.clis.filter(c => c.notes?.length);
-  if (noted.length && !opened) head.append(el('span', 'excerpt', 'Something to check in ' + names(noted)));
-  const box = group('list settings', head);
-  if (opened) box.append(...data.clis.map(cli => setupRow(data, cli, setupStates, [])));
   content.append(box);
 }
 
 function renderRestart(data) {
   const done = data.clis.filter(c => restart.includes(c.cli) && c.state === 'ready');
   if (!done.length || working(data)) return;
-  const note = group('advice restart', el('strong', '', label(together(done)) + (done.length > 1 ? ' are ready' : ' is ready')),
-    el('p', '', 'Open sessions need a restart: close them and start them again.'),
-    ...(data.swarms.length ? [] : tryIt(data, done)),
-    button('restarted', 'link', 'Got it', () => {
+  const note = group('run-restart', el('strong', '', label(together(done)) + (done.length > 1 ? ' are ready' : ' is ready')),
+    el('p', '', 'Restart any open sessions to use Swarmyard.'),
+    button('restarted', 'run-back', 'Got it', () => {
       restart = [];
       render('setup');
     }));
   note.setAttribute('role', 'status');
   content.append(note);
+  if (!data.swarms.length && (view === 'pace' || place.page === 'apps')) renderExample(data, done);
 }
 
-function renderRemoveAll(data) {
-  const there = data.clis;
-  const row = group('removal');
-  if (place.confirming === 'remove') {
-    row.append(el('h3', '', 'Remove Swarmyard from ' + together(there) + '?'),
-      hint('This takes out its instructions, tools and keywords. ' +
-        'Your own settings, your swarms and their results stay.'),
-      group('row', button('cancel-remove', 'link', 'Cancel', () => ask(null, 'remove-all')),
-        button('confirm-remove', 'destructive', 'Remove from all', () => {
-          place.confirming = null;
-          restart = [];
-          send('setup', 'remove', 'remove_from_clis', {});
-        })));
-  } else {
-    const removing = busy.get('setup') === 'remove' && 'Removing…';
-    const remove = commandButton('remove-all', 'destructive', 'Remove from all', removing || (working(data) && 'Remove from all'),
-      () => ask('remove', 'cancel-remove'));
-    remove.prepend(icon('trash'));
-    row.append(remove);
-  }
-  content.append(row);
+function renderApps(data) {
+  if (!data.clis.length) return content.append(installHint());
+  const fresh = isFresh(data);
+  renderRestart(data);
+  renderSetup(data, fresh);
+  if (fresh) return;
+  const count = data.clis.length;
+  const scope = count === 3 ? 'all three apps' : count === 2 ? 'both apps' : names(data.clis);
+  const action = count === 1 ? 'Disconnect' : 'Disconnect all';
+  const remove = commandButton('remove-all', 'run-button run-danger', count === 1 ? action + ' ' + scope : action + ' apps',
+    working(data) && (busy.get('setup') === 'remove' ? 'Disconnecting…' : 'Setting up…'), () => confirmChange({
+      title: 'Disconnect ' + scope + '?',
+      description: 'Swarmyard will remove its tools, instructions and keywords from ' + names(data.clis)
+        + '. Your settings, runs and results stay on this Mac.',
+      action,
+      onConfirm: () => send('setup', 'remove', 'remove_from_clis', {}, () => { restart = []; }),
+    }));
+  content.append(group('run-disconnect', el('h3', '', 'Disconnect Swarmyard'),
+    el('p', 'run-note', 'Remove the tools and instructions from ' + scope + '. Your swarms and results stay on this Mac.'), remove));
 }
 
-// --- Swarms
+function installHint() {
+  return el('p', 'empty', 'Install Claude Code, Codex or Antigravity. It will appear here automatically.');
+}
 
-function swarmStatus(swarm) {
+// --- Runs
+
+function runStatus(swarm) {
   const started = Date.parse(swarm.started_at);
-  const state = swarmStates[swarm.state] || ['you', 'quiet', swarm.state];
-  return status(state, swarm.state === 'running' && finite(started) &&
-    timed(() => 'Running for ' + span(Math.max(0, now - started))));
+  const [, tone, text] = swarmStates[swarm.state] || ['you', 'quiet', swarm.state];
+  const badge = group('run-badge ' + tone + ' run-' + swarm.state);
+  badge.setAttribute('role', 'status');
+  if (stopping.has(swarm.id)) badge.append('Stopping…');
+  else if (swarm.why === 'pausing') badge.append('Pausing…');
+  else if (swarm.state === 'running' && finite(started)) {
+    badge.append(timed(() => 'Running for ' + span(Math.max(0, now - started)).replace(/(\d)m$/, '$1 min')));
+  } else badge.append(text);
+  return badge;
 }
 
-function swarmProviders(swarm) {
-  const row = group('logos');
-  for (const name of providers.filter(p => swarm.tasks?.some(t => t.provider === p))) {
-    const logo = providerLogo(name);
-    logo.alt = logo.title = label(name);
-    row.append(logo);
-  }
-  return row;
+function stepTitle(task) {
+  return task.item || words(task.step);
 }
 
-// Why it doesn't run, and when it will.
-function swarmReason(swarm) {
-  const box = group('reason');
-  if (swarm.why && !stopping.has(swarm.id)) box.append(el('p', 'said', sentence(swarm.why)));
-  if (swarm.state === 'paused') {
+function activeStep(swarm) {
+  const tasks = swarm.tasks?.filter(t => t.state === 'running');
+  return tasks?.length === 1 ? '“' + stepTitle(tasks[0]) + '”' : '';
+}
+
+function swarmReason(swarm, detail) {
+  const box = group('run-reason');
+  const { state, why } = swarm;
+  if (stopping.has(swarm.id)) return box;
+  if (why && why !== 'pausing' && why !== 'stopped by the user') box.append(el('p', '', sentence(why)));
+  if (state === 'paused') {
     const time = Date.parse(swarm.resume_at);
-    box.append(el('p', 'next', null));
-    box.lastChild.append(finite(time)
-      ? timed(() => time > now ? 'Continues ' + when(time) : 'Continues in a moment')
-      : 'Waits until you press Resume');
+    const next = el('p');
+    next.append(finite(time)
+      ? timed(() => time > now ? 'Resumes ' + when(time) : 'Waiting to resume')
+      : 'Choose Resume to continue.');
+    box.append(next);
   }
-  return box.childNodes.length ? [box] : [];
+  if (state === 'stopped') {
+    const cut = swarm.tasks?.filter(wasInterrupted);
+    const retry = cut?.length === 1 ? 'retry “' + stepTitle(cut[0]) + '”' : 'continue';
+    box.append(el('p', '', (swarm.done ? 'Completed work is saved. ' : '') + 'Resume to ' + retry + '.'));
+  }
+  if (detail && state === 'running' && !box.childNodes.length) {
+    const waiting = swarm.tasks?.filter(t => t.state === 'waiting');
+    if (why === 'pausing') box.append(el('p', '', 'Running steps will finish before the pause.'));
+    else if (waiting?.length === 1) box.append(el('p', '', '“' + stepTitle(waiting[0]) + '” is waiting to start.'));
+  }
+  return box;
 }
 
-function swarmCount(swarm) {
-  return el('span', 'count', swarm.done + ' of ' + swarm.total + ' done');
+function swarmCount(swarm, detail = false) {
+  const suffix = detail ? ' complete' : (swarm.total === 1 ? ' step done' : ' steps done');
+  return el('span', 'run-count', swarm.done + ' of ' + swarm.total + suffix);
 }
 
-// One line, also while it asks for the confirming click.
-function swarmActions(swarm, left) {
+function confirmStop(swarm) {
+  const step = activeStep(swarm);
+  const effect = swarm.state === 'paused' ? (swarm.resume_at ? 'This swarm won’t resume automatically.' : 'The paused swarm will stop.')
+    : (step || 'Active steps') + ' will stop now.';
+  confirmChange({
+    title: 'Stop “' + swarm.goal + '”?',
+    description: effect + ' Completed work is saved. You can resume this swarm later.',
+    action: 'Stop swarm',
+    onConfirm: () => control(swarm, 'stop'),
+  });
+}
+
+function swarmActions(swarm, detail = false) {
   const { id } = swarm;
-  const row = group('row actions');
-  if (place.confirming === id && isOpen(swarm)) {
-    row.append(el('span', 'count', 'Finished steps are kept.'),
-      button('keep-' + id, 'link', 'Cancel', () => ask(null, 'stop-' + id)),
-      button('confirm-' + id, 'destructive', 'Stop swarm', () => {
-        place.confirming = null;
-        control(swarm, 'stop');
-      }));
-    return row;
-  }
-  row.append(left);
+  const row = group(detail ? 'run-actions' : 'run-controls');
+  row.setAttribute('role', 'group');
+  row.setAttribute('aria-label', swarm.goal);
+  if (!detail) row.append(swarmCount(swarm));
   const doing = busy.get(id) || (stopping.has(id) && 'Stopping…');
-  if (isOpen(swarm)) {
-    const pausing = doing === 'Pausing…' || swarm.why === 'pausing';
+  const primary = detail ? 'primary run-button' : 'run-button';
+  if (isOpen(swarm) && doing !== 'Resuming…') {
+    row.append(commandButton('stop-' + id, 'run-button', 'Stop', doing && (doing === 'Stopping…' ? doing : 'Stop'), () => confirmStop(swarm)));
     if (swarm.state === 'running' && doing !== 'Stopping…') {
-      const pause = commandButton('pause-' + id, 'target', 'Pause', pausing && 'Pausing…', () => control(swarm, 'pause'));
-      pause.title = 'Running agents finish, and nothing new starts';
+      const pausing = doing === 'Pausing…' || swarm.why === 'pausing';
+      const pause = commandButton('pause-' + id, primary, 'Pause', pausing && 'Pausing…', () => control(swarm, 'pause'));
+      pause.title = 'Running steps finish and no new steps start';
       row.append(pause);
     }
-    const stop = commandButton('stop-' + id, 'target', 'Stop', doing === 'Stopping…' && doing,
-      () => ask(id, 'keep-' + id));
-    stop.prepend(icon('stop'));
-    if (doing !== 'Resuming…') row.append(stop);
   }
-  if (canResume(swarm) && !stopping.has(id) && doing !== 'Stopping…') {
-    const resume = commandButton('resume-' + id, 'target', 'Resume', doing, () => control(swarm, 'resume'));
-    resume.prepend(icon('run'));
-    row.append(resume);
-  }
-  if (hasResult(swarm)) row.append(resultButton(swarm, 'primary'));
+  if (canResume(swarm) && doing !== 'Stopping…') row.append(resumeButton(swarm, primary));
+  if (hasResult(swarm)) row.append(resultButton(swarm, canResume(swarm) ? 'run-button' : primary));
   return row;
+}
+
+function resumeButton(swarm, classes) {
+  const doing = busy.get(swarm.id);
+  return commandButton('resume-' + swarm.id, classes, 'Resume', doing && (doing === 'Resuming…' ? doing : 'Resume'),
+    () => control(swarm, 'resume'));
 }
 
 function resultButton(swarm, classes) {
-  const open = commandButton('result-' + swarm.id, classes, 'Open result', busy.has(swarm.id) && 'Opening…', () =>
-    send(swarm.id, 'Opening…', 'open_result', { id: swarm.id }));
-  open.append(icon('edit'));
-  return open;
+  const doing = busy.get(swarm.id);
+  return commandButton('result-' + swarm.id, classes, 'Open result', doing && (doing === 'Opening…' ? doing : 'Open result'),
+    () => send(swarm.id, 'Opening…', 'open_result', { id: swarm.id }));
 }
 
-function openSwarm(id) {
-  place = { ...place, id, confirming: null, top: main.scrollTop, focus: document.activeElement?.dataset.key };
-  if (!rejected) message = '';
-  render('title', 0);
+// The engine puts interrupted steps back in the waiting queue for Resume.
+function wasInterrupted(task) {
+  return task.state === 'waiting' && task.why === 'cut off when the swarm was stopped';
 }
 
-function closeSwarm() {
-  place = { ...place, id: null, confirming: null };
-  render(place.focus, place.top);
-}
-
-// The button reaches over the whole entry; the other buttons lie on top of it.
-function opener(swarm, ...parts) {
-  const open = button('swarm-' + swarm.id, 'open', '', () => openSwarm(swarm.id));
-  open.append(...parts);
-  return open;
-}
-
-function activeSwarm(swarm) {
-  const head = group('row', swarmStatus(swarm), swarmProviders(swarm), icon('next'));
-  const left = swarmCount(swarm);
-  left.append(' · ', folder(swarm.project));
-  return group('list', group('entry active', opener(swarm, head, el('span', 'goal', swarm.goal)),
-    ...swarmReason(swarm), meter(100 * swarm.done / swarm.total), swarmActions(swarm, left)));
-}
-
-function pastSwarm(swarm) {
-  const detail = group('detail', swarmStatus(swarm), '·', folder(swarm.project));
-  const ended = Date.parse(swarm.finished_at || swarm.started_at);
-  if (finite(ended)) detail.append('·', timed(() => ago(ended)));
-  const goal = el('span', 'goal', swarm.goal);
-  if (isNew(swarm)) goal.prepend(el('span', 'new', 'New'), ' ');
-  const row = group('entry past' + (isNew(swarm) ? ' unread' : ''), group('summary', opener(swarm, goal), detail));
-  if (swarm.state === 'failed' && swarm.why) row.firstChild.append(el('p', 'excerpt', sentence(swarm.why)));
-  if (canResume(swarm)) {
-    row.append(commandButton('resume-' + swarm.id, 'link', 'Resume', busy.get(swarm.id), () => control(swarm, 'resume')));
-  } else if (hasResult(swarm)) row.append(resultButton(swarm, 'link'));
-  return row;
-}
-
-function renderSwarms(data, ready) {
-  const active = data.swarms.filter(isOpen);
-  const past = data.swarms.filter(s => !isOpen(s)).slice(0, 5);
-  content.append(section('Swarms', ''), ...active.map(activeSwarm));
-  if (past.length) {
-    if (active.length) content.append(el('h4', '', 'Earlier'));
-    content.append(group('list', ...past.map(pastSwarm)));
-  } else if (!active.length) {
-    const word = exampleWord(data);
-    if (word) {
-      content.append(hint('None yet.'), ...tryIt(data, ready));
-    } else content.append(hint(data.keywords ? 'None yet. Turn on a strong keyword to ask for one.' : 'None yet.'));
+function stepEntry(task, stopped) {
+  const interrupted = stopped && wasInterrupted(task);
+  const [symbol, tone, name] = interrupted ? swarmStates.stopped : stepStates[task.state] || ['you', 'quiet', task.state];
+  const mark = el('span', 'run-mark');
+  if (!interrupted && !['running', 'waiting'].includes(task.state)) mark.append(icon(symbol));
+  const meta = group('run-meta');
+  if (providers.includes(task.provider)) {
+    const logo = providerLogo(task.provider);
+    logo.alt = logo.title = label(task.provider);
+    meta.append(logo);
   }
-}
-
-// --- One swarm
-
-function stepEntry(task, title) {
-  const state = stepStates[task.state] || ['you', 'quiet', task.state];
-  const detail = group('detail', el('span', 'word', state[2]));
-  if (task.model) {
-    detail.append('·');
-    if (providers.includes(task.provider)) detail.append(providerLogo(task.provider));
-    detail.append(words(task.model));
-  }
-  if (task.round > 1) detail.append('· Round ' + task.round);
-  const text = el('div', 'identity', title);
-  text.append(detail);
-  if (task.why) text.append(el('p', 'said', task.why));
-  const row = group('step ' + state[1], icon(state[0]), text);
+  if (task.model) meta.append(el('span', '', findModel(snapshot.config, task.model)?.name || words(task.model)));
+  if (task.round > 1) meta.append(el('span', 'run-round', 'Round ' + task.round));
+  const text = group('run-step-text', el('span', '', stepTitle(task)), meta);
+  if (task.why && !interrupted) text.append(el('p', 'run-note', task.why));
+  const row = group('run-step ' + tone + ' run-' + task.state, mark, text, el('span', 'run-state', name));
   row.setAttribute('role', 'listitem');
   return row;
 }
 
-function renderSteps(tasks) {
-  const steps = new Map();
-  for (const task of tasks) steps.set(task.step, [...steps.get(task.step) || [], task]);
-  const box = group('list steps');
+function runSteps(swarm, preview = false) {
+  const tasks = swarm.tasks || [];
+  const box = group('run-steps');
+  if (!tasks.length) return box;
   box.setAttribute('role', 'list');
   box.setAttribute('aria-label', 'Steps');
-  for (const [step, parts] of steps) {
-    if (parts.length === 1 && !parts[0].item) {
-      box.append(stepEntry(parts[0], words(step)));
-      continue;
-    }
-    box.append(group('row step-name', el('h4', '', words(step)),
-      el('span', 'count', parts.filter(t => t.state === 'done').length + ' of ' + parts.length + ' done')),
-    ...parts.map(task => stepEntry(task, task.item || words(step))));
+  if (preview) {
+    // Keep Recent and Settings reachable even in swarms with hundreds of items.
+    const running = tasks.findIndex(t => t.state === 'running');
+    const active = running < 0 ? tasks.findIndex(t => t.state === 'waiting') : running;
+    const start = Math.max(0, Math.min(active < 0 ? tasks.length : active - 1, tasks.length - 3));
+    box.append(...tasks.slice(start, start + 3).map(task => stepEntry(task, false)));
+    return box;
   }
-  content.append(section('Steps', ''), box);
+  const steps = new Map();
+  for (const task of tasks) {
+    if (!steps.has(task.step)) steps.set(task.step, []);
+    steps.get(task.step).push(task);
+  }
+  for (const [step, parts] of steps) {
+    const grouped = parts.length > 1 || parts[0].item;
+    if (grouped) {
+      const done = parts.filter(t => t.state === 'done').length;
+      const heading = group('run-step-name', el('h4', '', words(step)), el('span', '', done + ' of ' + parts.length + ' done'));
+      box.append(heading);
+    }
+    box.append(...parts.map(task => stepEntry(task, swarm.state === 'stopped')));
+  }
+  return box;
 }
 
-function fact(name, value) {
-  const row = group('row fact', el('span', 'muted', name), value);
-  content.append(row);
+function activeSwarm(swarm) {
+  const open = button('swarm-' + swarm.id, 'run-open', '', () => openSwarm(swarm.id));
+  const project = group('run-project', folder(swarm.project));
+  const glyph = svg('svg', { class: 'glyph', viewBox: '0 0 16 16', 'aria-hidden': true });
+  glyph.append(svg('path', { d: 'M1 4Q1 2.5 2.5 2.5H6l2 2h5.5Q15 4.5 15 6v6q0 1.5-1.5 1.5h-11Q1 13.5 1 12Z' }));
+  project.prepend(glyph);
+  const link = el('span', '', 'View run');
+  link.append(icon('next'));
+  project.append(link);
+  open.append(runStatus(swarm), el('span', 'run-goal', swarm.goal), project);
+  return group('run-active', open, swarmActions(swarm), swarmReason(swarm, false), runSteps(swarm, true));
+}
+
+function pastSwarm(swarm) {
+  const [, tone, text] = swarmStates[swarm.state] || ['you', 'quiet', swarm.state];
+  const detail = group('run-meta', el('strong', isNew(swarm) ? 'run-new' : tone, isNew(swarm) ? 'New' : text));
+  if (swarm.state === 'failed' && swarm.why) detail.append(el('span', 'run-excerpt', sentence(swarm.why)));
+  else {
+    detail.append(folder(swarm.project));
+    const ended = Date.parse(swarm.finished_at || swarm.started_at);
+    if (finite(ended)) detail.append(timed(() => ago(ended)));
+  }
+  const open = button('swarm-' + swarm.id, 'run-recent-open', '', () => openSwarm(swarm.id));
+  open.append(el('span', 'run-excerpt', swarm.goal), detail);
+  const row = group('run-recent', open);
+  row.setAttribute('role', 'group');
+  row.setAttribute('aria-label', swarm.goal);
+  if (canResume(swarm)) row.append(resumeButton(swarm, 'run-button'));
+  else if (hasResult(swarm)) row.append(resultButton(swarm, 'primary run-button'));
+  else open.append(icon('next'));
+  return row;
 }
 
 function renderOne(swarm) {
-  const previous = button('back', 'link', 'Back', closeSwarm);
-  previous.prepend(icon('back'));
-  const title = el('h2', '', 'Swarm ' + place.id);
-  title.dataset.key = 'title';
-  title.tabIndex = -1;
-  content.append(group('row subhead', previous, title));
+  const header = swarmHeader('Run ' + place.id, true);
   if (!swarm) {
-    content.append(el('p', 'empty', 'This swarm is no longer in the list.'));
+    content.append(header, el('p', 'empty', 'This swarm is no longer in the list.'));
     return;
   }
-  content.append(group('row', swarmStatus(swarm), swarmProviders(swarm)), el('p', 'goal whole', swarm.goal),
-    ...swarmReason(swarm));
-  if (isOpen(swarm)) content.append(meter(100 * swarm.done / swarm.total));
-  content.append(swarmActions(swarm, swarmCount(swarm)));
-  fact('Project', folder(swarm.project));
+  const project = group('run-project', folder(swarm.project));
   const started = Date.parse(swarm.started_at);
+  if (finite(started)) project.append('·', timed(() => 'Started ' + when(started)));
+  content.append(group('run-cover', group('landscape flight'), header, el('h3', 'run-goal', swarm.goal), project));
+  const info = group('run-info', group('run-summary', runStatus(swarm), swarmCount(swarm, true)), swarmReason(swarm, true));
   const finished = Date.parse(swarm.finished_at);
-  if (finite(started)) fact('Started', timed(() => when(started)));
-  if (finite(started) && finite(finished)) fact(swarm.state === 'done' ? 'Finished' : 'Ended', timed(() =>
-    when(finished) + ', after ' + span(finished - started)));
-  if (swarm.branch) {
-    fact('Code is on branch', el('span', 'branch', swarm.branch));
-    content.append(hint('Only on this Mac. Nothing was merged or pushed.'));
+  if (finite(finished)) {
+    const duration = finite(started) && finished >= started ? ' after ' + span(finished - started) : '';
+    info.append(timed(() => (swarm.state === 'done' ? 'Finished ' : 'Ended ') + when(finished) + duration));
   }
-  if (swarm.tasks?.length) renderSteps(swarm.tasks);
+  if (swarm.branch) info.append(group('run-branch', 'Local branch ', el('code', '', swarm.branch)),
+    el('p', 'run-note', 'Nothing was merged or pushed.'));
+  const body = group('run-detail', info, runSteps(swarm), swarmActions(swarm, true));
+  if (swarm.state === 'running' && !stopping.has(swarm.id) && swarm.why !== 'pausing') {
+    const step = activeStep(swarm);
+    body.append(el('p', 'run-note', 'Pause lets ' + (step || 'running steps') + ' finish first.'));
+  }
+  content.append(body);
+}
+
+// --- First request
+
+function exampleWord(data, ready) {
+  const strong = data.keywords?.built_in.filter(k => k.on && k.strength === 'strong') || [];
+  const shared = strong.find(k => k.word !== 'ultracode' || data.ultracode !== 'claude');
+  return shared?.word || data.keywords?.added[0] || (ready.some(c => c.cli !== 'claude') && strong[0]?.word);
+}
+
+async function copyRequest(text, note) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Older WebViews can still copy a selected field on a user gesture.
+    if (!note.isConnected) return;
+    const field = el('textarea', 'run-clipboard');
+    const focus = document.activeElement;
+    field.value = text;
+    field.readOnly = true;
+    note.after(field);
+    field.select();
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch {
+      // The visible request remains selectable.
+    } finally {
+      field.remove();
+      focus?.focus({ preventScroll: true });
+    }
+    if (!copied) {
+      note.textContent = 'Select the request and press ⌘C to copy.';
+      return resize();
+    }
+  }
+  note.textContent = 'Copied. Paste in your coding app.';
+  resize();
+}
+
+function renderExample(data, ready) {
+  const word = exampleWord(data, ready);
+  if (!word) {
+    content.append(el('p', 'run-note', data.keywords
+      ? 'Turn on a keyword under “Always start a swarm” in Swarm settings to request a swarm.'
+      : 'Keywords are unavailable.'));
+    return;
+  }
+  const apps = group('run-apps');
+  const eligible = word === 'ultracode' && data.ultracode === 'claude' ? ready.filter(c => c.cli !== 'claude') : ready;
+  for (const cli of eligible) {
+    const host = hosts[cli.cli];
+    const app = el('span', '', host?.name || cli.cli);
+    if (host) app.prepend(providerLogo(host.provider));
+    apps.append(app);
+  }
+  const request = word === 'swarm' ? 'Review my login code, just swarm it.'
+    : data.keywords.added.includes(word) ? 'Review my login code with ' + word + '.'
+    : 'Review my login code, ' + word + '.';
+  const note = el('span', '', 'Paste in your coding app');
+  note.setAttribute('role', 'status');
+  const copy = button('copy-request', 'primary run-button', 'Copy request', () => copyRequest(request, note));
+  content.append(group('run-example',
+    el('h3', '', eligible.length > 1 ? '1   Open a project in one of these apps' : '1   Open a project in this app'), apps,
+    el('h3', '', '2   Send this request in the project chat'),
+    group('run-request', el('p', '', request), group('run-copy', copy, note)),
+    el('p', 'run-note', 'Once the swarm starts, follow its progress and open the result here.')));
 }
 
 // --- Keywords
-
-function exampleWord(data) {
-  const builtIn = data.keywords?.built_in || [];
-  const strong = builtIn.find(k => k?.on && k.strength === 'strong' &&
-    !(k.word.toLowerCase() === 'ultracode' && data.ultracode === 'claude'));
-  return strong?.word || data.keywords?.added?.find(Boolean);
-}
-
-// A first request to copy, for the agents that are ready.
-function tryIt(data, ready) {
-  const word = exampleWord(data);
-  if (!word) return [];
-  const ask = word === 'swarm' ? 'just swarm it' : word;
-  return [hint('Then try this in ' + names(ready, 'or') + ':'), el('p', 'example', 'Review my login code, ' + ask)];
-}
-
-function showKeywords(open) {
-  delete place.issue;
-  if (open) place.top = main.scrollTop;
-  place.keywords = open;
-  render(open ? 'title' : 'keywords', open ? 0 : place.top);
-}
-
-function keywordLink(keywords) {
-  const enabled = (keywords.built_in || []).filter(k => k?.on).length + (keywords.added?.length || 0);
-  const row = button('keywords', 'line', '', () => showKeywords(true));
-  row.append(el('span', 'identity', 'Keywords'), el('span', 'muted', enabled + ' on'), icon('next'));
-  return row;
-}
 
 function setKeyword(word, on, options) {
   save([{ op: 'set_keyword', word, on }], options);
 }
 
-function renderKeywords(keywords) {
-  const back = button('back', 'link', 'Back', () => showKeywords(false));
-  back.prepend(icon('back'));
-  const title = el('h2', '', 'Keywords');
-  title.dataset.key = 'title';
-  title.tabIndex = -1;
-  content.append(group('row subhead', back, title));
+function renderKeywords(data) {
+  const { keywords } = data;
   if (!keywords) return content.append(hint('Keywords are unavailable.'));
-  const box = group('keywords');
-  const added = keywords.added || [];
+  const box = group('keywords run-words');
+  const added = keywords.added;
   const field = el('input');
   field.dataset.key = 'keyword';
   field.placeholder = 'Word or phrase';
@@ -489,31 +562,33 @@ function renderKeywords(keywords) {
   field.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.repeat && !event.isComposing) add();
   });
-  box.append(el('h3', '', 'Strong words'), hint('Strong words always ask for a swarm.'),
-    group('row add-word', field, button('add-word', 'primary', 'Add', add)));
-  if (added.length) {
-    const ours = group('list');
-    for (const [i, word] of added.entries()) {
-      const next = added[i + 1] || added[i - 1];
-      const remove = rowAction('remove-word-' + word, 'remove', 'Remove ' + word, () =>
-        setKeyword(word, false, { focus: next ? 'remove-word-' + next : 'keyword' }));
-      ours.append(group('row line own-word', el('span', 'identity', word), remove));
-    }
-    box.append(el('h4', '', 'Your words'), ours);
+  box.append(el('h3', '', 'Always start a swarm'),
+    el('p', 'run-note', 'Add a word or phrase to request a swarm directly.'),
+    group('row run-add', field, button('add-word', 'primary run-button', 'Add', add)));
+  for (const [i, word] of added.entries()) {
+    const next = added[i + 1] || added[i - 1];
+    const remove = rowAction('remove-word-' + word, 'remove', 'Remove ' + word, () =>
+      setKeyword(word, false, { focus: next ? 'remove-word-' + next : 'keyword' }));
+    box.append(group('row run-word', el('span', 'run-label', word), remove));
   }
   for (const strength of ['strong', 'weak']) {
-    const builtIn = (keywords.built_in || []).filter(k => k?.word && k.strength === strength);
+    const builtIn = keywords.built_in.filter(k => k.strength === strength);
     if (!builtIn.length) continue;
-    if (strength === 'weak') box.append(el('h3', '', 'Weak words'), hint('The agent decides whether to start a swarm.'));
-    else box.append(el('h4', '', 'Built in'));
-    const rows = group('list');
+    if (strength === 'weak') box.append(el('h3', 'run-optional', 'Let the agent decide'));
     for (const { word, on } of builtIn) {
       const control = toggle('word-' + word, word, !!on, () => setKeyword(word, !on));
-      control.className = 'line';
-      control.prepend(el('span', 'identity', word));
-      rows.append(control);
+      control.className = 'run-row';
+      const text = el('span', 'run-label', word);
+      if (word.toLowerCase() === 'ultracode' && data.ultracode) {
+        const owner = data.ultracode === 'claude' ? 'Claude' : 'Swarmyard';
+        const note = el('span', 'run-caption', 'Handled by ' + owner + ' in Claude Code');
+        note.id = 'run-ultracode-note';
+        control.setAttribute('aria-describedby', note.id);
+        text.append(note);
+      } else if (strength === 'strong') control.prepend(el('span', 'run-value', 'Built in'));
+      control.prepend(text);
+      box.append(control);
     }
-    box.append(rows);
   }
   content.append(box);
 }
@@ -521,12 +596,19 @@ function renderKeywords(keywords) {
 // --- Settings
 
 function swarmSetting(name, detail, value, menu) {
-  const text = el('span', 'identity', name);
-  text.append(el('span', 'detail', detail));
-  return group('task-row', group('setting', text), picker(null, value, menu));
+  const text = el('span', 'run-label', name);
+  text.append(el('span', 'run-caption', detail));
+  return group('row run-setting', text, picker(null, value, menu));
 }
 
-function renderSwarmSettings(data) {
+function appSummary(data, ready) {
+  const notes = data.clis.filter(c => c.notes?.length);
+  if (ready.length < data.clis.length) return 'Check setup';
+  if (notes.length) return 'Check ' + names(notes);
+  return ready.length + (ready.length === 1 ? ' app ready' : ' apps ready');
+}
+
+function renderSwarmSettings(data, ready) {
   const share = data.weekly_share;
   const word = { swarmyard: 'Swarmyard', claude: 'Claude’s own' };
   const part = select('share', 'Most of a week one swarm may use',
@@ -537,13 +619,17 @@ function renderSwarmSettings(data) {
   const ultracode = select('ultracode', '“Ultracode” in Claude Code starts', Object.entries(word), chosen, choice =>
     send('ultracode', choice, 'set_ultracode', { choice }));
   ultracode.disabled = working(data);
-  const settings = group('list',
+  const settings = group('run-settings',
     swarmSetting('Limit per swarm', 'Part of each provider’s week', finite(share) ? 'Up to ' + share + '%' : 'Not set', part));
-  if (data.keywords) settings.append(keywordLink(data.keywords));
-  if (!data.keywords?.built_in?.some(k => k?.word?.toLowerCase() === 'ultracode' && !k.on)) {
+  if (data.keywords) {
+    const enabled = data.keywords.built_in.filter(k => k.on).length + data.keywords.added.length;
+    settings.append(swarmLink('keywords', 'Keywords', enabled + ' on', () => visitSwarm({ page: 'keywords' })));
+  }
+  if (!data.keywords?.built_in.some(k => k.word.toLowerCase() === 'ultracode' && !k.on)) {
     settings.append(swarmSetting('“Ultracode” starts', 'When you type it in Claude Code', word[chosen] || 'Not set', ultracode));
   }
-  content.append(section('Settings', ''), settings);
+  settings.append(swarmLink('setup', 'Connected apps', appSummary(data, ready), openConnectedApps));
+  content.append(settings);
 }
 
 // --- The tab
@@ -571,9 +657,40 @@ function renderWelcome() {
   if (data.clis.length && isFresh(data)) renderSetup(data, true);
 }
 
+function renderOverview(data, ready) {
+  content.dataset.scene = 'flight';
+  const active = data.swarms.filter(isOpen);
+  const past = data.swarms.filter(s => !isOpen(s)).slice(0, 5);
+  if (active.length) content.append(...active.map(activeSwarm));
+  else {
+    const title = data.error && !past.length ? 'Swarms' : past.length ? 'Recent swarms' : 'No swarms yet';
+    const note = ready.length ? 'Start one in your coding app.' : 'Connect a coding app to get started.';
+    content.append(group('run-intro', el('h2', 'run-goal', title), el('p', '', note)));
+  }
+  if (data.error) content.append(el('p', 'alert', data.error));
+  renderRestart(data);
+  if (past.length) {
+    const recent = group('run-history');
+    if (active.length) recent.append(el('h3', '', 'Recent'));
+    recent.append(...past.map(pastSwarm));
+    content.append(recent);
+  }
+  const fresh = isFresh(data);
+  if (!data.clis.length) content.append(installHint());
+  else if (fresh) renderSetup(data, true);
+  else if (!data.swarms.length) renderExample(data, ready);
+  if (!fresh && data.clis.length > ready.length) {
+    content.append(swarmLink('setup', 'Check app setup', names(data.clis.filter(c => c.state !== 'ready')), openConnectedApps));
+  }
+  const summary = ready.length === data.clis.length ? appSummary(data, ready) : '';
+  const settings = swarmLink('swarm-settings', 'Swarm settings', summary, openSwarmSettings);
+  content.append(group('run-footer', settings));
+}
+
 function renderSwarm() {
   const { swarm } = snapshot;
   if (!swarm) {
+    if (place.parent) content.append(swarmHeader('Swarm'));
     content.append(el('p', 'empty', 'Swarms aren’t available yet.'));
     return;
   }
@@ -581,33 +698,29 @@ function renderSwarm() {
   for (const id of stopping) {
     if (!data.swarms.some(s => s.id === id && isOpen(s))) stopping.delete(id);
   }
-  if (data.error) content.append(el('p', 'alert', data.error));
-  if (place.keywords) return renderKeywords(data.keywords);
-  if (place.id != null) {
+  const ready = data.clis.filter(c => c.state === 'ready');
+  if (place.page === 'overview') return renderOverview(data, ready);
+  if (place.page === 'run') {
     renderOne(data.swarms.find(s => s.id === place.id));
+    if (data.error) content.append(el('p', 'alert', data.error));
     return;
   }
-  const ready = data.clis.filter(c => c.state === 'ready');
-  const settled = !!ready.length && data.clis.every(c => c.state === 'ready');
-  const fresh = isFresh(data);
-  renderRestart(data);
-  if (swarm.clis?.length && !data.clis.length) content.append(el('p', 'empty', 'Install Claude Code, Codex or Antigravity. It shows up here by itself.'));
-  if (data.clis.length && !settled) renderSetup(data, fresh);
-  if (data.swarms.length || ready.length) renderSwarms(data, ready);
-  if (!fresh) renderSwarmSettings(data);
-  else if (data.keywords) content.append(group('list settings', keywordLink(data.keywords)));
-  if (settled) renderReady(data, ready);
-  if (!fresh && data.clis.length && (!settled || place.setup)) renderRemoveAll(data);
+  const titles = { settings: 'Swarm settings', apps: 'Connected apps', keywords: 'Keywords' };
+  content.append(swarmHeader(titles[place.page]));
+  if (data.error) content.append(el('p', 'alert', data.error));
+  if (place.page === 'apps') renderApps(data);
+  else if (place.page === 'keywords') renderKeywords(data);
+  else renderSwarmSettings(data, ready);
 }
 
-// Where the keyboard goes when the control it was on is gone: to what took its
-// place, such as Resume after Stop.
+// If a snapshot removed the focused action, focus its replacement.
 function heirs(key) {
   const [, what, name] = /^([^-]*)-?(.*)$/.exec(key);
-  if (['stop', 'pause', 'resume', 'keep', 'confirm', 'result', 'swarm'].includes(what) && name !== 'remove') {
-    return ['stop-', 'resume-', 'result-', 'swarm-'].map(start => start + name);
+  if (['stop', 'pause', 'resume', 'result', 'swarm'].includes(what)) {
+    return ['resume-', 'pause-', 'stop-', 'result-', 'swarm-'].map(start => start + name).concat('back', 'swarm-settings');
   }
-  return place.keywords ? ['keyword', 'back'] : ['restarted', 'sync', 'setup'];
+  if (place.page === 'keywords') return ['keyword', 'back'];
+  return ['restarted', 'sync', 'setup', 'swarm-settings', 'back'];
 }
 
 function closeRow() {
@@ -618,16 +731,9 @@ function closeRow() {
   return true;
 }
 
-// Escape closes the innermost open thing. False when there is none left.
 function swarmEscape() {
-  const { confirming, id, setup } = place;
-  if (place.keywords) showKeywords(false);
-  else if (confirming != null) ask(null, confirming === 'remove' ? 'remove-all' : 'stop-' + confirming);
-  else if (id != null) closeSwarm();
-  else if (closeRow()) return true;
-  else if (setup) {
-    place.setup = false;
-    render('setup');
-  } else return false;
+  if (closeRow()) return true;
+  if (!place.parent) return false;
+  leaveSwarm();
   return true;
 }
