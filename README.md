@@ -4,14 +4,14 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.webp">
-  <img alt="A MacBook with Swarmyard: a terminal that started a swarm, the menu bar popup with the usage of three providers, and a card with three running agents" src="assets/readme/hero-light.webp" width="900">
+  <img alt="Swarmyard on macOS with a weekly usage forecast and a running login review" src="assets/readme/hero-light.webp" width="900">
 </picture>
 
 <h3>Just swarm it.</h3>
 
 **The harness for the AI subscriptions you already have.**
 
-Swarmyard turns Claude Code, Codex and Antigravity into one team. It routes every task to the<br>right model, runs swarms across all three, and keeps you clear of the limits.
+Run work across Claude Code, Codex and Antigravity. Swarmyard picks a model for each task<br>based on the job and how much of each subscription you have left.
 
 [![CI](https://github.com/MilosMosovsky/swarmyard/actions/workflows/ci.yml/badge.svg)](https://github.com/MilosMosovsky/swarmyard/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2F55B7)](LICENSE)
@@ -31,11 +31,11 @@ Your agent writes a plan and hands it over. From there Swarmyard runs it in the 
 3. **It has findings checked**, by another provider than the one that made them when there is one. What is disproved is dropped.
 4. **It writes one result**, and tells the session that asked.
 
-You can close the session. If the engine is killed, it goes on from the last finished step.
+You can close the session. Open **Swarm** in the menu bar to see what’s running. Select a run to see its steps, pause or stop it, or open a finished result. If the engine exits, it continues from the last finished step when it restarts.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/swarm-dark.webp">
-  <img alt="The Swarm page: a running swarm with its steps, the agent on each step, and earlier swarms with their results" src="assets/readme/swarm-light.webp" width="760">
+  <img alt="Swarm overview and run details showing which step is active, which model is working and what comes next" src="assets/readme/swarm-light.webp" width="760">
 </picture>
 
 Swarms review, research, hunt bugs, compare designs and change code. Each agent that changes code works in its own copy of the project, and the changes come back as a local branch. Nothing is pushed or merged for you.
@@ -71,10 +71,12 @@ For one question or a small job, such as classifying or summarizing, your agent 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/levels-dark.webp">
-  <img align="right" alt="The Config page: the levels Worker, Mid and Frontier with their models, and the level each kind of task starts at" src="assets/readme/levels-light.webp" width="330">
+  <img align="right" alt="Configuration with the model catalog, Worker, Mid and Frontier levels, task assignments and provider settings" src="assets/readme/levels-light.webp" width="330">
 </picture>
 
-Change the levels, pin models to a task, or add a task of your own in the app. Or say it in a chat:
+Open **Config → Models** to see models by provider and which levels use them. Choose **Add model** to review suggestions or enter a provider’s model ID. If you leave the level unassigned, the router won’t automatically pick that model for a task until you assign it.
+
+Use **Task assignments** to give a kind of work its own list. You can also ask in a chat.
 
 > Use Gemini for documentation
 
@@ -101,18 +103,16 @@ A card opens when agents join, folds into a small pill after a few seconds, and 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/pace-dark.webp">
-  <img align="right" alt="The Usage page: how long all your AI lasts, a switch for the mode, then each provider with its usage, its reset and the last 24 hours" src="assets/readme/pace-light.webp" width="330">
+  <img align="right" alt="Weekly outlook, current and projected usage by provider, exact reset days and times, and mode controls" src="assets/readme/pace-light.webp" width="330">
 </picture>
 
-Every subscription has its own weekly limit and its own reset. The app puts them in the menu bar and answers two questions.
+Open **Usage** for a weekly outlook. Each provider shows the share already used and the local day and time of its next reset.
 
-**Will I be left without AI?** The top line adds up all providers at the rate you use them now. When one runs out its work moves to the others, so it tells you when *none* would be left, and when the first one is back.
+**Read the forecast.** The solid part of a bar is usage so far. The lighter part estimates additional use by reset. Open a provider for the recent history and limits behind its forecast.
 
-**Which one is at risk?** Each provider shows what is used, where even use would be today, and when the limit is likely to hit. A card tells you when that changes.
+**Choose who goes first.** Set **Priority** to a provider to prefer it until it reaches your reserve. Return to **Automatic** to let Swarmyard choose. Explicit model and provider requests still take precedence.
 
-**What can you do about it?** [Switch the mode](docs/configuration.md#modes). A lower one saves until the next reset, and the app suggests it in time. Burn is for when you have plenty left: stronger models and bigger swarms for a few hours, then it ends by itself.
-
-Click a provider’s star in the main window to put it first until it reaches your reserve, or click it again to turn priority off.
+**Change the pace.** [Switch modes](docs/configuration.md#modes) to save quota or choose **Burn** for a temporary boost. The app returns to your usual mode when the timer ends.
 
 **No surprise bills.** At 95% of a limit a provider gets no more work. Extra usage and credits stay untouched unless you allow them.
 

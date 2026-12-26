@@ -213,3 +213,42 @@ function updateTimes() {
     if (node.textContent !== text) node.textContent = text;
   }
 }
+
+function dismissOnBackdrop(dialog) {
+  dialog.addEventListener('click', event => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right ||
+        event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+  });
+}
+
+// Keep the caller mounted while the user decides. Text comes from the current
+// task or model and can contain user input.
+const confirmation = el('dialog');
+confirmation.id = 'confirmation';
+confirmation.setAttribute('aria-labelledby', 'question');
+confirmation.setAttribute('aria-describedby', 'impact');
+dismissOnBackdrop(confirmation);
+
+function confirmChange({ title, description, action, onConfirm, onCancel, destructive = true }) {
+  if (confirmation.open) return;
+  const question = el('h2', '', title);
+  question.id = 'question';
+  const impact = el('p', '', description);
+  impact.id = 'impact';
+  const cancel = el('button', '', 'Cancel');
+  cancel.autofocus = true;
+  cancel.addEventListener('click', () => confirmation.close());
+  const confirm = el('button', destructive ? '' : 'primary', action);
+  confirm.id = 'confirm';
+  confirm.addEventListener('click', () => confirmation.close('accept'));
+  confirmation.replaceChildren(question, impact, group('', cancel, confirm));
+  if (!confirmation.isConnected) document.body.append(confirmation);
+  confirmation.returnValue = '';
+  confirmation.addEventListener('close', () => {
+    if (confirmation.returnValue === 'accept') onConfirm();
+    else onCancel?.();
+  }, { once: true });
+  confirmation.showModal();
+}

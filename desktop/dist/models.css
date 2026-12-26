@@ -1,0 +1,231 @@
+/* Shared by model discovery, the assignment lists and their nested editors. */
+.model-row, .model-setting, .model-pick, .model-provider, .model-list-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 43px;
+  font-size: 15px;
+  line-height: 19px;
+  font-weight: 600;
+  letter-spacing: -.3px;
+  overflow-wrap: anywhere;
+}
+.model-row {
+  height: auto;
+  min-height: 39px;
+  width: calc(100% + 24px);
+  margin: 2px -12px;
+  padding: 6px 12px;
+  border-radius: 9px;
+  text-align: left;
+  white-space: normal;
+  justify-content: flex-start;
+  scroll-margin-block: 8px;
+}
+.model-row:disabled { opacity: .48; }
+.model-row > .glyph { margin-left: 14px; color: var(--secondary); width: 12px; }
+.model-text, .model-provider .model-count { min-width: 0; }
+.model-text { flex: 1; }
+.model-value, .model-count, .model-detail, .model-name .detail {
+  font-size: 13px;
+  font-weight: 450;
+  letter-spacing: 0;
+  line-height: 17px;
+  color: var(--secondary);
+}
+.model-value { max-width: 48%; min-width: 0; text-align: right; }
+.model-detail, .model-name .detail { display: block; margin-top: 3px; font-size: 12px; line-height: 16px; }
+.model-name .detail > span { display: block; }
+.model-name, .picked .model-name {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0;
+  min-width: 0;
+  margin-right: auto;
+}
+.model-name .identity { min-width: 0; font-size: 15px; font-weight: 600; }
+.model-name .model-label { display: block; overflow: visible; white-space: normal; }
+.model-name .logo, .model-provider .logo, .model-provider-row .logo { width: 18px; height: 18px; }
+:is(.model-routing, .model-level, .model-list-head, .model-manual, .model-advisor) h3 {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 19px;
+  letter-spacing: -.3px;
+}
+:is(.model-level, .model-routing, .model-search, .model-suggestions, .model-manual,
+    .model-quotas, .model-options, .model-advisor, .model-list) .description,
+.model-list + .description, .model-fields .field-hint, .model-use + .use-impact {
+  font-size: 13px;
+  line-height: 16px;
+  color: var(--secondary);
+  font-weight: 400;
+  margin: 8px 0 0;
+}
+
+/* Catalog and suggestions */
+.model-search { position: relative; margin: 12px 0 8px; }
+.model-search .glyph {
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  width: 18px;
+  height: 18px;
+  color: var(--secondary);
+  pointer-events: none;
+}
+.model-search input, .model-fields .task-field input {
+  display: block;
+  width: 100%;
+  height: 42px;
+  padding: 0 13px;
+  background: var(--chrome);
+  color: var(--ink);
+  border: 1px solid transparent;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 450;
+  -webkit-user-select: text;
+  user-select: text;
+  appearance: none;
+}
+.model-search .glyph + input { padding-left: 40px; }
+.model-search input::placeholder, .model-fields input::placeholder { opacity: 1; color: var(--secondary); }
+.model-search .description { margin-bottom: 10px; }
+.model-group { padding-block: 1px; }
+.model-group:has(~ .model-group:not([hidden])) { border-bottom: 1px solid var(--hairline); }
+.model-provider { min-height: 44px; margin: 0; }
+.model-count { font-size: 12px; margin-left: auto; font-weight: 550; text-align: right; flex: none; }
+.model-group .model-row { min-height: 35px; margin-block: 4px; }
+.model-suggestions { margin: 18px 0 14px; }
+.model-suggestions h3 { font-size: 18px; line-height: 22px; letter-spacing: -.5px; font-weight: 600; }
+.model-suggestions .description { margin-top: 6px; }
+.model-suggestions ~ .model-results .model-row { min-height: 56px; }
+.model-manual { border-top: 1px solid var(--hairline); margin-top: 8px; padding-top: 12px; }
+.model-wide, .model-actions .removal button {
+  width: 100%;
+  height: auto;
+  min-height: 38px;
+  padding: 8px 10px;
+  line-height: 17px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: normal;
+}
+.model-manual .model-wide { margin-top: 16px; }
+.model-manual .model-wide, .model-actions .removal button { color: var(--ink); background: var(--chrome); }
+.model-manual .model-wide:enabled:hover, .model-actions .removal button:enabled:hover { background: var(--hover); }
+
+/* Model fields and quota choices */
+.model-provider-row { min-height: 53px; }
+.model-fields { padding: 6px 0 8px; border-bottom: 1px solid var(--hairline); }
+.model-fields .task-field { margin: 0; }
+.model-fields .task-field + .task-field { margin-top: 14px; }
+.model-fields .task-field .row { font-size: 12px; line-height: 16px; margin: 0 0 6px; }
+.model-fields .task-field label { font-weight: 600; }
+.model-setting .model-menu { max-width: 63%; }
+.model-menu {
+  display: flex;
+  align-items: center;
+  position: relative;
+  min-width: 0;
+  max-width: 36%;
+  gap: 18px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  margin-right: -10px;
+}
+.model-menu:has(.glyph) { margin-right: 0; }
+.model-menu:has(select:enabled:hover) { background: var(--hover); }
+.model-menu:has(select:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.model-menu .model-value { max-width: none; }
+.model-menu .glyph { color: var(--accent); width: 12px; }
+.model-menu select, .picked .model-menu select, .model-setting .model-menu select {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  max-width: none;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+}
+.model-quotas {
+  min-width: 0;
+  margin: 0 0 6px;
+  padding: 0 0 8px;
+  border: 0;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 15px;
+  line-height: 19px;
+  font-weight: 600;
+  letter-spacing: -.3px;
+}
+.model-quotas legend { padding: 18px 0 10px; }
+.model-checks label {
+  display: flex;
+  flex-direction: row-reverse;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+  margin: 2px -10px;
+  padding: 4px 14px 4px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.model-checks label:hover { background: var(--hover); }
+.model-checks.compact { display: flex; flex-wrap: wrap; gap: 0 18px; justify-content: space-between; padding-right: 22px; }
+.model-checks.compact label { flex-direction: row; padding-left: 12px; }
+.model-checks input { margin: 0; height: 14px; width: 14px; flex: none; cursor: pointer; accent-color: var(--accent); }
+.model-quotas .description { letter-spacing: normal; margin-top: 6px; }
+.model-use, .model-use + .model-setting { min-height: 60px; }
+.model-use + .model-row { min-height: 40px; }
+.model-actions.row {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 12px;
+}
+.model-actions .primary:disabled { opacity: .45; }
+.model-actions .removal { border: 0; margin: 0; padding: 0; }
+.model-actions .removal button { margin: 0; }
+.model-actions .removal .glyph { display: none; }
+
+/* Lists, picker and options */
+.model-level { margin: 14px 0 9px; }
+.model-level h3 { font-size: 26px; line-height: 32px; letter-spacing: -.7px; }
+.model-level .description { margin-top: 6px; }
+.model-list { padding-block: 1px; }
+.model-list:has(.model-list-head), .model-routing {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+.model-list-head { justify-content: space-between; }
+.model-list-head .link { padding: 0 10px; font-size: 13px; font-weight: 450; }
+.model-list .model-row { min-height: 46px; margin-block: 4px; }
+.model-dots { width: 18px; height: 18px; margin: 0 6px 0 4px; color: var(--secondary); }
+button.model-row .model-dots { fill: currentColor; stroke: none; }
+.model-routing { padding-top: 22px; margin-top: 4px; }
+.model-routing h3 { margin-bottom: 12px; }
+.model-pick { gap: 10px; padding-block: 3px; }
+.model-pick .model-add { width: 30px; height: 32px; padding: 0; flex: none; color: var(--accent); }
+.model-pick .model-menu { margin-right: -10px; }
+.model-current { min-height: 59px; border-bottom: 1px solid var(--hairline); margin-bottom: 6px; }
+.model-options .model-row > .glyph { margin: 0 9px 0 6px; color: var(--accent); }
+.model-options .description { margin: 0 0 14px; }
+.model-moves { border-top: 1px solid var(--hairline); padding-top: 6px; }
+.model-options .model-wide { margin-top: 10px; background: var(--alert); color: var(--danger); }
+.model-options .model-wide:enabled:hover { box-shadow: inset 0 0 0 1px var(--danger); }
+.model-efforts { padding-top: 8px; }
+.model-advisor { padding: 8px 0 6px; border-bottom: 1px solid var(--hairline); }
+.model-advisor .ai-switch { min-height: 43px; margin: 0; padding: 0; border: 0; }
+.model-advisor .ai-switch + .model-setting { margin: 0; }
+.model-advisor ~ .model-list .model-row { min-height: 39px; }
+
+#content > :is(.model-actions, .model-manual, .model-routing, .model-list, .model-setting, .model-group):last-child {
+  margin-bottom: 18px;
+}
