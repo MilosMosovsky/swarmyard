@@ -102,15 +102,11 @@ On Linux, a cron line does the same:
 
 ### The app (macOS)
 
-`Swarmyard.app` puts one icon in the menu bar for each enabled provider: Claude, Codex and Antigravity, in that order. An icon takes the colour of the menu bar, black on a light bar and white on a dark one, until its provider needs your attention:
+`Swarmyard.app` puts one icon in the menu bar for each enabled provider, in the order Claude, Codex and Antigravity. Each icon and its small bar follow the primary quota shown in **Usage**. Blue and teal mean below pace, yellow means near pace and orange means ahead. Red means the quota has reached its limit or is paused. Missing or stale readings appear faded.
 
-- **Orange**: the provider is ahead of its pace, or is likely to run out before its usage resets.
-- **Red**: the provider has hit a limit that covers all its models, or is likely to run out within 24 hours, before its usage resets.
-- **Faded**: there is no reading yet, or the last reading failed and the numbers are old.
+The bar fills to the share already used. Hover over the icons for a forecast, including any shorter window that could interrupt work. If the app cannot read usage or no provider is enabled, the Swarmyard mark appears and its tooltip says why.
 
-A small bar under each icon fills to the share used, so you can tell how much is left without relying on colour. A limit that covers a single model, such as Fable, does not change the colour. Hover over the item for the same information in words, for example "Claude: 8% used, fine. Codex: 54% used, likely to run out Mon 10:58." If the usage cannot be read, or no provider is enabled, the Swarmyard mark appears instead, and its tooltip says why.
-
-Click the item to open a popup under it, with each provider's usage, pace, reset times, reset credits, reset advice, any read errors and when it was last read. Click it again, or anywhere else, to close it.
+Click the item to open a popup under it, with each provider's usage, pace, reset times, reset credits, reset advice, any read errors and when it was last read. Click it again, or anywhere else, to close it. The next click opens **Usage**.
 
 In the popup, the refresh button takes one reading, **Open at login** starts the app when you log in, and **Quit** closes it. If the menu bar is full, macOS keeps the item behind the arrow for hidden items; opening the app again also shows the popup.
 

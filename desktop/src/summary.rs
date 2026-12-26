@@ -3,8 +3,8 @@
 //! Kept free of Tauri types so it is unit-testable without a GUI runtime. The
 //! popup owns every other detail of the status.
 //!
-//! One function, `judge`, decides how likely a quota is to run out. The icons in
-//! the menu bar and every colour and verdict in the popup come from its answer.
+//! `judge` estimates whether a quota will last. `pace_color` shows how far
+//! usage is from even pace, independently of a forecast based on a short burst.
 
 // The drawing is for macOS; elsewhere only the words are used.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -53,17 +53,17 @@ impl Brand {
     }
 }
 
-/// How an icon is coloured.
+/// Forecast severity for ordering and identifying individual limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Heat {
-    /// The menu bar's own colour.
+    /// Expected to last.
     Fine,
-    /// Orange: likely to run out before the reset, or too fast without a forecast.
+    /// Likely to run out before the reset, or too fast without a forecast.
     Warm,
-    /// Red: at the limit, or likely to run out within a day.
+    /// At the limit, or likely to run out within a day.
     Hot,
-    /// The menu bar's own colour, dimmed: nothing to go by, or out of date.
+    /// Missing or stale reading.
     Dim,
 }
 
@@ -281,6 +281,80 @@ pub enum Trend {
     Unknown,
 }
 
+/// The same sRGB values go to AppKit and the popup. Keep the two appearances
+/// separate because a dark menu bar can sit above a light window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PaceColor {
+    pub light: [u8; 3],
+    pub dark: [u8; 3],
+}
+
+impl PaceColor {
+    pub const BLUE: Self = Self {
+        light: [57, 91, 212],
+        dark: [144, 184, 255],
+    };
+    pub const TEAL: Self = Self {
+        light: [0, 132, 119],
+        dark: [100, 210, 191],
+    };
+    pub const YELLOW: Self = Self {
+        light: [186, 139, 12],
+        dark: [241, 215, 118],
+    };
+    pub const ORANGE: Self = Self {
+        light: [212, 94, 21],
+        dark: [255, 153, 89],
+    };
+    pub const RED: Self = Self {
+        light: [211, 59, 65],
+        dark: [255, 120, 125],
+    };
+
+    fn mix(self, other: Self, weight: f64) -> Self {
+        let blend = |a: [u8; 3], b: [u8; 3]| {
+            std::array::from_fn(|i| {
+                (a[i] as f64 * (1.0 - weight) + b[i] as f64 * weight).round() as u8
+            })
+        };
+        Self {
+            light: blend(self.light, other.light),
+            dark: blend(self.dark, other.dark),
+        }
+    }
+}
+
+fn pace_color(
+    p: &ProviderStatus,
+    q: &QuotaStatus,
+    a: &AccountStatus,
+    now: Timestamp,
+) -> Option<PaceColor> {
+    if p.state != "fresh" || a.stale || !a.used_pct.is_finite() {
+        return None;
+    }
+    if q.stopped_until.is_some_and(|until| until > now) {
+        return Some(PaceColor::RED);
+    }
+    if a.resets_at <= now {
+        return None;
+    }
+    if a.used_pct >= 100.0 {
+        return Some(PaceColor::RED);
+    }
+    // Percentage points from the even-use line, not time to a predicted limit.
+    let off = a.used_pct - a.line_pct;
+    Some(if !off.is_finite() || off <= -25.0 {
+        PaceColor::BLUE
+    } else if off < -10.0 {
+        PaceColor::BLUE.mix(PaceColor::TEAL, (off + 25.0) / 15.0)
+    } else if off < 0.0 {
+        PaceColor::TEAL.mix(PaceColor::YELLOW, (off + 10.0) / 10.0)
+    } else {
+        PaceColor::YELLOW.mix(PaceColor::ORANGE, (off / 24.0).min(1.0))
+    })
+}
+
 /// What the popup shows about one account's quota.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Verdict {
@@ -288,6 +362,7 @@ pub struct Verdict {
     pub quota: String,
     pub account: String,
     pub heat: Heat,
+    pub color: Option<PaceColor>,
     pub trend: Trend,
     /// Points above (+) or below (-) even use, as measured.
     pub off: Option<f64>,
@@ -308,6 +383,7 @@ pub fn verdicts(status: &StatusResult, forecasts: &[Forecast]) -> Vec<Verdict> {
                     quota: q.quota.clone(),
                     account: a.account.clone(),
                     heat: if old { Heat::Dim } else { outlook.heat() },
+                    color: pace_color(p, q, a, status.now),
                     trend: trend(outlook, off, basis),
                     off,
                 });
@@ -360,7 +436,7 @@ fn primary_account(q: &QuotaStatus) -> Option<&AccountStatus> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mark {
     pub brand: Brand,
-    pub heat: Heat,
+    pub color: Option<PaceColor>,
     /// For the level mark under the icon; `None` draws an empty one.
     pub used_pct: Option<f64>,
 }
@@ -404,10 +480,18 @@ pub fn view(
             continue;
         }
         let a = assess(p, forecasts, res.now);
+        // The icon and fill follow the main bar. A shorter window can
+        // still explain an interruption in the tooltip and the secondary row.
+        let primary = PROVIDER_WIDE
+            .iter()
+            .find_map(|name| p.quotas.iter().find(|q| q.quota == *name))
+            .and_then(|q| primary_account(q).map(|account| (q, account)));
         marks.push(Mark {
             brand,
-            heat: a.outlook.heat(),
-            used_pct: a.used_pct,
+            color: primary.and_then(|(q, account)| pace_color(p, q, account, res.now)),
+            used_pct: primary
+                .map(|(_, account)| account.used_pct)
+                .filter(|v| v.is_finite()),
         });
         sentences.push(sentence(brand, &a, res.now, zone));
     }
@@ -873,6 +957,26 @@ mod tests {
     }
 
     #[test]
+    fn icon_and_popup_share_pace_even_when_the_forecast_is_urgent() {
+        let soon = [forecast(
+            "codex",
+            "weekly",
+            "",
+            Some("2026-12-18T20:15:00Z"),
+        )];
+        for (used, off) in [(6.0, -60.0), (12.0, 10.1), (76.0, 22.0), (100.0, 1.0)] {
+            let mut p = weekly(used, off);
+            p.quotas.push(quota("five_hour", 100.0, 85.0));
+            let reading = status(vec![p]);
+            let row = &verdicts(&reading, &soon)[0];
+            let mark = view(&Ok(reading), &soon, &TimeZone::UTC).marks[0];
+            assert_eq!(mark.used_pct, Some(used));
+            assert_eq!(mark.color, row.color);
+            assert_eq!(mark.color == Some(PaceColor::RED), used == 100.0);
+        }
+    }
+
+    #[test]
     fn the_real_day_in_words() {
         let (res, forecasts) = real_day();
         let v = view(&Ok(res), &forecasts, &TimeZone::UTC);
@@ -881,8 +985,7 @@ mod tests {
             "Claude: 8% used, fine. Codex: 54% used, likely to run out Mon 10:58. \
              Antigravity: 37% used, fine."
         );
-        let heats: Vec<_> = v.marks.iter().map(|m| m.heat).collect();
-        assert_eq!(heats, [Heat::Fine, Heat::Warm, Heat::Fine]);
+        assert!(v.marks.iter().all(|m| m.color.is_some()));
         let used: Vec<_> = v.marks.iter().map(|m| m.used_pct).collect();
         assert_eq!(used, [Some(8.0), Some(54.0), Some(37.0)]);
     }
@@ -982,7 +1085,7 @@ mod tests {
         assert!(
             v.marks
                 .iter()
-                .all(|m| m.heat == Heat::Dim && m.used_pct.is_none())
+                .all(|m| m.color.is_none() && m.used_pct.is_none())
         );
         assert_eq!(
             v.words,

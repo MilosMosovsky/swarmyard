@@ -16,6 +16,16 @@ const roles = { light: 'Worker', standard: 'Mid', frontier: 'Frontier' };
 const finite = Number.isFinite;
 let now;
 
+const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+
+function motion(node, from, to, duration, delay = 0) {
+  if (reduce.matches) return;
+  const animation = node.animate([from, to], {
+    duration, delay, easing: 'cubic-bezier(.2,.7,.25,1)', fill: to.opacity === 0 ? 'forwards' : 'backwards',
+  });
+  return animation.finished.catch(() => {});
+}
+
 function el(tag, classes, text) {
   const node = document.createElement(tag);
   if (classes) node.className = classes;
@@ -40,6 +50,7 @@ const paths = {
   ahead: 'M4 12l8-8M5 4h7v7',
   even: 'M2 8h12m-5-5 5 5-5 5',
   pause: 'M6 5.5v5M10 5.5v5M1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0',
+  reset: 'M2 6a6.2 6.2 0 1 1 .6 5M2 2.5V6h3.5M8 4.7V8l2.4 1.4',
   credit: 'M2 6a6.2 6.2 0 1 1 .6 5M2 2.5V6h3.5M8 5.5v5M5.5 8h5',
   edit: 'M3 13 13 3M5 3h8v8',
   next: 'M6 3l5 5-5 5',
@@ -123,7 +134,13 @@ function taskName(key) {
   return Object.hasOwn(taskNames, key) ? taskNames[key][0] : words(key);
 }
 
-function providerLogo(name) {
+function providerLogo(name, tinted = false) {
+  if (tinted) {
+    const logo = el('span', 'logo tinted');
+    logo.setAttribute('aria-hidden', 'true');
+    logo.style.mask = 'url(' + name + '.svg) center / contain no-repeat';
+    return logo;
+  }
   const logo = el('img', 'logo');
   logo.alt = '';
   logo.src = name + '.svg';
@@ -153,6 +170,21 @@ const stepStates = {
   skipped: ['remove', 'quiet', 'Skipped'],
   conflict: ['you', 'attention', 'Not merged'],
 };
+
+// The same diagonal dot wave as the Orca panel. Working is indeterminate.
+function stepMark(state, symbol) {
+  const mark = el('span', 'step-mark ' + state);
+  if (state !== 'running') {
+    mark.append(icon(symbol));
+    return mark;
+  }
+  const dots = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': true });
+  for (let i = 0; i < 9; i++) {
+    dots.append(svg('circle', { cx: 5 + i % 3 * 7, cy: 5 + Math.floor(i / 3) * 7, r: 2.6 }));
+  }
+  mark.append(dots);
+  return mark;
+}
 
 function isOpen(swarm) {
   return swarm.state === 'running' || swarm.state === 'paused';
@@ -189,6 +221,33 @@ function inHours(ms) {
   const minutes = Math.max(1, Math.round(ms / 60000));
   if (minutes < 120) return minutes + ' min';
   return Math.round(minutes / 60) + ' h';
+}
+
+function calendarDay(time) {
+  return weekday.format(time) + ' ' + date.format(time);
+}
+
+function calendarTime(time) {
+  return calendarDay(time) + ' ' + clock.format(time);
+}
+
+// A weekday alone can mean today or next week, and monthly limits can be farther out.
+function usageTime(time) {
+  const local = new Date(time);
+  const today = new Date(now);
+  if (local.toDateString() !== today.toDateString()
+    && (local.getDay() === today.getDay() || Math.abs(time - now) >= 7 * 86400000)) return calendarTime(time);
+  return weekday.format(time) + ' ' + clock.format(time);
+}
+
+// The duration is always measured from now, never from a predicted limit.
+function resetLabel(time) {
+  return time > now ? 'in ' + inHours(time - now).replace(' h', 'h') : 'due';
+}
+
+function resetDescription(time) {
+  return (time > now ? 'Resets ' : 'Reset due ') + calendarTime(time)
+    + (time > now ? ' (' + resetLabel(time) + ')' : '');
 }
 
 function span(ms) {

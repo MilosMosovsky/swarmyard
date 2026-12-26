@@ -96,6 +96,8 @@ Choose how to follow agents during setup or in **Config → App settings**. The 
 
 **Swarm Dock** keeps the agent count on the left or right edge of your screen. Drag it up or down to leave room for other apps. Click to open it, or enable **Open on hover** for a temporary look. Click an agent to see its step.
 
+**Minimize all** keeps the bubble or dock compact as agents join and finish. Click to reopen it. Moving dots mark active work, and a check marks a finished step. Each agent shows its model, configured tier and effort when available.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/card-dark.webp">
   <img alt="Agent activity settings, the floating bubble, and Swarm Dock before and after opening it" src="assets/readme/card-light.webp" width="900">
@@ -108,9 +110,11 @@ Choose how to follow agents during setup or in **Config → App settings**. The 
   <img align="right" alt="Weekly outlook, current and projected usage by provider, exact reset days and times, and mode controls" src="assets/readme/pace-light.webp" width="330">
 </picture>
 
-Open **Usage** for a weekly outlook. Each provider shows the share already used and the local day and time of its next reset.
+Open **Usage** to see whether you’ll have AI access over the next seven days. The combined forecast counts plans equally and moves work to the remaining plans as each one runs out. It uses recent activity across resets when available. A short sample is marked as an early estimate.
 
-**Read the forecast.** The solid part of a bar is usage so far. The lighter part estimates additional use by reset. Open a provider for the recent history and limits behind its forecast.
+**Read the forecast.** The solid part of a bar is usage so far. The lighter part estimates additional use by reset. If you’re likely to hit 100% sooner, the row shows when. Open a provider to compare your current pace with the daily budget that would last until reset. The clock shows the local reset date and time, with a countdown from now.
+
+The menu bar icons and the primary usage bars share a color scale that compares usage with an even pace. Blue and teal are below pace, yellow is near pace, orange is ahead, and red means the quota is at its limit or paused.
 
 **Choose who goes first.** Set **Priority** to a provider to prefer it until it reaches your reserve. Return to **Automatic** to let Swarmyard choose. Explicit model and provider requests still take precedence.
 

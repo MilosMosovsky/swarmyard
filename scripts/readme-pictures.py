@@ -63,6 +63,11 @@ def swarm(view, count, state):
 
 def popup(view):
     providers, verdicts, forecasts = [], [], []
+    colors = {
+        "claude": dict(light=[36, 106, 177], dark=[127, 194, 231]),
+        "antigravity": dict(light=[24, 115, 158], dark=[118, 199, 218]),
+        "codex": dict(light=[196, 121, 16], dark=[247, 190, 106]),
+    }
     for provider, used, projected, hours, trend in [
         ("claude", 36, 67, 75, "to_spare"),
         ("antigravity", 23, 83, 102, "on_track"),
@@ -74,7 +79,7 @@ def popup(view):
         limits = dict(quota=quota, target_pct=100, pending_pct=0, depleted=False, accounts=[account])
         providers.append(dict(provider=provider, state="fresh", reading_taken_at=NOW, quotas=[limits]))
         key = dict(provider=provider, quota=quota, account="")
-        verdicts.append(dict(**key, heat="warm" if projected > 100 else "fine", trend=trend, off=used-line))
+        verdicts.append(dict(**key, color=colors[provider], heat="warm" if projected > 100 else "fine", trend=trend, off=used-line))
         rate = (projected-used)*24/hours
         forecasts.append(dict(**key, basis="last_24h", projected_pct_at_reset=projected, pct_per_day=rate,
                               hits_limit_at=timestamp(round(1440*(100-used)/rate)) if projected > 100 else None,
@@ -94,6 +99,7 @@ def popup(view):
         config=view, version=tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"],
         status=dict(now=NOW, providers=providers), autostart=True, verdicts=verdicts, forecasts=forecasts,
         together=dict(ahead=-3, room=True, gap=None, hours_left=110, next_reset=timestamp(4500),
+                      pct_per_day=sum(f["pct_per_day"] for f in forecasts) / len(forecasts), provisional=False,
                       providers=["Claude", "Antigravity", "Codex"]),
         modes=dict(all=profiles + [dict(id="burn", name="Burn")], home="power"),
         usage=dict(enabled=True, calls=48, tools=[], picks=[], days=7),
@@ -144,7 +150,9 @@ def capture(context, view):
     shoot("settings")
     page.close()
 
-    data = dict(now=NOW, groups=[swarm(view, 3, "running")])
+    activity = swarm(view, 3, "running")
+    activity["agents"][0].update(state="done", finished_at=timestamp(-1))
+    data = dict(now=NOW, groups=[activity])
     page = page_for(context, "live.html", {"live_snapshot": data})
     page.locator(".pill").wait_for()
     panel = ".frame:not(.leaving) .panel"

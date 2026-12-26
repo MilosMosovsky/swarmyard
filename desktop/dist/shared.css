@@ -2,6 +2,7 @@
   --sky: url(moon-light.svg);
   --flight: url(flight-light.svg);
   --sun: url(warn-light.svg);
+  --daylight: linear-gradient(#fceae4, #ffc7ac 40%, #ff895a 78%, #ffd691);
   color-scheme: light dark;
   --surface: #fbfbfd;
   --chrome: #f0f3f9;
@@ -35,6 +36,7 @@
     --sky: url(moon-dark.svg);
     --flight: url(flight-dark.svg);
     --sun: url(warn-dark.svg);
+    --daylight: linear-gradient(#28273f, #8f4657 40%, #f47751 78%, #fead68);
     --surface: #141820;
     --chrome: #1f2634;
     --ink: #f3f6fc;
@@ -131,10 +133,39 @@ button svg.flame, .flame { flex: none; width: 13px; height: 16px; fill: currentC
 .strength .off { fill: var(--track); }
 @keyframes spin { to { transform: rotate(360deg); } }
 .logo { display: block; width: 19px; height: 19px; flex: none; }
+.logo.tinted { background: currentColor; filter: none; }
 @media (prefers-color-scheme: dark) {
   .logo { filter: invert(1); }
 }
 .glyph { width: 14px; height: 14px; }
+.step-mark {
+  display: grid;
+  place-items: center;
+  align-self: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--tone);
+  border-radius: 50%;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+.step-mark .glyph { width: 13px; height: 13px; stroke-width: 2; }
+.step-mark.running { background: transparent; }
+.step-mark.running svg { width: 16px; height: 16px; }
+.step-mark circle { fill: currentColor; stroke: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .step-mark circle { animation: wave 640ms linear infinite; }
+  .step-mark circle:is(:nth-child(2), :nth-child(4)) { animation-delay: -520ms; }
+  .step-mark circle:is(:nth-child(3), :nth-child(5), :nth-child(7)) { animation-delay: -400ms; }
+  .step-mark circle:is(:nth-child(6), :nth-child(8)) { animation-delay: -280ms; }
+  .step-mark circle:nth-child(9) { animation-delay: -160ms; }
+}
+@keyframes wave {
+  0%, 100% { opacity: 1; }
+  10% { opacity: .6; }
+  20% { opacity: .4; }
+  30%, 80% { opacity: .24; }
+}
 .status { display: flex; align-items: center; flex: none; gap: 5px; font-size: 12px; font-weight: 550; color: var(--tone); }
 .good { --tone: var(--accent); }
 .attention { --tone: var(--warning); }
@@ -145,11 +176,31 @@ button svg.flame, .flame { flex: none; width: 13px; height: 16px; fill: currentC
   *, *::after { transition: none !important; animation: none !important; }
 }
 
-.landscape, header[data-scene], #content[data-scene] {
-  background: var(--sky) center top / 100% auto no-repeat;
+.landscape, :where(header, #content)[data-scene] {
+  --origin: 0px;
+  background-image: url(crescent.svg), var(--sky);
+  background-position: center var(--origin);
+  background-size: 100% auto;
+  background-repeat: no-repeat;
 }
-.landscape.day, [data-scene="day"] { --sky: var(--sun); }
-.landscape.flight, [data-scene="flight"] { --sky: var(--flight); }
+.landscape.day, [data-scene="day"] {
+  background-image: var(--sun), url(sun.svg), var(--daylight);
+  /* End the gradient behind the hills, inside the panel's rounded border. */
+  background-size: 100% auto, 100% auto, 100% min(151px, 37.5vw - 2px);
+}
+.landscape.flight, [data-scene="flight"] { background-image: var(--flight); }
+@media (prefers-reduced-motion: no-preference) {
+  #content[data-scene="moon"] { animation: moonrise 6s ease-in-out infinite alternate; }
+  #content[data-scene="day"] { animation: sunrise 7s ease-in-out infinite alternate; }
+}
+@keyframes moonrise {
+  from { background-position: center var(--origin), center var(--origin); }
+  to { background-position: calc(50% + 6px) calc(var(--origin) - 5px), center var(--origin); }
+}
+@keyframes sunrise {
+  from { background-position: center var(--origin), center var(--origin), center var(--origin); }
+  to { background-position: center var(--origin), center calc(var(--origin) - 8px), center var(--origin); }
+}
 
 /* The native window has transparent corners. Keep the scrim inside the panel. */
 #options, #confirmation {

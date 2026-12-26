@@ -45,7 +45,7 @@ main:focus-visible { outline-offset: -2px; }
 
 main { min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
 #content { display: flow-root; padding: 0 21px; }
-#content[data-scene]:not([data-detail]) { background-position: center -50px; }
+#content[data-scene]:not([data-detail]) { --origin: -50px; }
 section { padding: 15px 0; }
 section + section { border-top: 1px solid var(--hairline); }
 .row { justify-content: space-between; gap: 6px; }

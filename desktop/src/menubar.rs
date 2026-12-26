@@ -1,20 +1,16 @@
-//! Draws the menu bar item on macOS: one icon per provider, coloured by heat,
-//! with a small level mark under each.
-//!
-//! A template image takes the menu bar's colour but cannot hold orange or red,
-//! and a plain bitmap holds colours but cannot follow a light or a dark bar. So
-//! the item's image is a drawing handler: AppKit runs it whenever the image is
-//! drawn, with the appearance of the place it is drawn in, and the colours inside
-//! it are the system's dynamic ones. The menu bar turning light or dark between
-//! two polls needs no new image.
+//! AppKit draws the same pace colour as the popup for the current appearance
+//! of the menu bar, with a small level mark under each provider.
 
 use crate::glyph::{self, Seg};
-use crate::summary::{Heat, Mark};
+use crate::summary::{Mark, PaceColor};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::Bool;
-use objc2_app_kit::{NSAccessibility, NSBezierPath, NSColor, NSImage, NSStatusItem, NSWindingRule};
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use objc2_app_kit::{
+    NSAccessibility, NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBezierPath,
+    NSColor, NSImage, NSStatusItem, NSWindingRule,
+};
+use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSString};
 
 /// Side of the square each provider shape is drawn in, in points.
 pub const GLYPH: f64 = 15.0;
@@ -72,23 +68,32 @@ pub fn label(item: Option<Retained<NSStatusItem>>, words: &str) {
 }
 
 fn draw(marks: &[Mark]) {
+    let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let appearance = NSAppearance::currentDrawingAppearance();
+    let dark = appearance
+        .bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[aqua, dark_aqua]))
+        .as_deref()
+        == Some(dark_aqua);
     for (i, mark) in marks.iter().enumerate() {
         let x = i as f64 * (GLYPH + GAP);
-        let tone = tone(mark.heat);
+        let tone = tone(mark.color, dark);
         tone.setFill();
         fill_shape(mark, x);
         draw_level(x, mark.used_pct, &tone);
     }
 }
 
-/// The colour of an icon: dynamic, so it follows the menu bar.
-fn tone(heat: Heat) -> Retained<NSColor> {
-    match heat {
-        Heat::Fine => NSColor::labelColor(),
-        Heat::Warm => NSColor::systemOrangeColor(),
-        Heat::Hot => NSColor::systemRedColor(),
-        Heat::Dim => NSColor::secondaryLabelColor(),
-    }
+fn tone(color: Option<PaceColor>, dark: bool) -> Retained<NSColor> {
+    let Some(color) = color else {
+        return NSColor::secondaryLabelColor();
+    };
+    let [r, g, b] = if dark { color.dark } else { color.light };
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        r as f64 / 255.0,
+        g as f64 / 255.0,
+        b as f64 / 255.0,
+        1.0,
+    )
 }
 
 fn fill_shape(mark: &Mark, x: f64) {
@@ -136,8 +141,7 @@ mod tests {
     use jiff::tz::TimeZone;
     use objc2::AllocAnyThread;
     use objc2_app_kit::{
-        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBitmapImageFileType,
-        NSBitmapImageRep, NSCalibratedRGBColorSpace, NSGraphicsContext,
+        NSBitmapImageFileType, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSGraphicsContext,
     };
     use objc2_foundation::NSDictionary;
     use std::ptr::null_mut;
@@ -268,10 +272,10 @@ mod tests {
         0.299 * r + 0.587 * g + 0.114 * b
     }
 
-    fn mark(brand: Brand, heat: Heat, used_pct: Option<f64>) -> Mark {
+    fn mark(brand: Brand, color: Option<PaceColor>, used_pct: Option<f64>) -> Mark {
         Mark {
             brand,
-            heat,
+            color,
             used_pct,
         }
     }
@@ -289,65 +293,89 @@ mod tests {
     }
 
     #[test]
-    fn the_neutral_colour_follows_the_menu_bar() {
-        let marks = [mark(Brand::Claude, Heat::Fine, Some(50.0))];
-        let light = strongest(&shoot(&marks, false, 2));
-        let dark = strongest(&shoot(&marks, true, 2));
-        assert!(luma(light) < 80.0, "dark on a light bar, was {light:?}");
-        assert!(luma(dark) > 190.0, "light on a dark bar, was {dark:?}");
-    }
-
-    #[test]
-    fn warm_is_orange_and_hot_is_red_on_either_bar() {
+    fn pace_colors_match_the_popup_in_both_appearances() {
         for dark in [false, true] {
-            let warm = strongest(&shoot(
-                &[mark(Brand::Codex, Heat::Warm, Some(50.0))],
-                dark,
-                2,
-            ));
-            assert!(
-                warm[0] > 230.0 && (100.0..200.0).contains(&warm[1]) && warm[2] < 70.0,
-                "orange (dark bar {dark}), was {warm:?}"
-            );
-            let hot = strongest(&shoot(
-                &[mark(Brand::Codex, Heat::Hot, Some(50.0))],
-                dark,
-                2,
-            ));
-            assert!(
-                hot[0] > 230.0 && hot[1] < 110.0 && hot[2] < 110.0,
-                "red (dark bar {dark}), was {hot:?}"
-            );
+            for color in [
+                PaceColor::BLUE,
+                PaceColor::TEAL,
+                PaceColor::YELLOW,
+                PaceColor::ORANGE,
+                PaceColor::RED,
+            ] {
+                let rgb = strongest(&shoot(
+                    &[mark(Brand::Codex, Some(color), Some(12.0))],
+                    dark,
+                    2,
+                ));
+                // The bitmap stores calibrated RGB, the webview uses sRGB.
+                let [r, g, b] = rgb.map(|channel| channel / 255.0);
+                let pixel = NSColor::colorWithCalibratedRed_green_blue_alpha(r, g, b, 1.0)
+                    .colorUsingColorSpace(&objc2_app_kit::NSColorSpace::sRGBColorSpace())
+                    .unwrap();
+                let rgb = [
+                    pixel.redComponent(),
+                    pixel.greenComponent(),
+                    pixel.blueComponent(),
+                ]
+                .map(|v| v * 255.0);
+                let expected = if dark { color.dark } else { color.light };
+                for (actual, channel) in rgb.into_iter().zip(expected) {
+                    assert!(
+                        (actual - channel as f64).abs() < 12.0,
+                        "{rgb:?} vs {expected:?}"
+                    );
+                }
+            }
         }
     }
 
     #[test]
     fn a_dimmed_icon_is_fainter_than_a_fine_one() {
-        let fine = strongest(&shoot(&[mark(Brand::Codex, Heat::Fine, None)], false, 2));
-        let dim = strongest(&shoot(&[mark(Brand::Codex, Heat::Dim, None)], false, 2));
-        assert!(luma(dim) > luma(fine) + 40.0, "{dim:?} against {fine:?}");
+        let fine = strongest(&shoot(
+            &[mark(Brand::Codex, Some(PaceColor::BLUE), None)],
+            false,
+            2,
+        ));
+        let dim = strongest(&shoot(&[mark(Brand::Codex, None, None)], false, 2));
+        assert!(luma(dim) > luma(fine) + 15.0, "{dim:?} against {fine:?}");
     }
 
     #[test]
     fn the_level_mark_is_filled_to_the_share_used() {
-        let shot = shoot(&[mark(Brand::Claude, Heat::Fine, Some(50.0))], false, 2);
+        let shot = shoot(
+            &[mark(Brand::Claude, Some(PaceColor::BLUE), Some(50.0))],
+            false,
+            2,
+        );
         let y = TOP + LEVEL_TOP + LEVEL / 2.0;
         let filled = luma(shot.at(SIDE + GLYPH * 0.25, y));
         let empty = luma(shot.at(SIDE + GLYPH * 0.75, y));
         let bar = luma(shot.bar);
-        assert!(filled < 90.0, "the filled part is strong, was {filled}");
+        assert!(filled < 110.0, "the filled part is strong, was {filled}");
         assert!(
             empty < bar - 15.0 && empty > filled + 60.0,
             "the empty part is a faint track, was {empty} on {bar}"
         );
 
-        let full = shoot(&[mark(Brand::Claude, Heat::Fine, Some(100.0))], false, 2);
-        assert!(luma(full.at(SIDE + GLYPH * 0.9, y)) < 90.0);
-        let none = shoot(&[mark(Brand::Claude, Heat::Fine, None)], false, 2);
+        let full = shoot(
+            &[mark(Brand::Claude, Some(PaceColor::BLUE), Some(100.0))],
+            false,
+            2,
+        );
+        assert!(luma(full.at(SIDE + GLYPH * 0.9, y)) < 110.0);
+        let none = shoot(
+            &[mark(Brand::Claude, Some(PaceColor::BLUE), None)],
+            false,
+            2,
+        );
         assert!(luma(none.at(SIDE + GLYPH * 0.25, y)) > filled + 60.0);
         // A hair of use still shows as a nub.
-        let hair = shoot(&[mark(Brand::Claude, Heat::Fine, Some(1.0))], false, 2);
-        assert!(luma(hair.at(SIDE + 1.0, y)) < 90.0);
+        let hair = shoot(
+            &[mark(Brand::Claude, Some(PaceColor::BLUE), Some(1.0))],
+            false,
+            2,
+        );
+        assert!(luma(hair.at(SIDE + 1.0, y)) < 110.0);
         assert!(luma(hair.at(SIDE + GLYPH * 0.5, y)) > filled + 60.0);
     }
 
@@ -355,7 +383,7 @@ mod tests {
     fn every_icon_draws_inside_its_own_box() {
         let mut looks = Vec::new();
         for brand in Brand::ALL {
-            let shot = shoot(&[mark(brand, Heat::Fine, Some(50.0))], false, 2);
+            let shot = shoot(&[mark(brand, Some(PaceColor::BLUE), Some(50.0))], false, 2);
             let ink = shot.ink();
             let shape: Vec<_> = ink
                 .iter()
@@ -379,7 +407,7 @@ mod tests {
 
     #[test]
     fn the_icons_stand_side_by_side_in_order() {
-        let marks = Brand::ALL.map(|brand| mark(brand, Heat::Fine, Some(50.0)));
+        let marks = Brand::ALL.map(|brand| mark(brand, Some(PaceColor::BLUE), Some(50.0)));
         let shot = shoot(&marks, false, 2);
         let ink = shot.ink();
         for i in 0..3 {
@@ -428,8 +456,12 @@ mod tests {
                 "all fine",
                 marks(day((8.0, -24.0), (54.0, -6.0), (37.0, -18.0)), &[]),
             ),
-            ("codex warm (the real day)", marks(real, &forecasts)),
-            ("one hot", marks(hot, &[])),
+            ("codex ahead (the real day)", marks(real, &forecasts)),
+            ("one at limit", marks(hot, &[])),
+            (
+                "after reset",
+                marks(day((7.0, -42.0), (12.0, 10.1), (6.0, -60.0)), &[]),
+            ),
             ("one stale", marks(stale, &[])),
             ("only two providers", marks(two, &[])),
             (
@@ -437,11 +469,11 @@ mod tests {
                 marks(day((1.0, -30.0), (100.0, 40.0), (99.0, 3.0)), &[]),
             ),
             (
-                "hot, warm, dim",
+                "at limit, above pace, stale",
                 vec![
-                    mark(Brand::Claude, Heat::Hot, Some(88.0)),
-                    mark(Brand::Codex, Heat::Warm, Some(62.0)),
-                    mark(Brand::Antigravity, Heat::Dim, Some(37.0)),
+                    mark(Brand::Claude, Some(PaceColor::RED), Some(88.0)),
+                    mark(Brand::Codex, Some(PaceColor::ORANGE), Some(62.0)),
+                    mark(Brand::Antigravity, None, Some(37.0)),
                 ],
             ),
         ]

@@ -161,7 +161,8 @@ pub fn step(watch: &mut Watch, seen: &Seen) -> Outcome {
 /// Which switch fits, if any. Only one step down at a time, and back up at most
 /// to the user's own settings.
 fn wish(seen: &Seen, all: &Together) -> Option<Wish> {
-    if seen.active.is_some_and(Active::is_burn) {
+    // A burst just after reset isn't enough to suggest or switch modes.
+    if all.provisional || seen.active.is_some_and(Active::is_burn) {
         return None;
     }
     let home = modes::rank(seen.home)?;
@@ -308,6 +309,7 @@ mod tests {
         active: Option<Active>,
         auto: bool,
         warn: bool,
+        basis: Basis,
     }
 
     impl World {
@@ -319,6 +321,7 @@ mod tests {
                 active: None,
                 auto: false,
                 warn: false,
+                basis: Basis::Last24h,
             }
         }
 
@@ -379,7 +382,7 @@ mod tests {
                 provider: "codex".into(),
                 quota: QUOTA_WEEKLY.into(),
                 account: String::new(),
-                basis: Basis::Last24h,
+                basis: self.basis,
                 pct_per_day: rate,
                 hits_limit_at: (hours < 120.0)
                     .then(|| now.checked_add(SignedDuration::from_secs_f64(hours * 3600.0)))
@@ -418,6 +421,16 @@ mod tests {
         assert_eq!(suggested(&w.look(20, FAST)), None);
         assert_eq!(suggested(&w.look(9 + 360, FAST)), None);
         assert!(suggested(&w.look(11 + 360, FAST)).is_some());
+    }
+
+    #[test]
+    fn short_post_reset_samples_do_not_switch_modes() {
+        let mut w = World::new();
+        w.auto = true;
+        w.basis = Basis::WindowAverage;
+        for minutes in [0, 10, 20] {
+            assert_eq!(w.look_at(minutes, 77.0, 7.0), Outcome::default());
+        }
     }
 
     #[test]

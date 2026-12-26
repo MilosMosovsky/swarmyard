@@ -45,6 +45,25 @@ pub struct Forecast {
     pub recent: Vec<Option<f64>>,
 }
 
+impl Forecast {
+    /// For the combined outlook, a busy first hour after one reset should not
+    /// be projected onto every other plan. Use the day across that reset when
+    /// available. A short window on its own is only a provisional rate.
+    pub(crate) fn daily_pace(&self, used: f64) -> (f64, bool) {
+        if self.basis == Basis::WindowAverage {
+            if self.recent.len() == STEPS
+                && let Some(day) = self.recent.iter().copied().sum::<Option<f64>>()
+            {
+                return (day, false);
+            }
+            if used < self.pct_per_day * MIN_RECENT_SPAN.as_secs_f64() / DAY_SECS {
+                return (self.pct_per_day, true);
+            }
+        }
+        (self.pct_per_day, false)
+    }
+}
+
 /// Forecasts for the quotas in `status`, from the readings in `history` (any order).
 /// A quota without enough data has no entry.
 pub fn forecasts(status: &StatusResult, history: &[Reading]) -> Vec<Forecast> {

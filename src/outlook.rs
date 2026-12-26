@@ -25,6 +25,10 @@ const TINY: f64 = 1e-9;
 pub struct Together {
     /// Points above (+) or below (-) even use, averaged over the providers.
     pub ahead: f64,
+    /// Daily share of the combined quota, counting each plan equally.
+    pub pct_per_day: f64,
+    /// At least one plan has only a short sample or no measured rate.
+    pub provisional: bool,
     /// The first time when every provider is used up.
     pub gap: Option<Gap>,
     /// How long everything left lasts at today's rate of all providers, without
@@ -69,6 +73,7 @@ pub fn all_of(status: &StatusResult, forecasts: &[Forecast]) -> Option<Together>
     let mut tanks = Vec::new();
     let mut providers = Vec::new();
     let (mut ahead, mut measured) = (0.0, false);
+    let mut provisional = false;
     for p in status.providers.iter().filter(|p| p.state == "fresh") {
         let Some((q, a)) = week(p) else { continue };
         if !a.used_pct.is_finite() || !a.line_pct.is_finite() || a.resets_at <= status.now {
@@ -77,8 +82,10 @@ pub fn all_of(status: &StatusResult, forecasts: &[Forecast]) -> Option<Together>
         let rate = forecasts
             .iter()
             .find(|f| f.provider == p.provider && f.quota == q.quota && f.account == a.account)
-            .map(|f| f.pct_per_day);
+            .map(|f| f.daily_pace(a.used_pct));
         measured |= rate.is_some();
+        let (rate, early) = rate.unwrap_or((0.0, true));
+        provisional |= early;
         ahead += a.used_pct - a.line_pct;
         providers.push(product_name(&p.provider).to_string());
         let blocked_for = quota(p, QUOTA_FIVE_HOUR)
@@ -87,7 +94,7 @@ pub fn all_of(status: &StatusResult, forecasts: &[Forecast]) -> Option<Together>
             .map_or(0.0, |a| days(a.resets_at).max(0.0));
         tanks.push(Tank {
             left: (100.0 - a.used_pct).max(0.0),
-            rate: rate.unwrap_or(0.0).max(0.0),
+            rate: rate.max(0.0),
             refill_in: days(a.resets_at),
             blocked_for,
         });
@@ -113,6 +120,8 @@ pub fn all_of(status: &StatusResult, forecasts: &[Forecast]) -> Option<Together>
         .fold(f64::INFINITY, f64::min);
     Some(Together {
         ahead: ahead / tanks.len() as f64,
+        pct_per_day: rate / tanks.len() as f64,
+        provisional,
         hours_left: (rate > TINY).then_some(left / rate * 24.0),
         room: first_gap(faster).is_none(),
         next_reset: at(next_reset)?,
@@ -315,6 +324,29 @@ mod tests {
             ("codex", 9.0, 50.0, 72, 0.0),
         ]);
         assert_eq!(together(&s, &f).unwrap().hours_left, None);
+    }
+
+    #[test]
+    fn a_burst_after_reset_does_not_set_the_pace_for_every_plan() {
+        let (s, mut f) = world(&[
+            ("antigravity", 6.0, 68.0, 53, 4.5),
+            ("claude", 7.0, 49.0, 85, 7.0),
+            ("codex", 7.0, 1.3, 166, 77.0),
+        ]);
+        f[2].basis = Basis::WindowAverage;
+        f[2].recent = vec![None; 12];
+        f[2].recent[11] = Some(7.0);
+        let early = together(&s, &f).unwrap();
+        assert!(early.provisional);
+        assert!(early.gap.is_some());
+        assert_eq!(early.pct_per_day, 29.5);
+
+        f[2].recent[..11].fill(Some(0.5));
+        let full = together(&s, &f).unwrap();
+        assert!(!full.provisional);
+        assert_eq!(full.gap, None);
+        assert_eq!(full.pct_per_day, 8.0);
+        assert_eq!(f[2].pct_per_day, 77.0);
     }
 
     #[test]

@@ -81,7 +81,7 @@ def check_dock(context, view, card):
     handle.click()
     page.mouse.move(900, 0)
     page.wait_for_timeout(1050)
-    page.get_by_text("Collapse", exact=True).click()
+    page.get_by_role("button", name="Minimize all").click()
     live["groups"][0]["agents"][0]["state"] = "done"
     live["card"] = card
     page.evaluate("data => accept(data)", live)
@@ -93,6 +93,21 @@ def check_dock(context, view, card):
     live["card"] = dict(card, card_style="bubble")
     page.evaluate("data => accept(data)", live)
     expect(handle).to_have_count(0)
+    page.locator(".pill").click()
+    expect(page.locator(".step-mark.done")).to_have_count(1)
+    expect(page.locator(".step-mark.running circle")).to_have_count(18)
+    expect(page.locator(".tier").first).to_have_text("Frontier")
+    expect(page.locator(".effort").first).to_have_text("High effort")
+    assert page.locator(".agent").evaluate_all('''rows => {
+        const center = node => node.getBoundingClientRect().top + node.offsetHeight / 2;
+        return rows.every(row => Math.abs(center(row) - center(row.querySelector(".step-mark"))) < 1);
+    }''')
+    page.get_by_role("button", name="Minimize all").click()
+    live["groups"][0]["agents"][1]["state"] = "done"
+    page.evaluate("data => accept(data)", live)
+    expect(page.locator(".pill")).to_contain_text("1 working")
+    page.locator(".pill").click()
+    expect(page.locator(".step-mark.done")).to_have_count(2)
     page.close()
 
 

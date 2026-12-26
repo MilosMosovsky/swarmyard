@@ -4,9 +4,10 @@ const dwell = 5000;
 const farewell = 8000;
 // Long enough to come back after slipping off the edge.
 const grace = 300;
-const reduce = matchMedia('(prefers-reduced-motion: reduce)');
 let entries = new Map();
 let expandedUntil = 0;
+// Explicitly minimized cards stay compact across updates until clicked or idle.
+let minimized = false;
 // A dock never expands because an agent started or changed state.
 let dock = false;
 let hoverEnabled = false;
@@ -30,6 +31,7 @@ function setCard(card) {
   const hover = !!card?.dock_hover;
   if (side === (document.body.dataset.dock || '') && hover === hoverEnabled) return;
   resetDock();
+  minimized = false;
   expandedUntil = 0;
   dock = !!side;
   hoverEnabled = hover;
@@ -91,7 +93,7 @@ function accept(data) {
         const before = old?.item.agents.find(a => a.id === agent.id);
         return !before || (before.state === 'running' && agent.state !== 'running');
       });
-      if (started || moved) expandedUntil = time + dwell;
+      if (!minimized && (started || moved)) expandedUntil = time + dwell;
     } else if (item.state === 'failed' || item.agents.some(a => a.state === 'failed')) {
       // Opens once, then waits as a pill: a failure must not go unseen.
       if (entry.expires !== Infinity) expandedUntil = time + farewell;
@@ -300,8 +302,8 @@ function noticeWords(notice) {
   const from = Date.parse(gap?.from);
   const until = Date.parse(gap?.until);
   const runsOut = verb => finite(from) && finite(until)
-    ? ['At this rate all your plans ' + verb + ' ', strong(when(from)), ', ',
-      strong(inHours(until - from) + ' before the first reset.', 'warm')]
+    ? ['At this rate all your plans ' + verb + ' ', strong(usageTime(from)),
+      '. First plan back ', strong(calendarTime(until)), '.']
     : ['A lighter mode can help your plans last until the next reset.'];
   const save = wish?.why === 'save';
   const to = modeName(wish?.to || notice.to);
@@ -316,9 +318,8 @@ function noticeWords(notice) {
   const { name, stand } = notice;
   const limit = Date.parse(notice.limit_at);
   const reset = Date.parse(notice.resets_at);
-  const resets = reset > now ? [' Resets in ', strong(inHours(reset - now) + '.')] : [];
-  if (stand === 'lasts') return [name + ' lasts again', reset > now
-    ? ['It should last until the reset in ', strong(inHours(reset - now) + '.', 'fine')] : ['It should last until the reset.']];
+  const resets = reset > now ? [' ', strong(resetDescription(reset)), '.'] : [];
+  if (stand === 'lasts') return [name + ' is back on track', ['It should last until reset.', ...resets]];
   if (stand === 'at_limit') return [name + ' is at its limit', ['Nothing is left for now.', ...resets]];
   return [name + ' is likely to run out', [...limit > now
     ? ['Limit likely ', strong(when(limit) + ', in ' + inHours(limit - now) + '.', 'warm')] : ['Usage is faster than the plan allows.'], ...resets]];
@@ -355,17 +356,12 @@ function shortTime(time) {
   return weekday.format(time) + ' ' + clock.format(time);
 }
 
-function burnSection(left, alone) {
+function burnSection(left) {
   const body = group('setup', el('p', '', burnText));
   if (noticeError && !notices.length) body.append(failure(noticeError));
   body.append(group('buttons', choice('primary', 'Add 1 hour', () => changeBurn('extend_burn')),
     choice('secondary', 'Turn off', () => changeBurn('end_mode'))));
-  const collapse = alone && closeAction(() => {
-    clearTimeout(hoverTimer);
-    expandedUntil = 0;
-    present(pill([], left));
-  }, 'Collapse Burn timer');
-  const section = nudge('Burn ends ' + shortTime(now + left), body, collapse);
+  const section = nudge('Burn ends ' + shortTime(now + left), body);
   section.querySelector('h2').title = inHours(left) + ' left';
   return section;
 }
@@ -399,19 +395,39 @@ function refresh() {
   const expanded = useDock ? pinned || peek : (visible.length || burn) && (hovering || time < expandedUntil);
   if (!useDock && !hovering && expandedUntil > time) until = Math.min(until, expandedUntil);
   if (!hovering && finite(until)) deadline = setTimeout(refresh, until - time);
-  if (!visible.length && !burn && !notice) {
+  const pendingNotice = setup || notice || offer;
+  if (!visible.length && !burn && !pendingNotice) {
     hovering = false;
     expandedUntil = 0;
+    minimized = false;
+    return present(null);
+  }
+  if (minimized) {
+    if (pendingNotice) {
+      const review = action('face pill', useDock ? pinDock : expand);
+      review.setAttribute('aria-expanded', 'false');
+      review.append(el('span', 'mark'), 'Review update', icon('up'));
+      return present(review);
+    }
+    return present(useDock ? dockHandle(visible, burn) : pill(visible, burn));
   }
   // What asks stays until it is answered; folded work is one line below it.
   const asks = setup ? setupSection() : notice ? noticeSection(notice) : offer ? offerSection() : null;
-  const burns = burn ? [burnSection(burn, !asks && !visible.length)] : [];
+  const burns = burn ? [burnSection(burn)] : [];
   present(asks ? sheet(visible, !expanded, asks, ...burns)
-    : !visible.length && !burn ? null : expanded ? sheet(visible, false, ...burns)
+    : expanded ? sheet(visible, false, ...burns)
     : useDock ? dockHandle(visible, burn) : pill(visible, burn));
 }
 
+function minimize() {
+  resetDock();
+  expandedUntil = 0;
+  minimized = true;
+  refresh();
+}
+
 function expand() {
+  minimized = false;
   clearTimeout(hoverTimer);
   expandedUntil = Date.now() + dwell;
   refresh();
@@ -423,7 +439,7 @@ const pointed = () => bridge.core.invoke('live_pointed').catch(() => false);
 // last saw it. Only the system knows, or the card would open and close forever.
 let asking = false;
 async function arrive() {
-  if (hovering || asking) return;
+  if (minimized || hovering || asking) return;
   const epoch = pointerEpoch;
   asking = true;
   const here = await pointed();
@@ -513,6 +529,7 @@ function levelCounts(items) {
 }
 
 function pinDock() {
+  minimized = false;
   clearTimeout(hoverTimer);
   clearTimeout(tuckTimer);
   pinned = true;
@@ -585,15 +602,20 @@ function agentRow(item, agent, open) {
   const row = action('agent', open);
   const { provider, model, effort, state, level } = agent;
   const [symbol, tone, name] = stepStates[state];
-  const badge = el('span', 'badge ' + state + ' ' + tone);
-  if (state !== 'running') badge.append(icon(state === 'failed' ? 'you' : symbol));
+  const badge = stepMark(state, symbol);
+  badge.classList.add(tone);
   const logo = providers.includes(provider) ? providerLogo(provider) : el('span', 'mark');
   const task = agent.title?.trim() || 'Agent';
   const called = model || label(provider);
   const hard = effort ? label(effort) + ' effort' : '';
   const using = group('model', logo, el('strong', '', called));
   const status = el('span', 'state ' + state + ' ' + tone, name);
-  if (hard) using.append(el('span', '', hard));
+  if (roles[level]) {
+    const tier = el('span', 'tier');
+    tier.append(strength(level), roles[level]);
+    using.append(tier);
+  }
+  if (hard) using.append(el('span', 'effort', hard));
   const start = Date.parse(agent.started_at);
   const end = Date.parse(agent.finished_at || item.finished_at);
   if (finite(start) && (finite(end) || state === 'running')) {
@@ -678,8 +700,14 @@ function sheet(entries, folded, ...before) {
     projects.get(project).push({ entry, limit: limits[i] });
   });
   const finished = entries.length === 1 && !isOpen(entries[0].item) ? entries[0].item : null;
-  return group('face sheet', ...before, ...[...projects.values()].map(tasks => sectionFor(tasks, folded)),
+  const panel = group('face sheet', ...before, ...[...projects.values()].map(tasks => sectionFor(tasks, folded)),
     ...(folded || !entries.length ? [] : [footer(finished)]));
+  const minimizeAll = action('minimize', minimize);
+  minimizeAll.title = 'Minimize all';
+  minimizeAll.setAttribute('aria-label', minimizeAll.title);
+  minimizeAll.append(icon('remove'), minimizeAll.title);
+  panel.querySelector('header').append(minimizeAll);
+  return panel;
 }
 
 // Keep the window in place while the dialog is open, even if a run ends.
@@ -709,13 +737,7 @@ function footer(finished) {
     line.classList.add('result');
     line.append(choice('primary', kind === 'swarm' ? 'View swarm' : 'Open Swarmyard', () => invoke('live_open', { id, kind })));
   } else if (!dock) line.append(el('span', '', 'Drag to move'));
-  if (dock) {
-    if (!pinned) line.append(choice('link', 'Pin open', pinDock));
-    line.append(choice('link', 'Collapse', () => {
-      resetDock();
-      refresh();
-    }));
-  }
+  if (dock && !pinned) line.append(choice('link', 'Pin open', pinDock));
   if (!dock || !finished) line.append(choice('link', 'Turn off card', turnOff));
   return line;
 }
@@ -760,14 +782,6 @@ async function resize(width, height) {
   if (width === size.width && height === size.height) return;
   size = { width, height };
   await invoke('live_resize', size);
-}
-
-function motion(node, from, to, duration) {
-  if (reduce.matches) return;
-  const animation = node.animate([from, to], {
-    duration, easing: 'cubic-bezier(.2,.7,.25,1)', fill: to.opacity === 0 ? 'forwards' : 'none',
-  });
-  return animation.finished.catch(() => {});
 }
 
 async function change(face) {

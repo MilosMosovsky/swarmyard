@@ -2,8 +2,8 @@
 //!
 //! `Tray` is the only owner of that state. It changes on the main thread only.
 //!
-//! The item shows one icon per provider, coloured by how likely the provider is
-//! to run out (`summary` decides, `menubar` draws), or the Swarmyard mark when
+//! The item shows one icon per provider, coloured like its primary usage bar
+//! (`summary` decides, `menubar` draws), or the Swarmyard mark when
 //! there is nothing to show.
 //!
 //! The icon has no menu. macOS opens an attached menu by itself, on any button,
