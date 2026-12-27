@@ -32,6 +32,9 @@ const ENV: [&str; 6] = ["PATH", "HOME", "USER", "LANG", "TMPDIR", "GROK_HOME"];
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LINE: u64 = 256 * 1024;
 const MAX_OUTPUT: u64 = 1024 * 1024;
+pub(crate) const AUTH_INFO: &str = "_x.ai/auth/info";
+// Failed readings persist their message, including in the store's newer_err.
+const SIGNED_IN: &str = "Grok is signed in. ";
 const METHOD_NOT_FOUND: i64 = -32601;
 const WEEK: SignedDuration = SignedDuration::from_hours(7 * 24);
 const MONTH: SignedDuration = SignedDuration::from_hours(30 * 24);
@@ -53,8 +56,12 @@ enum GrokError {
     Refused,
     #[error("this grok version has no usage query that Swarmyard knows")]
     Unsupported,
-    #[error("Sign in to a personal plan in the Grok CLI to see usage")]
+    #[error("Grok is not signed in. Sign in to a personal plan in the Grok CLI to see usage")]
     Account,
+    #[error("Grok is managed by your team. Its quota cannot be read")]
+    Team,
+    #[error("Swarmyard cannot run Grok with an API key. Sign in to a subscription in the Grok CLI")]
+    ApiKey,
     #[error("grok sent an answer that Swarmyard cannot read")]
     Malformed,
     #[error("Grok has not reported usage for this period yet")]
@@ -101,24 +108,30 @@ impl GrokReader {
             plan: String::new(),
             newer_err: String::new(),
         };
-        match self.ask(now).await {
+        let mut signed_in = false;
+        match self.ask(now, &mut signed_in).await {
             Ok(usage) => {
                 out.status = ReadingStatus::Ok;
                 out.windows = vec![usage.window];
                 out.plan = usage.plan;
             }
             Err(e) => {
-                if e == GrokError::Missing {
+                // Unavailable also prevents the store from using a previous
+                // subscription reading for an account now billed by API key.
+                if matches!(e, GrokError::Missing | GrokError::ApiKey) {
                     out.status = ReadingStatus::Unavailable;
                 }
-                out.err = e.to_string();
+                if signed_in {
+                    out.err.push_str(SIGNED_IN);
+                }
+                out.err.push_str(&e.to_string());
             }
         }
         out
     }
 
     /// One Grok process for all questions, gone when this returns or is dropped.
-    async fn ask(&self, now: Timestamp) -> Result<Usage, GrokError> {
+    async fn ask(&self, now: Timestamp, signed_in: &mut bool) -> Result<Usage, GrokError> {
         let mut cmd = (self.command)();
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -141,7 +154,13 @@ impl GrokReader {
             last_id: 0,
         };
 
-        let answer = tokio::time::timeout(self.timeout, rpc.usage(now)).await;
+        let answer = tokio::time::timeout(self.timeout, async {
+            rpc.call("initialize", initialize_params()).await?;
+            account(&rpc.call(AUTH_INFO, json!({})).await?)?;
+            *signed_in = true;
+            rpc.usage(now).await
+        })
+        .await;
 
         drop(rpc);
         drop(group);
@@ -222,14 +241,7 @@ pub(crate) fn initialize_params() -> Value {
 }
 
 impl Rpc {
-    /// Who is signed in comes first: nothing about billing is asked for an
-    /// account that is not accepted.
     async fn usage(&mut self, now: Timestamp) -> Result<Usage, GrokError> {
-        self.call("initialize", initialize_params()).await?;
-        let auth: AuthInfo = parse(self.call("_x.ai/auth/info", json!({})).await?)?;
-        if !auth.is_individual_plan() {
-            return Err(GrokError::Account);
-        }
         match self.call("_x.ai/billing", json!({})).await {
             Ok(result) => parse::<Billing>(result)?.usage(now),
             Err(GrokError::Unsupported) => {
@@ -292,21 +304,37 @@ fn parse<T: DeserializeOwned>(result: Value) -> Result<T, GrokError> {
     serde_json::from_value(result).map_err(|_| GrokError::Malformed)
 }
 
-/// Only what decides about the account; the rest of the answer is personal.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AuthInfo {
-    method_id: Option<String>,
-    principal_type: Option<String>,
-    team_name: Option<String>,
+/// Check the method first, even when the principal also belongs to a team.
+fn account(info: &Value) -> Result<(), GrokError> {
+    match info["methodId"].as_str() {
+        Some("xai.api_key") => return Err(GrokError::ApiKey),
+        Some("cached_token") => {}
+        _ => return Err(GrokError::Account),
+    }
+    match info["principalType"].as_str() {
+        Some("User") if info["teamName"].is_null() => Ok(()),
+        Some("Team" | "User") => Err(GrokError::Team),
+        _ => Err(GrokError::Account),
+    }
 }
 
-impl AuthInfo {
-    fn is_individual_plan(&self) -> bool {
-        self.method_id.as_deref() == Some("cached_token")
-            && self.principal_type.as_deref() == Some("User")
-            && self.team_name.is_none()
+/// A team can run a named task even though it has no personal usage window.
+pub(crate) fn check_worker_account(info: &Value) -> Result<(), String> {
+    match account(info) {
+        Ok(()) | Err(GrokError::Team) => Ok(()),
+        Err(e) => Err(e.to_string()),
     }
+}
+
+pub(crate) fn signed_in(reading: &Reading) -> bool {
+    let err = if !reading.newer_err.is_empty() {
+        &reading.newer_err
+    } else if reading.status == ReadingStatus::Ok {
+        return true;
+    } else {
+        &reading.err
+    };
+    err.starts_with(SIGNED_IN) || err == &GrokError::Team.to_string()
 }
 
 struct Usage {
@@ -559,7 +587,12 @@ done
 
     fn assert_fails(reading: &Reading, error: GrokError) {
         assert_eq!(reading.status, ReadingStatus::Failed);
-        assert_eq!(reading.err, error.to_string());
+        let message = if matches!(error, GrokError::Team | GrokError::Account) {
+            error.to_string()
+        } else {
+            format!("{SIGNED_IN}{error}")
+        };
+        assert_eq!(reading.err, message);
         assert!(reading.windows.is_empty() && reading.plan.is_empty());
     }
 
@@ -647,7 +680,16 @@ done
         };
         let (r, methods) = read(replies).await;
         assert_fails(&r, GrokError::Refused);
+        assert!(super::signed_in(&r));
         assert_eq!(methods, BILLING_PATH);
+
+        let (r, _) = read(Replies {
+            auth: refusal(2, -32603),
+            ..good()
+        })
+        .await;
+        assert!(!super::signed_in(&r));
+        assert_eq!(r.err, GrokError::Refused.to_string());
 
         let replies = Replies {
             billing: refusal(3, METHOD_NOT_FOUND),
@@ -660,21 +702,29 @@ done
 
     #[tokio::test]
     async fn only_an_individual_plan_is_asked_about_billing() {
-        for (field, value) in [
-            ("methodId", json!("xai.api_key")),
-            ("methodId", Value::Null),
-            ("principalType", json!("Team")),
-            ("principalType", Value::Null),
-            ("teamName", json!("Example Team")),
+        for (field, value, error) in [
+            ("methodId", json!("xai.api_key"), GrokError::ApiKey),
+            ("methodId", Value::Null, GrokError::Account),
+            ("principalType", json!("Team"), GrokError::Team),
+            ("principalType", Value::Null, GrokError::Account),
+            ("teamName", json!("Example Team"), GrokError::Team),
         ] {
             let mut auth = signed_in();
             auth[field] = value;
+            let team = error == GrokError::Team;
+            assert_eq!(check_worker_account(&auth).is_ok(), team);
             let replies = Replies {
                 auth: answer(2, auth),
                 ..good()
             };
             let (r, methods) = read(replies).await;
-            assert_fails(&r, GrokError::Account);
+            assert_eq!(super::signed_in(&r), team);
+            if error == GrokError::ApiKey {
+                assert_eq!(r.status, ReadingStatus::Unavailable);
+                assert!(r.err.contains("API key"));
+            } else {
+                assert_fails(&r, error);
+            }
             assert_eq!(methods, ["initialize", "_x.ai/auth/info"]);
         }
     }

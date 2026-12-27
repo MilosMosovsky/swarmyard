@@ -1,11 +1,10 @@
 # add_provider copies the selected provider into the user's settings.
-# Confirm the models, levels and efforts with the maintainer before enabling support.
 
 providers:
   grok: {}
 
 models:
-  grok-4-7: {name: Grok 4.7, provider: grok, cli_model_id: grok-4.7, efforts: [low, medium, high, xhigh], quotas: [weekly]}
+  grok-4-7: {name: Grok 4.7, provider: grok, cli_model_id: grok-4.7}
 
 levels:
   standard:

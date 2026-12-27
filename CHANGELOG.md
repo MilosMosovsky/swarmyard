@@ -5,7 +5,9 @@
 ### Added
 
 - Mac setup groups installed coding tools under **Main** and **Also found**. Check the providers you want to use.
-- **Config → Providers** and `swarmyard status` show the state of each tool found. Grok, OpenCode, Cursor, Copilot and Kimi are listed as **Found, not supported yet**. Swarmyard doesn’t run them.
+- **Config → Providers** and `swarmyard status` show the state of each tool found. OpenCode, Cursor, Copilot and Kimi are listed as **Found, not supported yet**. Swarmyard doesn’t run them.
+- **Grok as a backup for Claude, Codex and Gemini.** Sign in with Grok CLI 1.0.116 or later, then add it in setup, in the popup or with `config_change`. xAI receives prompts and project files for Grok tasks. Grok supports plans, one-off agents and swarms, including edits. Run `swarmyard sync` to refresh your agents’ instructions.
+- Enabled Grok usage counts toward the combined access forecast. Without a readable quota Grok works by name only. API-key accounts are blocked. You can still monitor usage without adding Grok.
 
 ### Compatibility
 
@@ -16,7 +18,7 @@
 ### Added
 
 - **Grok usage** in the macOS menu bar, **Usage** and `swarmyard status`. Sign in to a personal plan in the Grok CLI to see usage, a forecast and the exact local reset time.
-- Turn monitoring off under **Config → App settings → Monitor Grok usage**. Grok receives no tasks and its quota stays out of the combined access forecast and automatic mode changes.
+- Turn monitoring off under **Config → App settings → Monitor Grok usage**. In 0.3.5, Grok was available for monitoring only, outside the combined access forecast and automatic mode changes.
 
 ## 0.3.4
 

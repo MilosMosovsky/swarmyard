@@ -122,6 +122,8 @@ impl CliEnv {
             Arc::clone(&cx) as Arc<dyn ProviderReader>,
         );
         readers.insert(agy.name().to_string(), agy);
+        let grok = Arc::new(crate::provider::grok::GrokReader::new());
+        readers.insert(grok.name().to_string(), grok);
 
         Self {
             config_path: PathBuf::new(),
@@ -478,7 +480,7 @@ const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "exec",
-        summary: "run a Claude, Codex or agy worker with mailbox access",
+        summary: "run a Claude, Codex, agy or added Grok worker with mailbox access",
         run: exec::run,
     },
     CommandDef {

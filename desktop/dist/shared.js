@@ -152,8 +152,7 @@ function toolState(tool) {
 }
 
 function providerLogo(name, tinted = false) {
-  // Only the coding apps that host Swarmyard have a bundled icon.
-  if (!providerFact(name)?.host) {
+  if (!providers.includes(name)) {
     const letter = el('span', 'logo initial', label(name).slice(0, 1));
     letter.setAttribute('aria-hidden', 'true');
     return letter;

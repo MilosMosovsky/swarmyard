@@ -35,11 +35,13 @@ Call `agent_run` directly for one question or one bounded job, such as classifyi
 
 For a subagent you start yourself, `agent_pick` returns the model, CLI model ID, effort and wrapper, and counts as a `plan` call. If you omit `project`, Swarmyard checks model requests and reminders against the session where the user last spoke in that CLI. For several agents, call `plan` once with all steps or start a swarm.
 
+If `agent_pick` returns Grok, call `plan` with `run: true` to get a step token. Use the assignment from that plan when you [dispatch the step](#planning-your-own-subagents).
+
 Both `agent_pick` and `agent_run` take these optional fields:
 
 | Field | Meaning |
 |---|---|
-| `model` | `auto` (default) picks by task and quota; `best` means the same. `cheapest` picks from the light level. `claude`, `codex` or `gemini` limit the pick to that provider. A model name or CLI ID picks that model. A model marked `on_request` needs the user's word. |
+| `model` | `auto` (default) picks by task and quota; `best` means the same. `cheapest` picks from the light level. `claude`, `codex`, `gemini` or `grok` limit the pick to that provider. Grok works only after you add it. A model name or CLI ID picks that model. A model marked `on_request` needs the user's word. |
 | `kind` | Optional task kind from the config. Without it, `low` tasks count as `triage` and others as `research`; with `edits`, as `mechanical` and `implementation`. A kind the config lacks becomes `research`. For `image`, a provider pick or `cheapest` can only select a model listed for images. |
 | `difficulty` | `low`, `medium` (default) or `ultrahard`. Defaults to `low` with `cheapest`. |
 | `effort` | Only when `model` names one model. |
@@ -100,6 +102,7 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard prompt <claude\|codex\|agy>` | Prompt hook that notices when you ask for a swarm |
 | `swarmyard guard [claude\|codex\|agy]` | `PreToolUse` hook blocking subagent spawns before `plan` |
 | `swarmyard exec [--no-mcp] -- <claude\|codex\|agy> [options]` | Run a worker with mailbox env and stdin token + prompt. It gets [your MCP servers](#mcp-servers-of-a-worker) unless you add `--no-mcp`. `swarmyard exec --help` lists the options each CLI takes |
+| `swarmyard exec -- grok [--effort <effort>] [--edits]` | Run an assigned Grok step after adding Grok. Read the token and prompt from stdin and print the answer as text. No other worker options are accepted. |
 | `swarmyard install [--home DIR] [--db PATH] [--dry-run]` | Install dispatch instructions, skills, hooks, and Codex trust |
 | `swarmyard sync [--check] [--json] [--only claude\|codex\|agy] [--dry-run]` | Check or update every CLI's Swarmyard setup |
 | `swarmyard uninstall [--home DIR] [--db PATH] [--dry-run] [--reset-instructions]` | Remove Swarmyard from CLI files, optionally resetting global instructions to their saved originals |
@@ -127,30 +130,34 @@ The `status` tool and `swarmyard status --json` show the starred provider in `pr
 | update needed | `update_needed` | Install version `min_version` or later |
 | found, not supported yet | `not_supported` | Swarmyard found the command but won’t start it |
 
-Only Codex currently reports when you sign out. Claude Code and Antigravity can still show as ready after you sign out.
+Grok requires a signed-in reading before setup offers it. Codex reports when you sign out. Claude Code and Antigravity can still show as ready after you sign out.
 
-Grok, OpenCode, Cursor, Copilot and Kimi are not supported yet. The `tools` array in `swarmyard status --json` lists each tool’s `provider`, `product`, `company`, `rank` (`main`, `backup` or `local`), `path` and `state`. MCP `status` omits this array.
+Grok CLI 1.0.116 or later can back up Claude, Codex and Gemini after you add it in setup, in the popup or with [`config_change`](configuration.md#providers). xAI receives prompts and project files for its tasks. Use `model: "grok"` for a provider request in `plan`, `agent_pick`, `agent_run` or `swarm_start`. Automatic work requires a readable quota. A team account can work by name only. API-key accounts cannot take tasks. Grok cannot make images.
+
+OpenCode, Cursor, Copilot and Kimi are not supported yet. The `tools` array in `swarmyard status --json` lists each tool’s `provider`, `product`, `company`, `rank` (`main`, `backup` or `local`), `path` and `state`. MCP `status` omits this array.
 
 ## Planning your own subagents
 
 An agent that starts its own subagents does not need a swarm. It asks `plan` which model to use for each, and the agents share a mailbox:
 
 1. **Plan**: call `plan` once with all steps and `run: true`. `project`, `name` and a `title` for each step are required: you see them in the live card. Then call `join` with the returned `coordinator_token`.
-2. **Dispatch**: Start each step using its returned `model`, `cli_model_id`, `effort`, and `wrapper` (`claude-agent`, `codex-wrapper`, or `agy-wrapper`). Put this header on line 1 of the step prompt:
+2. **Dispatch**: Start each step using its returned `model`, `cli_model_id`, `effort`, and `wrapper` (`claude-agent`, `codex-wrapper`, `agy-wrapper` or `grok-wrapper`). Put this header on line 1 of the step prompt:
    ```text
    [swarmyard run=<run_id> step=<n> token=<step_token>] First call the swarmyard join tool with this token.
    ```
-   For CLI workers (`swarmyard exec -- <claude|codex|agy> [options]`), send the step token on line 1 of stdin followed by the prompt. Claude and Antigravity workers answer with one JSON object, as with `--output-format json`.
+   For CLI workers (`swarmyard exec -- <claude|codex|agy|grok> [options]`), send the step token on line 1 of stdin followed by the prompt. Claude and Antigravity workers answer with one JSON object, as with `--output-format json`.
+   For `grok-wrapper`, run `swarmyard exec -- grok [--effort <effort>] [--edits]` from the step’s worktree. The token selects the model and supplies the planned effort if omitted. Pass `--edits` only for an editing step. The answer is plain text.
    <a id="mcp-servers-of-a-worker"></a>
-   **MCP servers of a worker.** A worker started with `swarmyard exec`, or by a swarm, starts as you set up its CLI: your MCP servers, settings, hooks, sandbox and permission mode. Options you pass, such as `--permission-mode` or `-s`, may narrow that, never widen it: `auto`, `bypassPermissions`, `danger-full-access` and a rule that allows every command are refused. Nobody is there to answer, so a call that would have to ask is refused:
+   **MCP servers of a worker.** A Claude, Codex or Antigravity worker starts as you set up its CLI: your MCP servers, settings, hooks, sandbox and permission mode. Options you pass, such as `--permission-mode` or `-s`, may narrow that, never widen it: `auto`, `bypassPermissions`, `danger-full-access` and a rule that allows every command are refused. Nobody is there to answer, so a call that would have to ask is refused:
 
    | CLI | What counts |
    |---|---|
    | Claude Code | Your permission mode and your rules for MCP tools. In `auto` mode Claude decides by itself. Servers from plugins and claude.ai connectors are included. |
    | Codex | Your `config.toml`: its sandbox, approvals, servers and hooks. |
    | Antigravity | Your `permissions` rules. A call that would have to ask ends the run, and `exec` reports a failure if there is no answer. |
+   | Grok | Swarmyard supplies a private mailbox server. The sandbox is `read-only` by default and `workspace` with `--edits`. See [sandbox limits](../SECURITY.md). |
 
-   A server can act outside your computer: it can send a message or place an order if your settings let it. `--no-mcp` leaves only Swarmyard's own. Workers of a [swarm](swarms.md) get your servers too.
+   A server can act outside your computer: it can send a message or place an order if your settings let it. `--no-mcp` leaves only Swarmyard's own. Claude, Codex and Antigravity workers of a [swarm](swarms.md) get your servers too.
 3. **Coordinate**: Agents exchange findings with `post` and `inbox`. Unread messages are also delivered at tool boundaries as `<swarmyard-messages>` blocks.
 4. **Close**: Call `run_close` with `coordinator_token` at the end and inspect the returned `unread` counts.
 

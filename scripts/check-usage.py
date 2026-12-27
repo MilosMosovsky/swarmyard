@@ -74,6 +74,22 @@ def check_grok(context, snapshot):
     expect(page.get_by_text("Monitor Grok usage", exact=True)).to_be_visible()
     page.close()
 
+    status["providers"][-1]["monitor_only"] = False
+    snapshot["config"].pop("monitor_grok")
+    snapshot["together"]["providers"].append("Grok")
+    page = pictures["page_for"](context, "index.html", {"snapshot": snapshot})
+    row = page.locator('[data-key="provider-grok"]')
+    row.hover()
+    expect(row).not_to_contain_text("Monitor only")
+    expect(page.locator(".usage-hero")).to_contain_text("3 plans should last until reset")
+    page.locator('[data-key="priority-provider"]').click()
+    expect(page.get_by_role("dialog")).to_contain_text("Grok")
+    page.keyboard.press("Escape")
+    page.locator("#config").click()
+    page.locator('[data-key="settings"]').click()
+    expect(page.get_by_text("Monitor Grok usage", exact=True)).to_have_count(0)
+    page.close()
+
 
 def check(context, snapshot):
     status = snapshot["status"]

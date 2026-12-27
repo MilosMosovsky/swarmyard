@@ -258,7 +258,12 @@ pub fn ensure_named<'a>(
     };
     let mut said: Option<Vec<Stored>> = None;
     // An unknown model gets its own error later, with the names that exist.
-    for (id, _) in asked.filter_map(|model| cfg.model_called(model)) {
+    for id in asked.filter_map(|model| {
+        if let Some(provider) = cfg.backup_called(model) {
+            return cfg.providers.contains_key(&provider).then_some(provider);
+        }
+        cfg.model_called(model).map(|(id, _)| id.clone())
+    }) {
         let said = said.get_or_insert_with(|| {
             let (Some(dir), Some(host)) = (state_dir, host) else {
                 return Vec::new();
@@ -271,7 +276,7 @@ pub fn ensure_named<'a>(
             of_host.retain(|s| near(s) || Some(s.spoke_ms) == last);
             of_host
         });
-        require_mention(id, said.iter())?;
+        require_mention(&id, said.iter())?;
     }
     Ok(())
 }

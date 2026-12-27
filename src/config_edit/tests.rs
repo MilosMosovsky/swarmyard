@@ -2010,7 +2010,6 @@ const ADD_GROK: &str = r#"{"op":"add_provider","provider":"grok"}"#;
 
 #[test]
 fn adding_a_provider_keeps_what_the_user_wrote_and_one_undo_takes_it_back() {
-    let _grok = providers::test_support::support("grok");
     let f = fixture(OWN_LEVELS);
     let before = f.cfg();
     let text = f.edit(ADD_GROK).unwrap();
@@ -2042,7 +2041,6 @@ fn adding_a_provider_keeps_what_the_user_wrote_and_one_undo_takes_it_back() {
 
 #[test]
 fn a_provider_is_added_to_a_file_of_any_form() {
-    let _grok = providers::test_support::support("grok");
     for text in [BLOCK, FLOW, MINIMAL, DEFAULT_YAML] {
         let f = fixture(text);
         let new = f.edit(ADD_GROK).unwrap();
@@ -2067,7 +2065,6 @@ fn a_provider_is_added_to_a_file_of_any_form() {
 
 #[test]
 fn adding_a_provider_that_is_off_only_switches_it_on() {
-    let _grok = providers::test_support::support("grok");
     let f = fixture(OWN_LEVELS);
     f.edit(ADD_GROK).unwrap();
     f.edit(r#"{"op":"remove_model","model":"grok-4-7"}"#)
@@ -2103,17 +2100,16 @@ fn only_a_supported_provider_can_be_added() {
     assert!(!can_undo(&f.path));
 
     // A file from a newer version has it already, and this one still cannot run it.
-    let newer = OWN_LEVELS.replace("  codex: {}\n", "  codex: {}\n  grok: {}\n");
+    let newer = OWN_LEVELS.replace("  codex: {}\n", "  codex: {}\n  opencode: {}\n");
     let f = fixture(&newer);
     assert!(
-        f.edit(ADD_GROK)
+        f.edit(r#"{"op":"add_provider","provider":"opencode"}"#)
             .unwrap_err()
-            .contains("cannot run Grok yet")
+            .contains("cannot run OpenCode yet")
     );
     assert_eq!(f.text(), newer);
 
     // Its model has a name that the user gave to another one: nothing is half done.
-    let _grok = providers::test_support::support("grok");
     let taken = OWN_LEVELS
         .replace("  sol: {name", "  grok-4-7: {name")
         .replace("model: sol,", "model: grok-4-7,");
@@ -2124,7 +2120,6 @@ fn only_a_supported_provider_can_be_added() {
 
 #[test]
 fn an_added_provider_is_refused_as_advisor_and_chooser() {
-    let _grok = providers::test_support::support("grok");
     let f = fixture(OWN_LEVELS);
     let text = f.edit(ADD_GROK).unwrap();
     for (edit, says) in [

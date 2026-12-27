@@ -86,26 +86,28 @@ pub(crate) const ANTIGRAVITY: Provider = Provider {
     can_edit: false,
 };
 
+pub(crate) const GROK: Provider = Provider {
+    name: "grok",
+    product: "Grok",
+    company: "xAI",
+    origin: "xai",
+    program: "grok",
+    min_version: Some("1.0.116"),
+    rank: Rank::Backup,
+    default_quota: Some(QUOTA_WEEKLY),
+    extra_quotas: &[],
+    reserve: 0.0,
+    efforts: &["low", "medium", "high", "xhigh"],
+    wrapper: "grok-wrapper",
+    supported: true,
+    can_edit: true,
+};
+
 pub const PROVIDERS: &[Provider] = &[
     CLAUDE,
     CODEX,
     ANTIGRAVITY,
-    Provider {
-        name: "grok",
-        product: "Grok",
-        company: "xAI",
-        origin: "xai",
-        program: "grok",
-        min_version: None,
-        rank: Rank::Backup,
-        default_quota: Some(QUOTA_WEEKLY),
-        extra_quotas: &[],
-        reserve: 0.0,
-        efforts: KNOWN_EFFORTS,
-        wrapper: "grok-wrapper",
-        supported: false,
-        can_edit: true,
-    },
+    GROK,
     Provider {
         name: "opencode",
         product: "OpenCode",
@@ -173,7 +175,7 @@ pub const PROVIDERS: &[Provider] = &[
 ];
 
 pub fn get(name: &str) -> Option<&'static Provider> {
-    facts().iter().find(|p| p.name == name)
+    PROVIDERS.iter().find(|p| p.name == name)
 }
 
 /// Whether work goes there first. The others get it when no main one can take it.
@@ -185,55 +187,18 @@ pub fn rank(name: &str) -> Rank {
     get(name).map_or(Rank::Main, |p| p.rank)
 }
 
-#[cfg(not(test))]
-pub(crate) fn facts() -> &'static [Provider] {
-    PROVIDERS
-}
-
-#[cfg(test)]
-pub(crate) use test_support::facts;
-
-/// Lets a test treat a provider as supported before its runner exists.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{PROVIDERS, Provider};
     use crate::config::Config;
     use crate::config_edit::{ConfigEdit, apply};
-    use std::cell::Cell;
 
-    thread_local! {
-        static FACTS: Cell<&'static [Provider]> = const { Cell::new(PROVIDERS) };
-    }
-
-    pub(crate) fn facts() -> &'static [Provider] {
-        FACTS.get()
-    }
-
-    /// Ends the support when it is dropped. It holds for the thread of the test only.
-    pub(crate) struct Supported;
-
-    pub(crate) fn support(name: &str) -> Supported {
-        let mut facts = PROVIDERS.to_vec();
-        facts.iter_mut().find(|p| p.name == name).unwrap().supported = true;
-        FACTS.set(facts.leak());
-        Supported
-    }
-
-    /// The settings of somebody who added this provider, while it counts as supported.
-    pub(crate) fn added(yaml: &str, provider: &str) -> (Supported, Config) {
-        let supported = support(provider);
+    pub(crate) fn added(yaml: &str, provider: &str) -> Config {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config.yaml");
         std::fs::write(&file, yaml).unwrap();
         let provider = provider.to_string();
         apply(&file, &ConfigEdit::AddProvider { provider }).unwrap();
-        (supported, Config::load(&file).unwrap())
-    }
-
-    impl Drop for Supported {
-        fn drop(&mut self) {
-            FACTS.set(PROVIDERS);
-        }
+        Config::load(&file).unwrap()
     }
 }
 
@@ -266,8 +231,12 @@ mod tests {
     #[test]
     fn main_provider_defaults_are_unchanged() {
         let all = ["low", "medium", "high", "xhigh", "max"];
-        assert_eq!(PROVIDER_ORDER, ["claude", "codex", "antigravity"]);
-        assert_eq!(CHOOSER_PROVIDERS, PROVIDER_ORDER);
+        assert_eq!(PROVIDER_ORDER, ["claude", "codex", "antigravity", "grok"]);
+        assert_eq!(CHOOSER_PROVIDERS, ["claude", "codex", "antigravity"]);
+        assert_eq!(GROK.min_version, Some("1.0.116"));
+        assert_eq!(Cli::from_provider("grok"), Some(Cli::Grok));
+        assert_eq!(config::default_wrapper("grok"), "grok-wrapper");
+        assert_eq!(config::provider_origin("grok"), Some("xai"));
         for (index, (name, product, origin, program, quota, efforts, wrapper, edits)) in [
             (
                 "claude",
@@ -323,7 +292,6 @@ mod tests {
     #[test]
     fn a_tool_can_be_detected_without_a_runner() {
         for (name, program) in [
-            ("grok", "grok"),
             ("opencode", "opencode"),
             ("cursor", "cursor-agent"),
             ("copilot", "copilot"),
@@ -339,10 +307,10 @@ mod tests {
     }
 
     const MIXED: &str = r#"
-providers: {claude: {}, grok: {}, opencode: {}}
+providers: {claude: {}, cursor: {}, opencode: {}}
 models:
   here: {provider: claude, cli_model_id: here-id}
-  next: {provider: grok, cli_model_id: next-id, wrapper: grok-wrapper}
+  next: {provider: cursor, cli_model_id: next-id, wrapper: cursor-wrapper}
   later: {provider: opencode, cli_model_id: later-id, wrapper: future-wrapper}
 levels:
   standard: [{model: next, prioritize: true}, {model: later}, {model: here}]
@@ -356,7 +324,7 @@ cells:
 advisor:
   normal: [{model: next}, {model: here}]
   last_resort: [{model: later}]
-chooser: {provider: grok, cli_model_id: next-id}
+chooser: {provider: cursor, cli_model_id: next-id}
 "#;
 
     #[test]
@@ -366,7 +334,7 @@ chooser: {provider: grok, cli_model_id: next-id}
         std::fs::write(&file, MIXED).unwrap();
         let cfg = Config::load(&file).unwrap();
         let note = cfg.unknown_note().unwrap();
-        for word in ["grok", "opencode", "next", "later"] {
+        for word in ["cursor", "opencode", "next", "later"] {
             assert!(note.contains(word), "{note}");
         }
         assert_eq!(cfg.providers.len(), 1);
@@ -379,10 +347,10 @@ chooser: {provider: grok, cli_model_id: next-id}
         assert_eq!(cfg.advisor_entries("ultrahard")[0].model, "here");
         assert!(cfg.chooser.cli_model_id.is_empty());
         assert!(crate::chooser::from_config(&cfg).is_none());
-        assert!(cfg.provider_cell("docs", "medium", "grok").is_err());
+        assert!(cfg.provider_cell("docs", "medium", "cursor").is_err());
         assert!(cfg.cell_for("docs", "medium", "later", "").is_err());
         assert!(
-            crate::priority::applied(&cfg, "grok")
+            crate::priority::applied(&cfg, "cursor")
                 .prioritized()
                 .is_none()
         );
@@ -432,27 +400,13 @@ advisor: {models: {three: false}}
     #[test]
     fn a_typo_in_a_provider_or_a_switch_is_still_an_error() {
         for (from, to, wrong) in [
-            ("grok: {}", "gork: {}", "gork"),
-            ("provider: grok,", "provider: gork,", "gork"),
-            ("grok: {}", "grok: {enabld: false}", "enabld"),
+            ("cursor: {}", "gork: {}", "gork"),
+            ("provider: cursor,", "provider: gork,", "gork"),
+            ("cursor: {}", "cursor: {enabld: false}", "enabld"),
             ("claude: {}", "claude: {resrve: 25}", "resrve"),
         ] {
             let err = Config::from_yaml(&MIXED.replace(from, to), "typo").unwrap_err();
             assert!(err.to_string().contains(wrong), "{err}");
         }
-    }
-
-    #[test]
-    fn tests_can_supply_a_runner_without_enabling_it_in_the_app() {
-        let mut facts = PROVIDERS.to_vec();
-        facts
-            .iter_mut()
-            .find(|p| p.name == "grok")
-            .unwrap()
-            .supported = true;
-        let cfg = Config::from_yaml_with_providers(MIXED, "future", &facts).unwrap();
-        assert!(cfg.enabled("grok"));
-        assert_eq!(cfg.models["next"].wrapper, "grok-wrapper");
-        assert!(!Config::from_yaml(MIXED, "shipped").unwrap().enabled("grok"));
     }
 }

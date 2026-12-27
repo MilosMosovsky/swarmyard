@@ -108,15 +108,11 @@ fn collect_with(
         .cloned()
         .collect();
 
-    // A monitor never enters CliEnv's registry of dispatch adapters.
-    let mut readers = readers.clone();
-    if cfg.app.monitor_grok && crate::installed::grok_installed() {
-        let reader = crate::provider::grok::GrokReader::new();
-        names.push(reader.name().into());
-        readers.insert(reader.name().into(), Arc::new(reader));
+    if cfg.grok_monitor() == Some(true) {
+        names.push(crate::provider::GROK.into());
     }
     let mut errs = Vec::new();
-    let readings = read_all_concurrent(&names, &readers, &mut errs)?;
+    let readings = read_all_concurrent(&names, readers, &mut errs)?;
 
     let now = now_fn();
     collect_readings(
@@ -253,7 +249,7 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn personal_grok_usage_reaches_status_but_never_becomes_a_worker() {
+    fn grok_is_read_once_as_a_worker_or_optionally_as_a_monitor() {
         use std::os::unix::fs::PermissionsExt;
         let mut guard = crate::runner::test_support::ProcessGuard::acquire();
         let dir = tempfile::tempdir().unwrap();
@@ -262,6 +258,8 @@ mod tests {
         let start = now - SignedDuration::from_hours(144);
         let reset = now + SignedDuration::from_hours(24);
         let script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 1.0.116; exit 0; fi
+echo read >> "$0.calls"
 while IFS= read -r line; do
   case "$line" in
     *initialize*) result='{"protocolVersion":1}' ;;
@@ -281,12 +279,13 @@ done
             Box::new(std::io::sink()),
             Box::new(std::io::sink()),
         );
-        env.missing = Arc::new(|| crate::installed::missing_in(&[]));
+        let bins = [dir.path().to_path_buf()];
+        env.missing = Arc::new(move || crate::installed::missing_in(&bins));
         env.config_path = dir.path().join("config.yaml");
         env.db_path = dir.path().join("test.db");
         std::fs::write(&env.config_path, crate::config::DEFAULT_YAML).unwrap();
         assert!(!env.load_config().unwrap().enabled("grok"));
-        assert!(!env.readers.contains_key("grok"));
+        assert!(env.readers.contains_key("grok"));
         assert_eq!(run(&mut env, &[]), 0);
         let status = crate::cli::status::load_status_with_env(&env).unwrap();
         let grok = status
@@ -319,6 +318,54 @@ done
         .unwrap();
         let off = crate::cli::status::load_status_with_env(&env).unwrap();
         assert!(!off.providers.iter().any(|p| p.provider == "grok"));
+
+        use crate::config_edit::{ConfigEdit, apply};
+        let calls = || {
+            std::fs::read_to_string(cli.with_extension("calls"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        assert_eq!(calls(), 1);
+        assert_eq!(run(&mut env, &[]), 0);
+        assert_eq!(calls(), 1);
+        apply(
+            &env.config_path,
+            &ConfigEdit::AddProvider {
+                provider: "grok".into(),
+            },
+        )
+        .unwrap();
+        for (enabled, monitor, count) in [
+            (true, false, 2),
+            (true, true, 3),
+            (false, true, 4),
+            (false, false, 4),
+        ] {
+            apply(
+                &env.config_path,
+                &ConfigEdit::SetProviderEnabled {
+                    provider: "grok".into(),
+                    enabled,
+                },
+            )
+            .unwrap();
+            apply(
+                &env.config_path,
+                &ConfigEdit::SetMonitorGrok { enabled: monitor },
+            )
+            .unwrap();
+            assert_eq!(run(&mut env, &[]), 0);
+            assert_eq!(calls(), count);
+            let status = crate::cli::status::load_status_with_env(&env).unwrap();
+            let found = status.providers.iter().find(|p| p.provider == "grok");
+            assert_eq!(found.is_some(), enabled || monitor);
+            assert_eq!(crate::outlook::all_of(&status, &history).is_some(), enabled);
+            if let Some(grok) = found {
+                assert_eq!(grok.monitor_only, !enabled);
+                assert_eq!(grok.quotas[0].speed.is_some(), enabled);
+            }
+        }
     }
 
     fn fixed_now() -> Timestamp {

@@ -9,11 +9,9 @@ let view = 'pace';
 let requesting = false;
 let changingLogin = false;
 
-const usageProviders = [...providers, 'grok'];
-
 function providerName(name, tag = 'span', text = label(name)) {
   const node = group('name');
-  if (usageProviders.includes(name)) node.append(providerLogo(name));
+  if (providers.includes(name)) node.append(providerLogo(name));
   node.append(el(tag, '', text));
   return node;
 }
@@ -661,7 +659,7 @@ function usageRow(plan, period) {
   const id = provider.provider;
   const row = button('provider-' + id, 'usage-provider' + usageTone(plan), '', () => openProvider(plan));
   const title = el('span', 'usage-line');
-  if (usageProviders.includes(id)) {
+  if (providers.includes(id)) {
     const logo = providerLogo(id, true);
     applyPaceColor(logo, plan.judged.color);
     title.append(logo);

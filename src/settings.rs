@@ -334,7 +334,7 @@ pub const CHANGES: &[ChangeKind] = &[
     },
     ChangeKind {
         op: "add_provider",
-        does: "Add a supported backup provider and its models. When the main providers are ahead of pace or unavailable, the backup can take work. Its company receives prompts and project files for those tasks.",
+        does: "Add a supported backup provider and its models. When the main providers are ahead of pace or unavailable, the backup can take work. For Grok, xAI receives prompts and project files for those tasks.",
         example: r#"{"op":"add_provider","provider":"grok"}"#,
     },
     ChangeKind {
@@ -469,7 +469,7 @@ pub const CHANGES: &[ChangeKind] = &[
     },
     ChangeKind {
         op: "set_monitor_grok",
-        does: "Read personal usage and reset times from the Grok CLI. Grok receives no tasks.",
+        does: "Track personal Grok usage while Grok is not enabled for work. Enabled providers always report usage.",
         example: r#"{"op":"set_monitor_grok","enabled":false}"#,
     },
     ChangeKind {

@@ -5,7 +5,7 @@ pub mod claude;
 pub mod codex;
 pub mod grok;
 
-pub const GROK: &str = "grok";
+pub const GROK: &str = crate::providers::GROK.name;
 
 use crate::BoxFuture;
 use jiff::{SignedDuration, Timestamp};

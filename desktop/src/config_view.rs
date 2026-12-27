@@ -408,7 +408,7 @@ fn from_config(path: String, cfg: &Config) -> ConfigView {
         card: Some(cfg.app.card()),
         theme: cfg.app.theme,
         auto_update: Some(cfg.app.auto_update),
-        monitor_grok: installed::grok_installed().then_some(cfg.app.monitor_grok),
+        monitor_grok: cfg.grok_monitor(),
     }
 }
 
@@ -469,7 +469,10 @@ fn chooser_options(cfg: &Config) -> Vec<ChooserOptionView> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     let mut push_opt = |provider: &str, cli_model_id: &str, label: String| {
-        if cli_model_id.is_empty() || cfg.is_on_request_cli_model(provider, cli_model_id) {
+        if !swarmyard::providers::is_main(provider)
+            || cli_model_id.is_empty()
+            || cfg.is_on_request_cli_model(provider, cli_model_id)
+        {
             return;
         }
         if seen.insert((provider.to_string(), cli_model_id.to_string())) {
@@ -765,6 +768,25 @@ mod tests {
             Some(Path::new("/Users/me")),
             Ok(cfg),
         )
+    }
+
+    #[test]
+    fn grok_has_a_monitor_switch_only_when_idle_and_never_chooses() {
+        let yaml = r#"
+providers: {grok: {}}
+models:
+  sample: {provider: grok, cli_model_id: sample}
+levels:
+  light: [{model: sample}]
+kinds: {review: light}
+app: {monitor_grok: false}
+"#;
+        let mut cfg = Config::from_yaml(yaml, "test.yaml").unwrap();
+        let enabled = from_config(String::new(), &cfg);
+        assert_eq!(enabled.monitor_grok, None);
+        assert!(enabled.chooser.options.iter().all(|o| o.provider != "grok"));
+        cfg.providers.get_mut("grok").unwrap().enabled = Some(false);
+        assert_eq!(from_config(String::new(), &cfg).monitor_grok, Some(false));
     }
 
     #[test]

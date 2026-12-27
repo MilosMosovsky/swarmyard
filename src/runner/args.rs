@@ -1,4 +1,4 @@
-//! Strict CLI argument allowlists for `swarmyard exec -- <claude|codex|agy>`.
+//! Strict CLI argument allowlists for `swarmyard exec -- <claude|codex|agy|grok>`.
 
 use crate::runner::RunnerError;
 use crate::runner::agystream::AGY_STREAM_ARGS;
@@ -6,7 +6,7 @@ use crate::runner::lockdown::{AGY_LOCK, CODEX_LOCK};
 use regex::Regex;
 use std::sync::OnceLock;
 
-pub(crate) const WORKER_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+use crate::providers::{GROK, KNOWN_EFFORTS};
 /// What the caller may choose. Without a choice, the user's own settings count:
 /// a caller may narrow them, but not open more than they do. So
 /// `danger-full-access` is missing on purpose.
@@ -73,6 +73,11 @@ fn options(cli: &str) -> Option<Options> {
                 "--config",
             ],
         },
+        "grok" => Options {
+            switches: &["--edits"],
+            always_set: &[],
+            values: &["--effort"],
+        },
         "agy" => Options {
             switches: &["--sandbox"],
             always_set: &["-p", "--print", "--no-server"],
@@ -84,7 +89,11 @@ fn options(cli: &str) -> Option<Options> {
 
 /// The options a worker of this CLI takes, for a message or the help.
 pub(crate) fn allowed(cli: &str) -> String {
-    let mut names = vec!["--model"];
+    let mut names = if cli == GROK.program {
+        vec![]
+    } else {
+        vec!["--model"]
+    };
     if let Some(o) = options(cli) {
         names.extend([o.values, o.switches, o.always_set].concat());
     }
@@ -162,7 +171,7 @@ pub(crate) fn worker_args(
 
     // Without a mode, sandbox or list of tools, the user's own settings count.
     match cli {
-        "claude" => {}
+        "claude" | "grok" => {}
         "codex" => out.extend(CODEX_LOCK.iter().map(|s| (*s).to_string())),
         _ => {
             out.extend(AGY_LOCK.iter().map(|s| (*s).to_string()));
@@ -198,6 +207,9 @@ fn parse(cli: &str, args: &[String]) -> Result<Parsed, RunnerError> {
             None => (slice[i].as_str(), None),
         };
         let inline = inline_val.is_some();
+        if cli == GROK.program && (inline || out.iter().any(|a| a == flag)) {
+            return Err(unsupported(cli, flag));
+        }
 
         if flag == "-" && !inline && i == slice.len() - 1 && cli == "codex" {
             break;
@@ -211,9 +223,10 @@ fn parse(cli: &str, args: &[String]) -> Result<Parsed, RunnerError> {
             i += 1;
             continue;
         }
-        let is_model = flag == "--model"
-            || (cli != "claude" && flag == "-m")
-            || (cli == "agy" && flag == "-model");
+        let is_model = cli != GROK.program
+            && (flag == "--model"
+                || (cli != "claude" && flag == "-m")
+                || (cli == "agy" && flag == "-model"));
         if !is_model && !values.contains(&flag) {
             return Err(unsupported(cli, flag));
         }
@@ -257,7 +270,7 @@ fn parse(cli: &str, args: &[String]) -> Result<Parsed, RunnerError> {
                     ));
                 };
                 if key != "model_reasoning_effort"
-                    || !WORKER_EFFORTS.contains(&effort.trim_matches('"'))
+                    || !KNOWN_EFFORTS.contains(&effort.trim_matches('"'))
                 {
                     return Err(RunnerError::Invalid(
                         "unsupported Codex config override".into(),
@@ -272,7 +285,12 @@ fn parse(cli: &str, args: &[String]) -> Result<Parsed, RunnerError> {
                 ));
             }
             "--effort" => {
-                if !WORKER_EFFORTS.contains(&value) {
+                let efforts = if cli == GROK.program {
+                    GROK.efforts
+                } else {
+                    KNOWN_EFFORTS
+                };
+                if !efforts.contains(&value) {
                     return Err(RunnerError::Invalid("unsupported worker effort".into()));
                 }
             }

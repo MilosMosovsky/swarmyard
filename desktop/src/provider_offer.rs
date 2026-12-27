@@ -54,13 +54,18 @@ fn scan(
 ) -> (Vec<Found>, Vec<Reading>) {
     let mut tools = detect::tools(readings);
     let mut fresh = Vec::new();
-    // Scheduled collections only read enabled providers. Before offering a
-    // newly installed backup, ask its reader for sign-in and quota as well.
+    // Reuse a recent monitor reading. Otherwise verify sign-in before
+    // offering an unconfigured backup, including when monitoring is off.
     let mut unadded = tools
         .iter_mut()
         .filter(|t| {
             t.rank == Rank::Backup
                 && !cfg.providers.contains_key(t.provider)
+                && !readings.get(t.provider).is_some_and(|r| {
+                    r.newer_err.is_empty()
+                        && Timestamp::now().duration_since(r.taken_at)
+                            < jiff::SignedDuration::from_mins(cfg.stale_minutes(t.provider) as i64)
+                })
                 && !matches!(t.state, State::NotSupported | State::UpdateNeeded)
         })
         .peekable();
@@ -297,31 +302,50 @@ mod tests {
             })).unwrap()
         }
 
-        fn tools(&self, supported: bool) -> Vec<Tool> {
-            let mut facts = PROVIDERS.to_vec();
-            facts
-                .iter_mut()
-                .find(|p| p.name == "grok")
-                .unwrap()
-                .supported = supported;
+        fn tools(&self, reading: Option<Reading>) -> Vec<Tool> {
             detect::tools_in(
-                &facts,
+                PROVIDERS,
                 std::slice::from_ref(&self.dir),
-                &[("grok".into(), Self::reading())].into(),
-                |_| panic!("no version check"),
+                &reading
+                    .map(|r| (r.provider.clone(), r))
+                    .into_iter()
+                    .collect(),
+                |_| Some("1.0.116".into()),
             )
         }
 
         fn found(&self) -> Vec<Found> {
-            describe(&self.cfg, &self.tools(true), &self.store)
+            describe(&self.cfg, &self.tools(Some(Self::reading())), &self.store)
         }
+    }
+
+    #[test]
+    fn setup_and_popup_need_a_signed_in_reading_and_leave_settings_untouched() {
+        let f = Fixture::new();
+        let offer = |reading| {
+            let found = describe(&f.cfg, &f.tools(reading), &f.store);
+            (
+                found[0].checked,
+                first(&f.cfg, &found, &BTreeSet::new()).map(|o| o.state),
+            )
+        };
+        assert_eq!(offer(None), (None, None));
+        let mut reading = Fixture::reading();
+        reading.newer_err = "not signed in".into();
+        assert_eq!(offer(Some(reading)), (None, None));
+        assert_eq!(
+            offer(Some(Fixture::reading())),
+            (Some(true), Some(State::Ready))
+        );
+        assert!(!f.cfg.providers.contains_key("grok"));
+        assert!(!f.store.is_claimed(&key("grok")).unwrap());
     }
 
     #[test]
     fn only_ready_choices_can_be_added_or_answered() {
         let f = Fixture::new();
-        let mut tools = f.tools(false);
-        assert_eq!(tools[0].state, State::NotSupported);
+        let mut tools = f.tools(None);
+        assert_eq!(tools[0].state, State::NotSignedIn);
         for state in [State::NotSupported, State::NotSignedIn, State::UpdateNeeded] {
             tools[0].state = state;
             let found = describe(&f.cfg, &tools, &f.store);
@@ -404,7 +428,7 @@ mod tests {
         assert_eq!(first(&f.cfg, &f.found(), &empty).unwrap(), offer);
         remember(&f.store, offer.provider).unwrap();
         let reopened = Store::open(f.dir.join("answers.db")).unwrap();
-        let next = describe(&f.cfg, &f.tools(true), &reopened);
+        let next = describe(&f.cfg, &f.tools(Some(Fixture::reading())), &reopened);
         assert!(first(&f.cfg, &next, &empty).is_none());
     }
 

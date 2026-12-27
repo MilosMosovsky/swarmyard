@@ -99,7 +99,7 @@ pub(crate) fn respond(host: Host, raw: &[u8], ctx: &Context) -> Option<String> {
         id: seen.session.clone(),
     };
     let named = (ctx.config.as_ref())
-        .map(|cfg| cfg.models_named_in(&seen.prompt))
+        .map(|cfg| cfg.requests_named_in(&seen.prompt))
         .unwrap_or_default();
     let mut notes: Vec<String> = Vec::new();
     notes.extend(trigger::find_with(&seen.prompt, &options).map(|hit| note(&hit)));

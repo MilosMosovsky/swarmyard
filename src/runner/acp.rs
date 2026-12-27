@@ -3,7 +3,7 @@
 
 use super::RunnerError;
 use super::worker::{Access, CliWorkers, LONGEST_EVENT, MAILBOX, WorkerSpec, check_command};
-use crate::provider::grok::initialize_params;
+use crate::provider::grok::{AUTH_INFO, check_worker_account, initialize_params};
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -56,6 +56,7 @@ fn check_directory(dir: &Path) -> Result<(), RunnerError> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Request {
     Initialize = 1,
+    Account,
     New,
     Effort,
     Model,
@@ -233,6 +234,12 @@ impl Session {
                 if result["protocolVersion"] != 1 {
                     return Err("Grok: expected ACP protocol version 1".into());
                 }
+                (Request::Account, AUTH_INFO, json!({}))
+            }
+            Request::Account => {
+                // The user may have changed accounts since the plan. Check
+                // this process before it gets the workspace or a prompt.
+                check_worker_account(result)?;
                 (Request::New, "session/new", self.open.take())
             }
             Request::New => {

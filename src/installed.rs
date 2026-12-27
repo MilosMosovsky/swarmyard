@@ -14,11 +14,6 @@ pub fn command_of(provider: &str) -> Option<&'static str> {
     crate::providers::get(provider).map(|p| p.program)
 }
 
-/// Grok has a usage reader only. Keep it out of the worker roster.
-pub fn grok_installed() -> bool {
-    find_command(&path_dirs(), crate::provider::GROK).is_some()
-}
-
 /// The first file called `name` in these folders that may be run.
 pub fn find_command(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     dirs.iter()
@@ -89,7 +84,6 @@ fn completed(mut dirs: Vec<PathBuf>, home: Option<&Path>) -> OsString {
                 ".asdf/shims",
                 ".local/share/mise/shims",
                 "Library/pnpm",
-                ".grok/bin",
                 ".opencode/bin",
             ]
             .map(|d| home.join(d)),
@@ -148,7 +142,11 @@ mod tests {
         std::fs::create_dir(tmp.path().join("agy")).unwrap();
         assert_eq!(
             missing_in(&dirs),
-            BTreeSet::from(["antigravity".to_string(), "claude".to_string()])
+            BTreeSet::from([
+                "antigravity".to_string(),
+                "claude".to_string(),
+                "grok".to_string()
+            ])
         );
         std::fs::remove_file(tmp.path().join("codex")).unwrap();
         assert_eq!(missing_in(&dirs), all);

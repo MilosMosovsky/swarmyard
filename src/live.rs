@@ -61,7 +61,7 @@ pub struct Group {
 pub struct LiveAgent {
     pub id: i64,
     pub title: String,
-    /// `claude`, `codex` or `antigravity`; empty while nobody is chosen.
+    /// Provider name. Empty while nobody is chosen.
     pub provider: String,
     pub model: String,
     pub effort: Option<String>,

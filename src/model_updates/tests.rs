@@ -285,7 +285,7 @@ fn a_new_model_of_an_added_provider_is_offered_only_to_who_added_it() {
     let updates = [update];
     assert!(offers_of(&updates, shipped()).is_empty());
 
-    let (_grok, mut cfg) = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+    let mut cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
     assert!(offers_of(&updates, &cfg).is_empty(), "it is there already");
     cfg.models.get_mut("grok-4-7").unwrap().cli_model_id = "grok-old".into();
     let offer = offers_of(&updates, &cfg).remove(0);

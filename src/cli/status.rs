@@ -210,11 +210,7 @@ pub fn format_status(res: &StatusResult, stdout: &mut dyn Write) -> std::io::Res
             writeln!(
                 stdout,
                 "  {} (target {:.0}%, pending {:.1}): {}",
-                if q.monthly && p.monitor_only {
-                    "monthly"
-                } else {
-                    &q.quota
-                },
+                if q.monthly { "monthly" } else { &q.quota },
                 q.target_pct,
                 q.pending_pct,
                 state

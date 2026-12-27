@@ -59,7 +59,7 @@ impl Tool {
         if self.provider == reading.provider
             && !matches!(self.state, State::NotSupported | State::UpdateNeeded)
         {
-            self.state = account(self.rank, Some(reading));
+            self.state = account(self.provider, self.rank, Some(reading));
         }
     }
 }
@@ -111,12 +111,14 @@ fn state_of(
     if old {
         State::UpdateNeeded
     } else {
-        account(provider.rank, reading)
+        account(provider.name, provider.rank, reading)
     }
 }
 
-fn account(rank: Rank, reading: Option<&Reading>) -> State {
-    if reading.is_some_and(signed_out) {
+fn account(name: &str, rank: Rank, reading: Option<&Reading>) -> State {
+    if reading.is_some_and(signed_out)
+        || name == crate::provider::GROK && !reading.is_some_and(crate::provider::grok::signed_in)
+    {
         State::NotSignedIn
     } else if rank == Rank::Backup && !reading.is_some_and(measured) {
         State::NameOnly
@@ -193,7 +195,6 @@ mod tests {
     fn with_grok(min_version: Option<&'static str>) -> Vec<Provider> {
         let mut providers = PROVIDERS.to_vec();
         let grok = providers.iter_mut().find(|p| p.name == "grok").unwrap();
-        grok.supported = true;
         grok.min_version = min_version;
         providers
     }
@@ -279,7 +280,7 @@ mod tests {
         assert_eq!(old.state, State::UpdateNeeded);
         assert_eq!(old.min_version, Some("0.10"));
         let new = look("0.9");
-        assert_eq!(new.state, State::NameOnly);
+        assert_eq!(new.state, State::NotSignedIn);
         assert_eq!(new.min_version, None);
     }
 
@@ -303,11 +304,17 @@ mod tests {
         let providers = with_grok(None);
         let look = |r| state(&providers, r, "");
         assert_eq!(look(Some(reading(Ok, "", true))), State::Ready);
-        assert_eq!(look(None), State::NameOnly);
+        assert_eq!(look(None), State::NotSignedIn);
         assert_eq!(look(Some(reading(Ok, "", false))), State::NameOnly);
-        let team = reading(Failed, "managed by your team", false);
+        let team = reading(
+            Failed,
+            "Grok is managed by your team. Its quota cannot be read",
+            false,
+        );
         assert_eq!(look(Some(team)), State::NameOnly);
         for err in [
+            "grok did not answer in time",
+            "Sign in to a personal plan in the Grok CLI to see usage",
             "Not signed in: run grok login",
             "codex app-server error -32600: codex account authentication required to read rate limits",
         ] {
@@ -317,7 +324,7 @@ mod tests {
 
         // Signed out after a good read: the store keeps the old numbers.
         let mut later = reading(Ok, "", true);
-        later.newer_err = "managed by your team".into();
+        later.newer_err = "Grok is managed by your team. Its quota cannot be read".into();
         assert_eq!(look(Some(later.clone())), State::NameOnly);
         later.newer_err = NOT_SIGNED_IN.into();
         assert_eq!(look(Some(later)), State::NotSignedIn);

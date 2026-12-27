@@ -72,7 +72,7 @@ fn deny_reason(tool: &str) -> String {
         "Ask swarmyard first: no plan call has been answered since the user's last message. \
          Call the swarmyard plan tool ({tool}) \
          with every step's kind and difficulty, then start the subagents on the models, efforts and wrappers it returns. \
-         This applies to every subagent. If the user named a model, call plan anyway and then use the user's model."
+         This applies to every subagent. If the user named a model, pass it to plan. Grok works only after the user adds it. Use grok-wrapper only when assigned."
     )
 }
 
@@ -1114,6 +1114,15 @@ mod tests {
             m.insert((*k).to_string(), v.clone());
         }
         serde_json::to_string(&m).expect("marshal payload")
+    }
+
+    #[test]
+    fn grok_is_a_worker_for_each_coordinator() {
+        for host in ["claude", "codex", "agy"] {
+            let why = host_spec(host).unwrap().reason;
+            assert!(why.contains("after the user adds it") && why.contains("grok-wrapper"));
+        }
+        assert!(host_spec("grok").is_none());
     }
 
     #[test]

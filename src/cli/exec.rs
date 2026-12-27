@@ -23,9 +23,13 @@ where
     F: FnOnce(&Path, &str) -> Result<Agent, String>,
 {
     let split = args.iter().position(|a| a == "--");
+    let programs = crate::providers::PROVIDERS
+        .iter()
+        .filter(|p| p.supported)
+        .map(|p| p.program);
     let valid_cli = split
         .and_then(|idx| args.get(idx + 1))
-        .is_some_and(|cli| matches!(cli.as_str(), "claude" | "codex" | "agy"));
+        .is_some_and(|cli| programs.clone().any(|program| program == cli));
     let flags = match split {
         Some(idx) if valid_cli => {
             parse_flags(env, &args[..idx], false, &[Flag::Bool("no-mcp")]).ok()
@@ -35,15 +39,13 @@ where
     let Some((_, flags)) = flags.filter(|(pos, _)| pos.is_empty()) else {
         let _ = writeln!(
             env.stderr,
-            "usage: {} exec [--no-mcp] [flags] -- <claude|codex|agy> [options] (stdin: token line, then prompt)",
-            crate::APP_NAME
+            "usage: {} exec [--no-mcp] [flags] -- <{}> [options] (stdin: token line, then prompt)",
+            crate::APP_NAME,
+            programs.clone().collect::<Vec<_>>().join("|")
         );
         let _ = writeln!(env.stderr, "\noptions of a worker; others are refused:");
-        for (cli, name) in [
-            ("claude", "claude"),
-            ("codex", "codex exec"),
-            ("agy", "agy"),
-        ] {
+        for cli in programs {
+            let name = if cli == "codex" { "codex exec" } else { cli };
             let _ = writeln!(env.stderr, "  {name}: {}", allowed(cli));
         }
         return 2;
@@ -186,6 +188,117 @@ mod tests {
     }
 
     #[test]
+    fn added_grok_runs_the_planned_worker_and_rechecks_the_account() {
+        use crate::config_edit::{ConfigEdit, apply};
+        use crate::server::{self, PlanInput};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = ProcessGuard::acquire();
+        guard.prepend_path(dir.path());
+        let file = dir.path().join("config.yaml");
+        let db = dir.path().join("test.db");
+        apply(
+            &file,
+            &ConfigEdit::AddProvider {
+                provider: "grok".into(),
+            },
+        )
+        .unwrap();
+        let store = Store::open(&db).unwrap();
+        let mut env = CliEnv::with_io(
+            Box::new(io::empty()),
+            Box::new(io::sink()),
+            Box::new(io::sink()),
+        );
+        env.config_path = file.clone();
+        env.db_path = db.clone();
+        let program = dir.path().join("grok");
+        write_executable(
+            &program,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 1.0.116; exit 0; fi
+echo "$*" >> "$0.starts"
+while IFS= read -r line; do
+  case "$line" in
+    *initialize*) id=1; result='{"protocolVersion":1}' ;;
+    *_x.ai/auth/info*) id=2; result='{"methodId":"cached_token","principalType":"Team"}'
+        if [ -f "$0.paid" ]; then result='{"methodId":"xai.api_key","principalType":"User"}'; fi ;;
+    *session/new*) id=3; result='{"sessionId":"s"}'; echo session >> "$0.calls" ;;
+    *reasoning_effort*) id=4; result='{}'; echo "$line" >> "$0.calls" ;;
+    *configId*model*) id=5; result='{}'; echo "$line" >> "$0.calls" ;;
+    *session/prompt*question*) id=6; result='{"stopReason":"end_turn"}'
+        case "$line" in *"$SWARMYARD_TOKEN"*) exit 12 ;; esac
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"planned answer"}}}}' ;;
+    *) exit 11 ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#,
+        );
+        let bins = [dir.path().to_path_buf()];
+        env.missing = Arc::new(move || crate::installed::missing_in(&bins));
+        let deps = Arc::new(env.server_deps(env.config_source(), store.clone()));
+        let plan = || {
+            let input: PlanInput = serde_json::from_value(json!({
+                "project": dir.path(), "name": "Test dispatch", "run": true,
+                "steps": [{"kind":"docs","title":"Ask", "difficulty":"low", "model":"grok"}]
+            }))
+            .unwrap();
+            crate::runner::block_on_async({
+                let deps = deps.clone();
+                async move { server::plan(&deps, input).await }
+            })
+            .unwrap()
+        };
+        let dispatch = |step: &server::plan::PlanStep, options: &[&str]| {
+            let (mut env, out, err) =
+                test_cli_env(format!("{}\njoin {}\nquestion", step.token, step.token));
+            env.config_path = file.clone();
+            env.db_path = db.clone();
+            let args = ["--", "grok"]
+                .into_iter()
+                .chain(options.iter().copied())
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            let code = run(&mut env, &args);
+            (code, out.to_string_lossy(), err.to_string_lossy())
+        };
+        for (options, sandbox) in [
+            (&[][..], "read-only"),
+            (&["--effort", "high", "--edits"], "workspace"),
+        ] {
+            let step = plan().unwrap().steps.remove(0);
+            assert_eq!(step.assignment.wrapper, "grok-wrapper");
+            let (code, out, err) = dispatch(&step, options);
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(out, "planned answer\n");
+            let calls = fs::read_to_string(program.with_extension("calls")).unwrap();
+            assert!(calls.contains(&step.assignment.cli_model_id));
+            assert!(calls.contains(options.get(1).copied().unwrap_or(&step.assignment.effort)));
+            let starts = fs::read_to_string(program.with_extension("starts")).unwrap();
+            assert!(starts.contains(&format!("--sandbox {sandbox}")));
+            assert!(!starts.contains(&step.token));
+        }
+        let step = plan().unwrap().steps.remove(0);
+        fs::write(program.with_extension("paid"), "").unwrap();
+        let (code, out, err) = dispatch(&step, &[]);
+        assert_eq!((code, out.as_str()), (1, ""));
+        assert!(err.contains("API key"), "{err}");
+        let calls = fs::read_to_string(program.with_extension("calls")).unwrap();
+        assert_eq!(calls.lines().filter(|line| *line == "session").count(), 2);
+
+        // A stored refusal must stop even a token issued before the account changed.
+        assert_eq!(crate::cli::collect::run(&mut env, &[]), 0);
+        let starts = || fs::read_to_string(program.with_extension("starts")).unwrap();
+        let before = starts();
+        let (code, _, err) = dispatch(&step, &[]);
+        assert_eq!(code, 1);
+        assert!(err.contains("API key"), "{err}");
+        assert_eq!(starts(), before);
+        assert!(plan().unwrap_err().to_string().contains("API key"));
+    }
+
+    #[test]
     fn test_exec_streams_and_returns_child_exit_code() {
         let mut guard = ProcessGuard::acquire();
         let tmp = tempfile::tempdir().unwrap();
@@ -284,8 +397,28 @@ mod tests {
             ("claude", "claude"),
             ("codex", "codex exec"),
             ("agy", "agy"),
+            ("grok", "grok"),
         ] {
             assert!(help.contains(&format!("  {name}: {}\n", allowed(cli))));
+        }
+        assert!(help.contains("grok: --effort, --edits"));
+        for options in [
+            &["--always-approve"][..],
+            &["--model", "anything"],
+            &["-m", "anything"],
+            &["--effort", "max"],
+            &["--effort"],
+            &["--edits", "--edits"],
+            &["--effort", "low", "--effort", "high"],
+            &["--edits=yes"],
+            &["--sandbox", "workspace"],
+            &["prompt"],
+            &["--effort", "--edits"],
+        ] {
+            let args = [&["--", "grok"][..], options].concat();
+            let (code, said) = exec(&args);
+            assert_eq!(code, 1, "{args:?}: {said}");
+            assert!(!said.contains("missing token"), "{said}");
         }
         let (code, said) = exec(&["--", "agy", "--effort", "high"]);
         assert_eq!(code, 1);

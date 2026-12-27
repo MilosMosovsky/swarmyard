@@ -19,16 +19,15 @@ ready = dict(state="ready", label="ready", checked=True)
 codex = dict(name="codex", **ready)
 grok = dict(name="grok", **ready)
 name_only = dict(grok, state="name_only", label="works by name only")
-unsupported = dict(name="grok", state="not_supported", label="found, not supported yet", checked=None)
+unsupported = dict(name="cursor", state="not_supported", label="found, not supported yet", checked=None)
 signed_out = dict(name="grok", state="not_signed_in", label="not signed in", checked=None)
 
 
-def page_for(context, file, answers, size, supported=False):
+def page_for(context, file, answers, size):
     page = context.new_page()
     page.set_viewport_size(dict(width=size[0], height=size[1]))
     page.set_default_timeout(5000)
     page.add_init_script(catalog + """
-      if (%s) window.__SWARMYARD_PROVIDERS__.find(p => p.name === 'grok').supported = true;
       window.sent = [];
       window.data = %s;
       window.listeners = {};
@@ -38,7 +37,7 @@ def page_for(context, file, answers, size, supported=False):
         if (name === 'offer_close' || name === 'offer_accept') data.offer_snapshot = null;
         return data[name] ?? null;
       }}};
-    """ % (json.dumps(supported), json.dumps(answers)))
+    """ % json.dumps(answers))
     page.goto((pictures["SITE"] / file).as_uri())
     return page
 
@@ -60,7 +59,8 @@ def setup(context, tools, supported):
                  levels=dict(standard=[dict(provider="grok", name="Example backup")]))
     page = page_for(context, "onboarding.html", {
         "onboarding_snapshot": setup, "onboarding_check": {"status": "clean", "edits": []}},
-        (520, 440), supported)
+        (520, 440))
+    assert page.evaluate("providers.includes('grok') && !providers.includes('cursor')")
     expect(page.get_by_role("heading", name="Main")).to_be_visible()
     expect(page.get_by_role("heading", name="Also found")).to_be_visible()
     if codex not in tools:
@@ -71,7 +71,7 @@ def setup(context, tools, supported):
     if not supported:
         expect(tick).to_have_count(0)
         expect(page.get_by_text("Found, not supported yet")).to_be_visible()
-        page.get_by_text("Grok", exact=True).scroll_into_view_if_needed()
+        page.get_by_text("Cursor", exact=True).scroll_into_view_if_needed()
         capture(page, "unsupported")
     else:
         expect(tick).to_be_checked()
@@ -113,8 +113,8 @@ def providers(context):
     page.locator("#config").press("Enter")
     page.locator('[data-key="providers"]').press("Enter")
     expect(page.locator(".cfg-provider")).to_have_count(6)
-    expect(page.locator(".cfg-provider").filter(has_text="Grok")).to_contain_text("Found, not supported yet")
-    expect(page.locator(".cfg-provider").filter(has_text="Grok").locator("button, input")).to_have_count(0)
+    expect(page.locator(".cfg-provider").filter(has_text="Cursor")).to_contain_text("Found, not supported yet")
+    expect(page.locator(".cfg-provider").filter(has_text="Cursor").locator("button, input")).to_have_count(0)
     expect(page.get_by_text("Update needed", exact=False)).to_contain_text("2.0")
     page.locator('[data-key="enable-codex"]').hover()
     capture(page, "providers")
@@ -143,7 +143,7 @@ def providers(context):
 def offer(context, button):
     card = dict(kind="provider", provider="grok", state="ready", id="provider:grok", models=["Example <model>"])
     page = page_for(context, "live.html", {"offer_snapshot": card,
-                    "live_snapshot": dict(now=pictures["NOW"], groups=[])}, (436, 320), True)
+                    "live_snapshot": dict(now=pictures["NOW"], groups=[])}, (436, 320))
     expect(page.get_by_text("Add Grok?")).to_be_visible()
     expect(page.locator(".setup")).to_contain_text("xAI")
     expect(page.locator(".setup")).to_contain_text("Example <model>")

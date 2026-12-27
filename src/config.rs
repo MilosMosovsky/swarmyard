@@ -1068,7 +1068,7 @@ impl Config {
 
     /// Parse, apply defaults, and validate a routing config from YAML text.
     pub fn from_yaml(yaml: &str, label: &str) -> Result<Self, ConfigError> {
-        Self::from_yaml_with_providers(yaml, label, providers::facts())
+        Self::from_yaml_with_providers(yaml, label, PROVIDERS)
     }
 
     pub(crate) fn from_yaml_with_providers(
@@ -1438,9 +1438,23 @@ impl Config {
         }
     }
 
+    /// Plans normally take model IDs. A backup can also be requested by provider.
+    pub(crate) fn backup_called(&self, asked: &str) -> Option<String> {
+        match self.model_choice(asked) {
+            ModelChoice::Provider(name) if providers::rank(&name) == providers::Rank::Backup => {
+                Some(name)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn provider_problem(&self, provider: &str) -> Option<String> {
         let name = crate::provider::product_name(provider);
-        if !self.providers.contains_key(provider) {
+        if !self.providers.contains_key(provider) && provider == providers::GROK.name {
+            Some(format!(
+                "{name} is not in the settings. The user must add it in setup, in the popup or with config_change before it can take work"
+            ))
+        } else if !self.providers.contains_key(provider) {
             Some(format!("{name} is not in the settings"))
         } else if !self.installed(provider) {
             Some(format!("the CLI of {name} is not installed on this Mac"))
@@ -1467,6 +1481,12 @@ impl Config {
             }
             return self.cell(kind, difficulty);
         }
+        if let Some(provider) = self.backup_called(model) {
+            if !effort.is_empty() {
+                return refuse("effort needs the model it is for".into());
+            }
+            return self.provider_cell(kind, difficulty, &provider);
+        }
         // For its checks of the kind and the difficulty.
         self.listed_cell(kind, difficulty)?;
         let Some((id, m)) = self.model_called(model) else {
@@ -1478,6 +1498,9 @@ impl Config {
         };
         if let Some(why) = self.provider_problem(&m.provider) {
             return refuse(format!("{id} cannot run: {why}"));
+        }
+        if kind == IMAGE_KIND && !providers::is_main(&m.provider) {
+            return refuse(format!("{id} cannot make images"));
         }
         if !effort.is_empty() && !m.efforts.iter().any(|e| e == effort) {
             return refuse(format!(
@@ -1502,6 +1525,26 @@ impl Config {
     // A backup may have a single model whose family name is the provider's name.
     fn names_provider(&self, id: &str, word: &str) -> bool {
         word != id && word == self.models[id].provider && !providers::is_main(word)
+    }
+
+    /// The prompt hook records a provider separately from any particular model.
+    pub(crate) fn requests_named_in(&self, message: &str) -> Vec<String> {
+        let mut named = self.models_named_in(message);
+        for p in PROVIDERS
+            .iter()
+            .filter(|p| p.rank == providers::Rank::Backup && self.providers.contains_key(p.name))
+        {
+            if !named
+                .iter()
+                .any(|id| self.models.get(id).is_some_and(|m| m.provider == p.name))
+                && words(message)
+                    .iter()
+                    .any(|word| word == p.name || word == p.origin)
+            {
+                named.push(p.name.into());
+            }
+        }
+        named
     }
 
     /// The models that a message of the user names: by name, by ID, or by a word that
@@ -1915,7 +1958,8 @@ impl Config {
         if self.chooser.provider == AUTO_CHOOSER {
             // Found when it is needed.
         } else if !CHOOSER_PROVIDERS.contains(&self.chooser.provider.as_str())
-            && !self.providers.contains_key(&self.chooser.provider)
+            && (!self.providers.contains_key(&self.chooser.provider)
+                || !providers::is_main(&self.chooser.provider))
         {
             errs.push(format!(
                 "chooser: provider {:?} must be auto or one of {}",
@@ -2307,6 +2351,15 @@ impl Config {
 
     /// The models for one kind of step as the settings list them.
     fn listed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
+        let mut cell = self.configured_cell(kind, difficulty)?;
+        if kind == IMAGE_KIND {
+            cell.entries
+                .retain(|e| providers::is_main(&self.models[&e.model].provider));
+        }
+        Ok(cell)
+    }
+
+    fn configured_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let by_diff = self.cells.get(kind);
         let min_tier = self.kinds.get(kind);
         if by_diff.is_none() && min_tier.is_none() {
@@ -2569,6 +2622,12 @@ impl Config {
                 .is_some_and(|p| p.enabled.unwrap_or(false))
     }
 
+    /// The optional usage switch applies only while Grok is here without work.
+    pub fn grok_monitor(&self) -> Option<bool> {
+        let name = providers::GROK.name;
+        (self.installed(name) && !self.enabled(name)).then_some(self.app.monitor_grok)
+    }
+
     pub fn prioritized(&self) -> Option<&str> {
         self.prioritized.as_deref().filter(|p| self.enabled(p))
     }
@@ -2590,9 +2649,11 @@ impl Config {
     }
 
     pub fn allows_paid_usage(&self, provider: &str) -> bool {
-        self.providers
-            .get(provider)
-            .is_some_and(|p| p.allow_paid_usage)
+        providers::is_main(provider)
+            && self
+                .providers
+                .get(provider)
+                .is_some_and(|p| p.allow_paid_usage)
     }
 
     pub fn stale_minutes(&self, provider: &str) -> u64 {
@@ -3174,7 +3235,8 @@ cells:
         assert_eq!(asked("fable", "").unwrap().entries[0].model, "fable");
         assert_eq!(asked("", "").unwrap(), cfg.cell("docs", "low").unwrap());
         for (model, effort, why) in [
-            ("grok", "", "unknown model"),
+            ("grok", "", "must add"),
+            ("gork", "", "unknown model"),
             ("opus", "huge", "no effort"),
             ("", "high", "effort needs the model"),
         ] {
@@ -3447,10 +3509,10 @@ cells:
     #[test]
     fn listed_provider_without_a_runner_does_not_stop_loading() {
         let dir = TempDir::new().unwrap();
-        let yaml = VALID_YAML.replace("providers:", "providers:\n  grok: {}");
+        let yaml = VALID_YAML.replace("providers:", "providers:\n  opencode: {}");
         let cfg = Config::load(&write_cfg(&dir, &yaml)).unwrap();
-        assert!(!cfg.enabled("grok"));
-        assert!(cfg.unknown_note().unwrap().contains("grok"));
+        assert!(!cfg.enabled("opencode"));
+        assert!(cfg.unknown_note().unwrap().contains("opencode"));
     }
 
     fn fmt_entries(cfg: &Config, kind: &str, diff: &str) -> String {
@@ -4392,7 +4454,7 @@ kinds: {docs: light}
     #[test]
     fn an_added_provider_neither_advises_nor_picks_by_itself() {
         let shipped = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
-        let (_grok, mut cfg) = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+        let mut cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
         assert!(cfg.levels["frontier"].iter().any(|e| e.model == "grok-4-7"));
         assert_eq!(cfg.effective_advisors(), shipped.effective_advisors());
         for difficulty in DIFFICULTIES {
@@ -4411,8 +4473,29 @@ kinds: {docs: light}
     }
 
     #[test]
+    fn grok_cannot_make_images_even_if_named_or_pinned() {
+        let mut cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+        for name in ["Grok", "grok-4-7", "xAI"] {
+            assert!(cfg.cell_for(IMAGE_KIND, "medium", name, "").is_err());
+        }
+        cfg.cells
+            .get_mut(IMAGE_KIND)
+            .unwrap()
+            .get_mut("default")
+            .unwrap()[0]
+            .model = "grok-4-7".into();
+        let cell = cfg.cell(IMAGE_KIND, "medium").unwrap();
+        assert!(
+            cell.entries
+                .iter()
+                .all(|e| cfg.models[&e.model].provider != "grok")
+        );
+        assert!(cfg.provider_cell(IMAGE_KIND, "medium", "grok").is_err());
+    }
+
+    #[test]
     fn the_name_of_an_added_provider_means_the_provider() {
-        let (_grok, cfg) = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+        let cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
         for name in ["grok", "Grok", "xai"] {
             assert!(
                 cfg.models_named_in(&format!("Ask {name} to review this"))
@@ -4462,8 +4545,13 @@ levels:
 kinds: {triage: light, docs: standard}
 "#;
         let weights = |yaml: &str, provider: &str, kind: &str| {
-            let _supported = crate::providers::test_support::support(provider);
-            let cfg = Config::from_yaml(yaml, "ranks").unwrap();
+            let mut facts = PROVIDERS.to_vec();
+            facts
+                .iter_mut()
+                .find(|p| p.name == provider)
+                .unwrap()
+                .supported = true;
+            let cfg = Config::from_yaml_with_providers(yaml, "ranks", &facts).unwrap();
             let entries = cfg.cell(kind, "low").unwrap().entries;
             (entries.iter())
                 .map(|e| (e.model.clone(), e.weight))

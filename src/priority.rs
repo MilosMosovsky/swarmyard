@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn an_added_backup_does_not_move_the_star_of_a_main_provider() {
-        let (_grok, mut cfg) = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+        let mut cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
         let first = |cfg: &Config, provider: &str, kind: &str| {
             let cell = applied(cfg, provider).cell(kind, "low").unwrap();
             let raised = cell.entries.into_iter().filter(raised);

@@ -8,7 +8,7 @@ use crate::providers::{self, Provider};
 use crate::runner::acp;
 use crate::runner::agy::{configure_agy, mailbox_rules};
 use crate::runner::agystream::{AGY_STREAM_ARGS, agy_input, agy_result};
-use crate::runner::args::{WORKER_EFFORTS, is_agy_model};
+use crate::runner::args::is_agy_model;
 use crate::runner::codex::{TRUST_FILE, codex_mailbox};
 use crate::runner::instructions::Instructions;
 use crate::runner::lockdown::{
@@ -33,6 +33,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(crate) const WORKER_DEADLINE: Duration = Duration::from_secs(30 * 60);
 const TICK: Duration = Duration::from_millis(50);
 /// How often to look for processes that left the worker's group.
 const FOLLOW: Duration = Duration::from_secs(1);
@@ -66,7 +67,7 @@ impl Cli {
             Self::Claude => &providers::CLAUDE,
             Self::Codex => &providers::CODEX,
             Self::Agy => &providers::ANTIGRAVITY,
-            Self::Grok => providers::get(crate::provider::GROK).expect("Grok is in the catalog"),
+            Self::Grok => &providers::GROK,
         }
     }
 
@@ -212,6 +213,17 @@ impl CliWorkers {
             .or_else(|| std::env::var_os("PATH"))
             .unwrap_or_default();
         let mut program = find_program(spec.cli, &path)?;
+        if spec.cli == Cli::Grok {
+            // A token can outlive the account on which the plan was made.
+            let readings = crate::store::Store::open_read_only_or_empty(&self.db_path)
+                .and_then(|store| store.view(|tx| tx.latest_readings()))
+                .map_err(|e| RunnerError::Invalid(format!("check Grok account: {e}")))?;
+            if let Some(r) = readings.get(spec.cli.provider().name)
+                && r.status == crate::provider::ReadingStatus::Unavailable
+            {
+                return Err(RunnerError::Invalid(r.err.clone()));
+            }
+        }
 
         // Claude takes no path over 32 characters for this. Its commands would
         // get a folder that all its sessions share.
@@ -457,9 +469,7 @@ fn check(spec: &WorkerSpec) -> Result<(), RunnerError> {
         if !is_agy_model(model) {
             return refuse("Antigravity runs only gemini-* models");
         }
-    } else if !WORKER_EFFORTS.contains(&spec.effort.as_str())
-        || (spec.cli == Cli::Grok && spec.effort == "max")
-    {
+    } else if !spec.cli.provider().efforts.contains(&spec.effort.as_str()) {
         return refuse("unsupported worker effort");
     }
     if spec.access == Access::Edit && !spec.cli.provider().can_edit {
@@ -1029,20 +1039,26 @@ mod tests {
     }
 
     fn stop_reason(reason: &str) -> String {
-        emit(&json!({"jsonrpc":"2.0", "id":5, "result":{"stopReason":reason}}))
+        emit(&json!({"jsonrpc":"2.0", "id":6, "result":{"stopReason":reason}}))
     }
 
     impl Scene {
-        /// Replay the recording one request at a time. Both probes kept the default
-        /// model, so acknowledge the extra model request and move the prompt to id 5.
+        /// The recordings predate the account check and the explicit model selection.
+        /// Insert both responses and shift the recorded IDs accordingly.
         fn grok(&self, fixture: &str, turn: Option<&str>) {
             let mut script = String::new();
             for line in fixture.lines() {
                 let mut event: Value = serde_json::from_str(line).unwrap();
                 if let Some(sent) = event.get("sent") {
                     script.push_str("receive\n");
+                    if sent["method"] == "session/new" {
+                        script.push_str(&emit(&json!({"jsonrpc":"2.0", "id":2, "result":{
+                            "methodId":"cached_token","principalType":"User"
+                        }})));
+                        script.push_str("receive\n");
+                    }
                     if sent["method"] == "session/prompt" {
-                        script.push_str(&emit(&json!({"jsonrpc":"2.0", "id":4, "result":{}})));
+                        script.push_str(&emit(&json!({"jsonrpc":"2.0", "id":5, "result":{}})));
                         script.push_str("receive\n");
                         if let Some(turn) = turn {
                             script.push_str(turn);
@@ -1051,8 +1067,8 @@ mod tests {
                     }
                 } else {
                     let got = &mut event["got"];
-                    if got["id"] == 4 {
-                        got["id"] = json!(5);
+                    if let Some(id @ 2..=4) = got["id"].as_u64() {
+                        got["id"] = json!(if id == 4 { 6 } else { id + 1 });
                     }
                     script.push_str(&emit(got));
                 }
@@ -1140,19 +1156,20 @@ mod tests {
             }
 
             let calls = s.requests();
-            assert_eq!(calls.len(), 5);
+            assert_eq!(calls.len(), 6);
             for (i, request) in calls.iter().enumerate() {
                 assert_eq!(request["jsonrpc"], "2.0");
                 assert_eq!(request["id"], i + 1);
             }
             assert_eq!(calls[0]["method"], "initialize");
             assert_eq!(calls[0]["params"]["protocolVersion"], 1);
-            assert_eq!(calls[1]["method"], "session/new");
+            assert_eq!(calls[1]["method"], "_x.ai/auth/info");
+            assert_eq!(calls[2]["method"], "session/new");
             assert_eq!(
-                calls[1]["params"]["cwd"],
+                calls[2]["params"]["cwd"],
                 json!(s.path("work").canonicalize().unwrap())
             );
-            let servers = calls[1]["params"]["mcpServers"].as_array().unwrap();
+            let servers = calls[2]["params"]["mcpServers"].as_array().unwrap();
             assert_eq!(servers.len(), 1);
             assert_eq!(servers[0]["name"], "swarmyard_worker");
             assert_eq!(servers[0]["command"], json!(s.workers.binary));
@@ -1166,16 +1183,16 @@ mod tests {
                 ])
             );
             assert_eq!(s.read("stdin").matches(TOKEN).count(), 1);
-            for (i, key, value) in [(2, "reasoning_effort", "low"), (3, "model", "model-x")] {
+            for (i, key, value) in [(3, "reasoning_effort", "low"), (4, "model", "model-x")] {
                 assert_eq!(calls[i]["method"], "session/set_config_option");
                 assert_eq!(
                     calls[i]["params"],
                     json!({"sessionId":SESSION,"configId":key,"value":value})
                 );
             }
-            assert_eq!(calls[4]["method"], "session/prompt");
-            assert_eq!(calls[4]["params"]["sessionId"], SESSION);
-            let prompt = calls[4]["params"]["prompt"][0]["text"].as_str().unwrap();
+            assert_eq!(calls[5]["method"], "session/prompt");
+            assert_eq!(calls[5]["params"]["sessionId"], SESSION);
+            let prompt = calls[5]["params"]["prompt"][0]["text"].as_str().unwrap();
             assert!(prompt.contains("token=self") && prompt.contains("house rules"));
             for tool in MAILBOX {
                 assert!(prompt.contains(&format!("swarmyard_worker__{tool}")));
@@ -1190,7 +1207,7 @@ mod tests {
         turn += &update(json!({"sessionUpdate":"future_kind"}));
         // Its request can have the very id we are waiting for.
         turn += &emit(
-            &json!({"jsonrpc":"2.0","id":5,"method":"session/request_permission","params":{
+            &json!({"jsonrpc":"2.0","id":6,"method":"session/request_permission","params":{
                 "sessionId":SESSION, "toolCall":{"kind":"execute","rawInput":{"command":"cargo test && echo more"}},
                 "options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]
             }}),
@@ -1209,8 +1226,8 @@ mod tests {
             ..s.spec(Cli::Grok)
         });
         assert_eq!(
-            s.requests()[5],
-            json!({"jsonrpc":"2.0","id":5,
+            s.requests()[6],
+            json!({"jsonrpc":"2.0","id":6,
             "result":{"outcome":{"outcome":"selected","optionId":"no"}}})
         );
         assert_eq!(
@@ -1225,7 +1242,7 @@ mod tests {
     #[test]
     fn grok_explains_errors_early_exits_and_unfinished_turns() {
         let s = Scene::new();
-        let denied = emit(&json!({"jsonrpc":"2.0","id":5,"error":{
+        let denied = emit(&json!({"jsonrpc":"2.0","id":6,"error":{
             "code":-32603,"message":format!("403 permission-denied for {TOKEN}")}}));
         for (turn, why) in [
             (denied, "403 permission-denied for [token]"),
@@ -1285,7 +1302,7 @@ mod tests {
             };
             assert_eq!(worker.wait(SOON), Some(expected));
             assert_eq!(
-                s.requests()[5],
+                s.requests()[6],
                 json!({"jsonrpc":"2.0", "method":"session/cancel",
                 "params":{"sessionId":SESSION}})
             );

@@ -38,7 +38,7 @@ impl SwarmLimits {
                 .unwrap_or(config.limits.agents)
                 .min(config.limits.agents),
             max_awake_ms: (config.limits.hours * 3_600_000.0).round() as i64,
-            worker_deadline_ms: 30 * 60 * 1000,
+            worker_deadline_ms: crate::runner::worker::WORKER_DEADLINE.as_millis() as u64,
             weekly_share: config.weekly_share,
             five_hour_limit_pct: 70.0,
         }
@@ -90,7 +90,7 @@ pub(crate) enum Standing {
     Used(String),
     /// Disabled, not installed or not made for this step.
     Out(String),
-    /// A backup whose usage cannot be read. It works only when it is named.
+    /// An unreadable or blocked backup. Waiting for a quota reset won't help.
     Unread(String),
 }
 
@@ -160,6 +160,12 @@ impl Budget<'_> {
         let name = product_name(provider);
         if let Some(why) = cfg.provider_problem(provider) {
             return Standing::Out(why);
+        }
+        if !crate::providers::is_main(provider)
+            && let Some(r) = self.input.readings.get(provider)
+            && r.status == ReadingStatus::Unavailable
+        {
+            return Standing::Unread(r.err.clone());
         }
         let cell = step.cell(cfg);
         let unread = (cell.iter().flat_map(|c| &c.entries))
@@ -436,7 +442,7 @@ mod tests {
     #[test]
     fn a_swarm_does_not_wait_for_an_unread_backup() {
         let yaml = crate::config::DEFAULT_YAML;
-        let (_grok, config) = crate::providers::test_support::added(yaml, "grok");
+        let config = crate::providers::test_support::added(yaml, "grok");
         let now: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
         let reading = |provider: &str, quota: &str, used_pct: f64| Reading {
             provider: provider.into(),
@@ -524,8 +530,21 @@ mod tests {
         });
         // By name it runs without a reading, within the share of the swarm.
         with(&config, 10.0, 0.0, &|budget| {
+            let mut blocked = reading("grok", "weekly", 0.);
+            blocked.status = ReadingStatus::Unavailable;
+            blocked.err = "API key".into();
+            let mut input = budget.input.clone();
+            input.readings.insert("grok".into(), blocked);
+            let paid = Budget {
+                state: &pace::assess(&input),
+                input: &input,
+                ..*budget
+            };
             for choice in ["grok", "grok-4.7"] {
                 let step = step(Some(config.model_choice(choice)));
+                assert!(
+                    matches!(paid.options(&step), Options::Never(why) if why.contains("API key"))
+                );
                 assert!(!matches!(
                     budget.standing(&step, "grok"),
                     Standing::Unread(_)

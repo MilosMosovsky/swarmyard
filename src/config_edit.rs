@@ -197,7 +197,7 @@ pub enum ConfigEdit {
     SetTheme {
         theme: crate::config::AppTheme,
     },
-    /// Read usage with the installed Grok CLI without assigning work to it.
+    /// Read Grok usage while Grok is not enabled for work.
     SetMonitorGrok {
         enabled: bool,
     },

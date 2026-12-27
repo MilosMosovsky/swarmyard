@@ -686,18 +686,17 @@ async fn a_provider_is_added_by_talking_once_it_is_supported() {
     let rig = rig();
     let client = connect(rig.server(ToolMode::Full)).await;
     let add = json!({"edit": {"op": "add_provider", "provider": "grok"}});
-    let said = refused(&client, "config_change", add.clone()).await;
-    assert!(said.contains("cannot run Grok yet"), "{said}");
-    assert_eq!(rig.text(), DEFAULT_YAML);
+    let done = ok(&client, "config_change", add.clone()).await;
+    assert_eq!(done["applied"], true);
+    assert_eq!(done["can_undo"], true);
+    assert!(Config::load(&rig.file).unwrap().enabled("grok"));
+    let changes = done["changes"].to_string();
+    assert!(
+        changes.contains("Grok: used for work") && changes.contains("Level standard: models"),
+        "{changes}"
+    );
+    assert!(!changes.contains("Advisor: normal models"));
     let _ = client.cancel().await;
-
-    // Without the server, which may answer on another thread.
-    let _grok = crate::providers::test_support::support("grok");
-    let done = super::change(&rig.file, add.as_object().cloned()).unwrap();
-    assert!(done.applied && done.can_undo);
-    let told = |what: &str| done.changes.iter().any(|c| c.what == what);
-    assert!(told("Grok: used for work") && told("Level standard: models"));
-    assert!(!told("Advisor: normal models"), "{:?}", done.changes);
     let again = super::change(&rig.file, add.as_object().cloned()).unwrap();
     assert!(!again.applied);
     super::undo(&rig.file).unwrap();

@@ -326,6 +326,12 @@ impl Runner {
             ));
         }
 
+        if provider == crate::provider::GROK {
+            let cfg = Config::load_or_builtin(&self.config_path)?;
+            if let Some(why) = cfg.provider_problem(provider) {
+                return Err(RunnerError::Invalid(why));
+            }
+        }
         let model = if !agent.cli_model_id().is_empty() {
             agent.cli_model_id().to_string()
         } else {
@@ -382,7 +388,56 @@ impl Runner {
                 self.child(token, None, cli, &worker)
             }
             "agy" => self.agy(token, agent, &worker),
+            "grok" => self.grok(token, agent, &worker),
             _ => Err(RunnerError::Invalid(format!("unknown worker {cli:?}"))),
+        }
+    }
+
+    fn grok(&mut self, token: &str, agent: &Agent, args: &[String]) -> Result<(), RunnerError> {
+        use worker::{Access, Cli, CliWorkers, WORKER_DEADLINE, WorkerEnd, WorkerSpec, Workers};
+        let effort = match args::last_value(args, &["--effort"]) {
+            Some(value) => value.to_string(),
+            None => crate::store::Store::open_existing(&self.db_path)
+                .and_then(|store| store.view(|tx| crate::live::effort_of(tx, agent.id())))
+                .map_err(|e| RunnerError::Invalid(format!("read planned effort: {e}")))?
+                .unwrap_or_else(|| crate::config::difficulty_effort("medium").into()),
+        };
+        let dir = std::env::current_dir()?;
+        let mut prompt = String::new();
+        self.stdin.read_to_string(&mut prompt)?;
+        let workers = CliWorkers {
+            binary: self.binary.clone(),
+            db_path: self.db_path.clone(),
+            config_path: self.config_path.clone(),
+            search_path: None,
+        };
+        let mut worker = workers
+            .start(WorkerSpec {
+                cli: Cli::Grok,
+                cli_model_id: args::last_value(args, &["--model"])
+                    .unwrap_or_default()
+                    .into(),
+                effort,
+                access: if args.iter().any(|a| a == "--edits") {
+                    Access::Edit
+                } else {
+                    Access::Read
+                },
+                top: dir.clone(),
+                instructions: instructions::Instructions::in_folder(&dir),
+                dir,
+                checks: Vec::new(),
+                prompt,
+                token: token.into(),
+                schema: None,
+                deadline: WORKER_DEADLINE,
+            })
+            .map_err(RunnerError::Invalid)?;
+        match worker.wait(WORKER_DEADLINE) {
+            Some(WorkerEnd::Done { text, .. }) => Ok(writeln!(self.stdout, "{text}")?),
+            Some(WorkerEnd::Failed { reason }) => Err(RunnerError::Invalid(reason)),
+            Some(WorkerEnd::Stopped) => Err(RunnerError::Invalid("Grok stopped".into())),
+            Some(WorkerEnd::TimedOut) | None => Err(RunnerError::Invalid("Grok timed out".into())),
         }
     }
 

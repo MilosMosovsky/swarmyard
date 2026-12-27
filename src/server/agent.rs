@@ -44,7 +44,7 @@ fn usual_kind(cfg: &Config, difficulty: &str, edits: bool) -> &'static str {
 pub struct AgentChoiceInput {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(
-        description = "auto (default; best means the same): Swarmyard chooses by the task and by what is left of each subscription; cheapest: a light model; a provider, such as claude, codex or gemini; or one model by its name in the config or its CLI ID. You may choose it yourself, except a model that is only for use on request: that one the user must have named."
+        description = "auto (default; best means the same): Swarmyard chooses by the task and by what is left of each subscription; cheapest: a light model; a provider (claude, codex, gemini or grok after the user adds it); or one model by its name in the config or its CLI ID. You may choose it yourself, except a model that is only for use on request: that one the user must have named."
     )]
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -85,7 +85,7 @@ impl AgentChoiceInput {
         match step.cell(cfg) {
             Ok(cell) => Ok((step, cell)),
             Err(e) if unknown => Err(ServerError::Message(format!(
-                "{e}. `model` also takes auto, cheapest, or a provider such as claude, codex or gemini"
+                "{e}. `model` also takes auto, cheapest, or a provider (claude, codex, gemini or grok after the user adds it)"
             ))),
             Err(e) => Err(e.into()),
         }
