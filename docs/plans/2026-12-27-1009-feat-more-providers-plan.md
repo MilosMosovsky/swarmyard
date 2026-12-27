@@ -215,6 +215,18 @@ None of these stops the work.
 - Does Grok need the project folder trusted before a headless ACP session? U3 finds out. If so, setup tells the user once and never trusts a folder by itself.
 - Does OpenCode download a package on the first use of a local server? U8 finds out, and the popup says so if it does.
 
+### Measured with Grok 1.0.116
+
+Small jobs in throwaway folders on macOS, 2026-12-27. Where these differ from a KTD or unit above, these count.
+
+- **Quota (KTD6, U4):** `grok usage --json` fails in this version. Over ACP, `_x.ai/billing` answers with `creditUsagePercent`, the weekly period with its end, and the plan. `_x.ai/account/usage` is unknown to this version.
+- **Read-only sandbox (U3):** a shell write and an edit in the project folder were both refused. In a project under `/private/tmp` both worked, because the sandbox leaves temporary folders writable. Worktrees must not be there.
+- **Workspace sandbox (U3):** an edit inside the folder worked. An edit and a shell write outside it were refused.
+- **Permission requests (U3):** none arrived in any job, also with `--permission-mode default`. Only the sandbox stopped the writes. Do not count on permission answers until this is explained.
+- **Private tool server (U3):** a server named `swarmyard` was not started. The same one under another name was, with Claude's and Cursor's servers switched off. The cause is not known.
+- **Not proven:** a successful tool call. The one job that called `swarmyard_worker__join` ended with "403 permission-denied" from the Grok API, and the server logged no call.
+- **Other servers (KTD10):** with Claude's and Cursor's servers off, Grok still set up about eight others, seemingly from plugins. Switch those off too.
+
 ### Sources & Research
 
 - Router: `src/pace/select.rs` (`pick`, bands by weight), `src/config.rs` (`level_entries`, `TIER_WEIGHTS`, `installed_cell`, `require_adapters`).
