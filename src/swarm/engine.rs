@@ -667,6 +667,7 @@ impl<'a> Engine<'a> {
                 },
                 top,
                 dir,
+                checks: self.plan.request.checks.clone(),
                 prompt,
                 instructions,
                 token: attempt.token.clone(),

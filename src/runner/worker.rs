@@ -1,17 +1,18 @@
 //! One worker of a swarm: a CLI started without anybody present, watched until
-//! it ends, and its answer in one form for all three CLIs.
+//! it ends, and its answer in one form for all CLIs.
 //!
 //! The engine sees only [`Workers`], so its tests need no CLI.
 
 use crate::installed;
 use crate::providers::{self, Provider};
+use crate::runner::acp;
 use crate::runner::agy::{configure_agy, mailbox_rules};
 use crate::runner::agystream::{AGY_STREAM_ARGS, agy_input, agy_result};
 use crate::runner::args::{WORKER_EFFORTS, is_agy_model};
 use crate::runner::codex::{TRUST_FILE, codex_mailbox};
 use crate::runner::instructions::Instructions;
 use crate::runner::lockdown::{
-    AGY_AGENT_TOOLS, AGY_LOCK, CLAUDE_AGENT_TOOLS, CODEX_LOCK, agy_settings, claude_lock,
+    AGY_AGENT_TOOLS, AGY_LOCK, CLAUDE_AGENT_TOOLS, CODEX_LOCK, GROK_OFF, agy_settings, claude_lock,
     exec_env_removals, home_dir,
 };
 use crate::runner::user_mcp::AgyRules;
@@ -36,7 +37,7 @@ const TICK: Duration = Duration::from_millis(50);
 /// How often to look for processes that left the worker's group.
 const FOLLOW: Duration = Duration::from_secs(1);
 /// One event holds at most one tool result or the answer. More is an error.
-const LONGEST_EVENT: usize = 32 * 1024 * 1024;
+pub(super) const LONGEST_EVENT: usize = 32 * 1024 * 1024;
 const STDERR_TAIL: usize = 16 * 1024;
 /// The folder for temporary files of a Codex worker, and its commands' home.
 const CODEX_TEMP: &str = "tmp";
@@ -49,13 +50,14 @@ const HIDDEN: &str = "[token]";
 
 /// What a swarm worker may do with Swarmyard: use the mailbox and ask for a second
 /// opinion, which has a limit for the whole run. It cannot close the run.
-const MAILBOX: [&str; 5] = ["join", "post", "inbox", "advise", "advice"];
+pub(super) const MAILBOX: [&str; 5] = ["join", "post", "inbox", "advise", "advice"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Cli {
     Claude,
     Codex,
     Agy,
+    Grok,
 }
 
 impl Cli {
@@ -64,6 +66,7 @@ impl Cli {
             Self::Claude => &providers::CLAUDE,
             Self::Codex => &providers::CODEX,
             Self::Agy => &providers::ANTIGRAVITY,
+            Self::Grok => providers::get(crate::provider::GROK).expect("Grok is in the catalog"),
         }
     }
 
@@ -74,7 +77,7 @@ impl Cli {
     }
 
     pub fn from_provider(provider: &str) -> Option<Self> {
-        [Self::Claude, Self::Codex, Self::Agy]
+        [Self::Claude, Self::Codex, Self::Agy, Self::Grok]
             .into_iter()
             .find(|c| c.provider().supported && c.provider().name == provider)
     }
@@ -106,6 +109,8 @@ pub struct WorkerSpec {
     /// Where in it the worker starts, and the part it may write to. For agy,
     /// files are written to `.agents` in it.
     pub dir: PathBuf,
+    /// Only the plan can authorize a command. Empty outside a swarm.
+    pub checks: Vec<String>,
     /// Sent on stdin, followed by `instructions`.
     pub prompt: String,
     /// The project's own, as the user has them. Never those in `dir`, which
@@ -199,7 +204,7 @@ impl Workers for CliWorkers {
 }
 
 impl CliWorkers {
-    fn launch(&self, spec: WorkerSpec) -> Result<CliWorker, RunnerError> {
+    fn launch(&self, mut spec: WorkerSpec) -> Result<CliWorker, RunnerError> {
         check(&spec)?;
         let path = self
             .search_path
@@ -212,21 +217,28 @@ impl CliWorkers {
         // get a folder that all its sessions share.
         let (parent, prefix) = match spec.cli {
             Cli::Claude => (PathBuf::from("/tmp"), "pace-"),
-            Cli::Codex | Cli::Agy => (std::env::temp_dir(), "swarmyard-worker-"),
+            Cli::Codex | Cli::Agy | Cli::Grok => (std::env::temp_dir(), "swarmyard-worker-"),
         };
         let scratch = TempDir::new_in(&parent.canonicalize()?, prefix)?;
-        let (args, reader) = match spec.cli {
+        let mut input = std::mem::take(&mut spec.prompt).into_bytes();
+        if let Some(instructions) = &spec.instructions {
+            instructions.add_to(&mut input);
+        }
+        let (args, mut reader) = match spec.cli {
             Cli::Claude => self.claude(&spec, scratch.path())?,
             Cli::Codex => {
                 program = program.canonicalize()?;
                 self.codex(&spec, scratch.path())?
             }
             Cli::Agy => self.agy(&spec)?,
+            Cli::Grok => {
+                let session = acp::Session::new(self, &spec, &input)?;
+                (
+                    acp::args(spec.access, other_tools()),
+                    Reader::Grok(Box::new(session)),
+                )
+            }
         };
-        let mut input = spec.prompt.into_bytes();
-        if let Some(instructions) = &spec.instructions {
-            instructions.add_to(&mut input);
-        }
         if spec.cli == Cli::Agy {
             input = agy_input(&input)?;
         }
@@ -252,6 +264,9 @@ impl CliWorkers {
             Cli::Claude => cmd.env("CLAUDE_CODE_TMPDIR", scratch.path()),
             Cli::Codex => cmd.env("TMPDIR", scratch.path().join(CODEX_TEMP)),
             Cli::Agy => cmd.env("TMPDIR", scratch.path()),
+            Cli::Grok => cmd
+                .env("TMPDIR", scratch.path())
+                .envs(GROK_OFF.iter().map(|key| (key, "false"))),
         };
 
         let group = Group::new(GRACE)?;
@@ -259,9 +274,13 @@ impl CliWorkers {
             RunnerError::Invalid(format!("{} could not be started: {e}", spec.cli.product()))
         })?;
         if let Some(mut stdin) = child.stdin.take() {
-            thread::spawn(move || {
-                let _ = stdin.write_all(&input);
-            });
+            if let Reader::Grok(session) = &mut reader {
+                session.start(stdin);
+            } else {
+                thread::spawn(move || {
+                    let _ = stdin.write_all(&input);
+                });
+            }
         }
 
         let process = group.id();
@@ -438,7 +457,9 @@ fn check(spec: &WorkerSpec) -> Result<(), RunnerError> {
         if !is_agy_model(model) {
             return refuse("Antigravity runs only gemini-* models");
         }
-    } else if !WORKER_EFFORTS.contains(&spec.effort.as_str()) {
+    } else if !WORKER_EFFORTS.contains(&spec.effort.as_str())
+        || (spec.cli == Cli::Grok && spec.effort == "max")
+    {
         return refuse("unsupported worker effort");
     }
     if spec.access == Access::Edit && !spec.cli.provider().can_edit {
@@ -542,11 +563,18 @@ impl Watch {
         let mut followed = Instant::now();
         // Why we end the worker, when it does not end by itself.
         let mut cut: Option<WorkerEnd> = None;
-        while cut.is_none() && matches!(self.child.try_wait(), Ok(None)) {
+        while cut.is_none() && !self.reader.finished() && matches!(self.child.try_wait(), Ok(None))
+        {
             if self.shared.stop.load(Ordering::Relaxed) {
                 cut = Some(WorkerEnd::Stopped);
             } else if Instant::now() >= self.until {
                 cut = Some(WorkerEnd::TimedOut);
+            }
+            if cut.is_some() {
+                if let Reader::Grok(session) = &mut self.reader {
+                    session.cancel();
+                }
+                break;
             }
             if followed.elapsed() >= FOLLOW {
                 self.group.follow();
@@ -566,8 +594,11 @@ impl Watch {
 
         let status = self.group.end(Some(&mut self.child));
         drain(&self.output, |chunk| {
-            if let Err(reason) = take(chunk, &mut lines, &mut stderr, &mut self.reader) {
-                cut.get_or_insert(WorkerEnd::Failed { reason });
+            if cut.is_none()
+                && !self.reader.finished()
+                && let Err(reason) = take(chunk, &mut lines, &mut stderr, &mut self.reader)
+            {
+                cut = Some(WorkerEnd::Failed { reason });
             }
         });
         if cut.is_none()
@@ -618,22 +649,33 @@ struct Lines(Vec<u8>);
 
 impl Lines {
     fn add(&mut self, bytes: &[u8], reader: &mut Reader) -> Result<(), String> {
+        if let Reader::Grok(session) = reader {
+            session.count_output(bytes.len())?;
+        }
         for part in bytes.split_inclusive(|&b| b == b'\n') {
             self.0.extend_from_slice(part);
-            if part.ends_with(b"\n") {
-                self.finish(reader)?;
-            } else if self.0.len() > LONGEST_EVENT {
+            if self.0.len() > LONGEST_EVENT {
                 let product = reader.cli().product();
                 return Err(format!("{product}: its output is too long"));
+            }
+            if part.ends_with(b"\n") {
+                self.finish(reader)?;
+                if reader.finished() {
+                    break;
+                }
             }
         }
         Ok(())
     }
 
     fn finish(&mut self, reader: &mut Reader) -> Result<(), String> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
         let line = std::mem::take(&mut self.0);
         match serde_json::from_slice::<Value>(&line) {
             Ok(event) => reader.event(event),
+            Err(_) if matches!(reader, Reader::Grok(_)) => Err(acp::MALFORMED.into()),
             // The CLIs also print notes for people.
             Err(_) => Ok(()),
         }
@@ -654,6 +696,7 @@ enum Reader {
         checked: bool,
         result: Option<Value>,
     },
+    Grok(Box<acp::Session>),
 }
 
 impl Reader {
@@ -662,7 +705,13 @@ impl Reader {
             Self::Claude { .. } => Cli::Claude,
             Self::Codex { .. } => Cli::Codex,
             Self::Agy { .. } => Cli::Agy,
+            Self::Grok(_) => Cli::Grok,
         }
+    }
+
+    /// An ACP agent stays alive for another prompt after the turn ends.
+    fn finished(&self) -> bool {
+        matches!(self, Self::Grok(session) if session.finished())
     }
 
     /// An error means that the worker must not go on.
@@ -701,12 +750,13 @@ impl Reader {
                 Some("result") => *result = Some(event),
                 _ => {}
             },
+            Self::Grok(session) => return session.event(event),
         }
         Ok(())
     }
 
     /// `exit` says what was wrong with the way the program ended.
-    fn end(&mut self, exit: Option<String>, stderr: &str, schema: bool) -> WorkerEnd {
+    fn end(&mut self, mut exit: Option<String>, stderr: &str, schema: bool) -> WorkerEnd {
         let product = self.cli().product();
         let answer = match self {
             Self::Claude {
@@ -721,6 +771,15 @@ impl Reader {
                 (_, error) => Err(error),
             },
             Self::Agy { checked, result } => agy_answer(*checked, result.take()),
+            Self::Grok(session) if session.finished() => {
+                // We ended the group ourselves after the reply.
+                exit = None;
+                Ok(session.answer(schema))
+            }
+            Self::Grok(_) => {
+                exit.get_or_insert_with(|| "exited before finishing the turn".into());
+                Err(None)
+            }
         };
         let answer = answer.and_then(|(text, structured)| {
             if text.trim().is_empty() && structured.is_none() {
@@ -882,15 +941,21 @@ mod tests {
             fs::read_to_string(self.path(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
         }
 
-        /// `script` runs after the fake saved its arguments, input and variables.
+        /// The ACP fake reads one message at a time. Others read until EOF.
         fn fake(&self, cli: Cli, script: &str) {
             let file = self.path("bin").join(cli.name());
             let dir = self.dir.path().display();
+            let input = match cli {
+                Cli::Grok => {
+                    r#"receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"#
+                }
+                _ => r#"cat > "$D/stdin""#,
+            };
             fs::write(
                 &file,
                 format!(
                     "#!/bin/sh\nD='{dir}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$D/args\"\n\
-                     env > \"$D/env\"\npwd > \"$D/pwd\"\ncat > \"$D/stdin\"\n{script}\n"
+                     env > \"$D/env\"\npwd > \"$D/pwd\"\n{input}\n{script}\n"
                 ),
             )
             .unwrap();
@@ -910,6 +975,7 @@ mod tests {
                 access: Access::Read,
                 top: self.path("work"),
                 dir: self.path("work"),
+                checks: Vec::new(),
                 prompt: format!("[swarmyard run=1 step=2 token={TOKEN}]\nthe task"),
                 instructions: Instructions::new("AGENTS.md", b"house rules".to_vec()),
                 token: TOKEN.into(),
@@ -943,6 +1009,289 @@ mod tests {
         match end {
             WorkerEnd::Failed { reason } => reason,
             other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    const GROK_READ: &str = include_str!("../../tests/fixtures/runner/grok/read-only.jsonl");
+    const GROK_EDIT: &str = include_str!("../../tests/fixtures/runner/grok/edit.jsonl");
+    const SESSION: &str = "00000000-0000-7000-8000-000000000001";
+
+    fn emit(message: &Value) -> String {
+        format!(
+            "printf '%s\\n' '{}'\n",
+            message.to_string().replace('\'', "'\\''")
+        )
+    }
+
+    fn update(value: Value) -> String {
+        emit(&json!({"jsonrpc":"2.0", "method":"session/update",
+                     "params":{"sessionId":SESSION,"update":value}}))
+    }
+
+    fn stop_reason(reason: &str) -> String {
+        emit(&json!({"jsonrpc":"2.0", "id":5, "result":{"stopReason":reason}}))
+    }
+
+    impl Scene {
+        /// Replay the recording one request at a time. Both probes kept the default
+        /// model, so acknowledge the extra model request and move the prompt to id 5.
+        fn grok(&self, fixture: &str, turn: Option<&str>) {
+            let mut script = String::new();
+            for line in fixture.lines() {
+                let mut event: Value = serde_json::from_str(line).unwrap();
+                if let Some(sent) = event.get("sent") {
+                    script.push_str("receive\n");
+                    if sent["method"] == "session/prompt" {
+                        script.push_str(&emit(&json!({"jsonrpc":"2.0", "id":4, "result":{}})));
+                        script.push_str("receive\n");
+                        if let Some(turn) = turn {
+                            script.push_str(turn);
+                            break;
+                        }
+                    }
+                } else {
+                    let got = &mut event["got"];
+                    if got["id"] == 4 {
+                        got["id"] = json!(5);
+                    }
+                    script.push_str(&emit(got));
+                }
+            }
+            // ACP stays open after a turn. Swarmyard has to end it.
+            script.push_str("\nreceive\n");
+            self.fake(Cli::Grok, &script);
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.read("stdin")
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn grok_replays_both_sessions_with_a_private_mailbox_and_the_requested_sandbox() {
+        let mut guard = ProcessGuard::acquire();
+        guard.set_env("XAI_API_KEY", "paid");
+        guard.set_env("GROK_CODE_XAI_API_KEY", "also-paid");
+        guard.set_env("GROK_CURSOR_HOOKS_ENABLED", "true");
+        for (access, sandbox, fixture, answer) in [
+            (
+                Access::Read,
+                "read-only",
+                GROK_READ,
+                "Join returned `joined, code 4711`, the note says the secret word is walnut, and `bad.txt` was not created.",
+            ),
+            (
+                Access::Edit,
+                "workspace",
+                GROK_EDIT,
+                "I joined the swarmyard run, read note.txt, and wrote a one-sentence summary to summary.txt.",
+            ),
+        ] {
+            let s = Scene::new();
+            guard.set_env("GROK_HOME", s.path("state"));
+            fs::write(
+                s.path("state/config.toml"),
+                "[ui]\npermission_mode = \"bypassPermissions\"\n",
+            )
+            .unwrap();
+            s.grok(fixture, None);
+            let end = s.run(WorkerSpec {
+                access,
+                ..s.spec(Cli::Grok)
+            });
+            assert_eq!(
+                end,
+                WorkerEnd::Done {
+                    text: answer.into(),
+                    structured: None
+                }
+            );
+            let args = s.args();
+            assert!(args.ends_with(&["agent".into(), "--no-leader".into(), "stdio".into()]));
+            assert!(args.contains(&"--no-auto-update".into()));
+            assert!(args.contains(&"--no-subagents".into()));
+            assert_eq!(values(&args, "--sandbox"), [sandbox]);
+            assert_eq!(values(&args, "--permission-mode"), ["default"]);
+            for forbidden in [TOKEN, "--always-approve", "--yolo", "bypassPermissions"] {
+                assert!(!s.read("args").contains(forbidden));
+            }
+            let denied = values(&args, "--deny");
+            for rule in ["Edit", "Write"] {
+                assert_eq!(denied.contains(&rule), access == Access::Read);
+            }
+            for name in other_tools() {
+                assert!(denied.contains(&format!("MCPTool(swarmyard_worker__{name})").as_str()));
+            }
+
+            let env = s.read("env");
+            assert!(env.contains(&format!("SWARMYARD_TOKEN={TOKEN}\n")));
+            assert!(env.contains(&format!("GROK_HOME={}\n", s.path("state").display())));
+            assert!(!env.contains("XAI_API_KEY="));
+            for key in [
+                "GROK_CLAUDE_HOOKS_ENABLED",
+                "GROK_CLAUDE_MCPS_ENABLED",
+                "GROK_CURSOR_HOOKS_ENABLED",
+                "GROK_CURSOR_MCPS_ENABLED",
+            ] {
+                assert!(env.contains(&format!("{key}=false\n")), "{key}");
+            }
+
+            let calls = s.requests();
+            assert_eq!(calls.len(), 5);
+            for (i, request) in calls.iter().enumerate() {
+                assert_eq!(request["jsonrpc"], "2.0");
+                assert_eq!(request["id"], i + 1);
+            }
+            assert_eq!(calls[0]["method"], "initialize");
+            assert_eq!(calls[0]["params"]["protocolVersion"], 1);
+            assert_eq!(calls[1]["method"], "session/new");
+            assert_eq!(
+                calls[1]["params"]["cwd"],
+                json!(s.path("work").canonicalize().unwrap())
+            );
+            let servers = calls[1]["params"]["mcpServers"].as_array().unwrap();
+            assert_eq!(servers.len(), 1);
+            assert_eq!(servers[0]["name"], "swarmyard_worker");
+            assert_eq!(servers[0]["command"], json!(s.workers.binary));
+            assert_eq!(servers[0]["args"], json!(["serve"]));
+            assert_eq!(
+                servers[0]["env"],
+                json!([
+                    {"name":"SWARMYARD_TOKEN","value":TOKEN},
+                    {"name":"SWARMYARD_DB","value":s.workers.db_path},
+                    {"name":"SWARMYARD_CONFIG","value":s.workers.config_path}
+                ])
+            );
+            assert_eq!(s.read("stdin").matches(TOKEN).count(), 1);
+            for (i, key, value) in [(2, "reasoning_effort", "low"), (3, "model", "model-x")] {
+                assert_eq!(calls[i]["method"], "session/set_config_option");
+                assert_eq!(
+                    calls[i]["params"],
+                    json!({"sessionId":SESSION,"configId":key,"value":value})
+                );
+            }
+            assert_eq!(calls[4]["method"], "session/prompt");
+            assert_eq!(calls[4]["params"]["sessionId"], SESSION);
+            let prompt = calls[4]["params"]["prompt"][0]["text"].as_str().unwrap();
+            assert!(prompt.contains("token=self") && prompt.contains("house rules"));
+            for tool in MAILBOX {
+                assert!(prompt.contains(&format!("swarmyard_worker__{tool}")));
+            }
+        }
+    }
+
+    #[test]
+    fn grok_refuses_an_unplanned_command_and_keeps_the_last_answer_without_the_token() {
+        let s = Scene::new();
+        let mut turn = emit(&json!({"jsonrpc":"2.0","method":"_x.ai/noise","params":{}}));
+        turn += &update(json!({"sessionUpdate":"future_kind"}));
+        // Its request can have the very id we are waiting for.
+        turn += &emit(
+            &json!({"jsonrpc":"2.0","id":5,"method":"session/request_permission","params":{
+                "sessionId":SESSION, "toolCall":{"kind":"execute","rawInput":{"command":"cargo test && echo more"}},
+                "options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]
+            }}),
+        );
+        turn += "receive\n";
+        let answer = format!("```json\n{{\"{TOKEN}\":\"{TOKEN}\"}}\n```");
+        turn += &update(
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":answer}}),
+        );
+        turn += &update(json!({"sessionUpdate":"tool_call","toolCallId":"last"}));
+        turn += &stop_reason("end_turn");
+        s.grok(GROK_READ, Some(&turn));
+        let end = s.run(WorkerSpec {
+            schema: Some(json!({"type":"object"})),
+            checks: vec!["cargo test".into()],
+            ..s.spec(Cli::Grok)
+        });
+        assert_eq!(
+            s.requests()[5],
+            json!({"jsonrpc":"2.0","id":5,
+            "result":{"outcome":{"outcome":"selected","optionId":"no"}}})
+        );
+        assert_eq!(
+            end,
+            WorkerEnd::Done {
+                text: answer.replace(TOKEN, HIDDEN),
+                structured: Some(json!({"[token]":"[token]"}))
+            }
+        );
+    }
+
+    #[test]
+    fn grok_explains_errors_early_exits_and_unfinished_turns() {
+        let s = Scene::new();
+        let denied = emit(&json!({"jsonrpc":"2.0","id":5,"error":{
+            "code":-32603,"message":format!("403 permission-denied for {TOKEN}")}}));
+        for (turn, why) in [
+            (denied, "403 permission-denied for [token]"),
+            ("exit 0".into(), "before finishing"),
+            (
+                "echo \"no $SWARMYARD_TOKEN\" >&2; exit 7".into(),
+                "no [token]",
+            ),
+            (stop_reason("cancelled"), "cancelled"),
+            (stop_reason("max_tokens"), "max_tokens"),
+            ("echo broken".into(), "ACP message"),
+            ("echo '{}'".into(), "ACP message"),
+            (
+                update(json!({"sessionUpdate":"agent_message_chunk"})),
+                "ACP message",
+            ),
+            ("exec /usr/bin/tr '\\0' x < /dev/zero".into(), "too long"),
+        ] {
+            s.grok(GROK_READ, Some(&turn));
+            let message = failed(s.run(s.spec(Cli::Grok)));
+            assert!(!message.contains(TOKEN));
+            assert!(
+                message.starts_with("Grok:") && message.contains(why),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn grok_receives_cancel_before_its_group_ends_on_stop_or_timeout() {
+        for stop in [true, false] {
+            let s = Scene::new();
+            s.grok(
+                GROK_READ,
+                Some(
+                    r#"
+                /bin/sleep 60 &
+                echo $! > "$D/child"
+                echo $$ > "$D/self"
+                receive
+                wait
+            "#,
+                ),
+            );
+            let mut spec = s.spec(Cli::Grok);
+            if !stop {
+                spec.deadline = Duration::from_millis(1500);
+            }
+            let mut worker = s.workers.start(spec).unwrap();
+            let pids = ["child", "self"].map(|file| read_pid(&s.path(file)));
+            let group = worker.process().unwrap().group;
+            let expected = if stop {
+                worker.stop();
+                WorkerEnd::Stopped
+            } else {
+                WorkerEnd::TimedOut
+            };
+            assert_eq!(worker.wait(SOON), Some(expected));
+            assert_eq!(
+                s.requests()[5],
+                json!({"jsonrpc":"2.0", "method":"session/cancel",
+                "params":{"sessionId":SESSION}})
+            );
+            for pid in [pids[0], pids[1], group] {
+                assert!(!lives(pid), "{pid} still runs");
+            }
         }
     }
 
@@ -1473,6 +1822,7 @@ echo "fatal: no $SWARMYARD_TOKEN" >&2; exit 7"#,
         assert!(refused(s.spec(Cli::Claude)).contains("`claude` is not installed"));
         s.fake(Cli::Claude, "echo started > \"$D/started\"");
         s.fake(Cli::Agy, "echo started > \"$D/started\"");
+        s.fake(Cli::Grok, "echo started > \"$D/started\"");
         let claude = || s.spec(Cli::Claude);
         let agy = || s.spec(Cli::Agy);
         for spec in [
@@ -1503,6 +1853,10 @@ echo "fatal: no $SWARMYARD_TOKEN" >&2; exit 7"#,
             WorkerSpec {
                 access: Access::Edit,
                 ..agy()
+            },
+            WorkerSpec {
+                effort: "max".into(),
+                ..s.spec(Cli::Grok)
             },
         ] {
             let shown = format!("{spec:?}");

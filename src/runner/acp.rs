@@ -1,0 +1,533 @@
+//! One Grok turn over ACP. The worker's Watch owns the session and its clock.
+//! Only the writes run on another thread, so a full pipe cannot stop the clock.
+
+use super::RunnerError;
+use super::worker::{Access, CliWorkers, LONGEST_EVENT, MAILBOX, WorkerSpec, check_command};
+use crate::provider::grok::initialize_params;
+use serde_json::{Value, json};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::process::ChildStdin;
+use std::sync::mpsc::{self, SyncSender};
+use std::thread;
+use std::time::Duration;
+
+// Grok silently skips the server when it is called "swarmyard".
+const SERVER: &str = "swarmyard_worker";
+pub(super) const MALFORMED: &str = "Grok: sent an unreadable ACP message";
+
+pub(super) fn args(access: Access, refused: Vec<String>) -> Vec<String> {
+    let sandbox = match access {
+        Access::Read => "read-only",
+        Access::Edit => "workspace",
+    };
+    let mut args = [
+        "--no-auto-update",
+        "--no-subagents",
+        "--sandbox",
+        sandbox,
+        "--permission-mode",
+        "default",
+    ]
+    .map(String::from)
+    .to_vec();
+    if access == Access::Read {
+        args.extend(["--deny", "Edit", "--deny", "Write"].map(String::from));
+    }
+    // A second copy of our server may be installed under its usual name.
+    args.extend(["--deny", "MCPTool(swarmyard__*)"].map(String::from));
+    for tool in refused {
+        args.extend(["--deny".into(), format!("MCPTool({SERVER}__{tool})")]);
+    }
+    args.extend(["agent", "--no-leader", "stdio"].map(String::from));
+    args
+}
+
+fn check_directory(dir: &Path) -> Result<(), RunnerError> {
+    if dir.starts_with("/tmp") || dir.starts_with("/private/tmp") {
+        return Err(RunnerError::Invalid(
+            "Grok: choose a worktree outside /tmp and /private/tmp. The sandbox allows writes there".into(),
+        ));
+    }
+    Ok(())
+}
+
+// The requests go out one at a time. Their numbers are also their JSON-RPC ids.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Initialize = 1,
+    New,
+    Effort,
+    Model,
+    Prompt,
+    Done,
+}
+
+pub(super) struct Session {
+    writer: Option<SyncSender<Value>>,
+    pending: Request,
+    open: Value,
+    id: String,
+    effort: String,
+    model: String,
+    prompt: String,
+    permissions: Permissions,
+    remaining: usize,
+    text: String,
+    before_tool: String,
+}
+
+impl Session {
+    pub(super) fn new(
+        workers: &CliWorkers,
+        spec: &WorkerSpec,
+        input: &[u8],
+    ) -> Result<Self, RunnerError> {
+        let dir = spec.dir.canonicalize()?;
+        if !dir.starts_with(spec.top.canonicalize()?) {
+            return Err(RunnerError::Invalid(
+                "Grok: the folder is outside the worktree".into(),
+            ));
+        }
+        // Unit tests replay fixtures with a stand-in in a temporary directory.
+        if !cfg!(test) {
+            check_directory(&dir)?;
+        }
+        let path = |p: &Path| {
+            p.to_str()
+                .map(String::from)
+                .ok_or_else(|| RunnerError::Invalid("Grok: ACP needs UTF-8 paths".into()))
+        };
+        let server = json!({
+            "name": SERVER,
+            "command": path(&workers.binary)?,
+            "args": ["serve"],
+            "env": [
+                {"name": crate::TOKEN_ENV, "value": spec.token},
+                {"name": crate::DB_ENV, "value": path(&workers.db_path)?},
+                {"name": crate::CONFIG_ENV, "value": path(&workers.config_path)?}
+            ]
+        });
+        // A dispatched prompt may include a join header or name another CLI's tools.
+        let tools = MAILBOX.map(|tool| format!("{SERVER}__{tool}")).join(", ");
+        let mut prompt = String::from_utf8_lossy(input).replace(&spec.token, "self");
+        prompt.push_str(&format!(
+            "\nIn Grok the Swarmyard mailbox tools are {tools}. Use these names wherever \
+             the task or instructions mention the mailbox. Give them `self` as the token.\n"
+        ));
+        Ok(Self {
+            writer: None,
+            pending: Request::Initialize,
+            open: json!({"cwd": path(&dir)?, "mcpServers": [server]}),
+            id: String::new(),
+            effort: spec.effort.clone(),
+            model: spec.cli_model_id.clone(),
+            prompt,
+            permissions: Permissions {
+                dir,
+                access: spec.access,
+                checks: spec.checks.clone(),
+            },
+            remaining: LONGEST_EVENT,
+            text: String::new(),
+            before_tool: String::new(),
+        })
+    }
+
+    pub(super) fn start(&mut self, mut stdin: ChildStdin) {
+        let (tx, rx) = mpsc::sync_channel(16);
+        self.writer = Some(tx);
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": Request::Initialize as u64,
+            "method": "initialize",
+            "params": initialize_params()
+        });
+        thread::spawn(move || {
+            for message in std::iter::once(init).chain(rx) {
+                if writeln!(stdin, "{message}").is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn send(&self, message: Value) -> Result<(), String> {
+        self.writer
+            .as_ref()
+            .expect("started before reading")
+            .try_send(message)
+            .map_err(|_| "Grok: stopped accepting messages".into())
+    }
+
+    pub(super) fn cancel(&mut self) {
+        if !self.id.is_empty() {
+            let _ = self.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": self.id}
+            }));
+            // Give the agent a chance to read cancel before Watch signals its group.
+            self.writer.take();
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    pub(super) fn finished(&self) -> bool {
+        self.pending == Request::Done
+    }
+
+    // Bound a stream of small chunks and notifications as well as a single long line.
+    pub(super) fn count_output(&mut self, bytes: usize) -> Result<(), String> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or("Grok: its output is too long")?;
+        Ok(())
+    }
+
+    pub(super) fn event(&mut self, message: Value) -> Result<(), String> {
+        if message["jsonrpc"] != "2.0" {
+            return Err(MALFORMED.into());
+        }
+        // The agent's requests have their own id space, independent of ours.
+        if let Some(method) = message.get("method") {
+            let params = &message["params"];
+            let method = method.as_str().ok_or(MALFORMED)?;
+            if let Some(id) = message.get("id") {
+                let reply = if method == "session/request_permission" {
+                    let ours = self.pending == Request::Prompt && params["sessionId"] == self.id;
+                    let decision = self.permissions.outcome(params, ours);
+                    json!({"jsonrpc":"2.0", "id":id, "result":{"outcome":decision}})
+                } else {
+                    json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"Method not found"}})
+                };
+                return self.send(reply);
+            }
+            if method == "session/update"
+                && self.pending == Request::Prompt
+                && params["sessionId"].as_str().ok_or(MALFORMED)? == self.id
+            {
+                self.update(&params["update"])?;
+            }
+            // Includes Grok's many _x.ai/ notifications.
+            return Ok(());
+        }
+        if let Some(error) = message.get("error") {
+            let code = error["code"].as_i64().ok_or(MALFORMED)?;
+            let why = error["message"].as_str().ok_or(MALFORMED)?;
+            let detail = error["data"]
+                .as_str()
+                .or_else(|| error["data"]["message"].as_str());
+            return Err(match detail {
+                Some(detail) => format!("Grok: {why} ({code}) {detail}"),
+                None => format!("Grok: {why} ({code})"),
+            });
+        }
+        if message["id"] != self.pending as u64 || !message["result"].is_object() {
+            return Err(MALFORMED.into());
+        }
+        let result = &message["result"];
+        let (next, method, params) = match self.pending {
+            Request::Initialize => {
+                if result["protocolVersion"] != 1 {
+                    return Err("Grok: expected ACP protocol version 1".into());
+                }
+                (Request::New, "session/new", self.open.take())
+            }
+            Request::New => {
+                self.id = result["sessionId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or(MALFORMED)?
+                    .to_string();
+                (
+                    Request::Effort,
+                    "session/set_config_option",
+                    json!({"sessionId":self.id,"configId":"reasoning_effort","value":self.effort}),
+                )
+            }
+            Request::Effort => (
+                Request::Model,
+                "session/set_config_option",
+                json!({"sessionId":self.id,"configId":"model","value":self.model}),
+            ),
+            Request::Model => (
+                Request::Prompt,
+                "session/prompt",
+                json!({"sessionId":self.id,"prompt":[{"type":"text","text":self.prompt}]}),
+            ),
+            Request::Prompt => {
+                let why = result["stopReason"].as_str().ok_or(MALFORMED)?;
+                if why != "end_turn" {
+                    return Err(format!("Grok: the turn stopped early ({why})"));
+                }
+                self.pending = Request::Done;
+                return Ok(());
+            }
+            Request::Done => return Ok(()),
+        };
+        self.pending = next;
+        self.send(json!({"jsonrpc":"2.0","id":next as u64,"method":method,"params":params}))
+    }
+
+    fn update(&mut self, update: &Value) -> Result<(), String> {
+        match update["sessionUpdate"].as_str().ok_or(MALFORMED)? {
+            "agent_message_chunk" => {
+                let content = &update["content"];
+                if content["type"].as_str().ok_or(MALFORMED)? == "text" {
+                    self.text
+                        .push_str(content["text"].as_str().ok_or(MALFORMED)?);
+                }
+            }
+            "tool_call" => {
+                let previous = std::mem::take(&mut self.text);
+                if !previous.trim().is_empty() {
+                    self.before_tool = previous;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn answer(&mut self, schema: bool) -> (String, Option<Value>) {
+        let text = if self.text.trim().is_empty() {
+            std::mem::take(&mut self.before_tool)
+        } else {
+            std::mem::take(&mut self.text)
+        };
+        let structured = if schema {
+            let raw = text.trim();
+            let body = raw
+                .strip_prefix("```")
+                .and_then(|s| s.strip_suffix("```"))
+                .map(|s| s.strip_prefix("json").unwrap_or(s))
+                .unwrap_or(raw);
+            serde_json::from_str(body).ok()
+        } else {
+            None
+        };
+        (text, structured)
+    }
+}
+
+struct Permissions {
+    dir: PathBuf,
+    access: Access,
+    checks: Vec<String>,
+}
+
+impl Permissions {
+    fn outcome(&self, params: &Value, ours: bool) -> Value {
+        let allowed = ours && self.allows(&params["toolCall"]);
+        let kind = if allowed { "allow_once" } else { "reject_once" };
+        let option = params["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|option| option["kind"] == kind)
+            .and_then(|option| option["optionId"].as_str());
+        match option {
+            Some(id) => json!({"outcome":"selected","optionId":id}),
+            None => json!({"outcome":"cancelled"}),
+        }
+    }
+
+    fn allows(&self, call: &Value) -> bool {
+        let input = &call["rawInput"];
+        match call["kind"].as_str() {
+            Some("execute") => {
+                let Some(command) = input["command"].as_str() else {
+                    return false;
+                };
+                check_command(command).is_ok()
+                    && self.checks.iter().any(|check| check == command)
+                    && input.as_object().is_some_and(|fields| {
+                        fields.keys().all(|key| {
+                            matches!(
+                                key.as_str(),
+                                "command" | "description" | "variant" | "timeout"
+                            )
+                        })
+                    })
+            }
+            Some("edit") if self.access == Access::Edit => self.edit_inside(call),
+            _ => false,
+        }
+    }
+
+    // The title is display text. Check every target supplied with the request,
+    // including the file Grok passes to the tool and any paths in the diff.
+    fn edit_inside(&self, call: &Value) -> bool {
+        let mut found = false;
+        let mut target = |value: &Value| {
+            found = true;
+            value.as_str().is_some_and(|s| self.inside(s))
+        };
+        if let Some(raw) = call.get("rawInput").filter(|v| !v.is_null()) {
+            let Some(fields) = raw.as_object() else {
+                return false;
+            };
+            for (key, value) in fields {
+                match key.as_str() {
+                    "path" | "file_path" | "target_file" => {
+                        if !target(value) {
+                            return false;
+                        }
+                    }
+                    "variant" | "content" | "old_string" | "new_string" | "replace_all" => {}
+                    _ => return false,
+                }
+            }
+        }
+        for field in ["locations", "content"] {
+            if let Some(values) = call.get(field).filter(|v| !v.is_null()) {
+                let Some(values) = values.as_array() else {
+                    return false;
+                };
+                for value in values {
+                    if field == "content" && value["type"] != "diff" {
+                        continue;
+                    }
+                    if !target(&value["path"]) {
+                        return false;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn inside(&self, name: &str) -> bool {
+        if Path::new(name).file_name().is_none() || name.starts_with('~') || name.contains("://") {
+            return false;
+        }
+        // Strip a trailing slash or dot so symlink_metadata checks the link itself.
+        let path: PathBuf = self.dir.join(name).components().collect();
+        // A new file has no canonical path yet. Walk back only over missing
+        // components. A dangling symlink exists and must fail canonicalization.
+        let mut ancestor = path.as_path();
+        loop {
+            match ancestor.symlink_metadata() {
+                Ok(_) => {
+                    return ancestor
+                        .canonicalize()
+                        .is_ok_and(|p| p.starts_with(&self.dir));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound && ancestor.file_name().is_some() => {
+                    let Some(parent) = ancestor.parent() else {
+                        return false;
+                    };
+                    ancestor = parent;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn only_a_planned_command_can_get_one_approval() {
+        let mut policy = Permissions {
+            dir: "/work".into(),
+            access: Access::Read,
+            checks: vec!["cargo test".into()],
+        };
+        let request = |command: &str| {
+            json!({
+                "toolCall":{"kind":"execute","title":"cargo test","rawInput":{"command":command}},
+                "options":[
+                    {"optionId":"forever","kind":"allow_always"},
+                    {"optionId":"once","kind":"allow_once"},
+                    {"optionId":"no","kind":"reject_once"}
+                ]
+            })
+        };
+        let mut planned = request("cargo test");
+        assert_eq!(policy.outcome(&planned, true)["optionId"], "once");
+        assert_eq!(policy.outcome(&planned, false)["optionId"], "no");
+        for other in [
+            "cargo test --all",
+            "cargo test; echo surprise",
+            "git status",
+        ] {
+            assert_eq!(policy.outcome(&request(other), true)["optionId"], "no");
+        }
+        let mut changed = planned.clone();
+        changed["toolCall"]["rawInput"]["cwd"] = json!("/other");
+        assert_eq!(policy.outcome(&changed, true)["optionId"], "no");
+        changed["toolCall"] = json!({"title":"cargo test","kind":"execute"});
+        assert_eq!(policy.outcome(&changed, true)["optionId"], "no");
+        planned["options"] = json!([{"optionId":"forever","kind":"allow_always"}]);
+        assert_eq!(policy.outcome(&planned, true)["outcome"], "cancelled");
+        policy.checks.clear();
+        assert_eq!(
+            policy.outcome(&request("cargo test"), true)["optionId"],
+            "no"
+        );
+    }
+
+    #[test]
+    fn every_edit_target_must_resolve_inside_the_editing_steps_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let top = temp.path().canonicalize().unwrap();
+        let dir = top.join("project");
+        fs::create_dir(&dir).unwrap();
+        fs::write(top.join("outside"), "outside").unwrap();
+        fs::write(dir.join("inside"), "inside").unwrap();
+        symlink("..", dir.join("up")).unwrap();
+        symlink("../outside", dir.join("link")).unwrap();
+        symlink("../missing", dir.join("dangling")).unwrap();
+        let mut policy = Permissions {
+            dir: dir.clone(),
+            access: Access::Edit,
+            checks: vec![],
+        };
+        let edit = |path: &Path| json!({"kind":"edit", "rawInput":{"variant":"Write","file_path":path,"content":"abc"}});
+        assert!(policy.allows(&edit(&dir.join("inside"))));
+        assert!(policy.allows(&edit(Path::new("new/sub/file"))));
+        for path in [
+            top.join("outside"),
+            dir.join("../new"),
+            "up/new".into(),
+            "link".into(),
+            "dangling".into(),
+            "dangling/.".into(),
+            "".into(),
+            "~/file".into(),
+        ] {
+            assert!(!policy.allows(&edit(&path)), "{}", path.display());
+        }
+        let mut call = edit(Path::new("inside"));
+        call["locations"] = json!([{"path":"inside"},{"path":"../outside"}]);
+        assert!(!policy.allows(&call));
+        call["locations"] = json!([{"path":"inside"}]);
+        call["content"] = json!([{"type":"diff","path":"up/bad"}]);
+        assert!(!policy.allows(&call));
+        call["content"][0]["path"] = json!("inside");
+        assert!(policy.allows(&call));
+        assert!(!policy.allows(&json!({"kind":"edit","title":"inside"})));
+        assert!(!policy.allows(&json!({"kind":"other","locations":[{"path":"inside"}]})));
+        policy.access = Access::Read;
+        assert!(!policy.allows(&call));
+    }
+
+    #[test]
+    fn grok_must_not_work_under_a_writable_temporary_root() {
+        for dir in ["/tmp", "/tmp/work", "/private/tmp/work"] {
+            assert!(check_directory(Path::new(dir)).is_err());
+        }
+        assert!(check_directory(Path::new("/tmp-project")).is_ok());
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let link = temp.path().join("link");
+        symlink(temp.path(), &link).unwrap();
+        assert!(check_directory(&link.canonicalize().unwrap()).is_err());
+    }
+}

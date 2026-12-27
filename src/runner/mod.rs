@@ -1,5 +1,6 @@
-//! Launches worker CLIs (`claude`, `codex`, `agy`) and confined toolless advisors.
+//! Launches worker CLIs and confined toolless advisors.
 
+mod acp;
 pub mod advisor;
 pub mod agy;
 pub mod agystream;
@@ -52,7 +53,7 @@ pub enum RunnerError {
 }
 
 /// Variables that make a provider CLI bill an API account instead of the subscription.
-pub(crate) const PAID_API_ENV: [&str; 8] = [
+pub(crate) const PAID_API_ENV: [&str; 10] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_USE_BEDROCK",
@@ -61,6 +62,8 @@ pub(crate) const PAID_API_ENV: [&str; 8] = [
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "XAI_API_KEY",
+    "GROK_CODE_XAI_API_KEY",
 ];
 
 pub(crate) fn paid_api_env() -> Vec<String> {

@@ -1,7 +1,6 @@
 //! What a worker gets besides the user's own setup, for `swarmyard exec` and for
 //! swarms alike: Swarmyard's server and hook, and no agents of its own. Every
-//! other setting, server, permission and sandbox is the user's, as in a session
-//! they start themselves.
+//! other setting is the user's, except for Grok's sandbox and permissions.
 
 use crate::runner::{RunnerError, hook_command};
 use serde_json::{Value, json};
@@ -74,6 +73,17 @@ pub(crate) const CODEX_LOCK: &[&str] = &[
 
 /// Its own language server for each worker, not one that others share.
 pub(crate) const AGY_LOCK: &[&str] = &["--no-server"];
+
+/// Keep hooks and servers from other clients out of Grok, even if the user
+/// enabled them. The user's own Grok settings stay in place.
+pub(super) const GROK_OFF: &[&str] = &[
+    "GROK_CLAUDE_HOOKS_ENABLED",
+    "GROK_CLAUDE_MCPS_ENABLED",
+    "GROK_CURSOR_HOOKS_ENABLED",
+    "GROK_CURSOR_MCPS_ENABLED",
+    "GROK_MANAGED_MCPS_ENABLED",
+    "GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED",
+];
 
 /// agy has no list of allowed tools. A hook refuses these.
 pub(crate) const AGY_AGENT_TOOLS: &str = "^(invoke_subagent|define_subagent|manage_subagents|browser_subagent|run_workflow|schedule|swarm)$";

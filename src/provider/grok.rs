@@ -212,19 +212,20 @@ struct MessageError {
     code: i64,
 }
 
+/// Both the usage query and the worker leave tool execution to Grok.
+pub(crate) fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {},
+        "clientInfo": {"name": crate::APP_NAME, "version": "1"},
+    })
+}
+
 impl Rpc {
     /// Who is signed in comes first: nothing about billing is asked for an
     /// account that is not accepted.
     async fn usage(&mut self, now: Timestamp) -> Result<Usage, GrokError> {
-        self.call(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": {"name": crate::APP_NAME, "version": "1"},
-            }),
-        )
-        .await?;
+        self.call("initialize", initialize_params()).await?;
         let auth: AuthInfo = parse(self.call("_x.ai/auth/info", json!({})).await?)?;
         if !auth.is_individual_plan() {
             return Err(GrokError::Account);
