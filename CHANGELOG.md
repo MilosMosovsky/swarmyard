@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.4
+
+### Fixed
+
+- Long Usage headlines now fit beside live output on one line. Before the first reading, the app leaves the sky clear until a token rate is available.
+
 ## 0.3.3
 
 ### Changed
