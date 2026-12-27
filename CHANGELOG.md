@@ -2,16 +2,14 @@
 
 ## 0.3.4
 
-### Fixed
-
-- Long Usage headlines now fit beside live output on one line. Before the first reading, the app leaves the sky clear until a token rate is available.
-
-## 0.3.3
-
 ### Changed
 
 - The macOS app opens in **Plum** on new installs and upgrades. Choose **Classic Blue** under **Config → App settings → Theme** to switch back. The app remembers your choice, and both themes follow macOS light and dark mode.
 - The [README](https://github.com/MilosMosovsky/swarmyard#readme) shows how Swarmyard picks models automatically, passes work between agents and checks findings independently. It also explains Advisor second opinions and shows how to track usage forecasts and free Codex resets.
+
+### Fixed
+
+- Long Usage headlines now fit beside live output on one line. Before the first reading, the app leaves the sky clear until a token rate is available.
 
 ## 0.3.2
 
