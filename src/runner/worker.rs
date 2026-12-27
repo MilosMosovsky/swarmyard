@@ -4,7 +4,7 @@
 //! The engine sees only [`Workers`], so its tests need no CLI.
 
 use crate::installed;
-use crate::provider::product_name;
+use crate::providers::{self, Provider};
 use crate::runner::agy::{configure_agy, mailbox_rules};
 use crate::runner::agystream::{AGY_STREAM_ARGS, agy_input, agy_result};
 use crate::runner::args::{WORKER_EFFORTS, is_agy_model};
@@ -59,32 +59,28 @@ pub enum Cli {
 }
 
 impl Cli {
-    /// The name of the program.
-    pub fn name(self) -> &'static str {
+    fn provider(self) -> &'static Provider {
         match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Agy => "agy",
+            Self::Claude => &providers::CLAUDE,
+            Self::Codex => &providers::CODEX,
+            Self::Agy => &providers::ANTIGRAVITY,
         }
     }
 
-    const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Agy];
-
-    fn provider(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Agy => "antigravity",
-        }
+    /// The name of the program.
+    pub fn name(self) -> &'static str {
+        let Provider { program, .. } = self.provider();
+        program
     }
 
     pub fn from_provider(provider: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|c| c.provider() == provider)
+        [Self::Claude, Self::Codex, Self::Agy]
+            .into_iter()
+            .find(|c| c.provider().supported && c.provider().name == provider)
     }
 
-    /// What people call it.
     fn product(self) -> &'static str {
-        product_name(self.provider())
+        self.provider().product
     }
 }
 
@@ -442,12 +438,14 @@ fn check(spec: &WorkerSpec) -> Result<(), RunnerError> {
         if !is_agy_model(model) {
             return refuse("Antigravity runs only gemini-* models");
         }
-        if spec.access == Access::Edit {
-            // Its server and hooks are files in its folder, which an edit would take along.
-            return refuse("Antigravity takes no step that edits files");
-        }
     } else if !WORKER_EFFORTS.contains(&spec.effort.as_str()) {
         return refuse("unsupported worker effort");
+    }
+    if spec.access == Access::Edit && !spec.cli.provider().can_edit {
+        return refuse(&format!(
+            "{} takes no step that edits files",
+            spec.cli.product()
+        ));
     }
     Ok(())
 }

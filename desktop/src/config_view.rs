@@ -15,6 +15,28 @@ use swarmyard::settings::{self, AdvisorView};
 use swarmyard::store::{Store, default_db_path};
 use swarmyard::trigger::{self, KeywordsView};
 
+/// All three windows need provider names before their first snapshot arrives.
+pub fn provider_script() -> String {
+    let catalog: Vec<_> = swarmyard::providers::PROVIDERS
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name,
+                "product": p.product,
+                "company": p.company,
+                "program": p.program,
+                "rank": p.rank,
+                "supported": p.supported,
+                "host": trigger::Host::parse(p.program).map(trigger::Host::display),
+            })
+        })
+        .collect();
+    format!(
+        "\nwindow.__SWARMYARD_PROVIDERS__ = {};",
+        serde_json::Value::Array(catalog)
+    )
+}
+
 const DEFAULT_DIFFICULTY: &str = "default";
 const DIFFICULTY_ORDER: &[&str] = &[DEFAULT_DIFFICULTY, "low", "medium", "ultrahard"];
 
@@ -1340,6 +1362,7 @@ advisor:
             p.installed = true;
         }
         let file = std::env::var("SWARMYARD_VIEW").unwrap();
+        std::fs::write(format!("{file}.js"), provider_script()).unwrap();
         std::fs::write(file, serde_json::to_vec(&view).unwrap()).unwrap();
     }
 

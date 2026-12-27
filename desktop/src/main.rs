@@ -34,6 +34,7 @@ fn main() {
         return;
     };
     tauri::Builder::default()
+        .append_invoke_initialization_script(config_view::provider_script())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,

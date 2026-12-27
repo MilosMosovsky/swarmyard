@@ -11,12 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// The command of a provider's CLI.
 pub fn command_of(provider: &str) -> Option<&'static str> {
-    match provider {
-        "claude" => Some("claude"),
-        "codex" => Some("codex"),
-        "antigravity" => Some("agy"),
-        _ => None,
-    }
+    crate::providers::get(provider).map(|p| p.program)
 }
 
 /// The first file called `name` in these folders that may be run.
@@ -40,7 +35,7 @@ pub fn runnable(file: &Path) -> bool {
     meta.is_file()
 }
 
-/// The known providers whose CLI is not in these folders.
+/// The supported providers whose CLI is not in these folders.
 pub fn missing_in(dirs: &[PathBuf]) -> BTreeSet<String> {
     PROVIDER_ORDER
         .iter()
@@ -49,7 +44,7 @@ pub fn missing_in(dirs: &[PathBuf]) -> BTreeSet<String> {
         .collect()
 }
 
-/// The known providers whose CLI this process cannot start.
+/// The supported providers whose CLI this process cannot start.
 pub fn missing() -> BTreeSet<String> {
     missing_in(&path_dirs())
 }

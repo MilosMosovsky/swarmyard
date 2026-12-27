@@ -716,7 +716,14 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
 "#;
 
     fn load_cfg() -> Config {
-        Config::from_yaml(TEST_YAML, "test").unwrap()
+        // This fixture calls its weekly provider "gemini".
+        let mut facts = crate::providers::PROVIDERS.to_vec();
+        facts.push(crate::providers::Provider {
+            name: "gemini",
+            default_quota: Some(crate::provider::QUOTA_WEEKLY),
+            ..crate::providers::ANTIGRAVITY
+        });
+        Config::from_yaml_with_providers(TEST_YAML, "test", &facts).unwrap()
     }
 
     fn win(quota: &str, account: &str, used: f64, elapsed: f64) -> Window {

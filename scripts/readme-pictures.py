@@ -6,7 +6,7 @@
 """Render every README picture from desktop/dist with synthetic account data.
 
 Run scripts/readme-pictures.py [output directory] on macOS with Chrome.
-Only the default routing table comes from Rust. No installed agent is queried.
+Rust supplies the default routing table and provider list. No installed agent is queried.
 """
 import base64
 import io
@@ -17,6 +17,7 @@ import sys
 import tempfile
 import tomllib
 from datetime import datetime, timedelta
+from functools import cache
 from pathlib import Path
 
 from PIL import Image
@@ -32,13 +33,19 @@ def timestamp(minutes):
     return (datetime.fromisoformat(NOW) + timedelta(minutes=minutes)).isoformat()
 
 
-def settings():
+@cache
+def desktop_data():
     with tempfile.TemporaryDirectory() as tmp:
         file = Path(tmp) / "view.json"
         subprocess.run(
             ["cargo", "test", "-q", "--locked", "-p", "swarmyard-desktop", "--", "--ignored", "write_the_view"],
             cwd=ROOT, env={**os.environ, "SWARMYARD_VIEW": str(file)}, check=True, stdout=subprocess.DEVNULL)
-        return json.loads(file.read_text())
+        return file.read_text(), Path(f"{file}.js").read_text()
+
+
+def settings():
+    view, _ = desktop_data()
+    return json.loads(view)
 
 
 def swarm(view, count, state):
@@ -109,6 +116,8 @@ def popup(view):
 def page_for(context, file, answers):
     page = context.new_page()
     page.set_default_timeout(18000)
+    _, provider_script = desktop_data()
+    page.add_init_script(provider_script)
     page.add_init_script("""{
       const data = %s;
       window.__TAURI__ = {core:{invoke:async name=>data[name]??null},event:{listen:async()=>()=>{}}};

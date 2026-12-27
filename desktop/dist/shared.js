@@ -3,13 +3,10 @@
 const $ = selector => document.querySelector(selector);
 const bridge = window.__TAURI__;
 const content = $('#content');
-const providers = ['claude', 'codex', 'antigravity'];
-// The coding agents, by the name Swarmyard's setup gives them.
-const hosts = {
-  claude: { name: 'Claude Code', provider: 'claude' },
-  codex: { name: 'Codex', provider: 'codex' },
-  agy: { name: 'Antigravity', provider: 'antigravity' },
-};
+const providerCatalog = window.__SWARMYARD_PROVIDERS__;
+const providers = providerCatalog.filter(p => p.supported).map(p => p.name);
+const hosts = Object.fromEntries(providerCatalog.filter(p => p.host)
+  .map(p => [p.program, { name: p.host, provider: p.name }]));
 // The levels of models, weakest first, and what the app calls them.
 const tiers = ['light', 'standard', 'frontier'];
 const roles = { light: 'Worker', standard: 'Mid', frontier: 'Frontier' };
@@ -100,6 +97,8 @@ function burnLeft(modes) {
 function label(value) {
   if (!value) return '';
   if (roles[value]) return roles[value];
+  const provider = providerCatalog.find(p => p.name === value);
+  if (provider) return provider.product;
   if (value === 'ui') return 'UI';
   if (value === 'xhigh') return 'X-high';
   if (value === 'five_hour') return '5-hour';

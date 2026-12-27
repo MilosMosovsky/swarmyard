@@ -112,7 +112,7 @@ pub(crate) struct Budget<'a> {
 }
 
 pub(super) fn can_edit(provider: &str) -> bool {
-    provider != "antigravity"
+    crate::providers::get(provider).is_some_and(|p| p.supported && p.can_edit)
 }
 
 impl Budget<'_> {

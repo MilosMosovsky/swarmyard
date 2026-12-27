@@ -24,6 +24,7 @@ pub mod pace;
 pub mod priority;
 pub mod profiles;
 pub mod provider;
+pub mod providers;
 pub mod push;
 pub mod runner;
 pub mod server;
