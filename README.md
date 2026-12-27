@@ -8,7 +8,7 @@ Ask once in Claude Code, Codex or Antigravity. Agents share findings, review cod
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.webp">
-  <img alt="Illustrated example. Astra builds a CSV export, Opus flags a name split across two columns, Gemini verifies the bug, and Astra fixes it. The Usage window shows each plan’s next reset and an expiring free Codex reset." src="assets/readme/hero-light.webp" width="900">
+  <img alt="Swarmyard picks models automatically. Astra builds a CSV export, Opus flags a problem, Gemini independently verifies it, and Astra fixes it. Advisor offers a second opinion. Usage tracks plan resets and expiring free Codex credits." src="assets/readme/hero-light.webp" width="900">
 </picture>
 
 [![CI](https://github.com/MilosMosovsky/swarmyard/actions/workflows/ci.yml/badge.svg)](https://github.com/MilosMosovsky/swarmyard/actions/workflows/ci.yml)

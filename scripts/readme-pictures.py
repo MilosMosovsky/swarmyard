@@ -199,6 +199,24 @@ def example(view):
     </aside>"""
 
 
+def features():
+    # Standalone captions travel with the illustration when it is shared.
+    items = [
+        ("M3 12h4c5 0 5-7 10-7h4m-3-3 3 3-3 3M7 12c5 0 5 7 10 7h4m-3-3 3 3-3 3",
+         "Automatic routing", "Swarmyard picks a model for each step based on the task and your limits."),
+        ("M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0Zm-2 6 6 6M6.5 10l2.5 2.5 4.5-5",
+         "Independent judges", "Another agent checks each finding, using a different provider when possible."),
+        ("M4 3h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 4v-4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM6 8h8M6 11h4m12-3v9a2 2 0 0 1-2 2v3l-5-3h-4",
+         "Advisor", "Ask a model from another company for a second opinion before you decide."),
+        ("M3 10a9 9 0 1 1 1 7M3 4v6h6m3-3v5l3 2",
+         "Free reset alerts", "See when each plan resets and get a heads-up before a free Codex reset expires."),
+    ]
+    blocks = "".join(
+        f'<div><svg viewBox="0 0 24 24"><path d="{path}"/></svg><b>{title}</b><p>{text}</p></div>'
+        for path, title, text in items)
+    return f"<footer>{blocks}</footer>"
+
+
 def write(context, theme, shots, name, keys, view):
     # Lay out fresh, full-size captures. Each panel keeps its own natural height.
     images = []
@@ -224,7 +242,7 @@ def write(context, theme, shots, name, keys, view):
       .handle {{ grid-area: 2 / 3; justify-self: start }}
       .open {{ grid-area: 3 / 2 / 4 / 4 }}
       img, aside {{ display: block; filter: drop-shadow(0 10px 14px #20112f30) drop-shadow(0 2px 3px #20112f18) }}
-      .hero {{ background-image: url('{sky}'); background-position: center; background-size: cover; padding: 38px }}
+      .hero {{ background-image: url('{sky}'); background-position: center; background-size: cover; padding: 32px 38px 0; gap: 30px }}
       .hero section {{ align-items: stretch }}
       aside {{ width: 438px; padding: 24px 26px; display: flex; flex-direction: column;
                justify-content: space-between; gap: 12px; border-radius: 22px;
@@ -239,8 +257,16 @@ def write(context, theme, shots, name, keys, view):
       article i {{ background: var(--ink) }}
       span {{ color: var(--secondary); font-size: 14px; margin-left: 9px }}
       p {{ margin-top: 3px; color: var(--usage-text); text-wrap: pretty }}
+      footer {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 23px; width: 952px;
+                background: var(--surface); margin-inline: -38px; padding: 25px 38px 30px;
+                font-size: 15px; letter-spacing: -.15px; line-height: 1.38 }}
+      footer svg {{ width: 25px; height: 25px; fill: none; stroke: var(--accent); stroke-width: 1.8;
+                    stroke-linecap: round; stroke-linejoin: round; display: block; margin-bottom: 10px }}
+      footer b {{ font-size: 17px; letter-spacing: -.35px }}
+      footer p {{ margin-top: 5px }}
     </style><main class="{name}">
       <section>{example(view) if name == 'hero' else ''}{''.join(images)}</section>
+      {features() if name == 'hero' else ''}
     </main>"""
     with tempfile.TemporaryDirectory() as tmp:
         layout = Path(tmp) / "picture.html"
