@@ -83,7 +83,7 @@ pub struct SwarmStepInput {
     pub difficulty: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(
-        description = "Only when the user named a model for this work in their own message: that model, by its name in the config or its CLI ID, on every step it is for, which is all of them when they named it for the whole swarm. It then goes ahead of the pace. Never because you prefer a model."
+        description = "Pass a model name or CLI ID only when the user named it for this work. If the user has added Grok and asks for it, pass grok. Apply the choice to every step it covers, ahead of pace."
     )]
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1042,6 +1042,35 @@ pub(crate) mod tests {
                 dry_run,
             }
         }
+    }
+
+    #[test]
+    fn a_grok_swarm_checks_the_users_request_and_finishes_on_that_provider() {
+        let rig = Rig::new();
+        let mut deps = rig.deps();
+        let cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+        deps.config = crate::server::fixed_config(cfg.clone());
+        let plan = || {
+            let mut input = rig.sample_input(false);
+            input.steps[0].variants = None;
+            input.steps[0].model = "grok".into();
+            handle_swarm_start(&deps, CLAUDE, input)
+        };
+        rig.says(1, "review this");
+        assert!(plan().is_err());
+        let session = Session {
+            host: Host::Claude,
+            id: "s".into(),
+        };
+        let said = Said {
+            named: cfg.requests_named_in("Ask Grok to review this"),
+            transcript: None,
+        };
+        session::spoke(&rig.state_dir, &session, &rig.repo, 2, said).unwrap();
+        let id = plan().unwrap().swarm_id.unwrap();
+        let done = swarm::run_engine(&deps, id).unwrap();
+        assert_eq!(done.done, 1, "{}", done.why);
+        assert_eq!(done.tasks[0].provider, "grok");
     }
 
     #[test]

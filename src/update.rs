@@ -76,7 +76,8 @@ pub fn target() -> Result<PathBuf, String> {
     Ok(exe)
 }
 
-fn replaceable(exe: &Path) -> Result<(), String> {
+/// Check the resolved program path before asking it to update itself.
+pub fn replaceable(exe: &Path) -> Result<(), String> {
     if exe.file_name().is_none_or(|n| n != crate::APP_NAME) {
         return Err(format!("{} is not the swarmyard command", exe.display()));
     }
@@ -86,7 +87,7 @@ fn replaceable(exe: &Path) -> Result<(), String> {
     }
     let homebrew = |part: &std::ffi::OsStr| part == "Cellar" || part == "Caskroom";
     if exe.iter().any(homebrew) {
-        return Err("installed with Homebrew; run `brew upgrade swarmyard`".into());
+        return Err("Homebrew manages this command. Run `brew upgrade swarmyard`.".into());
     }
     Ok(())
 }

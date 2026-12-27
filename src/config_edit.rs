@@ -13,9 +13,10 @@ use crate::config::{
     AUTO_CHOOSER, AdvisorWho, CHOOSER_PROVIDERS, ChooserConfig, Config, DEFAULT_CHOOSER_PROVIDER,
     DEFAULT_DIFFICULTY, DEFAULT_YAML, DIFFICULTIES, EFFORT_AUTO, KNOWN_EFFORTS,
     MAX_DESCRIPTION_CHARS, MAX_SWARM_WEEKLY_SHARE, ModelConfig, ModelEntry, ModelUse, TIERS,
-    default_quotas_for_provider, is_agy_model_id, split_agy_effort_suffix,
+    default_quotas_for_provider, is_agy_model_id, more_providers, split_agy_effort_suffix,
 };
 use crate::model_updates::ModelUpdate;
+use crate::providers;
 use crate::store::Store;
 use jiff::{SignedDuration, Timestamp};
 use schemars::JsonSchema;
@@ -76,6 +77,11 @@ pub enum ConfigEdit {
         model_use: Option<String>,
         #[serde(default)]
         levels: Vec<LevelPlacement>,
+    },
+    /// Adds a supported provider beside the main ones, with the models and level
+    /// entries that come with this version. One that is there but off goes on again.
+    AddProvider {
+        provider: String,
     },
     /// The model's ID never changes; only fields present are changed.
     EditModel {
@@ -191,7 +197,7 @@ pub enum ConfigEdit {
     SetTheme {
         theme: crate::config::AppTheme,
     },
-    /// Read usage with the installed Grok CLI without assigning work to it.
+    /// Read Grok usage while Grok is not enabled for work.
     SetMonitorGrok {
         enabled: bool,
     },
@@ -327,6 +333,7 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
             model_use.as_deref(),
             levels,
         ),
+        ConfigEdit::AddProvider { provider } => plan_add_provider(cfg, provider),
         ConfigEdit::EditModel {
             model,
             name,
@@ -445,9 +452,7 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
                     },
                 ]);
             }
-            if !CHOOSER_PROVIDERS.contains(&provider.as_str())
-                && !cfg.providers.contains_key(provider)
-            {
+            if !CHOOSER_PROVIDERS.contains(&provider.as_str()) {
                 return Err(format!(
                     "{provider:?} is not a supported chooser provider; use claude, codex or antigravity."
                 ));
@@ -1482,6 +1487,36 @@ fn plan_remove_model(cfg: &Config, raw: &Value, model_id: &str) -> R<Vec<Plan>> 
     Ok(plans)
 }
 
+/// Only the provider itself: `add_provider_text` adds its models after it.
+fn plan_add_provider(cfg: &Config, provider: &str) -> R<Vec<Plan>> {
+    if cfg.providers.contains_key(provider) {
+        return Ok(match cfg.enabled(provider) {
+            true => Vec::new(),
+            false => vec![flag(&["providers", provider, "enabled"], true)],
+        });
+    }
+    let more = more_providers();
+    let Some(known) = providers::get(provider) else {
+        return Err(format!("Swarmyard knows no provider called {provider:?}."));
+    };
+    if !known.supported {
+        return Err(format!(
+            "This version of Swarmyard cannot run {} yet.",
+            known.product
+        ));
+    }
+    if !more.providers.contains_key(provider) {
+        return Err(format!(
+            "Swarmyard has no list of models for {}. Add the provider in the config file.",
+            known.product
+        ));
+    }
+    Ok(vec![Plan {
+        path: vec!["providers".to_string(), provider.to_string()],
+        leaf: Leaf::FlowYaml("{}".to_string()),
+    }])
+}
+
 fn model_update(id: &str) -> R<&'static ModelUpdate> {
     crate::model_updates::find(id)
         .ok_or_else(|| format!("This version knows no model update {id:?}."))
@@ -1595,6 +1630,13 @@ fn plan_set_advisors(
             let Some(m) = cfg.models.get(&e.model) else {
                 return Err(no_any_model(cfg, &e.model));
             };
+            if !providers::is_main(&m.provider) {
+                return Err(format!(
+                    "{:?} cannot advise yet: {} only does tasks.",
+                    e.model,
+                    crate::provider::product_name(&m.provider)
+                ));
+            }
             let effort = check_entry_effort(&e.model, m, &e.effort)?;
             if !seen.insert(e.model.clone()) {
                 return Err(format!(
@@ -3187,7 +3229,45 @@ fn verify(old_text: &str, new_text: &str, plan: &Plan) -> R<()> {
 fn edit_text(text: &str, edit: &ConfigEdit) -> R<Option<String>> {
     match edit {
         ConfigEdit::AdoptModel { update } => adopt_text(text, model_update(update)?, edit),
+        ConfigEdit::AddProvider { provider } => add_provider_text(text, provider, edit),
         _ => planned_text(text, edit),
+    }
+}
+
+/// The provider first, then each of its models with its places in the levels.
+fn add_provider_text(text: &str, provider: &str, edit: &ConfigEdit) -> R<Option<String>> {
+    let Some(mut now) = planned_text(text, edit)? else {
+        return Ok(None);
+    };
+    let had = Config::from_yaml(text, "config").map_err(|e| sentence(&e))?;
+    if had.providers.contains_key(provider) {
+        return Ok(Some(now)); // only switched on: its models are the user's by now
+    }
+    let more = more_providers();
+    for (id, new) in more.models.iter().filter(|(_, m)| m.provider == provider) {
+        let levels = (TIERS.iter())
+            .flat_map(|&level| more.levels[level].iter().map(move |e| (level, e)))
+            .filter(|(_, e)| e.model == *id)
+            .map(|(level, e)| LevelPlacement {
+                level: level.to_string(),
+                effort: e.effort.clone(),
+            })
+            .collect();
+        now = planned_text(&now, &add_model(new, levels))?.unwrap_or(now);
+    }
+    Ok(Some(now))
+}
+
+/// Adds a model as Swarmyard's own files describe it.
+fn add_model(new: &ModelConfig, levels: Vec<LevelPlacement>) -> ConfigEdit {
+    ConfigEdit::AddModel {
+        name: new.name.clone(),
+        provider: new.provider.clone(),
+        cli_model_id: new.cli_model_id.clone(),
+        efforts: new.efforts.clone(),
+        quotas: Some(new.quotas.clone()),
+        model_use: Some(new.model_use.as_str().to_string()),
+        levels,
     }
 }
 
@@ -3209,15 +3289,7 @@ fn adopt_text(text: &str, update: &ModelUpdate, edit: &ConfigEdit) -> R<Option<S
     let new = update.new_model();
     match adopted(&before, update) {
         None => {
-            step(&ConfigEdit::AddModel {
-                name: new.name.clone(),
-                provider: new.provider.clone(),
-                cli_model_id: new.cli_model_id.clone(),
-                efforts: new.efforts.clone(),
-                quotas: Some(new.quotas.clone()),
-                model_use: None,
-                levels: Vec::new(),
-            })?;
+            step(&add_model(new, Vec::new()))?;
         }
         Some((id, theirs)) => {
             let mut efforts = theirs.efforts.clone();

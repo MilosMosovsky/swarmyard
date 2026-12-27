@@ -86,6 +86,10 @@ pub fn update_command() -> Result<(), String> {
     let Some(binary) = resolve_swarmyard_binary(&state_dir, &installed::path_dirs()) else {
         return Ok(());
     };
+    update_command_at(&binary)
+}
+
+pub fn update_command_at(binary: &Path) -> Result<(), String> {
     let out = std::process::Command::new(binary)
         .arg("update")
         .stdin(std::process::Stdio::null())
@@ -172,10 +176,27 @@ pub fn sync_clis(cli: Option<&str>) -> Result<(), String> {
     let home = home_dir()?;
     let db_path = default_db_path();
     let mut dirs = installed::path_dirs();
-    if resolve_swarmyard_binary(&state_dir_for(&db_path)?, &dirs).is_none() {
-        dirs.push(fetch_command(&home)?);
-    }
+    ensure_command(&home, &db_path, &mut dirs)?;
     sync_clis_in(&home, &db_path, &dirs, cli)
+}
+
+/// The same command that sync records, even before a first setup has run.
+pub fn command_for_setup() -> Result<PathBuf, String> {
+    ensure_command(
+        &home_dir()?,
+        &default_db_path(),
+        &mut installed::path_dirs(),
+    )
+}
+
+fn ensure_command(home: &Path, db: &Path, dirs: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(binary) = resolve_swarmyard_binary(&state_dir_for(db)?, dirs) {
+        return Ok(binary);
+    }
+    let dir = fetch_command(home)?;
+    let binary = dir.join(APP_NAME);
+    dirs.push(dir);
+    Ok(binary)
 }
 
 /// Somebody who only installed the app has no `swarmyard` command yet, and the

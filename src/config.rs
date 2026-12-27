@@ -2,8 +2,11 @@
 
 use crate::outdated::{RESTART, is_outdated};
 use crate::provider::QUOTA_WEEKLY;
-use crate::provider::antigravity::QUOTA_GEMINI;
-use crate::provider::claude::QUOTA_FIVE_HOUR;
+use crate::providers::{self, PROVIDERS, Provider, Rank};
+pub use crate::providers::{
+    AGY_DEFAULT_EFFORTS, CHOOSER_PROVIDERS, CLAUDE_DEFAULT_RESERVE, KNOWN_EFFORTS, PROVIDER_ORDER,
+    WRAPPERS,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,21 +19,20 @@ use thiserror::Error;
 pub const DIFFICULTIES: &[&str] = &["low", "medium", "ultrahard"];
 pub const DEFAULT_DIFFICULTY: &str = "default";
 pub const EFFORT_AUTO: &str = "auto";
-pub const KNOWN_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-pub const AGY_DEFAULT_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 pub const DEFAULT_STALE_MINUTES: u64 = 75;
-pub const CLAUDE_DEFAULT_RESERVE: f64 = 10.0;
-pub const WRAPPERS: &[&str] = &["claude-agent", "codex-wrapper", "agy-wrapper"];
 pub const AGY_MODEL_PREFIX: &str = "gemini-";
 pub const TIERS: &[&str] = &["light", "standard", "frontier"];
 pub const ULTRAHARD_TIER: &str = "frontier";
 pub const MAX_DESCRIPTION_CHARS: usize = 500;
-pub const CHOOSER_PROVIDERS: &[&str] = &["claude", "codex", "antigravity"];
 /// Let Swarmyard find the provider and the model that pick.
 pub const AUTO_CHOOSER: &str = "auto";
-pub const DEFAULT_CHOOSER_PROVIDER: &str = "antigravity";
+pub const DEFAULT_CHOOSER_PROVIDER: &str = providers::ANTIGRAVITY.name;
 
 const TIER_WEIGHTS: &[i32] = &[50, 30, 10];
+/// Below the main models of the same level and above those of the next one.
+const BACKUP_WEIGHTS: &[i32] = &[40, 20, 5];
+/// After the backups of the light level. Local models get no other work.
+const LOCAL_WEIGHT: i32 = 35;
 const LAST_RESORT_WEIGHT: i32 = 1;
 const DEFAULT_CHOOSER_TIMEOUT_SECONDS: u64 = 45;
 const DEFAULT_USAGE_THRESHOLD: f64 = 95.0;
@@ -166,7 +168,8 @@ impl ModelConfig {
     }
 
     pub fn is_agy(&self) -> bool {
-        self.wrapper == "agy-wrapper" || self.provider == "antigravity"
+        self.wrapper == providers::ANTIGRAVITY.wrapper
+            || self.provider == providers::ANTIGRAVITY.name
     }
 
     /// Resolves `"auto"` (or a fixed entry effort) against what this model supports.
@@ -314,10 +317,23 @@ pub struct ResetAdviceConfig {
     pub expiry_warning_hours: f64,
 }
 
+/// Who put the models into a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CellSource {
+    /// The levels, where main providers come before the others.
+    #[default]
+    Levels,
+    /// The user's own list for a task, in the user's order.
+    Pinned,
+    /// The user asked for this model or provider by name.
+    Named,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
     pub key: String,
     pub entries: Vec<Entry>,
+    pub source: CellSource,
     /// The models listed for this need a CLI that is not installed; these are others.
     pub stand_in: bool,
 }
@@ -608,9 +624,16 @@ pub struct Config {
     think_less: bool,
     #[serde(skip)]
     pub(crate) prioritized: Option<String>,
-    /// Settings in the file that this version does not know.
     #[serde(skip)]
-    unknown: Vec<String>,
+    ignored: IgnoredSettings,
+}
+
+/// The editor protects every skipped reference. The note names each model once.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct IgnoredSettings {
+    paths: Vec<String>,
+    unknown_fields: usize,
+    unsupported: BTreeMap<String, Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -790,6 +813,106 @@ struct RawConfig {
     app: Option<AppConfig>,
 }
 
+impl RawConfig {
+    // Drop future models before interpreting their wrappers, efforts or legacy tiers.
+    fn retain_supported(
+        &mut self,
+        facts: &[Provider],
+        ignored: &mut IgnoredSettings,
+        errs: &mut Vec<String>,
+    ) {
+        if self.providers.is_empty() {
+            errs.push("no providers defined".to_string());
+        }
+        let skipped = &mut ignored.unsupported;
+        self.providers.retain(|name, _| {
+            let Some(provider) = facts.iter().find(|p| p.name == name) else {
+                errs.push(format!("unknown provider {name:?}"));
+                return false;
+            };
+            if !provider.supported {
+                ignored.paths.push(format!("providers.{name}"));
+                skipped.insert(name.clone(), Vec::new());
+            }
+            provider.supported
+        });
+
+        // A pin emptied by filtering was valid in the file.
+        for (kind, by_diff) in &self.cells {
+            if by_diff.as_ref().is_none_or(BTreeMap::is_empty) {
+                errs.push(format!("cell kind {kind:?} has no difficulties"));
+            }
+            for (diff, entries) in by_diff.iter().flatten() {
+                if entries.as_ref().is_none_or(Vec::is_empty) {
+                    errs.push(format!("cell {} is empty", cell_key(kind, diff)));
+                }
+            }
+        }
+        if skipped.is_empty() {
+            return;
+        }
+
+        let mut ids = BTreeSet::new();
+        for (section, models) in [
+            ("models", &mut self.models),
+            ("advisors", &mut self.advisors),
+        ] {
+            models.retain(|id, raw| {
+                let Some(list) = raw.as_ref().and_then(|m| skipped.get_mut(&m.provider)) else {
+                    return true;
+                };
+                ignored.paths.push(format!("{section}.{id}"));
+                list.push(id.clone());
+                ids.insert(id.clone());
+                false
+            });
+        }
+        if let Some(chooser) = &mut self.chooser
+            && skipped.contains_key(&chooser.provider)
+        {
+            ignored.paths.push("chooser".into());
+            chooser.enabled = false;
+            chooser.provider = AUTO_CHOOSER.into();
+            chooser.cli_model_id.clear();
+        }
+
+        let mut keep = |id: &str, path: &str| {
+            if ids.contains(id) {
+                ignored.paths.push(format!("{path}.{id}"));
+                return false;
+            }
+            true
+        };
+        for (kind, by_diff) in &mut self.cells {
+            let Some(by_diff) = by_diff else { continue };
+            by_diff.retain(|diff, entries| {
+                let Some(entries) = entries else { return false };
+                let path = format!("cells.{kind}.{diff}");
+                entries.retain(|e| keep(&e.model, &path));
+                // Ordinary tasks can use their level again. Only the pinned models can make images.
+                !entries.is_empty() || kind == IMAGE_KIND
+            });
+        }
+        for (tier, entries) in self.levels.iter_mut().flatten() {
+            if let Some(entries) = entries {
+                let path = format!("levels.{tier}");
+                entries.retain(|e| keep(&e.model, &path));
+            }
+        }
+        if let Some(advisor) = &mut self.advisor {
+            if let Some(entries) = &mut advisor.normal {
+                entries.retain(|e| keep(&e.model, "advisor.normal"));
+            }
+            if let Some(entries) = &mut advisor.last_resort {
+                entries.retain(|e| keep(&e.model, "advisor.last_resort"));
+            }
+            if let Some(models) = &mut advisor.models {
+                models.retain(|id, _| keep(id, "advisor.models"));
+            }
+        }
+    }
+}
+
 fn empty_levels() -> BTreeMap<String, Vec<ModelEntry>> {
     TIERS
         .iter()
@@ -798,30 +921,25 @@ fn empty_levels() -> BTreeMap<String, Vec<ModelEntry>> {
 }
 
 pub fn default_wrapper(provider: &str) -> &'static str {
-    match provider {
-        "claude" => "claude-agent",
-        "codex" => "codex-wrapper",
-        "antigravity" => "agy-wrapper",
-        _ => "",
-    }
+    providers::get(provider).map_or("", |p| p.wrapper)
 }
 
 pub fn default_quotas_for_provider(provider: &str) -> Vec<String> {
-    match provider {
-        "antigravity" => vec![QUOTA_GEMINI.to_string()],
-        _ => vec![QUOTA_WEEKLY.to_string()],
-    }
+    providers::get(provider)
+        .map_or(Some(QUOTA_WEEKLY), |p| p.default_quota)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 pub fn quota_choices_for_provider<'a>(
     provider: &str,
     extra: impl IntoIterator<Item = &'a str>,
 ) -> Vec<String> {
-    let mut out: Vec<String> = match provider {
-        "claude" => vec![QUOTA_WEEKLY.to_string(), QUOTA_FIVE_HOUR.to_string()],
-        "antigravity" => vec![QUOTA_GEMINI.to_string()],
-        _ => vec![QUOTA_WEEKLY.to_string()],
-    };
+    let mut out = default_quotas_for_provider(provider);
+    if let Some(p) = providers::get(provider) {
+        out.extend(p.extra_quotas.iter().map(|q| q.to_string()));
+    }
     for q in extra {
         if !q.is_empty() && !out.iter().any(|existing| existing == q) {
             out.push(q.to_string());
@@ -831,10 +949,7 @@ pub fn quota_choices_for_provider<'a>(
 }
 
 pub fn default_efforts_for_provider(provider: &str) -> Vec<String> {
-    let list = match provider {
-        "antigravity" => AGY_DEFAULT_EFFORTS,
-        _ => KNOWN_EFFORTS,
-    };
+    let list = providers::get(provider).map_or(KNOWN_EFFORTS, |p| p.efforts);
     list.iter().map(|s| (*s).to_string()).collect()
 }
 
@@ -876,12 +991,15 @@ pub fn split_agy_effort_suffix(cli_model_id: &str) -> Option<(&str, &'static str
 
 /// What the shipped config says about a CLI model.
 fn builtin_model(provider: &str, cli_model_id: &str) -> Option<&'static RawModelConfig> {
-    // Not a `Config`: that is made with this.
-    static BUILTIN: std::sync::OnceLock<RawConfig> = std::sync::OnceLock::new();
+    // Config construction itself needs these defaults.
+    static BUILTIN: std::sync::OnceLock<[RawConfig; 2]> = std::sync::OnceLock::new();
     BUILTIN
-        .get_or_init(|| serde_yaml_ng::from_str(DEFAULT_YAML).unwrap_or_default())
-        .models
-        .values()
+        .get_or_init(|| {
+            [DEFAULT_YAML, MORE_PROVIDERS_YAML]
+                .map(|yaml| serde_yaml_ng::from_str(yaml).unwrap_or_default())
+        })
+        .iter()
+        .flat_map(|raw| raw.models.values())
         .flatten()
         .find(|m| m.provider == provider && m.cli_model_id == cli_model_id)
 }
@@ -950,21 +1068,34 @@ impl Config {
 
     /// Parse, apply defaults, and validate a routing config from YAML text.
     pub fn from_yaml(yaml: &str, label: &str) -> Result<Self, ConfigError> {
-        let (raw, unknown) = read_raw(yaml).map_err(|source| ConfigError::Parse {
+        Self::from_yaml_with_providers(yaml, label, PROVIDERS)
+    }
+
+    pub(crate) fn from_yaml_with_providers(
+        yaml: &str,
+        label: &str,
+        facts: &[Provider],
+    ) -> Result<Self, ConfigError> {
+        let (mut raw, unknown) = read_raw(yaml).map_err(|source| ConfigError::Parse {
             path: label.to_string(),
             source,
         })?;
-
+        let mut errs: Vec<String> = unknown
+            .iter()
+            .filter_map(|p| misspelled_switch(p))
+            .collect();
+        let mut ignored = IgnoredSettings {
+            unknown_fields: unknown.len(),
+            paths: unknown,
+            ..Default::default()
+        };
+        raw.retain_supported(facts, &mut ignored, &mut errs);
         let providers = raw
             .providers
             .into_iter()
             .map(|(k, v)| (k, v.unwrap_or_default()))
             .collect();
 
-        let mut errs: Vec<String> = unknown
-            .iter()
-            .filter_map(|p| misspelled_switch(p))
-            .collect();
         let mut empty_models = BTreeSet::new();
         let has_explicit_levels = raw.levels.is_some();
         let mut levels = empty_levels();
@@ -1039,7 +1170,8 @@ impl Config {
             let wrapper = rm
                 .wrapper
                 .unwrap_or_else(|| default_wrapper(&rm.provider).to_string());
-            let is_agy = wrapper == "agy-wrapper" || rm.provider == "antigravity";
+            let is_agy = wrapper == providers::ANTIGRAVITY.wrapper
+                || rm.provider == providers::ANTIGRAVITY.name;
 
             let (cli_model_id, efforts, legacy_entry_effort) = if !has_explicit_levels {
                 let legacy_eff = rm.effort.clone().unwrap_or_default();
@@ -1237,34 +1369,42 @@ impl Config {
             missing: BTreeSet::new(),
             think_less: false,
             prioritized: None,
-            unknown,
+            ignored,
         };
 
         cfg.apply_defaults();
         cfg.join_efforts(&one_per_effort);
-        cfg.validate(label, &empty_models, errs)?;
+        cfg.validate(label, &empty_models, errs, facts)?;
         Ok(cfg)
     }
 
     /// Settings in the file that have no effect: from a newer version, or misspelled.
     pub fn unknown_settings(&self) -> &[String] {
-        &self.unknown
+        &self.ignored.paths
     }
 
     /// What to say about them, if there are any. Never a reason to stop work.
     pub fn unknown_note(&self) -> Option<String> {
-        if self.unknown.is_empty() {
-            return None;
+        let mut notes = Vec::new();
+        for (name, models) in &self.ignored.unsupported {
+            let mut note = format!("This version of Swarmyard does not support {name}.");
+            if !models.is_empty() {
+                note.push_str(&format!(" It skipped {}.", models.join(", ")));
+            }
+            notes.push(note);
         }
-        let why = if is_outdated() {
-            "Swarmyard was updated after this session started: restart the session, or reconnect the swarmyard MCP server in it"
-        } else {
-            "They are from a newer version, then `swarmyard update` helps, or misspelled"
-        };
-        Some(format!(
-            "The config file has settings this version of Swarmyard does not know, and it works without them: {}. {why}. Do not edit the file unless the user asks.",
-            self.unknown.join(", ")
-        ))
+        if self.ignored.unknown_fields > 0 {
+            let fields = self.ignored.paths[..self.ignored.unknown_fields].join(", ");
+            let why = if is_outdated() {
+                "Swarmyard was updated after this session started: restart the session, or reconnect the swarmyard MCP server in it"
+            } else {
+                "Check the spelling or run `swarmyard update` if the file came from a newer version"
+            };
+            notes.push(format!(
+                "Swarmyard skipped these unknown settings: {fields}. {why}. Do not edit the file unless the user asks."
+            ));
+        }
+        (!notes.is_empty()).then(|| notes.join(" "))
     }
 
     pub fn model_choice(&self, asked: &str) -> ModelChoice {
@@ -1275,7 +1415,9 @@ impl Config {
             "cheapest" => return ModelChoice::Cheapest,
             _ => {}
         }
-        if let Some((id, _)) = self.model_called(asked) {
+        if let Some((id, _)) = self.model_called(asked)
+            && !self.names_provider(id, &word)
+        {
             return ModelChoice::Model(id.clone());
         }
         let provider = self
@@ -1296,9 +1438,23 @@ impl Config {
         }
     }
 
+    /// Plans normally take model IDs. A backup can also be requested by provider.
+    pub(crate) fn backup_called(&self, asked: &str) -> Option<String> {
+        match self.model_choice(asked) {
+            ModelChoice::Provider(name) if providers::rank(&name) == providers::Rank::Backup => {
+                Some(name)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn provider_problem(&self, provider: &str) -> Option<String> {
         let name = crate::provider::product_name(provider);
-        if !self.providers.contains_key(provider) {
+        if !self.providers.contains_key(provider) && provider == providers::GROK.name {
+            Some(format!(
+                "{name} is not in the settings. The user must add it in setup, in the popup or with config_change before it can take work"
+            ))
+        } else if !self.providers.contains_key(provider) {
             Some(format!("{name} is not in the settings"))
         } else if !self.installed(provider) {
             Some(format!("the CLI of {name} is not installed on this Mac"))
@@ -1325,6 +1481,12 @@ impl Config {
             }
             return self.cell(kind, difficulty);
         }
+        if let Some(provider) = self.backup_called(model) {
+            if !effort.is_empty() {
+                return refuse("effort needs the model it is for".into());
+            }
+            return self.provider_cell(kind, difficulty, &provider);
+        }
         // For its checks of the kind and the difficulty.
         self.listed_cell(kind, difficulty)?;
         let Some((id, m)) = self.model_called(model) else {
@@ -1336,6 +1498,9 @@ impl Config {
         };
         if let Some(why) = self.provider_problem(&m.provider) {
             return refuse(format!("{id} cannot run: {why}"));
+        }
+        if kind == IMAGE_KIND && !providers::is_main(&m.provider) {
+            return refuse(format!("{id} cannot make images"));
         }
         if !effort.is_empty() && !m.efforts.iter().any(|e| e == effort) {
             return refuse(format!(
@@ -1352,8 +1517,43 @@ impl Config {
                 prioritize: true,
                 level: String::new(),
             }],
+            source: CellSource::Named,
             stand_in: false,
         })
+    }
+
+    // A backup may have a single model whose family name is the provider's name.
+    fn names_provider(&self, id: &str, word: &str) -> bool {
+        word != id && word == self.models[id].provider && !providers::is_main(word)
+    }
+
+    pub(crate) fn request_label(&self, id: &str) -> Option<&str> {
+        if let Some(model) = self.models.get(id) {
+            return Some(&model.name);
+        }
+        let provider = providers::get(id)?;
+        (provider.rank == providers::Rank::Backup && self.providers.contains_key(id))
+            .then_some(provider.product)
+    }
+
+    /// The prompt hook records a provider separately from any particular model.
+    pub(crate) fn requests_named_in(&self, message: &str) -> Vec<String> {
+        let mut named = self.models_named_in(message);
+        for p in PROVIDERS
+            .iter()
+            .filter(|p| p.rank == providers::Rank::Backup && self.providers.contains_key(p.name))
+        {
+            if !named
+                .iter()
+                .any(|id| self.models.get(id).is_some_and(|m| m.provider == p.name))
+                && words(message)
+                    .iter()
+                    .any(|word| word == p.name || word == p.origin)
+            {
+                named.push(p.name.into());
+            }
+        }
+        named
     }
 
     /// The models that a message of the user names: by name, by ID, or by a word that
@@ -1370,9 +1570,16 @@ impl Config {
         };
         let says = |id: &str, names: &[Vec<String>; 3]| {
             names.iter().any(|name| {
-                !name.is_empty() && said.windows(name.len()).any(|part| part == name.as_slice())
+                !name.is_empty()
+                    && !(name.len() == 1 && self.names_provider(id, &name[0]))
+                    && said.windows(name.len()).any(|part| part == name.as_slice())
             }) || (names.iter().flatten())
-                .filter(|w| w.len() >= 3 && w.chars().all(char::is_alphabetic) && only_in(id, w))
+                .filter(|w| {
+                    w.len() >= 3
+                        && w.chars().all(char::is_alphabetic)
+                        && !self.names_provider(id, w)
+                        && only_in(id, w)
+                })
                 .any(|w| {
                     said.iter().any(|s| {
                         s == w
@@ -1541,11 +1748,7 @@ impl Config {
                 p.enabled = Some(true);
             }
             if p.reserve.is_none() {
-                p.reserve = Some(if name == "claude" {
-                    CLAUDE_DEFAULT_RESERVE
-                } else {
-                    0.0
-                });
+                p.reserve = Some(providers::get(name).map_or(0.0, |p| p.reserve));
             }
             if p.stale_minutes == 0 {
                 p.stale_minutes = DEFAULT_STALE_MINUTES;
@@ -1593,10 +1796,8 @@ impl Config {
         label: &str,
         empty_models: &BTreeSet<String>,
         mut errs: Vec<String>,
+        facts: &[Provider],
     ) -> Result<(), ConfigError> {
-        if self.providers.is_empty() {
-            errs.push("no providers defined".to_string());
-        }
         for (name, p) in &self.providers {
             let reserve = p.reserve.unwrap_or(0.0);
             if reserve.is_nan() || !(0.0..100.0).contains(&reserve) {
@@ -1642,7 +1843,11 @@ impl Config {
             errs.push(format!("model {id:?} is empty"));
         }
 
-        let mut sorted_wrappers: Vec<&str> = WRAPPERS.to_vec();
+        let mut sorted_wrappers: Vec<&str> = facts
+            .iter()
+            .filter(|p| p.supported)
+            .map(|p| p.wrapper)
+            .collect();
         sorted_wrappers.sort_unstable();
         let wrappers_list = sorted_wrappers.join(", ");
 
@@ -1653,7 +1858,7 @@ impl Config {
                     m.provider
                 ));
             }
-            if !WRAPPERS.contains(&m.wrapper.as_str()) {
+            if !sorted_wrappers.contains(&m.wrapper.as_str()) {
                 errs.push(format!(
                     "model {id:?}: wrapper {:?} is not one of {wrappers_list}",
                     m.wrapper
@@ -1762,7 +1967,8 @@ impl Config {
         if self.chooser.provider == AUTO_CHOOSER {
             // Found when it is needed.
         } else if !CHOOSER_PROVIDERS.contains(&self.chooser.provider.as_str())
-            && !self.providers.contains_key(&self.chooser.provider)
+            && (!self.providers.contains_key(&self.chooser.provider)
+                || !providers::is_main(&self.chooser.provider))
         {
             errs.push(format!(
                 "chooser: provider {:?} must be auto or one of {}",
@@ -1790,9 +1996,6 @@ impl Config {
         }
 
         for (kind, by_diff) in &self.cells {
-            if by_diff.is_empty() {
-                errs.push(format!("cell kind {kind:?} has no difficulties"));
-            }
             for (diff, entries) in by_diff {
                 let key = cell_key(kind, diff);
                 if diff != DEFAULT_DIFFICULTY && !is_difficulty(diff) {
@@ -1800,9 +2003,6 @@ impl Config {
                         "cell {key}: difficulty {diff:?} must be one of {}, {DEFAULT_DIFFICULTY}",
                         DIFFICULTIES.join(", ")
                     ));
-                }
-                if entries.is_empty() {
-                    errs.push(format!("cell {key} is empty"));
                 }
                 let mut seen = BTreeSet::new();
                 for e in entries {
@@ -1856,6 +2056,9 @@ impl Config {
                                 "{which}: model {:?} is not defined under models",
                                 e.model
                             ));
+                        }
+                        Some(m) if !providers::is_main(&m.provider) => {
+                            errs.push(format!("{which}: {:?} cannot advise", e.model));
                         }
                         Some(m) => {
                             self.validate_entry_effort(which, &e.model, m, &e.effort, &mut errs);
@@ -2040,8 +2243,7 @@ impl Config {
     /// the same or a higher one first, then the strongest below.
     pub fn cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let cell = self.installed_cell(kind, difficulty)?;
-        let by_level = cell.stand_in || self.custom_cell(kind, difficulty).is_none();
-        Ok(crate::priority::raise(self, cell, by_level))
+        Ok(crate::priority::raise(self, cell))
     }
 
     fn installed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
@@ -2067,6 +2269,7 @@ impl Config {
             entries.retain(here);
             if !entries.is_empty() {
                 cell.entries = entries;
+                cell.source = CellSource::Levels;
                 cell.stand_in = true;
                 return Ok(cell);
             }
@@ -2107,9 +2310,9 @@ impl Config {
             Cell {
                 key: format!("cheapest/{kind}/{difficulty}"),
                 entries,
+                source: CellSource::Levels,
                 stand_in: false,
             },
-            true,
         ))
     }
 
@@ -2124,6 +2327,7 @@ impl Config {
             return Err(ConfigError::Message(why));
         }
         cell.key = format!("provider/{provider}/{kind}/{difficulty}");
+        cell.source = CellSource::Named;
         let matches = |e: &Entry| self.models[&e.model].provider == provider;
         cell.entries.retain(matches);
         if !cell.entries.is_empty() {
@@ -2159,6 +2363,15 @@ impl Config {
 
     /// The models for one kind of step as the settings list them.
     fn listed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
+        let mut cell = self.configured_cell(kind, difficulty)?;
+        if kind == IMAGE_KIND {
+            cell.entries
+                .retain(|e| providers::is_main(&self.models[&e.model].provider));
+        }
+        Ok(cell)
+    }
+
+    fn configured_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let by_diff = self.cells.get(kind);
         let min_tier = self.kinds.get(kind);
         if by_diff.is_none() && min_tier.is_none() {
@@ -2176,6 +2389,7 @@ impl Config {
         if let Some((key, entries)) = self.custom_cell(kind, difficulty) {
             return Ok(Cell {
                 key: cell_key(kind, key),
+                source: CellSource::Pinned,
                 stand_in: false,
                 entries: self.resolve_cell_entries(entries, difficulty),
             });
@@ -2187,6 +2401,7 @@ impl Config {
         }
         Ok(Cell {
             key: cell_key(kind, difficulty),
+            source: CellSource::Levels,
             stand_in: false,
             entries: self.level_entries(&TIERS[self.minimum_level(kind, difficulty)..], difficulty),
         })
@@ -2200,13 +2415,15 @@ impl Config {
                 self.advisor.last_resort.clone(),
             );
         }
+        // Only the main providers advise unless the user lists others.
         let mut normal: Vec<ModelEntry> = self
             .levels
             .get(ULTRAHARD_TIER)
             .into_iter()
             .flatten()
             .filter(|e| {
-                self.task_model(&e.model).is_some() && !self.advisor_legacy_off.contains(&e.model)
+                (self.task_model(&e.model)).is_some_and(|m| providers::is_main(&m.provider))
+                    && !self.advisor_legacy_off.contains(&e.model)
             })
             .cloned()
             .collect();
@@ -2227,7 +2444,9 @@ impl Config {
         } else {
             self.models
                 .iter()
-                .filter(|(_, m)| m.model_use == ModelUse::OnRequest)
+                .filter(|(_, m)| {
+                    m.model_use == ModelUse::OnRequest && providers::is_main(&m.provider)
+                })
                 .map(|(id, m)| ModelEntry {
                     model: id.clone(),
                     effort: if m.efforts.len() == 1 {
@@ -2306,7 +2525,6 @@ impl Config {
     fn level_entries(&self, levels: &[&str], difficulty: &str) -> Vec<Entry> {
         let mut out = Vec::new();
         for (offset, &tier) in levels.iter().enumerate() {
-            let weight = TIER_WEIGHTS[offset];
             for le in self.levels.get(tier).into_iter().flatten() {
                 let Some(m) = self.task_model(&le.model) else {
                     continue;
@@ -2314,6 +2532,12 @@ impl Config {
                 // Only in the level that was asked for: a stronger one that steps
                 // in does so by pace.
                 let prioritize = le.prioritize && offset == 0;
+                let weight = match providers::rank(&m.provider) {
+                    Rank::Main => TIER_WEIGHTS[offset],
+                    Rank::Backup => BACKUP_WEIGHTS[offset],
+                    Rank::Local if tier == TIERS[0] => LOCAL_WEIGHT,
+                    Rank::Local => continue,
+                };
                 out.push(Entry {
                     model: le.model.clone(),
                     weight: if prioritize { PRIORITY_WEIGHT } else { weight },
@@ -2323,9 +2547,10 @@ impl Config {
                 });
             }
         }
+        let backup = |e: &Entry| !providers::is_main(&self.models[&e.model].provider);
         out.sort_by(|a, b| {
-            a.model
-                .cmp(&b.model)
+            (backup(a).cmp(&backup(b)))
+                .then_with(|| a.model.cmp(&b.model))
                 .then_with(|| b.weight.cmp(&a.weight))
                 .then_with(|| effort_rank(&a.effort).cmp(&effort_rank(&b.effort)))
         });
@@ -2409,6 +2634,12 @@ impl Config {
                 .is_some_and(|p| p.enabled.unwrap_or(false))
     }
 
+    /// The optional usage switch applies only while Grok is here without work.
+    pub fn grok_monitor(&self) -> Option<bool> {
+        let name = providers::GROK.name;
+        (self.installed(name) && !self.enabled(name)).then_some(self.app.monitor_grok)
+    }
+
     pub fn prioritized(&self) -> Option<&str> {
         self.prioritized.as_deref().filter(|p| self.enabled(p))
     }
@@ -2430,9 +2661,11 @@ impl Config {
     }
 
     pub fn allows_paid_usage(&self, provider: &str) -> bool {
-        self.providers
-            .get(provider)
-            .is_some_and(|p| p.allow_paid_usage)
+        providers::is_main(provider)
+            && self
+                .providers
+                .get(provider)
+                .is_some_and(|p| p.allow_paid_usage)
     }
 
     pub fn stale_minutes(&self, provider: &str) -> u64 {
@@ -2447,25 +2680,6 @@ impl Config {
             .map(|p| p.accounts.clone())
             .unwrap_or_default()
     }
-
-    pub fn require_adapters(&self, adapters: &[&str]) -> Result<(), ConfigError> {
-        let known: BTreeSet<&str> = adapters.iter().copied().collect();
-        let missing: Vec<&str> = self
-            .providers
-            .keys()
-            .map(String::as_str)
-            .filter(|name| !known.contains(name))
-            .collect();
-        if !missing.is_empty() {
-            let known_list: Vec<&str> = known.into_iter().collect();
-            return Err(ConfigError::Message(format!(
-                "provider {} has no adapter (known: {})",
-                missing.join(", "),
-                known_list.join(", ")
-            )));
-        }
-        Ok(())
-    }
 }
 
 /// Pinned models with the preferred one first; equal weights keep file order.
@@ -2475,14 +2689,12 @@ pub fn by_preference(entries: &[Entry]) -> Vec<&Entry> {
     out
 }
 
-/// Provider order wherever providers are listed; others follow alphabetically.
-pub const PROVIDER_ORDER: &[&str] = &["claude", "codex", "antigravity"];
-
+/// Display order, with unknown names last.
 pub fn provider_rank(name: &str) -> usize {
-    PROVIDER_ORDER
+    PROVIDERS
         .iter()
-        .position(|p| *p == name)
-        .unwrap_or(PROVIDER_ORDER.len())
+        .position(|p| p.name == name)
+        .unwrap_or(PROVIDERS.len())
 }
 
 pub fn is_agy_model_id(id: &str) -> bool {
@@ -2490,12 +2702,7 @@ pub fn is_agy_model_id(id: &str) -> bool {
 }
 
 pub fn provider_origin(provider: &str) -> Option<&'static str> {
-    match provider {
-        "claude" => Some("anthropic"),
-        "codex" => Some("openai"),
-        "antigravity" => Some("google"),
-        _ => None,
-    }
+    providers::get(provider).map(|p| p.origin)
 }
 
 /// The provider whose models have IDs like this one, for a model no file lists.
@@ -2512,14 +2719,35 @@ pub fn provider_of_model_id(id: &str) -> Option<&'static str> {
 
 /// The other way round, for an origin that was stored.
 pub fn origin_provider(origin: &str) -> Option<&'static str> {
-    ["claude", "codex", "antigravity"]
-        .into_iter()
-        .find(|p| provider_origin(p) == Some(origin))
+    PROVIDERS
+        .iter()
+        .find(|p| p.origin == origin)
+        .map(|p| p.name)
 }
 
 /// The routing config shipped with swarmyard (`config/default.yaml`), used when
 /// the user has not written their own; `swarmyard config` prints it.
 pub const DEFAULT_YAML: &str = include_str!("../config/default.yaml");
+
+/// The models of the providers that a user can add (`config/more-providers.yaml`).
+const MORE_PROVIDERS_YAML: &str = include_str!("../config/more-providers.yaml");
+
+/// Read every catalog entry. The provider registry controls which ones can be added.
+pub fn more_providers() -> &'static Config {
+    static MORE: std::sync::LazyLock<Config> = std::sync::LazyLock::new(|| {
+        let facts: Vec<Provider> = (PROVIDERS.iter())
+            .map(|p| Provider {
+                supported: true,
+                ..*p
+            })
+            .collect();
+        // A config needs a kind of task, and the catalog has none.
+        let yaml = format!("{MORE_PROVIDERS_YAML}\nkinds: {{docs: standard}}\n");
+        Config::from_yaml_with_providers(&yaml, "built-in providers to add", &facts)
+            .expect("valid built-in providers to add")
+    });
+    &MORE
+}
 
 /// Whether a missing `path` falls back to `DEFAULT_YAML`: only for the default
 /// location, however it was given (workers inherit it through SWARMYARD_CONFIG).
@@ -3019,7 +3247,8 @@ cells:
         assert_eq!(asked("fable", "").unwrap().entries[0].model, "fable");
         assert_eq!(asked("", "").unwrap(), cfg.cell("docs", "low").unwrap());
         for (model, effort, why) in [
-            ("grok", "", "unknown model"),
+            ("grok", "", "must add"),
+            ("gork", "", "unknown model"),
             ("opus", "huge", "no effort"),
             ("", "high", "effort needs the model"),
         ] {
@@ -3290,12 +3519,12 @@ cells:
     }
 
     #[test]
-    fn require_adapters_names_missing_provider() {
+    fn listed_provider_without_a_runner_does_not_stop_loading() {
         let dir = TempDir::new().unwrap();
-        let cfg = Config::load(&write_cfg(&dir, VALID_YAML)).unwrap();
-        cfg.require_adapters(&["claude", "codex"]).unwrap();
-        let err = cfg.require_adapters(&["claude"]).unwrap_err();
-        assert!(err.to_string().contains("codex"), "got {err}");
+        let yaml = VALID_YAML.replace("providers:", "providers:\n  opencode: {}");
+        let cfg = Config::load(&write_cfg(&dir, &yaml)).unwrap();
+        assert!(!cfg.enabled("opencode"));
+        assert!(cfg.unknown_note().unwrap().contains("opencode"));
     }
 
     fn fmt_entries(cfg: &Config, kind: &str, diff: &str) -> String {
@@ -4232,5 +4461,153 @@ kinds: {docs: light}
         let cell = cfg.cell("review", "medium").unwrap();
         assert!(cell.stand_in);
         assert!(cell.entries.iter().all(|e| e.level == ULTRAHARD_TIER));
+    }
+
+    #[test]
+    fn an_added_provider_neither_advises_nor_picks_by_itself() {
+        let shipped = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        let mut cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+        assert!(cfg.levels["frontier"].iter().any(|e| e.model == "grok-4-7"));
+        assert_eq!(cfg.effective_advisors(), shipped.effective_advisors());
+        for difficulty in DIFFICULTIES {
+            assert_eq!(
+                cfg.advisor_entries(difficulty),
+                shipped.advisor_entries(difficulty)
+            );
+        }
+        cfg.models.get_mut("grok-4-7").unwrap().model_use = ModelUse::OnRequest;
+        assert_eq!(cfg.effective_advisors(), shipped.effective_advisors());
+
+        let picks = |cfg: &Config| crate::chooser::resolved(cfg, &Default::default(), |_| true);
+        assert_eq!(picks(&cfg), picks(&shipped));
+        let main = ["claude", "codex", "antigravity"].map(String::from);
+        assert!(!picks(&cfg.with_missing(main.into())).enabled);
+    }
+
+    #[test]
+    fn backup_models_cannot_be_manual_advisors() {
+        for list in ["normal", "last_resort"] {
+            let yaml = format!(
+                "{}\nadvisor:\n  {list}: [{{model: grok-4-7}}]\n",
+                include_str!("../config/more-providers.yaml")
+            );
+            let err = Config::from_yaml(&yaml, "manual").unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("advisor.{list}")) && err.contains("cannot advise"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn grok_cannot_make_images_even_if_named_or_pinned() {
+        let mut cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+        for name in ["Grok", "grok-4-7", "xAI"] {
+            assert!(cfg.cell_for(IMAGE_KIND, "medium", name, "").is_err());
+        }
+        cfg.cells
+            .get_mut(IMAGE_KIND)
+            .unwrap()
+            .get_mut("default")
+            .unwrap()[0]
+            .model = "grok-4-7".into();
+        let cell = cfg.cell(IMAGE_KIND, "medium").unwrap();
+        assert!(
+            cell.entries
+                .iter()
+                .all(|e| cfg.models[&e.model].provider != "grok")
+        );
+        assert!(cfg.provider_cell(IMAGE_KIND, "medium", "grok").is_err());
+    }
+
+    #[test]
+    fn the_name_of_an_added_provider_means_the_provider() {
+        let cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+        for name in ["grok", "Grok", "xai"] {
+            assert!(
+                cfg.models_named_in(&format!("Ask {name} to review this"))
+                    .is_empty()
+            );
+            assert_eq!(
+                cfg.model_choice(name),
+                ModelChoice::Provider("grok".into()),
+                "{name}"
+            );
+        }
+        for name in ["grok-4-7", "grok-4.7", "Grok 4.7"] {
+            assert_eq!(cfg.models_named_in(&format!("Use {name}")), ["grok-4-7"]);
+            assert_eq!(
+                cfg.model_choice(name),
+                ModelChoice::Model("grok-4-7".into())
+            );
+        }
+    }
+
+    #[test]
+    fn the_providers_to_add_are_no_main_ones_and_not_in_the_default() {
+        let shipped = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        let more = more_providers();
+        for name in more.providers.keys() {
+            assert!(!providers::is_main(name), "{name}");
+            assert!(!shipped.providers.contains_key(name), "{name}");
+            assert!(more.models.values().any(|m| m.provider == *name), "{name}");
+        }
+        for id in more.models.keys() {
+            assert!(!shipped.models.contains_key(id), "{id}");
+            assert!(more.uses_model(id), "{id} is in no level");
+        }
+    }
+
+    #[test]
+    fn each_rank_has_its_place_between_the_levels() {
+        let yaml = r#"
+providers: {claude: {}, grok: {}}
+models:
+  main: {name: Main, provider: claude, cli_model_id: haiku}
+  spare: {name: Spare, provider: grok, cli_model_id: spare}
+levels:
+  light: [{model: main}, {model: spare}]
+  standard: [{model: main}, {model: spare}]
+  frontier: [{model: main}, {model: spare}]
+kinds: {triage: light, docs: standard}
+"#;
+        let weights = |yaml: &str, provider: &str, kind: &str| {
+            let mut facts = PROVIDERS.to_vec();
+            facts
+                .iter_mut()
+                .find(|p| p.name == provider)
+                .unwrap()
+                .supported = true;
+            let cfg = Config::from_yaml_with_providers(yaml, "ranks", &facts).unwrap();
+            let entries = cfg.cell(kind, "low").unwrap().entries;
+            (entries.iter())
+                .map(|e| (e.model.clone(), e.weight))
+                .collect::<Vec<_>>()
+        };
+        let main = |weights: &[i32]| {
+            weights
+                .iter()
+                .map(|w| ("main".to_string(), *w))
+                .collect::<Vec<_>>()
+        };
+        let all = |m: &[i32], s: &[i32]| {
+            let spare = s.iter().map(|w| ("spare".to_string(), *w));
+            main(m).into_iter().chain(spare).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            weights(yaml, "grok", "triage"),
+            all(&[50, 30, 10], &[40, 20, 5])
+        );
+        assert_eq!(weights(yaml, "grok", "docs"), all(&[50, 30], &[40, 20]));
+
+        let local = yaml.replace("grok", "opencode").replace(
+            "cli_model_id: spare",
+            "cli_model_id: spare, wrapper: claude-agent, efforts: []",
+        );
+        assert_eq!(
+            weights(&local, "opencode", "triage"),
+            all(&[50, 30, 10], &[35])
+        );
+        assert_eq!(weights(&local, "opencode", "docs"), all(&[50, 30], &[]));
     }
 }

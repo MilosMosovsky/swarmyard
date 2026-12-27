@@ -5,7 +5,9 @@
 //! file and asks. `ConfigEdit::AdoptModel` then makes all of it one change, so
 //! one undo takes it back.
 
-use crate::config::{Config, DEFAULT_YAML, ModelConfig, ModelUse, TIERS, by_preference};
+use crate::config::{
+    Config, DEFAULT_YAML, ModelConfig, ModelUse, TIERS, by_preference, more_providers,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
@@ -16,7 +18,7 @@ pub struct ModelUpdate {
     pub id: String,
     /// Who released the model, such as `Google`.
     pub company: String,
-    /// Its name under `models` in the shipped config.
+    /// Its name under `models` in the shipped config or among the providers to add.
     pub model: String,
     /// One sentence for the user.
     pub why: String,
@@ -30,7 +32,7 @@ pub struct ModelNews {
     /// Never reused, also not from `ModelUpdate`: who has read it is not told again.
     pub id: String,
     pub company: String,
-    /// Their names under `models` in the shipped config, all of one provider.
+    /// Their names under `models`, as in `ModelUpdate`, all of one provider.
     pub models: Vec<String>,
     pub why: String,
 }
@@ -89,6 +91,14 @@ pub(crate) fn shipped() -> &'static Config {
     &SHIPPED
 }
 
+/// A model by its name in the shipped config, or among the providers to add.
+fn described(model: &str) -> &'static ModelConfig {
+    shipped()
+        .models
+        .get(model)
+        .unwrap_or_else(|| &more_providers().models[model])
+}
+
 pub fn all() -> &'static [ModelUpdate] {
     static UPDATES: LazyLock<Vec<ModelUpdate>> = LazyLock::new(|| {
         serde_json::from_str(include_str!("../config/model-updates.json"))
@@ -110,9 +120,9 @@ pub fn find(id: &str) -> Option<&'static ModelUpdate> {
 }
 
 impl ModelUpdate {
-    /// The new model as the shipped config describes it.
+    /// The new model as Swarmyard's own files describe it.
     pub fn new_model(&self) -> &'static ModelConfig {
-        &shipped().models[&self.model]
+        described(&self.model)
     }
 
     /// The effort the new model gets in place of this entry, if it replaces it.
@@ -176,7 +186,11 @@ impl ModelUpdate {
 /// The updates that would change something for a user with `cfg`, whose provider
 /// is installed and in use.
 pub fn offers(cfg: &Config) -> Vec<Offer> {
-    (all().iter())
+    offers_of(all(), cfg)
+}
+
+fn offers_of(updates: &[ModelUpdate], cfg: &Config) -> Vec<Offer> {
+    (updates.iter())
         .filter(|u| {
             let provider = &u.new_model().provider;
             cfg.installed(provider) && cfg.enabled(provider)
@@ -212,7 +226,7 @@ pub fn news(cfg: &Config) -> Vec<Offer> {
                         .any(|own| own.provider == m.provider && own.cli_model_id == m.cli_model_id)
             };
             let models: Vec<_> = (n.models.iter())
-                .map(|id| &shipped().models[id])
+                .map(|id| described(id))
                 .filter(has)
                 .collect();
             let first = models.first()?;

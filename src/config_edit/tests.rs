@@ -1976,3 +1976,164 @@ fn setup_saves_the_dock_with_the_profile_and_later_profile_changes_keep_it() {
     assert!(!f.cfg().app.card().live_card);
     assert_eq!(f.cfg().app.card().card_style, CardStyle::DockRight);
 }
+
+/// Today's form, with comments, own levels, a pinned list and an advisor list.
+const OWN_LEVELS: &str = "# mine
+providers:
+  claude: {reserve: 25} # keep a lot
+  codex: {}
+
+models:
+  opus: {name: My Opus, provider: claude, cli_model_id: opus, efforts: [medium, high, xhigh], quotas: [weekly]}
+  sol: {name: Sol, provider: codex, cli_model_id: gpt-6.2-sol, efforts: [medium, high], quotas: [weekly]} # fast
+
+levels:
+  light: [{model: sol, effort: medium}] # cheap
+  # only these two
+  standard:
+    - {model: sol, effort: high, prioritize: true} # first
+    - {model: opus, effort: high}
+  frontier:
+    - {model: opus, effort: xhigh}
+kinds: {docs: standard, review: frontier}
+cells:
+  docs:
+    default: # my order
+      - {model: opus, weight: 30, effort: high}
+      - {model: sol, weight: 10, effort: medium}
+advisor:
+  normal: [{model: opus, effort: high}] # only this
+# the end
+";
+
+const ADD_GROK: &str = r#"{"op":"add_provider","provider":"grok"}"#;
+
+#[test]
+fn adding_a_provider_keeps_what_the_user_wrote_and_one_undo_takes_it_back() {
+    let f = fixture(OWN_LEVELS);
+    let before = f.cfg();
+    let text = f.edit(ADD_GROK).unwrap();
+    assert_untouched_but(OWN_LEVELS, &text, 0);
+    let mut cfg = f.cfg();
+    assert!(cfg.enabled("grok"));
+    let added = cfg.models.remove("grok-4-7").unwrap();
+    assert_eq!(&added, &more_providers().models["grok-4-7"]);
+    assert_eq!(cfg.models, before.models);
+    for (level, effort) in [
+        ("light", None),
+        ("standard", Some("auto")),
+        ("frontier", Some("xhigh")),
+    ] {
+        let list = cfg.levels.get_mut(level).unwrap();
+        let last = list.pop_if(|e| e.model == "grok-4-7");
+        assert_eq!(last.map(|e| e.effort).as_deref(), effort, "{level}");
+    }
+    assert_eq!(cfg.levels, before.levels);
+    assert_eq!(cfg.cells, before.cells);
+    assert_eq!(cfg.advisor, before.advisor);
+
+    // A second time there is nothing to do, and the undo is still for the first.
+    assert_eq!(f.edit(ADD_GROK).unwrap(), text);
+    undo(&f.path).unwrap();
+    assert_eq!(f.text(), OWN_LEVELS);
+    assert!(!can_undo(&f.path));
+}
+
+#[test]
+fn a_provider_is_added_to_a_file_of_any_form() {
+    for text in [BLOCK, FLOW, MINIMAL, DEFAULT_YAML] {
+        let f = fixture(text);
+        let new = f.edit(ADD_GROK).unwrap();
+        for comment in text.lines().filter(|l| l.trim_start().starts_with('#')) {
+            assert!(new.contains(comment), "{comment}");
+        }
+        let cfg = f.cfg();
+        let has = |level: &str| cfg.levels[level].iter().any(|e| e.model == "grok-4-7");
+        assert!(has("standard") && has("frontier") && !has("light"));
+        undo(&f.path).unwrap();
+        assert_eq!(f.text(), text);
+    }
+
+    // Without a file the default settings become one.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    apply(&path, &json(ADD_GROK)).unwrap();
+    assert!(Config::load(&path).unwrap().enabled("grok"));
+    undo(&path).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_YAML);
+}
+
+#[test]
+fn adding_a_provider_that_is_off_only_switches_it_on() {
+    let f = fixture(OWN_LEVELS);
+    f.edit(ADD_GROK).unwrap();
+    f.edit(r#"{"op":"remove_model","model":"grok-4-7"}"#)
+        .unwrap();
+    f.edit(r#"{"op":"set_provider_enabled","provider":"grok","enabled":false}"#)
+        .unwrap();
+    f.edit(ADD_GROK).unwrap();
+    assert!(f.cfg().enabled("grok"));
+    assert!(
+        !f.cfg().models.contains_key("grok-4-7"),
+        "the user removed it"
+    );
+}
+
+#[test]
+fn only_a_supported_provider_can_be_added() {
+    let f = fixture(OWN_LEVELS);
+    let add = |name: &str| f.edit(&format!(r#"{{"op":"add_provider","provider":"{name}"}}"#));
+    for p in providers::PROVIDERS.iter().filter(|p| !p.supported) {
+        let err = add(p.name).unwrap_err();
+        assert!(
+            err.contains("cannot run") && err.contains(p.product),
+            "{err}"
+        );
+    }
+    assert!(add("gork").unwrap_err().contains("knows no provider"));
+    assert!(
+        add("antigravity")
+            .unwrap_err()
+            .contains("no list of models")
+    );
+    assert_eq!(f.text(), OWN_LEVELS);
+    assert!(!can_undo(&f.path));
+
+    // A file from a newer version has it already, and this one still cannot run it.
+    let newer = OWN_LEVELS.replace("  codex: {}\n", "  codex: {}\n  opencode: {}\n");
+    let f = fixture(&newer);
+    assert!(
+        f.edit(r#"{"op":"add_provider","provider":"opencode"}"#)
+            .unwrap_err()
+            .contains("cannot run OpenCode yet")
+    );
+    assert_eq!(f.text(), newer);
+
+    // Its model has a name that the user gave to another one: nothing is half done.
+    let taken = OWN_LEVELS
+        .replace("  sol: {name", "  grok-4-7: {name")
+        .replace("model: sol,", "model: grok-4-7,");
+    let f = fixture(&taken);
+    assert!(f.edit(ADD_GROK).unwrap_err().contains("already a model"));
+    assert_eq!(f.text(), taken);
+}
+
+#[test]
+fn an_added_provider_is_refused_as_advisor_and_chooser() {
+    let f = fixture(OWN_LEVELS);
+    let text = f.edit(ADD_GROK).unwrap();
+    for (edit, says) in [
+        (
+            r#"{"op":"set_advisors","normal":[{"model":"grok-4-7","effort":"auto"}],"last_resort":[]}"#,
+            "cannot advise yet",
+        ),
+        (
+            r#"{"op":"set_chooser_model","provider":"grok","cli_model_id":"grok-4.7"}"#,
+            "not a supported chooser",
+        ),
+    ] {
+        let err = f.edit(edit).unwrap_err();
+        assert!(err.contains(says), "{err}");
+    }
+    assert_eq!(f.text(), text);
+}

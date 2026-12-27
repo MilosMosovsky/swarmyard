@@ -212,16 +212,46 @@ pub fn check_choice(
             ensure_named(state_dir, cfg, host, project, std::iter::once(id.as_str()))?;
         } else {
             // Without a project only the latest session can speak for this pick.
-            require_mention(id, note.iter().map(|(_, s)| s))?;
+            require_mention(cfg, id, note.iter().map(|(_, s)| s))?;
         }
     }
-    let asked: Vec<&str> = choice.named().into_iter().collect();
-    match left_out(cfg, note, &asked) {
+    let asked = match choice {
+        ModelChoice::Provider(name)
+            if crate::providers::rank(name) == crate::providers::Rank::Backup =>
+        {
+            Some(name.as_str())
+        }
+        _ => choice.named(),
+    };
+    match left_out(cfg, note, asked.as_slice()) {
         None => Ok(()),
         Some(named) => Err(format!(
             "Nothing was started: the user named {named}, and this call does not ask for it. If they want it for this work, call again with it as `model`. If they only mentioned it, repeat the same call: it goes through this time"
         )),
     }
+}
+
+// A backup and its only task model are interchangeable. A provider
+// mention must never authorize an on-request model or a different version.
+fn request_id<'a>(cfg: &'a Config, asked: &str) -> Option<&'a str> {
+    if let Some(provider) = cfg.backup_called(asked) {
+        let (provider, _) = cfg.providers.get_key_value(&provider)?;
+        let mut tasks = cfg
+            .models
+            .iter()
+            .filter(|(_, m)| &m.provider == provider && m.model_use == ModelUse::Tasks);
+        return Some(match (tasks.next(), tasks.next()) {
+            (Some((id, _)), None) => id,
+            _ => provider,
+        });
+    }
+    cfg.model_called(asked).map(|(id, _)| id.as_str())
+}
+
+fn mentioned(cfg: &Config, names: &[String], id: &str) -> bool {
+    names.iter().any(|name| {
+        name == id || cfg.providers.contains_key(name) && request_id(cfg, name) == Some(id)
+    })
 }
 
 /// The models the user named since the last plan, when none of them is asked for. Says
@@ -234,10 +264,10 @@ fn left_out(cfg: &Config, note: Option<(PathBuf, Stored)>, asked: &[&str]) -> Op
         return None;
     }
     let used = (asked.iter())
-        .filter_map(|model| cfg.model_called(model))
-        .any(|(id, _)| open.contains(id));
+        .filter_map(|model| request_id(cfg, model))
+        .any(|id| mentioned(cfg, &open, id));
     let known: Vec<String> = (open.iter())
-        .filter_map(|id| Some(format!("{} (`{id}`)", cfg.models.get(id)?.name)))
+        .filter_map(|id| Some(format!("{} (`{id}`)", cfg.request_label(id)?)))
         .collect();
     (!used && !known.is_empty()).then(|| known.join(", "))
 }
@@ -258,7 +288,7 @@ pub fn ensure_named<'a>(
     };
     let mut said: Option<Vec<Stored>> = None;
     // An unknown model gets its own error later, with the names that exist.
-    for (id, _) in asked.filter_map(|model| cfg.model_called(model)) {
+    for id in asked.filter_map(|model| request_id(cfg, model)) {
         let said = said.get_or_insert_with(|| {
             let (Some(dir), Some(host)) = (state_dir, host) else {
                 return Vec::new();
@@ -271,12 +301,13 @@ pub fn ensure_named<'a>(
             of_host.retain(|s| near(s) || Some(s.spoke_ms) == last);
             of_host
         });
-        require_mention(id, said.iter())?;
+        require_mention(cfg, id, said.iter())?;
     }
     Ok(())
 }
 
 fn require_mention<'a>(
+    cfg: &Config,
     id: &str,
     mut sessions: impl ExactSizeIterator<Item = &'a Stored>,
 ) -> Result<(), String> {
@@ -285,7 +316,7 @@ fn require_mention<'a>(
             "{id} was not used: Swarmyard cannot see here whether the user named it, because its prompt hook did not run in this session. Leave `model` out, and tell the user that their choice was not used and that `swarmyard install` sets the hook up"
         ));
     }
-    if !sessions.any(|s| s.named.iter().any(|name| name == id)) {
+    if !sessions.any(|s| mentioned(cfg, &s.named, id)) {
         return Err(format!(
             "{id} was not used: the user did not name it in a message of this session. Leave `model` out so that Swarmyard chooses, or ask the user which model they want"
         ));
@@ -467,6 +498,47 @@ mod tests {
         std::fs::write(&transcript, lines.join("\n")).unwrap();
         assert_eq!(model().as_deref(), Some("claude-opus-5-6"));
         assert_eq!(model_of(&state, Host::Codex, &project), None);
+    }
+
+    #[test]
+    fn a_backup_and_its_only_task_model_satisfy_the_same_request() {
+        let mut cfg = crate::providers::test_support::added(crate::config::DEFAULT_YAML, "grok");
+        for (message, asked) in [
+            ("Use Grok", "grok-4-7"),
+            ("Use Grok 4.7", "grok"),
+            ("Use xAI", "Grok"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = Some(dir.path());
+            let host = Host::Claude;
+            let session = Session {
+                host,
+                id: "a".into(),
+            };
+            let say = || {
+                spoke(
+                    dir.path(),
+                    &session,
+                    dir.path(),
+                    1,
+                    Said {
+                        named: cfg.requests_named_in(message),
+                        transcript: None,
+                    },
+                )
+                .unwrap()
+            };
+            say();
+            let check = |models: &[&str]| check_named(path, &cfg, Some(host), path, models);
+            assert!(check(&[]).unwrap_err().contains("Grok"));
+            check(&[]).unwrap();
+            say();
+            check(&[asked]).unwrap();
+            say();
+            check_choice(path, &cfg, Some(host), path, &cfg.model_choice(asked)).unwrap();
+        }
+        cfg.models.get_mut("grok-4-7").unwrap().model_use = ModelUse::OnRequest;
+        assert!(!mentioned(&cfg, &["grok".into()], "grok-4-7"));
     }
 
     #[test]

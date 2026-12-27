@@ -276,6 +276,7 @@ pub(crate) fn candidate_cell_with(
         AdvisorWho::AnyOtherModel => format!("advise/{caller_id}/{difficulty}"),
     };
     let mut cell = Cell {
+        source: Default::default(),
         stand_in: false,
         key,
         entries: Vec::new(),
@@ -313,9 +314,7 @@ pub(crate) mod test_support {
 
     pub(crate) struct FakeConfigOps;
 
-    pub(crate) fn fake_provider_origin(provider: &str) -> Option<&'static str> {
-        crate::config::provider_origin(provider)
-    }
+    pub(crate) use crate::config::provider_origin as fake_provider_origin;
 
     pub(crate) fn fake_is_agy_model_id(id: &str) -> bool {
         id.starts_with(AGY_MODEL_PREFIX) && id.len() > AGY_MODEL_PREFIX.len()

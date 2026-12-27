@@ -11,6 +11,26 @@ mkdir -p ~/.config/swarmyard
 swarmyard config > ~/.config/swarmyard/config.yaml
 ```
 
+## Providers
+
+Open **Config → Providers** on your Mac to see which tools Swarmyard found. Switch providers on or off and set the percentage of each weekly quota to keep for yourself. Run `swarmyard status` to check tool states in a terminal.
+
+In setup, **Main** lists installed copies of Claude Code, Codex and Antigravity. Ready providers start checked unless you switched them off. Clear a checkbox to leave that provider out, then select **Finish setup**. You can finish without a main provider and choose **Run setup again** after installing one.
+
+If a tool says **Not signed in**, sign in through that tool and refresh usage. **Update needed** means the installed tool is too old.
+
+To add **Grok** (CLI 1.0.116 or later), sign in, check Grok under **Also found** and finish setup, or choose **Add** in the popup. **Not now** asks again next launch. **No** dismisses the offer permanently. You can also ask your agent to add Grok with `config_change` using this input.
+
+```json
+{"edit":{"op":"add_provider","provider":"grok"}}
+```
+
+This adds Grok and its models in one change. `config_undo` reverses it. **xAI receives prompts and project files for Grok tasks.** Claude, Codex and Gemini get first choice at each level. Grok can step in before a more expensive level when the main providers are ahead of pace or unavailable.
+
+You can prioritize Grok or ask for it by name. A priority star still requires a readable quota. A team account with no readable quota works by name only. An API-key account never gets work. Grok cannot make images, advise or choose models.
+
+OpenCode, Cursor, Copilot and Kimi appear as **Found, not supported yet**.
+
 ## Routing table
 
 - **`models`**: each model once, with its `name`, `provider`, `cli_model_id`, the `efforts` it supports, the `quotas` it counts against (default `[weekly]`) and its `use`: `tasks` (the default) or `on_request`, which `plan` never proposes for a step.
@@ -18,7 +38,7 @@ swarmyard config > ~/.config/swarmyard/config.yaml
 - **`kinds`**: the lowest level for each kind of task. Every level from there up can be used, and lower ones are preferred while they are under pace. An `ultrahard` step always uses `frontier`.
 - **`cells`**: your own list of models for one kind, or for one kind at one difficulty. The first model gets the work; the next one steps in when it is out of quota, ahead of pace or not installed. With `prioritize: true`, here or under `levels`, a model goes before the others of its list even when it is ahead of pace, until its quota is used up (the reserve is kept). In a level it counts for the tasks that start at that level. Several prioritized models share the work by pace. By default design work (`ui`, `animation`, `critique`) has Astra (prioritized), then Opus, and `image` has Sol, then Gemini.
 - **`descriptions`**: what each kind is for, up to 500 characters. Agents and the chooser read them.
-- **`advisor`**: who gives second opinions: `enabled`, `who` (`other_company` or `any_other_model`), and the lists `normal` and `last_resort`. Without lists, all frontier models are asked, and `on_request` models only as a last resort.
+- **`advisor`**: who gives second opinions: `enabled`, `who` (`other_company` or `any_other_model`), and the lists `normal` and `last_resort`. Without lists, frontier models from the main providers are asked, and `on_request` models only as a last resort.
 - **`swarm`**: `weekly_share`, the part of each provider's week one swarm may use (default `10`), `limits` (defaults: `at_once: 4` for all swarms together, `agents: 20` and `hours: 2` for each), and `keywords`, your own words that start a swarm (`add`) and built-in ones you do not want (`off`).
 - **`app`** controls the desktop theme and activity display. Choose `theme: plum` (default) or `theme: blue` (Classic Blue) in the file or under **Config → App settings → Theme**. Existing files without a theme open in Plum. Both palettes follow macOS light and dark mode. Set `live_card: false` to hide agent activity without losing the style. The default is `true`. Choose `card_style: bubble` (default), `dock_left` or `dock_right`. The dock opens on click. Set `dock_hover: true` to also open it on hover.
 - **`usage`** — The local log described under [The local log](#the-local-log): `enabled` (default true), `text` (default true) and `keep_days` (default 90).
@@ -67,12 +87,13 @@ When omitted or empty, `swarmyard` reads `~/.claude`. Whichever entry matches `~
 - **Claude Code** — Read-only credential lookup: on macOS, reads the Keychain generic password `"Claude Code-credentials"` (or `"Claude Code-credentials-<sha256_8>"` for non-default `config_dir` paths) and falls back to `<config_dir>/.credentials.json` (the only path on Linux). Calls `GET https://api.anthropic.com/api/oauth/usage` with the bearer token. `swarmyard` never refreshes tokens; an expired token yields an unmeasured window. It reads the Keychain through macOS's own `security` tool, which already has access to this item, so macOS does not ask you for permission.
 - **Codex CLI** — Runs `codex app-server` over stdio JSON-RPC (`account/rateLimits/read`), including available free reset credits.
 - **Antigravity** — Runs `agy usage --json` and reads the `gemini-weekly` bucket.
+- **Grok** — Runs `grok agent stdio` and asks the CLI for the signed-in account and its weekly or monthly usage. This check opens no project and sends no prompt.
 
 ## Paid usage
 
 Swarmyard does not spend extra usage or credits by default. Once a weekly, 5-hour or model limit is 95% used, that provider gets no more steps until the limit resets, and it is not used as chooser or advisor either. If no other model can run a step, `plan` returns an error that names the limit instead of a model. CLIs started by Swarmyard do not receive API keys such as `ANTHROPIC_API_KEY` from the environment.
 
-To keep using a provider past its limit, set `allow_paid_usage: true` under it in `providers`. The check relies on the last reading, so keep `swarmyard collect` running.
+To keep using a main provider past its limit, set `allow_paid_usage: true` under it in `providers`. Grok ignores this setting. The check relies on the last reading, so keep `swarmyard collect` running.
 
 ## Change settings by talking
 
@@ -82,7 +103,7 @@ Two things cannot be done this way, on purpose: turning on paid usage, and putti
 
 ## Updates
 
-Swarmyard monitors [personal Grok usage](install.md#grok-usage) automatically when it finds the Grok CLI. Set `app.monitor_grok` to `false` to turn it off. This setting is independent of task routing.
+Swarmyard monitors [personal Grok usage](install.md#grok-usage) by default. When Grok is missing from your settings or disabled, set `app.monitor_grok` to `false` to stop monitoring and hide its usage. When Grok is enabled, Swarmyard checks its quota and includes fresh readings in the combined access forecast.
 
 New releases are installed by themselves. `app: {auto_update: false}` in the config turns that off; see [Updates](install.md#updates).
 

@@ -68,6 +68,8 @@ pub struct Snapshot {
     /// Whether all providers together last; `None` when that cannot be told.
     pub together: Option<Together>,
     pub config: ConfigView,
+    pub tools: Vec<crate::provider_offer::Found>,
+    pub has_offer: bool,
     pub swarm: SwarmSnapshot,
     /// Counts of the tool calls of the last week.
     pub usage: Summary,
@@ -181,6 +183,7 @@ pub struct Tray {
     reads: ReadOrder,
     pub popup: PopupState,
     pub live: LiveState,
+    pub tools: Vec<crate::provider_offer::Found>,
     /// What waits to be told on the card, the oldest first.
     pub notices: Vec<Card>,
     /// The last number given to a notice.
@@ -190,6 +193,10 @@ pub struct Tray {
 }
 
 impl Tray {
+    pub fn can_review_offer(&self) -> bool {
+        self.live.offer.is_some() && self.live.setup.is_none() && self.notices.is_empty()
+    }
+
     pub fn output_windows(&self) -> crate::output::Windows {
         self.reading.output_windows.clone()
     }
@@ -224,6 +231,8 @@ impl Tray {
             version: swarmyard::VERSION,
             forecasts: self.reading.forecasts.clone(),
             config: self.reading.config.clone(),
+            tools: self.tools.clone(),
+            has_offer: self.can_review_offer(),
             swarm: SwarmSnapshot {
                 clis: self.cli_check.clis.clone(),
                 ultracode: self.cli_check.ultracode.clone(),
@@ -396,6 +405,7 @@ pub fn start_refresh(app: &AppHandle) {
         let app = app.clone();
         std::thread::spawn(move || {
             let outcome = refresh::collect_once();
+            model_offer::look(&app);
             let epoch = lock(&app).reads.begin();
             let reading = Reading::take_and_tell(&app);
             update(&app, move |tray| {
@@ -515,6 +525,7 @@ fn poll(app: AppHandle) {
             live::setup(app, setup, true);
         });
 
+        model_offer::look(&app);
         let mut last_poll = Instant::now();
         let mut last_swarm = Instant::now();
         let mut live_seen = None;
@@ -647,6 +658,7 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
         reads: ReadOrder::default(),
         popup: PopupState::new(),
         live: LiveState::new(),
+        tools: Vec::new(),
         notices: Vec::new(),
         last_notice: 0,
         card_shown: CardView::default(),

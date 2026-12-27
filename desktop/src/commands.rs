@@ -6,6 +6,7 @@ use crate::mode_control::{self, CardView, Choice};
 use crate::model_offer;
 use crate::onboarding;
 use crate::popup;
+use crate::provider_offer;
 use crate::swarm_view::{self, SetupCard};
 use crate::tray::{self, Snapshot};
 use crate::update;
@@ -14,7 +15,6 @@ use std::collections::BTreeMap;
 use swarmyard::config_edit::{self, ConfigEdit};
 use swarmyard::instructions_check::Check;
 use swarmyard::live::GroupKind;
-use swarmyard::model_updates::Offer;
 use swarmyard::profiles::Limits;
 use tauri::AppHandle;
 
@@ -76,7 +76,11 @@ pub fn open_config() -> Result<(), String> {
 /// Saves one change to the config. The error is a sentence for the user.
 #[tauri::command(async)]
 pub fn edit_config(app: AppHandle, edit: ConfigEdit) -> Result<(), String> {
-    config_edit::apply(&swarmyard::config::default_path(), &edit)?;
+    if let ConfigEdit::AddProvider { provider } = edit {
+        provider_offer::apply(&[(provider, true)].into())?;
+    } else {
+        config_edit::apply(&swarmyard::config::default_path(), &edit)?;
+    }
     tray::reread(&app);
     Ok(())
 }
@@ -174,21 +178,27 @@ pub fn setup_open(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn offer_snapshot(app: AppHandle) -> Option<Offer> {
+pub fn offer_snapshot(app: AppHandle) -> Option<model_offer::Card> {
     tray::lock(&app).live.offer.clone()
 }
 
-/// Puts the new model in the config, in the places the card showed.
+/// Focus the existing card from the popup's menu.
+#[tauri::command]
+pub fn focus_offer(app: AppHandle) {
+    tray::on_main(&app, live::focus_offer);
+}
+
+/// Puts the new provider or model in the config, in the places the card showed.
 #[tauri::command(async)]
 pub fn offer_accept(app: AppHandle, id: String) -> Result<(), String> {
     model_offer::accept(&app, &id)
 }
 
-/// Closes the card about a new model. `for_good` is a no; else it comes back
+/// Closes the offer. `for_good` is a no; else it comes back
 /// when the app starts again.
 #[tauri::command(async)]
-pub fn offer_close(app: AppHandle, id: String, for_good: bool) {
-    model_offer::close(&app, &id, for_good);
+pub fn offer_close(app: AppHandle, id: String, for_good: bool) -> Result<(), String> {
+    model_offer::close(&app, &id, for_good)
 }
 
 /// Switches the mode for now. Burn needs a time.
@@ -251,8 +261,9 @@ pub fn onboarding_finish(
     kinds: Option<BTreeMap<String, String>>,
     card: Option<swarmyard::config::CardPreferences>,
     edits: Vec<usize>,
+    providers: provider_offer::Choices,
 ) -> Result<(), String> {
-    onboarding::finish(&app, &profile, limits, kinds, card, &edits)
+    onboarding::finish(&app, &profile, limits, kinds, card, &edits, &providers)
 }
 
 /// Hides the welcome window and remembers that it was shown.

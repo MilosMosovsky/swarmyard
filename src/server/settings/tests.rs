@@ -680,3 +680,25 @@ async fn the_real_backend_records_from_its_own_connection_and_names_the_cli() {
     assert!(log.store_dump().contains("codex"));
     let _ = client.cancel().await;
 }
+
+#[tokio::test]
+async fn a_provider_is_added_by_talking_once_it_is_supported() {
+    let rig = rig();
+    let client = connect(rig.server(ToolMode::Full)).await;
+    let add = json!({"edit": {"op": "add_provider", "provider": "grok"}});
+    let done = ok(&client, "config_change", add.clone()).await;
+    assert_eq!(done["applied"], true);
+    assert_eq!(done["can_undo"], true);
+    assert!(Config::load(&rig.file).unwrap().enabled("grok"));
+    let changes = done["changes"].to_string();
+    assert!(
+        changes.contains("Grok: used for work") && changes.contains("Level standard: models"),
+        "{changes}"
+    );
+    assert!(!changes.contains("Advisor: normal models"));
+    let _ = client.cancel().await;
+    let again = super::change(&rig.file, add.as_object().cloned()).unwrap();
+    assert!(!again.applied);
+    super::undo(&rig.file).unwrap();
+    assert_eq!(rig.text(), DEFAULT_YAML);
+}

@@ -122,6 +122,8 @@ impl CliEnv {
             Arc::clone(&cx) as Arc<dyn ProviderReader>,
         );
         readers.insert(agy.name().to_string(), agy);
+        let grok = Arc::new(crate::provider::grok::GrokReader::new());
+        readers.insert(grok.name().to_string(), grok);
 
         Self {
             config_path: PathBuf::new(),
@@ -150,9 +152,6 @@ impl CliEnv {
     pub fn load_config(&self) -> Result<Config, CliError> {
         let path = self.config_file();
         let cfg = Config::load_or_builtin(&path)?;
-        let adapters: Vec<&str> = self.readers.keys().map(String::as_str).collect();
-        cfg.require_adapters(&adapters)
-            .map_err(|e| CliError::Message(format!("config {}: {e}", path.display())))?;
         let switches = Switches::read(&self.database(), (self.now)());
         Ok(switches.apply(cfg.with_missing((self.missing)())))
     }
@@ -169,17 +168,7 @@ impl CliEnv {
     /// installed or removed.
     pub(crate) fn config_source(&self) -> ConfigSource {
         let path = self.config_file();
-        let names: Vec<String> = self.readers.keys().cloned().collect();
-        let reloader = ConfigReloader::new(path.clone(), move || {
-            let cfg = Config::load_or_builtin(&path)?;
-            let adapters: Vec<&str> = names.iter().map(String::as_str).collect();
-            cfg.require_adapters(&adapters)
-                .map_err(|e| ConfigError::Invalid {
-                    path: path.display().to_string(),
-                    msg: e.to_string(),
-                })?;
-            Ok(cfg)
-        });
+        let reloader = ConfigReloader::new(path.clone(), move || Config::load_or_builtin(&path));
         let missing = Arc::clone(&self.missing);
         let (db, now) = (self.database(), Arc::clone(&self.now));
         type Made = (Arc<Config>, Switches, Arc<Config>);
@@ -491,7 +480,7 @@ const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "exec",
-        summary: "run a Claude, Codex or agy worker with mailbox access",
+        summary: "run a Claude, Codex, agy or Grok worker with mailbox access",
         run: exec::run,
     },
     CommandDef {

@@ -5,7 +5,7 @@ pub mod claude;
 pub mod codex;
 pub mod grok;
 
-pub const GROK: &str = "grok";
+pub const GROK: &str = crate::providers::GROK.name;
 
 use crate::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
@@ -18,13 +18,7 @@ pub const QUOTA_WEEKLY: &str = "weekly";
 
 /// What people call a provider.
 pub fn product_name(provider: &str) -> &str {
-    match provider {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        GROK => "Grok",
-        "antigravity" => "Antigravity",
-        other => other,
-    }
+    crate::providers::get(provider).map_or(provider, |p| p.product)
 }
 
 /// Status of a reset credit that can still be redeemed.

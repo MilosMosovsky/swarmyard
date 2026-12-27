@@ -1,11 +1,12 @@
 //! The live card: a small window of its own that shows who is at work.
 //!
 //! The page decides what is seen and how long; this side gives it the data,
-//! a position on the chosen screen, and shows the window when a group starts. It
-//! never takes the focus from what the user is doing.
+//! a position on the chosen screen, and shows the window when a group starts.
+//! It takes focus only when asked from the popup.
 
 use crate::config_view::ConfigView;
 use crate::mode_control::CardView;
+use crate::model_offer::Card as Offer;
 use crate::placement::Area;
 use crate::swarm_view::SetupCard;
 use crate::{placement, popup, tray};
@@ -14,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use swarmyard::config::{CardPreferences, CardStyle};
 use swarmyard::live::{Group, GroupKind, Live};
-use swarmyard::model_updates::Offer;
 use swarmyard::store::{Store, default_db_path};
 use swarmyard::swarm::SwarmState;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -24,7 +24,7 @@ pub const LABEL: &str = "live";
 const EVENT: &str = "live";
 /// The event that brings the setup card or takes it away.
 const SETUP_EVENT: &str = "setup";
-/// The event that brings the question about a new model or takes it away.
+/// The current offer, or none when it has been answered.
 const OFFER_EVENT: &str = "offer";
 /// The event with the mode and the notices about the pace.
 const MODES_EVENT: &str = "modes";
@@ -54,7 +54,7 @@ pub struct LiveState {
     pub now: Live,
     /// A coding agent that is not set up. Told even when the live card is off.
     pub setup: Option<SetupCard>,
-    /// A new model to say yes or no to. Told even when the live card is off.
+    /// A new model or provider to say yes or no to. Told even when the live card is off.
     pub offer: Option<Offer>,
     /// Burn is on or there is a notice. Told even when the live card is off.
     modes: bool,
@@ -91,9 +91,7 @@ impl LiveState {
             on: None,
         }
     }
-}
 
-impl LiveState {
     /// Whether something waits for an answer on the card.
     fn asks(&self) -> bool {
         self.setup.is_some() || self.offer.is_some() || self.modes
@@ -210,6 +208,7 @@ pub fn update(app: &AppHandle, live: Live, prefs: Option<CardPreferences>) {
     let Some(window) = window(app) else { return };
     if hide {
         let _ = window.hide();
+        let _ = window.set_focusable(false);
     }
     // Send empty groups too, so a later setup question cannot revive an old run.
     if let Err(err) = app.emit_to(LABEL, EVENT, snapshot) {
@@ -251,7 +250,7 @@ pub fn setup(app: &AppHandle, card: Option<SetupCard>, start: bool) {
     }
 }
 
-/// Brings the question about a new model, or takes it away when it is settled.
+/// Brings the question about a new model or provider, or takes it away when it is settled.
 /// The page shows it after the setup card.
 pub fn offer(app: &AppHandle, offer: Option<Offer>) {
     let show = {
@@ -269,13 +268,16 @@ pub fn offer(app: &AppHandle, offer: Option<Offer>) {
         new && offer.is_some()
     };
     let Some(window) = window(app) else { return };
+    if offer.is_none() {
+        let _ = window.set_focusable(false);
+    }
     if let Err(err) = app.emit_to(LABEL, OFFER_EVENT, offer) {
-        eprintln!("swarmyard-desktop: send the new model: {err}");
+        eprintln!("swarmyard-desktop: send the offer: {err}");
     }
     if show {
         place(app, &window);
         if let Err(err) = window.show() {
-            eprintln!("swarmyard-desktop: show the new model: {err}");
+            eprintln!("swarmyard-desktop: show the offer: {err}");
         }
     }
 }
@@ -319,8 +321,9 @@ pub fn withdraw(app: &AppHandle) {
         eprintln!("swarmyard-desktop: take the setup card away: {err}");
     }
     if let Err(err) = app.emit_to(LABEL, OFFER_EVENT, None::<Offer>) {
-        eprintln!("swarmyard-desktop: take the new model away: {err}");
+        eprintln!("swarmyard-desktop: take the offer away: {err}");
     }
+    let _ = window.set_focusable(false);
     if hide {
         let _ = window.hide();
     }
@@ -491,17 +494,41 @@ pub fn pointed(app: &AppHandle) -> bool {
     over().unwrap_or(false)
 }
 
+pub fn release_offer_focus(app: &AppHandle) {
+    if let Some(window) = window(app) {
+        let _ = window.set_focusable(false);
+    }
+}
+
+/// Only an explicit keyboard request can take focus from the user's work.
+pub fn focus_offer(app: &AppHandle) {
+    if !tray::lock(app).can_review_offer() {
+        return;
+    }
+    let Some(window) = window(app) else { return };
+    popup::hide(app);
+    if let Err(err) = window
+        .set_focusable(true)
+        .and_then(|()| window.set_focus())
+        .and_then(|()| window.emit("focus-offer", ()))
+    {
+        let _ = window.set_focusable(false);
+        eprintln!("swarmyard-desktop: focus the live card: {err}");
+    }
+}
+
 pub fn hide(app: &AppHandle) {
     {
         let state = &mut tray::lock(app).live;
         // Asked by a page that has not heard of the setup card yet.
-        if state.setup.is_some() || state.modes {
+        if state.asks() {
             return;
         }
         state.shown = false;
     }
     if let Some(window) = window(app) {
         let _ = window.hide();
+        let _ = window.set_focusable(false);
     }
 }
 

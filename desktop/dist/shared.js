@@ -7,13 +7,11 @@ function applyTheme(theme) {
 }
 
 const content = $('#content');
-const providers = ['claude', 'codex', 'antigravity'];
-// The coding agents, by the name Swarmyard's setup gives them.
-const hosts = {
-  claude: { name: 'Claude Code', provider: 'claude' },
-  codex: { name: 'Codex', provider: 'codex' },
-  agy: { name: 'Antigravity', provider: 'antigravity' },
-};
+const providerCatalog = window.__SWARMYARD_PROVIDERS__;
+const providerFact = name => providerCatalog.find(p => p.name === name);
+const providers = providerCatalog.filter(p => p.supported).map(p => p.name);
+const hosts = Object.fromEntries(providerCatalog.filter(p => p.host)
+  .map(p => [p.program, { name: p.host, provider: p.name }]));
 // The levels of models, weakest first, and what the app calls them.
 const tiers = ['light', 'standard', 'frontier'];
 const roles = { light: 'Worker', standard: 'Mid', frontier: 'Frontier' };
@@ -104,6 +102,8 @@ function burnLeft(modes) {
 function label(value) {
   if (!value) return '';
   if (roles[value]) return roles[value];
+  const provider = providerFact(value);
+  if (provider) return provider.product;
   if (value === 'ui') return 'UI';
   if (value === 'xhigh') return 'X-high';
   if (value === 'five_hour') return '5-hour';
@@ -138,7 +138,25 @@ function taskName(key) {
   return Object.hasOwn(taskNames, key) ? taskNames[key][0] : words(key);
 }
 
+function toolName(name) {
+  return providerFact(name)?.host || label(name);
+}
+
+function toolState(tool) {
+  const title = words(tool.label);
+  if (tool.state === 'not_signed_in') return title + '. Sign in to ' + toolName(tool.name) + '.';
+  if (tool.state === 'update_needed' && tool.min_version) return title + '. Install ' + tool.min_version + ' or later.';
+  if (tool.state === 'name_only') return title + '. Swarmyard can’t read the quota.';
+  if (tool.state === 'ready' && tool.checked == null) return title + ', missing from your settings';
+  return title;
+}
+
 function providerLogo(name, tinted = false) {
+  if (!providers.includes(name)) {
+    const letter = el('span', 'logo initial', label(name).slice(0, 1));
+    letter.setAttribute('aria-hidden', 'true');
+    return letter;
+  }
   if (tinted) {
     const logo = el('span', 'logo tinted');
     logo.setAttribute('aria-hidden', 'true');

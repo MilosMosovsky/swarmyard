@@ -190,6 +190,47 @@ async fn priority_applies_to_automatic_picks_and_yields_to_explicit_choices() {
 }
 
 #[tokio::test]
+async fn grok_must_be_added_before_a_pick_or_a_job() {
+    let rig = Rig::new();
+    let err = start(&rig, job(&rig, "grok")).await.unwrap_err();
+    assert!(err.to_string().contains("must add"), "{err}");
+    assert!(rig.launched.lock().unwrap().is_empty());
+    let cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+    let mut deps = rig.deps();
+    deps.config = crate::server::fixed_config(cfg);
+    let mut picker = pick_deps(&rig);
+    picker.config = deps.config.clone();
+    let picked = handle_agent_pick(
+        &picker,
+        CLAUDE,
+        AgentPickInput {
+            choice: choice("xAI"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(picked.assignment.wrapper, "grok-wrapper");
+    let started = handle_agent_run(&deps, CLAUDE, job(&rig, "grok"), pending())
+        .await
+        .unwrap();
+    let id = started.id;
+    tokio::task::spawn_blocking(move || swarm::run_engine(&deps, id))
+        .await
+        .unwrap()
+        .unwrap();
+    let done = read(&rig, id).await;
+    assert_eq!(done.state, "done", "{}", done.why);
+    assert_eq!(done.provider, "grok");
+    assert_eq!(done.model, picked.assignment.model);
+    assert!(
+        done.answer
+            .unwrap()
+            .contains(rig.workers.output.lock().unwrap().as_str())
+    );
+}
+
+#[tokio::test]
 async fn an_agent_runs_on_each_kind_of_choice() {
     let cfg = config();
     for (model, provider) in [

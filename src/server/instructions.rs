@@ -10,7 +10,7 @@ use std::path::PathBuf;
 pub(crate) const INSTRUCTIONS_TOOL: &str = "instructions";
 
 /// Sent to every client when it connects, so it has to be short.
-pub(crate) const ON_CONNECT: &str = "Swarmyard picks the model for each step of delegated work and runs swarms: plans that many agents of Claude Code, Codex and Antigravity work through in the background. \
+pub(crate) const ON_CONNECT: &str = "Swarmyard runs swarms in the background and picks a model for each step from Claude Code, Codex and Antigravity. Grok can take work only after the user adds it. \
      For one simple question or job, such as classifying or summarizing, call `agent_run` with its difficulty: Swarmyard picks the model and returns the answer. \
      If nothing in your context explains \"Swarmyard run dispatch\" and there is no `swarm` skill, its setup is missing: call the `instructions` tool before you use `plan`, start a subagent or start a swarm. \
      When you are not confident and a wrong answer would cost real work, before a step that is hard to undo, or when the same fix failed twice, ask for a second opinion with the `advise` tool, with your own model ID as caller_model; `advice` returns the answer.";
@@ -85,4 +85,18 @@ pub(crate) fn setup_problems() -> Vec<SetupProblem> {
             changes: c.changes,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn grok_is_an_optional_worker_in_the_instructions() {
+        let text = instructions(vec![]);
+        assert_eq!(text.dispatch.matches("grok-wrapper").count(), 1);
+        assert!(text.dispatch.contains("swarmyard exec -- grok"));
+        for section in [text.one_agent, text.swarm] {
+            assert!(section.contains("Grok") && section.contains("xAI"));
+        }
+    }
 }

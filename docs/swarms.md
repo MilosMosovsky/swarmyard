@@ -144,7 +144,8 @@ Workers are models, and what they write can be wrong. The result marks their tex
 ## What workers can reach
 
 - A worker gets a copy of the project, without files that look like secrets and without files that are not in git yet. The result lists what was left out.
-- Each CLI starts as you set it up: your settings, permission mode, sandbox, MCP servers, connectors, hooks, and the environment of the Swarmyard that starts it (your CLI session's, or the app's, which has fewer variables when it was opened from the Finder). What your setup allows, a worker may do, the web and your servers included. In Claude's `default` mode nobody is there to approve an edit or a command, so set `defaultMode` (for example `auto` or `acceptEdits`) if workers should edit; Codex needs a sandbox that may write.
+- Grok can take read-only and editing steps after you [add it](configuration.md#providers). xAI receives its prompts and project files. Grok uses its own [sandbox](../SECURITY.md).
+- Claude, Codex and Antigravity start as you set them up: your settings, permission mode, sandbox, MCP servers, connectors, hooks, and the environment of the Swarmyard that starts it (your CLI session's, or the app's, which has fewer variables when it was opened from the Finder). What your setup allows, a worker may do, the web and your servers included. In Claude's `default` mode nobody is there to approve an edit or a command, so set `defaultMode` (for example `auto` or `acceptEdits`) if workers should edit; Codex needs a sandbox that may write.
 - Swarmyard takes away the tools for agents, swarms, schedules and other worktrees, since a worker ends with its step. A command it runs could still start a CLI of its own. Antigravity takes no step that edits files.
 - The plan's checks run as plain commands in the merged copy, with the same environment.
 

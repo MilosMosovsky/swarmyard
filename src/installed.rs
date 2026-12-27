@@ -11,17 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// The command of a provider's CLI.
 pub fn command_of(provider: &str) -> Option<&'static str> {
-    match provider {
-        "claude" => Some("claude"),
-        "codex" => Some("codex"),
-        "antigravity" => Some("agy"),
-        _ => None,
-    }
-}
-
-/// Grok has a usage reader only. Keep it out of the worker roster.
-pub fn grok_installed() -> bool {
-    find_command(&path_dirs(), crate::provider::GROK).is_some()
+    crate::providers::get(provider).map(|p| p.program)
 }
 
 /// The first file called `name` in these folders that may be run.
@@ -45,7 +35,7 @@ pub fn runnable(file: &Path) -> bool {
     meta.is_file()
 }
 
-/// The known providers whose CLI is not in these folders.
+/// The supported providers whose CLI is not in these folders.
 pub fn missing_in(dirs: &[PathBuf]) -> BTreeSet<String> {
     PROVIDER_ORDER
         .iter()
@@ -54,7 +44,7 @@ pub fn missing_in(dirs: &[PathBuf]) -> BTreeSet<String> {
         .collect()
 }
 
-/// The known providers whose CLI this process cannot start.
+/// The supported providers whose CLI this process cannot start.
 pub fn missing() -> BTreeSet<String> {
     missing_in(&path_dirs())
 }
@@ -94,6 +84,7 @@ fn completed(mut dirs: Vec<PathBuf>, home: Option<&Path>) -> OsString {
                 ".asdf/shims",
                 ".local/share/mise/shims",
                 "Library/pnpm",
+                ".opencode/bin",
             ]
             .map(|d| home.join(d)),
         );
@@ -151,10 +142,35 @@ mod tests {
         std::fs::create_dir(tmp.path().join("agy")).unwrap();
         assert_eq!(
             missing_in(&dirs),
-            BTreeSet::from(["antigravity".to_string(), "claude".to_string()])
+            BTreeSet::from([
+                "antigravity".to_string(),
+                "claude".to_string(),
+                "grok".to_string()
+            ])
         );
         std::fs::remove_file(tmp.path().join("codex")).unwrap();
         assert_eq!(missing_in(&dirs), all);
+    }
+
+    #[test]
+    fn a_tool_counts_in_its_install_folder_and_not_inside_an_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let app = home.join("Library/Application Support/OpenBot/bin");
+        put(&app, "grok", 0o755);
+        let found = |name| {
+            let dirs: Vec<PathBuf> =
+                std::env::split_paths(&completed(Vec::new(), Some(home))).collect();
+            // Only the folders of this home: the Mac's own could hold a real one.
+            let dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| d.starts_with(home)).collect();
+            find_command(&dirs, name)
+        };
+        assert_eq!(found("grok"), None);
+
+        for (folder, name) in [(".grok/bin", "grok"), (".opencode/bin", "opencode")] {
+            put(&home.join(folder), name, 0o755);
+            assert_eq!(found(name), Some(home.join(folder).join(name)));
+        }
     }
 
     #[test]

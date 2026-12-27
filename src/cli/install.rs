@@ -1443,6 +1443,11 @@ mod tests {
             let codex = read(".codex/AGENTS.md");
             assert!(codex.starts_with("# My Codex rules\n\n<!-- swarmyard dispatch -->"));
             assert_eq!(codex.matches("## Swarmyard run dispatch").count(), 1);
+            let shared = read(".agents/INSTRUCTIONS.md");
+            for (file, _) in files {
+                let text = read(file).replace("@~/.agents/INSTRUCTIONS.md", &shared);
+                assert_eq!(text.matches("grok-wrapper").count(), 1, "{file}");
+            }
         }
     }
 

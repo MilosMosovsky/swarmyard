@@ -1,0 +1,13 @@
+# add_provider copies the selected provider into the user's settings.
+
+providers:
+  grok: {}
+
+models:
+  grok-4-7: {name: Grok 4.7, provider: grok, cli_model_id: grok-4.7}
+
+levels:
+  standard:
+    - {model: grok-4-7, effort: auto}
+  frontier:
+    - {model: grok-4-7, effort: xhigh}

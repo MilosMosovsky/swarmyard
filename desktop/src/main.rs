@@ -14,6 +14,7 @@ mod onboarding;
 mod output;
 mod placement;
 mod popup;
+mod provider_offer;
 mod refresh;
 mod single;
 mod summary;
@@ -34,6 +35,7 @@ fn main() {
         return;
     };
     tauri::Builder::default()
+        .append_invoke_initialization_script(config_view::provider_script())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,
@@ -67,6 +69,7 @@ fn main() {
             commands::setup_close,
             commands::setup_open,
             commands::offer_snapshot,
+            commands::focus_offer,
             commands::offer_accept,
             commands::offer_close,
             commands::set_mode,

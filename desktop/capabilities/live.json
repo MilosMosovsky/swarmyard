@@ -1,6 +1,6 @@
 {
   "identifier": "live",
-  "description": "The live card: its own commands, setting up the coding agents, the answer about a new model, notices about the pace, the time of Burn, and listening for the live event.",
+  "description": "The live card: its own commands, setting up the coding agents, the answer about a new model or provider, notices about the pace, the time of Burn, and listening for the live event.",
   "windows": ["live"],
   "permissions": [
     "allow-live-snapshot",

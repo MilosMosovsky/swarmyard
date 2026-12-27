@@ -38,6 +38,7 @@ let adjusted = {}; // profile -> what the user changed in it
 let check = { status: 'waiting', edits: [] };
 // The checker can reorder its results, or fail between two successful checks.
 const skipped = new Set();
+const providerChoices = new Map();
 const editKey = edit => JSON.stringify([edit.file, edit.old, edit.new]);
 const selectedEdits = () => check.edits.flatMap((edit, i) => skipped.has(editKey(edit)) ? [] : [i]);
 const opened = new Set(); // the rows that are unfolded
@@ -64,10 +65,6 @@ function agentName(cli) {
   return hosts[cli.cli]?.name || cli.cli;
 }
 
-function appOf(provider) {
-  return Object.values(hosts).find(host => host.provider === provider)?.name || '';
-}
-
 function planOf(provider) {
   const name = planNames[provider.name] || label(provider.name);
   const plan = label(provider.plan);
@@ -77,8 +74,14 @@ function planOf(provider) {
 
 // --- What was found and chosen
 
-function installed() {
-  return (snapshot?.providers || []).filter(p => p?.installed);
+function choices() {
+  return Object.fromEntries((snapshot?.tools || []).filter(t => t.checked != null)
+    .map(t => [t.name, providerChoices.get(t.name) ?? t.checked]));
+}
+
+function selectedPlans() {
+  const on = choices();
+  return snapshot.providers.filter(p => on[p.name]);
 }
 
 function agents() {
@@ -190,22 +193,46 @@ function announce(text) {
 
 // --- Page 1: welcome
 
-function providerRow(name) {
-  const found = installed().find(p => p.name === name);
-  const row = group('row' + (found ? '' : ' absent'), providerLogo(name),
-    group('grow', el('strong', '', planNames[name]), el('span', 'small', appOf(name))));
-  row.append(el('span', 'value', !found ? 'Not installed' : label(found.plan) || 'Plan unknown'));
+function providerRow(tool) {
+  const { name, checked } = tool;
+  const fact = providerFact(name);
+  const plan = snapshot.providers.find(p => p.name === name);
+  const row = el(checked == null ? 'div' : 'label', 'row');
+  const title = group('grow', el('strong', '', toolName(name)));
+  const details = [fact.company];
+  if (plan?.plan) details.push(planOf(plan));
+  title.append(el('span', 'small', details.join(', ')));
+  row.append(providerLogo(name), title, el('span', 'value', toolState(tool)));
+  if (checked != null) {
+    const tick = input('checkbox', 'provider-' + name, providerChoices.get(name) ?? checked,
+      on => providerChoices.set(name, on));
+    tick.setAttribute('aria-label', 'Use ' + toolName(name));
+    row.append(tick);
+  }
   return row;
 }
 
-function plansSection() {
-  if (!snapshot) return section('Your plans', problem ? el('p', 'hint', 'They could not be read.') : atWork('Looking for your plans…'));
-  const node = section('Your plans', group('plans', ...providers.map(providerRow)));
-  if (!installed().length) {
-    const again = button('look-again', 'link', 'Look again', load);
-    node.append(el('p', 'hint', 'Install at least one of these apps and sign in. You can also go on and do that later.'), again);
+function providerSections() {
+  if (!snapshot) return [section('Main', problem ? el('p', 'hint', 'Could not read your plans.') : atWork('Looking for your plans…'))];
+  const tools = snapshot.tools || [];
+  const main = tools.filter(t => providerFact(t.name)?.rank === 'main');
+  const others = tools.filter(t => providerFact(t.name)?.rank !== 'main');
+  const sections = [section('Main', group('plans', ...main.map(providerRow)))];
+  if (!main.length) {
+    sections[0].append(el('p', 'hint', 'No main provider found. You can finish setup without one.'));
   }
-  return node;
+  if (others.length) {
+    const extra = section('Also found', group('plans', ...others.map(providerRow)));
+    if (others.some(t => t.checked != null && t.state === 'ready')) {
+      extra.append(el('p', 'hint', 'Backups take work when no main provider at that level can stay on pace.'));
+    }
+    sections.push(extra);
+  }
+  if (tools.some(t => t.checked != null)) {
+    sections.at(-1).append(el('p', 'hint', 'When you finish setup, the companies behind the checked providers will receive prompts and project files for their tasks.'));
+  }
+  sections.at(-1).append(button('look-again', 'link', 'Look again', load));
+  return sections;
 }
 
 function changeItem(edit, index) {
@@ -268,7 +295,7 @@ function checkResult() {
 function welcomePage() {
   return [
     hero('Welcome to Swarmyard', 'Share work across your AI plans without juggling limits.'),
-    plansSection(),
+    ...providerSections(),
     checkResult(),
   ];
 }
@@ -276,7 +303,7 @@ function welcomePage() {
 // --- Page 2: a profile
 
 function suggestedReason() {
-  const there = installed();
+  const there = selectedPlans();
   const large = there.filter(p => p.size >= 2);
   const name = snapshot.profiles.find(p => p.id === snapshot.suggested)?.name;
   if (!name) return 'Choose how much of each plan a swarm can use.';
@@ -302,9 +329,18 @@ function profileCard(each) {
   return card;
 }
 
-// The models a job has of its own, whatever its level; undefined when it has none.
+function automaticModels(models) {
+  const on = choices();
+  return models?.filter(model => on[model.provider] &&
+    snapshot.tools.some(t => t.name === model.provider && t.state === 'ready'));
+}
+
 function ownModels(kind) {
-  return snapshot.own?.[kind];
+  return automaticModels(snapshot.own?.[kind]);
+}
+
+function levelNames(tier) {
+  return automaticModels(snapshot.levels?.[tier] || []).map(model => model.name);
 }
 
 function nextModels(models) {
@@ -324,7 +360,7 @@ function jobsByModel() {
   return [...rows.values()].map(({ models, jobs }) => group('row tier',
     models.length ? providerLogo(models[0].provider) : icon('you'),
     group('grow', group('tier-name', el('strong', '', models[0]?.name || 'Not possible yet'),
-      el('span', 'small', models.length ? nextModels(models) : 'Needs Codex or Antigravity')),
+      el('span', 'small', models.length ? nextModels(models) : 'No matching provider selected')),
     el('p', '', list(jobs.sort())))));
 }
 
@@ -333,7 +369,7 @@ function jobsByLevel() {
   const { kinds } = profile();
   return [...tiers].reverse().map(tier => {
     const jobs = Object.keys(kinds).filter(kind => kinds[kind] === tier && !ownModels(kind)).map(taskName).sort();
-    const models = (snapshot.levels?.[tier] || []).filter(Boolean);
+    const models = levelNames(tier);
     return group('row tier', strength(tier), group('grow',
       group('tier-name', el('strong', '', roles[tier]), el('span', 'small', models.join(', ') || 'No models yet')),
       el('p', '', jobs.length ? list(jobs) : 'Nothing')));
@@ -384,7 +420,7 @@ function limitRow(row) {
 }
 
 function tierRow(tier) {
-  const models = (snapshot.levels?.[tier] || []).filter(Boolean);
+  const models = levelNames(tier);
   return unfolding('tier-' + tier, [strength(tier), group('grow', el('strong', '', roles[tier]),
     el('span', 'small', models.join(', ') || 'No models yet'))], () => {
     const jobs = Object.keys(profile().kinds).filter(kind => !ownModels(kind) && valueOf('kinds', kind) === tier);
@@ -398,7 +434,7 @@ function jobRow(kind) {
   const own = ownModels(kind);
   if (own) {
     return group('job own', name, el('span', 'small',
-      own.length ? [own[0].name, nextModels(own)].filter(Boolean).join(', ') : 'Needs Codex or Antigravity'));
+      own.length ? [own[0].name, nextModels(own)].filter(Boolean).join(', ') : 'No matching provider selected'));
   }
   const row = group('job', name);
   let spoken = taskName(kind);
@@ -477,6 +513,7 @@ function setupPage() {
     }));
   }
   const there = agents();
+  const selected = Object.entries(choices()).filter(([, on]) => on).map(([name]) => toolName(name));
   const jobs = button('jobs', 'row press', '', () => openDetail('jobs'));
   jobs.append(el('strong', 'grow', 'Task assignments'),
     el('span', 'value', count(Object.keys(profile().kinds).length, 'task', 'tasks')), icon('next'));
@@ -488,9 +525,11 @@ function setupPage() {
     }),
     section('Swarm limits', title, ...limitRows.map(limitRow)),
     section('Model levels', group('levels', ...tiers.map(tierRow)), jobs),
+    section('Providers', el('p', 'hint', list(selected) || 'None selected')),
     section('Apps to connect', ...there.map(agentRow), instructionsRow(),
       el('p', 'hint', there.length ? 'Swarmyard backs up settings before connecting each app.'
-        : 'No coding app was found on this Mac. Your choices are saved, and you can run setup again later.')),
+        : selected.length ? 'No app to connect yet. You can start swarms from the command line.'
+          : 'You can run setup again after installing a coding app.')),
   ];
 }
 
@@ -529,7 +568,7 @@ function donePage() {
   const ready = there.filter(c => c.state === 'ready');
   const open = there.filter(c => c.state !== 'ready');
   if (!there.length) {
-    return [hero('Your choices are saved', 'Install ' + list(Object.values(hosts).map(h => h.name), 'or') +
+    return [hero('Your choices are saved', 'To start a swarm from a coding app, install ' + list(Object.values(hosts).map(h => h.name), 'or') +
       ', then choose “Run setup again” in Swarmyard’s settings.')];
   }
   const parts = [hero(open.length ? 'Almost ready' : 'Your apps are connected',
@@ -579,7 +618,7 @@ function renderFrame() {
   backButton.disabled = working;
   recheckButton.hidden = detail !== 'review';
   recheckButton.disabled = check.status === 'working';
-  $('#where').textContent = done ? '' : working ? 'This can take up to 30 seconds' : page + 1 + ' of 3';
+  $('#where').textContent = done ? '' : working ? 'Saving your choices…' : page + 1 + ' of 3';
   const next = done ? 'Done' : detail === 'jobs' || (detail && page === 2) ? 'Back to setup'
     : problem && (!snapshot || finishing === 'failed') ? 'Try again' : page === 2 ? 'Finish setup' : 'Continue';
   nextButton.replaceChildren(...(working ? [el('span', 'ring'), 'Setting up…'] : [next]));
@@ -659,7 +698,7 @@ async function finish() {
   nextButton.focus({ preventScroll: true }); // the page itself is locked now
   const limits = Object.fromEntries(limitRows.map(row => [row.key, valueOf('limits', row.key)]));
   try {
-    await call('onboarding_finish', { profile: chosen, card: chosenCard, limits, kinds: { ...changesOf('kinds') },
+    await call('onboarding_finish', { profile: chosen, providers: choices(), card: chosenCard, limits, kinds: { ...changesOf('kinds') },
       edits: check.status === 'conflicts' ? selectedEdits() : [] });
   } catch (error) {
     finishing = 'failed';
@@ -717,6 +756,7 @@ function reopened() {
     adjusted = {};
     opened.clear();
     skipped.clear();
+    providerChoices.clear();
     if (check.status !== 'working') check = { status: 'waiting', edits: [] };
   }
   leaveProblem();

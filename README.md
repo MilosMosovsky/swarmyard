@@ -38,7 +38,7 @@ You can close the session. Open **Swarm** in the menu bar to see what’s runnin
   <img alt="Swarm overview and run details showing which step is active, which model is working and what comes next" src="assets/readme/swarm-light.webp" width="760">
 </picture>
 
-Claude Code and Codex can edit files in separate copies of your project. Antigravity handles read-only steps such as review. You get the combined changes on a local branch to inspect before you merge or push.
+Claude Code, Codex and Grok (if you add it) can edit files in separate copies of your project. Antigravity handles read-only steps such as review. You get the combined changes on a local branch to inspect before you merge or push.
 
 [How swarms work, with example plans →](docs/swarms.md)
 
@@ -84,7 +84,11 @@ Use **Task assignments** to give a kind of work its own list. You can also ask i
 
 Every change can be undone, and it all lives in one commented YAML file.
 
-You do not need all three providers. Swarmyard finds what is installed and uses that.
+One provider is enough. In setup, check the apps you want under **Main** and choose **Finish setup**. Work sent to Claude Code goes to Anthropic, Codex to OpenAI and Antigravity to Google.
+
+**Grok is an optional backup.** Check Grok under **Also found** in setup, choose **Add** in the popup or ask your agent to add Grok with `config_change`. When Claude, Codex and Gemini are unavailable or ahead of pace at the level you need, Grok can take the task. **xAI receives the prompts and project files for Grok tasks.**
+
+Swarmyard also detects OpenCode, Cursor, Copilot and Kimi. They appear as **Found, not supported yet** in **Config → Providers** and `swarmyard status`.
 
 [Every setting, and how the router decides →](docs/configuration.md)
 
@@ -118,7 +122,7 @@ Open **Usage** to see whether you’ll have AI access over the next seven days. 
 
 **See live output.** The number over the sky on **Usage** estimates output tokens per hour from the last minute of local Codex and Claude Code activity. It updates every second and includes work outside Swarmyard. When enough readings match, **Target** estimates how many output tokens per hour would stretch your remaining quota to reset. Click the sky for actual totals and each provider’s target. [How it’s counted →](docs/configuration.md#live-output)
 
-**Track Grok usage.** Sign in to a personal plan in the Grok CLI. Swarmyard shows the percentage used, forecast and local reset time in **Usage**. The **Monitor only** label means Grok receives no tasks and its quota doesn’t count toward your AI access forecast. [Grok setup and limits →](docs/install.md#grok-usage)
+**Track Grok usage.** With a personal plan, **Usage** shows the percentage used, forecast and local reset time. You can keep Grok on **Monitor only** or turn monitoring off. Once you enable Grok for work, its quota counts toward your combined access forecast. [Grok setup and limits →](docs/install.md#grok-usage)
 
 **Read the forecast.** The solid part of a bar is usage so far. The lighter part estimates additional use by reset. If you’re likely to hit 100% sooner, the row shows when. Open a provider to compare your current pace with the daily budget that would last until reset. The clock shows the local reset date and time, with a countdown from now.
 

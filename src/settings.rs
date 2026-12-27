@@ -333,6 +333,11 @@ pub const CHANGES: &[ChangeKind] = &[
         example: r#"{"op":"add_model","name":"Fast","provider":"claude","cli_model_id":"claude-fast","efforts":["low","medium","high"],"quotas":null,"use":"tasks","levels":[{"level":"light","effort":"auto"}]}"#,
     },
     ChangeKind {
+        op: "add_provider",
+        does: "Add a supported backup provider and its models. When the main providers are ahead of pace or unavailable, the backup can take work. For Grok, xAI receives prompts and project files for those tasks.",
+        example: r#"{"op":"add_provider","provider":"grok"}"#,
+    },
+    ChangeKind {
         op: "edit_model",
         does: "Edit an existing model's display name, CLI model ID, supported efforts, quotas or use (switching to on_request removes it from levels, tasks and chooser).",
         example: r#"{"op":"edit_model","model":"fast","name":"Fast Coder","efforts":["medium","high"]}"#,
@@ -464,7 +469,7 @@ pub const CHANGES: &[ChangeKind] = &[
     },
     ChangeKind {
         op: "set_monitor_grok",
-        does: "Read personal usage and reset times from the Grok CLI. Grok receives no tasks.",
+        does: "Track personal Grok usage while Grok is not enabled for work. Enabled providers always report usage.",
         example: r#"{"op":"set_monitor_grok","enabled":false}"#,
     },
     ChangeKind {
