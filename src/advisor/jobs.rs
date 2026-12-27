@@ -514,6 +514,7 @@ mod tests {
         let now = (j.now)();
         let p = Prepared {
             cell: Cell {
+                source: Default::default(),
                 stand_in: false,
                 key: "advise/openai/medium".to_string(),
                 entries: vec![],

@@ -1,7 +1,8 @@
 //! The provider the user put first until they switch it off.
 
-use crate::config::{Cell, Config, Entry, ModelUse};
+use crate::config::{Cell, CellSource, Config, Entry, ModelUse};
 use crate::modes;
+use crate::providers::is_main;
 use crate::store::{StoreError, Tx};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -56,14 +57,17 @@ pub(crate) fn provider<'a>(cfg: &'a Config, cell: &Cell) -> Option<&'a str> {
         .map(|e| cfg.models[&e.model].provider.as_str())
 }
 
-pub(crate) fn raise(cfg: &Config, mut cell: Cell, by_level: bool) -> Cell {
+pub(crate) fn raise(cfg: &Config, mut cell: Cell) -> Cell {
     let Some(provider) = cfg.prioritized() else {
         return cell;
     };
+    let by_level = cell.source == CellSource::Levels;
     let first_level = cell
         .entries
         .iter()
         .filter(|e| by_level && cfg.enabled(&cfg.models[&e.model].provider))
+        // A backup changes nothing about where the star of a main provider counts.
+        .filter(|e| !is_main(provider) || is_main(&cfg.models[&e.model].provider))
         .max_by_key(|e| e.weight)
         .map(|e| e.level.clone());
     let matches = |e: &Entry| {
@@ -197,5 +201,23 @@ mod tests {
             first(&cfg, "antigravity", "implementation"),
             [("neon".into(), "standard".into())]
         );
+    }
+
+    #[test]
+    fn an_added_backup_does_not_move_the_star_of_a_main_provider() {
+        let (_grok, mut cfg) = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+        let first = |cfg: &Config, provider: &str, kind: &str| {
+            let cell = applied(cfg, provider).cell(kind, "low").unwrap();
+            let raised = cell.entries.into_iter().filter(raised);
+            raised.map(|e| e.model).collect::<Vec<_>>()
+        };
+        assert_eq!(first(&cfg, "grok", "implementation"), ["grok-4-7"]);
+        // It has no light model, and a star does not promote a stronger one.
+        assert!(first(&cfg, "grok", "exploration").is_empty());
+
+        let standard = cfg.levels.get_mut("standard").unwrap();
+        standard.retain(|e| e.model == "grok-4-7");
+        assert_eq!(first(&cfg, "claude", "implementation"), ["opus"]);
+        assert_eq!(first(&cfg, "grok", "implementation"), ["grok-4-7"]);
     }
 }

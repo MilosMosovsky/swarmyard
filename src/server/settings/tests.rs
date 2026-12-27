@@ -680,3 +680,26 @@ async fn the_real_backend_records_from_its_own_connection_and_names_the_cli() {
     assert!(log.store_dump().contains("codex"));
     let _ = client.cancel().await;
 }
+
+#[tokio::test]
+async fn a_provider_is_added_by_talking_once_it_is_supported() {
+    let rig = rig();
+    let client = connect(rig.server(ToolMode::Full)).await;
+    let add = json!({"edit": {"op": "add_provider", "provider": "grok"}});
+    let said = refused(&client, "config_change", add.clone()).await;
+    assert!(said.contains("cannot run Grok yet"), "{said}");
+    assert_eq!(rig.text(), DEFAULT_YAML);
+    let _ = client.cancel().await;
+
+    // Without the server, which may answer on another thread.
+    let _grok = crate::providers::test_support::support("grok");
+    let done = super::change(&rig.file, add.as_object().cloned()).unwrap();
+    assert!(done.applied && done.can_undo);
+    let told = |what: &str| done.changes.iter().any(|c| c.what == what);
+    assert!(told("Grok: used for work") && told("Level standard: models"));
+    assert!(!told("Advisor: normal models"), "{:?}", done.changes);
+    let again = super::change(&rig.file, add.as_object().cloned()).unwrap();
+    assert!(!again.applied);
+    super::undo(&rig.file).unwrap();
+    assert_eq!(rig.text(), DEFAULT_YAML);
+}
