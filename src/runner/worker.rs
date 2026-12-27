@@ -1269,6 +1269,53 @@ receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"
     }
 
     #[test]
+    fn grok_goes_on_after_a_refusal_but_not_forever() {
+        let s = Scene::new();
+        let ask = emit(
+            &json!({"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{
+                "sessionId":SESSION, "toolCall":{"kind":"execute","rawInput":{"command":"rm a"}},
+                "options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]
+            }}),
+        );
+        let end = |id: u64, reason: &str| {
+            emit(&json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":reason}}))
+        };
+        let refused = |id| format!("{ask}receive\n{}", end(id, "cancelled"));
+        let answer = update(
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}),
+        );
+        let turn = format!("{}receive\n{answer}{}", refused(6), end(7, "end_turn"));
+        s.grok(GROK_READ, Some(&turn));
+        let done = s.run(WorkerSpec {
+            checks: vec!["cargo test".into()],
+            ..s.spec(Cli::Grok)
+        });
+        assert_eq!(
+            done,
+            WorkerEnd::Done {
+                text: "done".into(),
+                structured: None
+            }
+        );
+        let again = &s.requests()[7];
+        assert_eq!(
+            (&again["id"], &again["method"]),
+            (&json!(7), &json!("session/prompt"))
+        );
+        let text = again["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(text.contains("refused") && text.contains("`cargo test`"));
+
+        // A second cancel without another refusal is not ours to repeat.
+        let turn = format!("{}receive\n{}", refused(6), end(7, "cancelled"));
+        s.grok(GROK_READ, Some(&turn));
+        assert!(failed(s.run(s.spec(Cli::Grok))).contains("cancelled"));
+
+        let endless: Vec<String> = (6..=14).map(refused).collect();
+        s.grok(GROK_READ, Some(&endless.join("receive\n")));
+        assert!(failed(s.run(s.spec(Cli::Grok))).contains("cancelled"));
+    }
+
+    #[test]
     fn grok_explains_errors_early_exits_and_unfinished_turns() {
         let s = Scene::new();
         let denied = emit(&json!({"jsonrpc":"2.0","id":6,"error":{

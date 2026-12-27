@@ -14,6 +14,8 @@ use std::time::Duration;
 
 // Grok silently skips the server when it is called "swarmyard".
 const SERVER: &str = "swarmyard_worker";
+// Grok ends its turn when a tool call is refused. This often it may go on without it.
+const LONGEST_REFUSALS: u64 = 8;
 pub(super) const MALFORMED: &str = "Grok: unreadable ACP message";
 
 pub(super) fn args(access: Access, refused: Vec<String>) -> Vec<String> {
@@ -126,6 +128,9 @@ pub(super) struct Session {
     model: String,
     prompt: String,
     permissions: Permissions,
+    /// How often the turn went on after a refusal.
+    resumed: u64,
+    refused: bool,
     remaining: usize,
     text: String,
     before_tool: String,
@@ -163,7 +168,8 @@ impl Session {
         let mut prompt = String::from_utf8_lossy(input).replace(&spec.token, "self");
         prompt.push_str(&format!(
             "\nIn Grok the Swarmyard mailbox tools are {tools}. Use these names wherever \
-             the task or instructions mention the mailbox. Give them `self` as the token.\n"
+             the task or instructions mention the mailbox. Give them `self` as the token.\n{}\n",
+            allowed_commands(&spec.checks)
         ));
         Ok(Self {
             writer: None,
@@ -178,6 +184,8 @@ impl Session {
                 access: spec.access,
                 checks: spec.checks.clone(),
             },
+            resumed: 0,
+            refused: false,
             remaining: LONGEST_EVENT,
             text: String::new(),
             before_tool: String::new(),
@@ -247,7 +255,9 @@ impl Session {
             if let Some(id) = message.get("id") {
                 let reply = if method == "session/request_permission" {
                     let ours = self.pending == Request::Prompt && params["sessionId"] == self.id;
-                    let decision = self.permissions.outcome(params, ours);
+                    let allowed = ours && self.permissions.allows(&params["toolCall"]);
+                    self.refused |= ours && !allowed;
+                    let decision = outcome(params, allowed);
                     json!({"jsonrpc":"2.0", "id":id, "result":{"outcome":decision}})
                 } else {
                     json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"Method not found"}})
@@ -273,7 +283,7 @@ impl Session {
                 None => format!("Grok: {why} ({code})"),
             });
         }
-        if message["id"] != self.pending as u64 || !message["result"].is_object() {
+        if message["id"] != self.pending as u64 + self.resumed || !message["result"].is_object() {
             return Err(MALFORMED.into());
         }
         let result = &message["result"];
@@ -312,6 +322,26 @@ impl Session {
             ),
             Request::Prompt => {
                 let why = result["stopReason"].as_str().ok_or(MALFORMED)?;
+                if why == "cancelled" && self.refused && self.resumed < LONGEST_REFUSALS {
+                    self.refused = false;
+                    self.resumed += 1;
+                    let edits = match self.permissions.access {
+                        Access::Read => "",
+                        Access::Edit => " You may still edit files in your folder.",
+                    };
+                    let text = format!(
+                        "Swarmyard refused one tool call, and Grok dropped the others you sent \
+                         with it. {}{edits} Repeat the dropped calls you need, go on with the \
+                         task without the refused one, and say in your answer what you could not do.",
+                        allowed_commands(&self.permissions.checks)
+                    );
+                    return self.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": self.pending as u64 + self.resumed,
+                        "method": "session/prompt",
+                        "params": {"sessionId":self.id,"prompt":[{"type":"text","text":text}]}
+                    }));
+                }
                 if why != "end_turn" {
                     return Err(format!("Grok: the turn stopped early ({why})"));
                 }
@@ -365,6 +395,29 @@ impl Session {
     }
 }
 
+fn allowed_commands(checks: &[String]) -> String {
+    let only = "Commands that only read are allowed.";
+    if checks.is_empty() {
+        return format!("{only} All other commands are refused.");
+    }
+    let checks = checks.join("`, `");
+    format!("{only} Of the other commands, only these exact ones are: `{checks}`.")
+}
+
+fn outcome(params: &Value, allowed: bool) -> Value {
+    let kind = if allowed { "allow_once" } else { "reject_once" };
+    let option = params["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|option| option["kind"] == kind)
+        .and_then(|option| option["optionId"].as_str());
+    match option {
+        Some(id) => json!({"outcome":"selected","optionId":id}),
+        None => json!({"outcome":"cancelled"}),
+    }
+}
+
 struct Permissions {
     dir: PathBuf,
     access: Access,
@@ -372,21 +425,6 @@ struct Permissions {
 }
 
 impl Permissions {
-    fn outcome(&self, params: &Value, ours: bool) -> Value {
-        let allowed = ours && self.allows(&params["toolCall"]);
-        let kind = if allowed { "allow_once" } else { "reject_once" };
-        let option = params["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|option| option["kind"] == kind)
-            .and_then(|option| option["optionId"].as_str());
-        match option {
-            Some(id) => json!({"outcome":"selected","optionId":id}),
-            None => json!({"outcome":"cancelled"}),
-        }
-    }
-
     fn allows(&self, call: &Value) -> bool {
         let input = &call["rawInput"];
         match call["kind"].as_str() {
@@ -401,10 +439,14 @@ impl Permissions {
                             matches!(
                                 key.as_str(),
                                 "command" | "description" | "variant" | "timeout"
-                            )
+                            ) || (key == "is_background" && input[key] == false)
                         })
                     })
             }
+            Some("other") if input["variant"] == "UseTool" => input["tool_name"]
+                .as_str()
+                .and_then(|name| name.strip_prefix(SERVER)?.strip_prefix("__"))
+                .is_some_and(|tool| MAILBOX.contains(&tool)),
             Some("edit") if self.access == Access::Edit => self.edit_inside(call),
             _ => false,
         }
@@ -503,28 +545,57 @@ mod tests {
                 ]
             })
         };
+        let answer = |policy: &Permissions, params: &Value| {
+            outcome(params, policy.allows(&params["toolCall"]))
+        };
         let mut planned = request("cargo test");
-        assert_eq!(policy.outcome(&planned, true)["optionId"], "once");
-        assert_eq!(policy.outcome(&planned, false)["optionId"], "no");
+        // Grok adds this to every command.
+        planned["toolCall"]["rawInput"]["is_background"] = json!(false);
+        assert_eq!(answer(&policy, &planned)["optionId"], "once");
+        let mut background = planned.clone();
+        background["toolCall"]["rawInput"]["is_background"] = json!(true);
+        assert_eq!(answer(&policy, &background)["optionId"], "no");
         for other in [
             "cargo test --all",
             "cargo test; echo surprise",
             "git status",
         ] {
-            assert_eq!(policy.outcome(&request(other), true)["optionId"], "no");
+            assert_eq!(answer(&policy, &request(other))["optionId"], "no");
         }
         let mut changed = planned.clone();
         changed["toolCall"]["rawInput"]["cwd"] = json!("/other");
-        assert_eq!(policy.outcome(&changed, true)["optionId"], "no");
+        assert_eq!(answer(&policy, &changed)["optionId"], "no");
         changed["toolCall"] = json!({"title":"cargo test","kind":"execute"});
-        assert_eq!(policy.outcome(&changed, true)["optionId"], "no");
+        assert_eq!(answer(&policy, &changed)["optionId"], "no");
         planned["options"] = json!([{"optionId":"forever","kind":"allow_always"}]);
-        assert_eq!(policy.outcome(&planned, true)["outcome"], "cancelled");
+        assert_eq!(answer(&policy, &planned)["outcome"], "cancelled");
         policy.checks.clear();
-        assert_eq!(
-            policy.outcome(&request("cargo test"), true)["optionId"],
-            "no"
-        );
+        assert_eq!(answer(&policy, &request("cargo test"))["optionId"], "no");
+    }
+
+    #[test]
+    fn a_worker_may_use_its_mailbox_and_no_other_tool() {
+        for access in [Access::Read, Access::Edit] {
+            let policy = Permissions {
+                dir: "/work".into(),
+                access,
+                checks: vec![],
+            };
+            let call = |name: &str| {
+                policy.allows(&json!({"kind":"other","title":"swarmyard_worker__inbox",
+                    "rawInput":{"variant":"UseTool","tool_name":name,"tool_input":{"token":"self"}}}))
+            };
+            assert!(call("swarmyard_worker__inbox") && call("swarmyard_worker__advise"));
+            for other in [
+                "swarmyard_worker__agent_run",
+                "swarmyard_worker__inbox2",
+                "swarmyard__inbox",
+                "github__inbox",
+                "inbox",
+            ] {
+                assert!(!call(other), "{other}");
+            }
+        }
     }
 
     #[test]
