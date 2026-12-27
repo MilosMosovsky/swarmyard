@@ -197,6 +197,10 @@ pub enum ConfigEdit {
     SetTheme {
         theme: crate::config::AppTheme,
     },
+    /// Read usage with the installed Grok CLI without assigning work to it.
+    SetMonitorGrok {
+        enabled: bool,
+    },
     /// Whether new releases are installed without asking.
     SetAutoUpdate {
         enabled: bool,
@@ -638,6 +642,9 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
             path: vec![s("app"), s("theme")],
             leaf: Leaf::Scalar(serde_json::to_string(theme).map_err(|e| e.to_string())?),
         }]),
+        ConfigEdit::SetMonitorGrok { enabled } => {
+            Ok(vec![flag(&["app", "monitor_grok"], *enabled)])
+        }
         ConfigEdit::SetAutoUpdate { enabled } => Ok(vec![flag(&["app", "auto_update"], *enabled)]),
         ConfigEdit::SetCardStyle { card } => {
             let previous = cfg.app.card();

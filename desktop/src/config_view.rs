@@ -59,6 +59,7 @@ pub struct ConfigView {
     pub card: Option<swarmyard::config::CardPreferences>,
     pub theme: swarmyard::config::AppTheme,
     pub auto_update: Option<bool>,
+    pub monitor_grok: Option<bool>,
 }
 
 impl ConfigView {
@@ -407,6 +408,7 @@ fn from_config(path: String, cfg: &Config) -> ConfigView {
         card: Some(cfg.app.card()),
         theme: cfg.app.theme,
         auto_update: Some(cfg.app.auto_update),
+        monitor_grok: installed::grok_installed().then_some(cfg.app.monitor_grok),
     }
 }
 
@@ -985,6 +987,7 @@ advisor:
             "dock_hover",
             "theme",
             "auto_update",
+            "monitor_grok",
         ] {
             assert!(obj.contains_key(key), "{key}");
         }

@@ -9,9 +9,11 @@ let view = 'pace';
 let requesting = false;
 let changingLogin = false;
 
+const usageProviders = [...providers, 'grok'];
+
 function providerName(name, tag = 'span', text = label(name)) {
   const node = group('name');
-  if (providers.includes(name)) node.append(providerLogo(name));
+  if (usageProviders.includes(name)) node.append(providerLogo(name));
   node.append(el(tag, '', text));
   return node;
 }
@@ -659,12 +661,13 @@ function usageRow(plan, period) {
   const id = provider.provider;
   const row = button('provider-' + id, 'usage-provider' + usageTone(plan), '', () => openProvider(plan));
   const title = el('span', 'usage-line');
-  if (providers.includes(id)) {
+  if (usageProviders.includes(id)) {
     const logo = providerLogo(id, true);
     applyPaceColor(logo, plan.judged.color);
     title.append(logo);
   }
   title.append(el('strong', '', label(id)));
+  if (provider.monitor_only) title.append(el('small', '', 'Monitor only'));
   if (plan.period && (period !== plan.period || plan.period !== 'Weekly')) title.append(el('small', '', plan.period));
   title.append(el('strong', 'usage-used', usedText(account)));
   if (!stale) title.append(icon('next'));
@@ -729,6 +732,8 @@ function detailUsage(plan) {
   const section = group('usage-detail usage-divider' + usageTone(plan),
     group('usage-line', el('h2', '', (period || label(provider.provider)) + ' usage'),
       el('strong', 'usage-used', usedText(account))));
+  if (provider.monitor_only) section.append(el('p', 'usage-note',
+    'Swarmyard tracks ' + label(provider.provider) + ' usage here. It sends tasks to other apps.'));
   if (accountText(plan)) section.append(el('p', '', accountText(plan)));
   if (account) {
     const target = paceTarget(plan);
@@ -844,6 +849,7 @@ function renderPace() {
   const pending = p => p.state === 'unknown' && p.reason === 'no reading yet';
   const visible = (status?.providers || []).filter(p => p.state !== 'unavailable' || p.provider === status.prioritized);
   const plans = visible.filter(p => !pending(p)).map(usagePlan);
+  const routable = plans.filter(plan => !plan.provider.monitor_only);
   const detail = plans.find(p => p.provider.provider === usageDetail?.name);
   const period = plans.length && plans.every(p => p.period === plans[0].period) ? plans[0].period : '';
   const page = group('usage-page');
@@ -854,8 +860,10 @@ function renderPace() {
   } else {
     usageDetail = null;
     if (plans.length) {
-      const together = plans.length > 1 ? snapshot.together : null;
-      addOutlook(page, weeklyOutlook(plans, together, visible.some(pending)));
+      const together = routable.length > 1 ? snapshot.together : null;
+      addOutlook(page, routable.length
+        ? weeklyOutlook(routable, together, visible.some(pending))
+        : detailOutlook(plans[0]));
     }
     if (!plans.length && !error) {
       const known = snapshot.config?.providers || [];
@@ -881,12 +889,12 @@ function renderPace() {
       credits(detail.provider), ...resetAdvice(detail.provider));
     if (extra.childElementCount) body.append(extra);
   } else if (plans.length) {
-    body.append(usageHeading(plans, snapshot.together, period), ...plans.map(plan => usageRow(plan, period)));
+    body.append(usageHeading(routable, snapshot.together, period), ...plans.map(plan => usageRow(plan, period)));
   }
   if (plans.length && !detail) {
     for (const p of visible.filter(pending)) body.append(el('p', 'usage-note', label(p.provider) + ' has no readings yet.'));
   }
-  if (plans.length && modes) body.append(modePicker(modes));
+  if (routable.length && !detail?.provider.monitor_only && modes) body.append(modePicker(modes));
   body.append(usageFooter(detail ? [detail] : plans, usage));
 }
 
@@ -1227,6 +1235,10 @@ function renderAppSettings(config) {
     const row = group('row ai-switch', el('h3', '', name), control);
     row.title = title;
     settings.append(row);
+  }
+  if (typeof config.monitor_grok === 'boolean') {
+    settings.append(switchRow('monitor-grok', 'Monitor Grok usage', config.monitor_grok,
+      { op: 'set_monitor_grok', enabled: !config.monitor_grok }));
   }
   if (typeof config.auto_update === 'boolean') {
     const updates = switchRow('auto-update', 'Automatic updates', config.auto_update,

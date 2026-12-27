@@ -28,7 +28,7 @@ pub fn load_status(
     if let Some(p) = db_path {
         env.db_path = p.to_path_buf();
     }
-    Ok(load_with_store(&env)?.0)
+    load_status_with_env(&env)
 }
 
 /// The status and the limit forecasts, read from the same store.
@@ -44,6 +44,10 @@ pub fn load_status_and_history() -> Result<(StatusResult, Vec<crate::provider::R
     let (status, store) = load_with_store(&CliEnv::new_default())?;
     let history = forecast::history(&store, &status)?;
     Ok((status, history))
+}
+
+pub(crate) fn load_status_with_env(env: &CliEnv) -> Result<StatusResult, CliError> {
+    Ok(load_with_store(env)?.0)
 }
 
 fn status_and_tools(env: &CliEnv) -> Result<(StatusResult, Vec<Tool>), CliError> {
@@ -184,7 +188,9 @@ pub fn format_status(res: &StatusResult, stdout: &mut dyn Write) -> std::io::Res
             let state = match q.ahead {
                 Some(ahead) => {
                     let mut s = format!("{ahead:+.1} vs pace");
-                    if let Some(t) = q.stopped_until {
+                    if p.monitor_only {
+                        s.push_str(", monitoring only");
+                    } else if let Some(t) = q.stopped_until {
                         s.push_str(&format!(
                             ", at its limit, not used until {}",
                             format_local_md_hm(t, &tz)
@@ -204,7 +210,14 @@ pub fn format_status(res: &StatusResult, stdout: &mut dyn Write) -> std::io::Res
             writeln!(
                 stdout,
                 "  {} (target {:.0}%, pending {:.1}): {}",
-                q.quota, q.target_pct, q.pending_pct, state
+                if q.monthly && p.monitor_only {
+                    "monthly"
+                } else {
+                    &q.quota
+                },
+                q.target_pct,
+                q.pending_pct,
+                state
             )?;
 
             for a in &q.accounts {
@@ -321,6 +334,7 @@ mod tests {
             prioritized: Some("codex".into()),
             priority_state: None,
             providers: vec![ProviderStatus {
+                monitor_only: false,
                 provider: "codex".to_string(),
                 state: "fresh".to_string(),
                 reason: String::new(),

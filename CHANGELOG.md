@@ -11,6 +11,13 @@
 
 - Restart sessions started with Swarmyard versions older than 0.2.16 before adding providers. Those sessions keep using the old command after an update.
 
+## 0.3.5
+
+### Added
+
+- **Grok usage** in the macOS menu bar, **Usage** and `swarmyard status`. Sign in to a personal plan in the Grok CLI to see usage, a forecast and the exact local reset time.
+- Turn monitoring off under **Config → App settings → Monitor Grok usage**. Grok receives no tasks and its quota stays out of the combined access forecast and automatic mode changes.
+
 ## 0.3.4
 
 ### Changed

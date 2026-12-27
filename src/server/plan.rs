@@ -183,6 +183,9 @@ pub struct QuotaStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderStatus {
     pub provider: String,
+    /// Usage can be tracked, but the planner cannot send work here.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub monitor_only: bool,
     pub state: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
@@ -570,7 +573,19 @@ fn sort_by_priority(cfg: &Config, providers: &mut [ProviderStatus]) {
 }
 
 pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
-    let cfg = (deps.config)()?;
+    let mut cfg = (deps.config)()?;
+    // Only the status snapshot gets the extra quota. Planning, priority
+    // and worker discovery continue to use the original configuration.
+    if cfg.app.monitor_grok && crate::installed::grok_installed() {
+        std::sync::Arc::make_mut(&mut cfg).providers.insert(
+            crate::provider::GROK.into(),
+            config::ProviderConfig {
+                enabled: Some(true),
+                stale_minutes: config::DEFAULT_STALE_MINUTES,
+                ..Default::default()
+            },
+        );
+    }
     let now = (deps.now)();
     deps.store.view(|tx| {
         let in_p = load_input(tx, &cfg, now)?;
@@ -579,6 +594,9 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
         let mut providers = Vec::with_capacity(cfg.providers.len());
 
         for name in cfg.providers.keys() {
+            if name == crate::provider::GROK && !in_p.readings.contains_key(name) {
+                continue;
+            }
             let state = as_p
                 .providers
                 .get(name)
@@ -587,6 +605,7 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                 .to_string();
             let reason = as_p.reasons.get(name).cloned().unwrap_or_default();
             let mut ps = ProviderStatus {
+                monitor_only: name == crate::provider::GROK,
                 provider: name.clone(),
                 state,
                 reason,
@@ -617,12 +636,14 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                     pending_pct: q.pending,
                     depleted: false,
                     free_at: None,
-                    stopped_until: q.stopped_until().filter(|_| !cfg.allows_paid_usage(name)),
+                    stopped_until: q
+                        .stopped_until()
+                        .filter(|_| !ps.monitor_only && !cfg.allows_paid_usage(name)),
                     accounts: Vec::with_capacity(q.accounts.len()),
                 };
                 if q.known {
                     qs.ahead = Some(q.ahead);
-                    qs.speed = Some(q.speed);
+                    qs.speed = (!ps.monitor_only).then_some(q.speed);
                     // A quota that no model is paced by, as the 5-hour one, sends no
                     // work away before its limit.
                     let paces = (cfg.models.values())

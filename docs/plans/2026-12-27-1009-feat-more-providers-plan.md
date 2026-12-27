@@ -219,12 +219,12 @@ None of these stops the work.
 
 Small jobs in throwaway folders on macOS, 2026-12-27. Where these differ from a KTD or unit above, these count.
 
-- **Quota (KTD6, U4):** `grok usage --json` fails in this version. Over ACP, `_x.ai/billing` answers with `creditUsagePercent`, the weekly period with its end, and the plan. `_x.ai/account/usage` is unknown to this version.
+- **Quota (KTD6, U4):** done on `main` in 0.3.5 (`src/provider/grok.rs`), as a monitor that gives Grok no work. `grok usage --json` fails in this version. Over ACP, `_x.ai/billing` answers with `creditUsagePercent`, the weekly period with its end, and the plan. `_x.ai/account/usage` is unknown to this version.
 - **Read-only sandbox (U3):** a shell write and an edit in the project folder were both refused. In a project under `/private/tmp` both worked, because the sandbox leaves temporary folders writable. Worktrees must not be there.
 - **Workspace sandbox (U3):** an edit inside the folder worked. An edit and a shell write outside it were refused.
-- **Permission requests (U3):** none arrived in any job, also with `--permission-mode default`. Only the sandbox stopped the writes. Do not count on permission answers until this is explained.
-- **Private tool server (U3):** a server named `swarmyard` was not started. The same one under another name was, with Claude's and Cursor's servers switched off. The cause is not known.
-- **Not proven:** a successful tool call. The one job that called `swarmyard_worker__join` ended with "403 permission-denied" from the Grok API, and the server logged no call.
+- **Permission requests (U3):** none arrived in any job, also with `--permission-mode default`. The sandbox is therefore the barrier for a worker, as it is for Codex. Keep the refusing answer for requests that do arrive, and add `--deny` rules for edits to a read-only worker.
+- **Private tool server (U3):** a server named `swarmyard` was not started, with Claude's and Cursor's servers switched off. The same one named `swarmyard_worker` was started, and two jobs called its tool and finished, one read-only and one editing. The cause of the name problem is not known, so the name must stay different and a test must fix it.
+- **An error seen once:** a job ended with "403 permission-denied" from the Grok API and code -32603. The same call worked twice later. A worker must report it as failed with that reason.
 - **Other servers (KTD10):** with Claude's and Cursor's servers off, Grok still set up about eight others, seemingly from plugins. Switch those off too.
 
 ### Sources & Research

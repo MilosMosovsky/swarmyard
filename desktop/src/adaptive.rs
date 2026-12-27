@@ -133,7 +133,11 @@ pub struct Outcome {
 pub fn step(watch: &mut Watch, seen: &Seen) -> Outcome {
     let mut out = Outcome::default();
     let now = seen.status.now;
-    let fresh = seen.status.providers.iter().filter(|p| p.state == "fresh");
+    let fresh = seen
+        .status
+        .providers
+        .iter()
+        .filter(|p| !p.monitor_only && p.state == "fresh");
     let Some(reading) = fresh.filter_map(|p| p.reading_taken_at).max() else {
         return out;
     };
@@ -338,6 +342,7 @@ mod tests {
                 prioritized: None,
                 priority_state: None,
                 providers: vec![ProviderStatus {
+                    monitor_only: false,
                     provider: "codex".into(),
                     state: "fresh".into(),
                     reason: String::new(),

@@ -3,6 +3,9 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod grok;
+
+pub const GROK: &str = "grok";
 
 use crate::BoxFuture;
 use jiff::{SignedDuration, Timestamp};

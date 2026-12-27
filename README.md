@@ -120,6 +120,8 @@ Open **Usage** to see whether you’ll have AI access over the next seven days. 
 
 **See live output.** The number over the sky on **Usage** estimates output tokens per hour from the last minute of local Codex and Claude Code activity. It updates every second and includes work outside Swarmyard. When enough readings match, **Target** estimates how many output tokens per hour would stretch your remaining quota to reset. Click the sky for actual totals and each provider’s target. [How it’s counted →](docs/configuration.md#live-output)
 
+**Track Grok usage.** Sign in to a personal plan in the Grok CLI. Swarmyard shows the percentage used, forecast and local reset time in **Usage**. The **Monitor only** label means Grok receives no tasks and its quota doesn’t count toward your AI access forecast. [Grok setup and limits →](docs/install.md#grok-usage)
+
 **Read the forecast.** The solid part of a bar is usage so far. The lighter part estimates additional use by reset. If you’re likely to hit 100% sooner, the row shows when. Open a provider to compare your current pace with the daily budget that would last until reset. The clock shows the local reset date and time, with a countdown from now.
 
 The menu bar icons and the primary usage bars share a color scale that compares usage with an even pace. Lilac (blue in Classic Blue) and teal are below pace, yellow is near pace, orange is ahead, and red means the quota is at its limit or paused.

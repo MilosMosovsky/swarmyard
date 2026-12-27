@@ -411,7 +411,7 @@ mod tests {
         let marks = Brand::ALL.map(|brand| mark(brand, Some(PaceColor::BLUE), Some(50.0)));
         let shot = shoot(&marks, false, 2);
         let ink = shot.ink();
-        for i in 0..3 {
+        for i in 0..marks.len() {
             let left = SIDE + i as f64 * (GLYPH + GAP);
             assert!(
                 ink.iter().any(|(x, _, _)| (left..left + GLYPH).contains(x)),
@@ -419,7 +419,7 @@ mod tests {
             );
         }
         // Nothing in the gaps.
-        for i in 0..2 {
+        for i in 0..marks.len() - 1 {
             let gap = SIDE + GLYPH + i as f64 * (GLYPH + GAP);
             assert!(
                 !ink.iter()
