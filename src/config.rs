@@ -517,10 +517,22 @@ pub struct CardPreferences {
     pub dock_hover: bool,
 }
 
+/// Files written before the theme picker have no preference and open in Plum.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AppTheme {
+    #[default]
+    Plum,
+    Blue,
+}
+
 /// Keep these fields explicit so serde_ignored sees misspelled app settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub theme: AppTheme,
     pub live_card: bool,
     pub card_style: CardStyle,
     pub dock_hover: bool,
@@ -541,6 +553,7 @@ impl AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            theme: AppTheme::default(),
             live_card: true,
             card_style: CardStyle::Bubble,
             dock_hover: false,

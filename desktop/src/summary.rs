@@ -12,6 +12,7 @@
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
+use swarmyard::config::AppTheme;
 use swarmyard::forecast::{Basis, Forecast};
 use swarmyard::provider::antigravity::QUOTA_GEMINI;
 use swarmyard::provider::claude::QUOTA_FIVE_HOUR;
@@ -290,6 +291,10 @@ pub struct PaceColor {
 }
 
 impl PaceColor {
+    pub const LILAC: Self = Self {
+        light: [135, 82, 205],
+        dark: [189, 154, 250],
+    };
     pub const BLUE: Self = Self {
         light: [57, 91, 212],
         dark: [144, 184, 255],
@@ -325,6 +330,7 @@ impl PaceColor {
 }
 
 fn pace_color(
+    theme: AppTheme,
     p: &ProviderStatus,
     q: &QuotaStatus,
     a: &AccountStatus,
@@ -343,11 +349,15 @@ fn pace_color(
         return Some(PaceColor::RED);
     }
     // Percentage points from the even-use line, not time to a predicted limit.
+    let cool = match theme {
+        AppTheme::Plum => PaceColor::LILAC,
+        AppTheme::Blue => PaceColor::BLUE,
+    };
     let off = a.used_pct - a.line_pct;
     Some(if !off.is_finite() || off <= -25.0 {
-        PaceColor::BLUE
+        cool
     } else if off < -10.0 {
-        PaceColor::BLUE.mix(PaceColor::TEAL, (off + 25.0) / 15.0)
+        cool.mix(PaceColor::TEAL, (off + 25.0) / 15.0)
     } else if off < 0.0 {
         PaceColor::TEAL.mix(PaceColor::YELLOW, (off + 10.0) / 10.0)
     } else {
@@ -369,7 +379,7 @@ pub struct Verdict {
 }
 
 /// A verdict for every quota of every account, also those of a single model.
-pub fn verdicts(status: &StatusResult, forecasts: &[Forecast]) -> Vec<Verdict> {
+pub fn verdicts(status: &StatusResult, forecasts: &[Forecast], theme: AppTheme) -> Vec<Verdict> {
     let mut out = Vec::new();
     for p in &status.providers {
         for q in &p.quotas {
@@ -383,7 +393,7 @@ pub fn verdicts(status: &StatusResult, forecasts: &[Forecast]) -> Vec<Verdict> {
                     quota: q.quota.clone(),
                     account: a.account.clone(),
                     heat: if old { Heat::Dim } else { outlook.heat() },
-                    color: pace_color(p, q, a, status.now),
+                    color: pace_color(theme, p, q, a, status.now),
                     trend: trend(outlook, off, basis),
                     off,
                 });
@@ -456,6 +466,7 @@ pub fn view(
     reading: &Result<StatusResult, String>,
     forecasts: &[Forecast],
     zone: &TimeZone,
+    theme: AppTheme,
 ) -> View {
     let res = match reading {
         Ok(res) => res,
@@ -488,7 +499,7 @@ pub fn view(
             .and_then(|q| primary_account(q).map(|account| (q, account)));
         marks.push(Mark {
             brand,
-            color: primary.and_then(|(q, account)| pace_color(p, q, account, res.now)),
+            color: primary.and_then(|(q, account)| pace_color(theme, p, q, account, res.now)),
             used_pct: primary
                 .map(|(_, account)| account.used_pct)
                 .filter(|v| v.is_finite()),
@@ -685,7 +696,7 @@ mod tests {
         let told = |used: f64, off: f64, hits: Option<&str>| {
             let status = status(vec![weekly(used, off)]);
             let forecasts = [forecast("codex", "weekly", "", hits)];
-            let v = verdicts(&status, &forecasts).remove(0);
+            let v = verdicts(&status, &forecasts, AppTheme::Plum).remove(0);
             let icon = assess(&status.providers[0], &forecasts, now());
             assert_eq!(v.heat, icon.outlook.heat(), "the menu bar agrees");
             (v.heat, v.trend)
@@ -704,7 +715,10 @@ mod tests {
 
         let mut old = weekly(63.0, 6.0);
         old.state = "stale".to_string();
-        assert_eq!(verdicts(&status(vec![old]), &[])[0].heat, Heat::Dim);
+        assert_eq!(
+            verdicts(&status(vec![old]), &[], AppTheme::Plum)[0].heat,
+            Heat::Dim
+        );
     }
 
     #[test]
@@ -900,14 +914,14 @@ mod tests {
         let (mut res, forecasts) = real_day();
         res.providers.reverse();
         res.prioritized = Some("antigravity".into());
-        let v = view(&Ok(res), &forecasts, &TimeZone::UTC);
+        let v = view(&Ok(res), &forecasts, &TimeZone::UTC, AppTheme::Plum);
         let brands: Vec<_> = v.marks.iter().map(|m| m.brand).collect();
         assert_eq!(brands, [Brand::Claude, Brand::Codex, Brand::Antigravity]);
 
         let (mut res, forecasts) = real_day();
         res.providers[2].state = "unavailable".to_string();
         res.providers.remove(0);
-        let v = view(&Ok(res), &forecasts, &TimeZone::UTC);
+        let v = view(&Ok(res), &forecasts, &TimeZone::UTC, AppTheme::Plum);
         let brands: Vec<_> = v.marks.iter().map(|m| m.brand).collect();
         assert_eq!(brands, [Brand::Codex]);
     }
@@ -968,18 +982,26 @@ mod tests {
             let mut p = weekly(used, off);
             p.quotas.push(quota("five_hour", 100.0, 85.0));
             let reading = status(vec![p]);
-            let row = &verdicts(&reading, &soon)[0];
-            let mark = view(&Ok(reading), &soon, &TimeZone::UTC).marks[0];
-            assert_eq!(mark.used_pct, Some(used));
-            assert_eq!(mark.color, row.color);
-            assert_eq!(mark.color == Some(PaceColor::RED), used == 100.0);
+            for (theme, below) in [
+                (AppTheme::Plum, PaceColor::LILAC),
+                (AppTheme::Blue, PaceColor::BLUE),
+            ] {
+                let row = &verdicts(&reading, &soon, theme)[0];
+                let mark = view(&Ok(reading.clone()), &soon, &TimeZone::UTC, theme).marks[0];
+                if off <= -25.0 {
+                    assert_eq!(row.color, Some(below));
+                }
+                assert_eq!(mark.used_pct, Some(used));
+                assert_eq!(mark.color, row.color);
+                assert_eq!(mark.color == Some(PaceColor::RED), used == 100.0);
+            }
         }
     }
 
     #[test]
     fn the_real_day_in_words() {
         let (res, forecasts) = real_day();
-        let v = view(&Ok(res), &forecasts, &TimeZone::UTC);
+        let v = view(&Ok(res), &forecasts, &TimeZone::UTC, AppTheme::Plum);
         assert_eq!(
             v.words,
             "Claude: 8% used, fine. Codex: 54% used, likely to run out Mon 10:58. \
@@ -993,8 +1015,9 @@ mod tests {
     #[test]
     fn the_words_for_every_outlook() {
         let zone = TimeZone::UTC;
-        let words =
-            |p: ProviderStatus, f: Vec<Forecast>| view(&Ok(status(vec![p])), &f, &zone).words;
+        let words = |p: ProviderStatus, f: Vec<Forecast>| {
+            view(&Ok(status(vec![p])), &f, &zone, AppTheme::Plum).words
+        };
 
         let mut limit = weekly(96.0, 20.0);
         limit.quotas[0].stopped_until = Some(ts("2026-12-22T14:00:00Z"));
@@ -1042,13 +1065,18 @@ mod tests {
     fn times_are_told_where_the_user_is() {
         let zone = TimeZone::get("Europe/Bratislava").expect("a zone");
         let soon = forecast("codex", "weekly", "", Some("2026-12-18T20:15:00Z"));
-        let v = view(&Ok(status(vec![weekly(60.0, -5.0)])), &[soon], &zone);
+        let v = view(
+            &Ok(status(vec![weekly(60.0, -5.0)])),
+            &[soon],
+            &zone,
+            AppTheme::Plum,
+        );
         assert_eq!(v.words, "Codex: 60% used, likely to run out today 21:15.");
         // A week out, the date stands in for the weekday.
         let mut far = weekly(60.0, -5.0);
         far.quotas[0].accounts[0].resets_at = ts("2026-12-30T08:00:00Z");
         let at = forecast("codex", "weekly", "", Some("2026-12-27T09:00:00Z"));
-        let v = view(&Ok(status(vec![far])), &[at], &zone);
+        let v = view(&Ok(status(vec![far])), &[at], &zone, AppTheme::Plum);
         assert_eq!(v.words, "Codex: 60% used, likely to run out Dec 27 10:00.");
     }
 
@@ -1059,6 +1087,7 @@ mod tests {
             &Err("database is locked\nsecond line".to_string()),
             &[],
             &zone,
+            AppTheme::Plum,
         );
         assert!(v.marks.is_empty());
         assert_eq!(
@@ -1066,12 +1095,12 @@ mod tests {
             "Swarmyard: usage could not be read. database is locked"
         );
 
-        let v = view(&Ok(status(vec![])), &[], &zone);
+        let v = view(&Ok(status(vec![])), &[], &zone, AppTheme::Plum);
         assert!(v.marks.is_empty());
         assert_eq!(v.words, "Swarmyard: no provider is switched on");
 
         let off = provider("claude", "unavailable", vec![]);
-        let v = view(&Ok(status(vec![off])), &[], &zone);
+        let v = view(&Ok(status(vec![off])), &[], &zone, AppTheme::Plum);
         assert!(v.marks.is_empty());
         assert_eq!(v.words, "Swarmyard: no provider is switched on");
     }
@@ -1080,7 +1109,7 @@ mod tests {
     fn providers_not_read_yet_still_get_a_dim_icon() {
         let none = |name| provider(name, "unknown", vec![]);
         let res = status(vec![none("claude"), none("codex"), none("antigravity")]);
-        let v = view(&Ok(res), &[], &TimeZone::UTC);
+        let v = view(&Ok(res), &[], &TimeZone::UTC, AppTheme::Plum);
         assert_eq!(v.marks.len(), 3);
         assert!(
             v.marks

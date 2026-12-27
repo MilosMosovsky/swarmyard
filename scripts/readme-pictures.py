@@ -6,6 +6,7 @@
 """Render every README picture from desktop/dist with synthetic account data.
 
 Run scripts/readme-pictures.py [output directory] on macOS with Chrome.
+The hero illustrates an example conversation next to the real Usage view.
 Only the default routing table comes from Rust. No installed agent is queried.
 """
 import base64
@@ -64,12 +65,12 @@ def swarm(view, count, state):
 def popup(view):
     providers, verdicts, forecasts = [], [], []
     colors = {
-        "claude": dict(light=[36, 106, 177], dark=[127, 194, 231]),
-        "antigravity": dict(light=[24, 115, 158], dark=[118, 199, 218]),
+        "claude": dict(light=[135, 82, 205], dark=[189, 154, 250]),
+        "antigravity": dict(light=[60, 110, 157], dark=[140, 185, 217]),
         "codex": dict(light=[196, 121, 16], dark=[247, 190, 106]),
     }
     for provider, used, projected, hours, trend in [
-        ("claude", 36, 67, 75, "to_spare"),
+        ("claude", 28, 67, 75, "to_spare"),
         ("antigravity", 23, 83, 102, "on_track"),
         ("codex", 57, 134, 88, "too_fast"),
     ]:
@@ -111,7 +112,13 @@ def page_for(context, file, answers):
     page.set_default_timeout(18000)
     page.add_init_script("""{
       const data = %s;
-      window.__TAURI__ = {core:{invoke:async name=>data[name]??null},event:{listen:async()=>()=>{}}};
+      window.__TAURI__ = {core:{invoke:async name=>data[name]??null},event:{
+        listen:async (name, callback) => {
+          const handler = event => callback({payload:event.detail});
+          window.addEventListener(name, handler);
+          return () => window.removeEventListener(name, handler);
+        }
+      }};
     }""" % json.dumps(answers))
     page.goto((SITE / file).as_uri())
     return page
@@ -172,7 +179,27 @@ def capture(context, view):
     return images
 
 
-def write(context, theme, shots, name, keys):
+def example(view):
+    names = {m["id"]: m["name"] for m in view["models"]}
+    lines = [
+        ("codex", "astra", "Build", "The export is ready. Could you check how the names look in a spreadsheet?"),
+        ("claude", "opus", "Review", "Names with commas might split across two columns. Can you try one?"),
+        ("antigravity", "neon", "Independent check", "Confirmed. I exported “Lee, Sam” and got two cells. The field needs quotes."),
+        ("codex", "astra", "Fix", "Fixed. “Lee, Sam” stays in one cell. I added a test. All tests pass."),
+    ]
+    messages = "".join(
+        f'<article><i style="mask-image:url({(SITE / (provider + ".svg")).as_uri()})"></i>'
+        f'<div><b>{names[model]}</b><span>{role}</span><p>{message}</p></div></article>'
+        for provider, model, role, message in lines)
+    return f"""<aside>
+      <header><i></i>Example swarm</header>
+      <blockquote>Add a CSV export to Orders. Have two other models review it and fix any bugs.</blockquote>
+      <small>Swarmyard picked these models automatically</small>
+      {messages}
+    </aside>"""
+
+
+def write(context, theme, shots, name, keys, view):
     # Lay out fresh, full-size captures. Each panel keeps its own natural height.
     images = []
     for key in keys:
@@ -183,11 +210,12 @@ def write(context, theme, shots, name, keys):
     mark = (SITE / "mark.svg").as_uri()
     light = theme == "light"
     page = context.new_page()
-    scene = f"""<!doctype html><meta charset="utf-8"><style>
+    css = (SITE / "shared.css").as_uri()
+    scene = f"""<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="{css}"><style>
       * {{ box-sizing: border-box }}
       body {{ margin: 0 }}
       main {{ display: inline-flex; flex-direction: column; border-radius: 24px; padding: 38px;
-              background: {'#e4edfc' if light else '#1b2840'}; gap: 32px; overflow: hidden }}
+              background: {'#f0e8fa' if light else '#30253f'}; gap: 32px; overflow: hidden }}
       section {{ display: flex; align-items: flex-start; gap: 30px }}
       .card section {{ display: grid; grid-template-columns: auto auto auto; justify-items: center;
                        align-items: center; grid-template-rows: 1fr auto auto 1fr; gap: 38px 28px }}
@@ -195,22 +223,32 @@ def write(context, theme, shots, name, keys):
       .pill {{ grid-area: 2 / 2; justify-self: end }}
       .handle {{ grid-area: 2 / 3; justify-self: start }}
       .open {{ grid-area: 3 / 2 / 4 / 4 }}
-      img {{ display: block; filter: drop-shadow(0 10px 14px #06183230) drop-shadow(0 2px 3px #06183218) }}
-      .hero {{ background: url('{sky}') center right / cover; padding: 48px 56px 58px }}
-      header {{ display: flex; align-items: center; justify-content: center; gap: 12px;
-                font: 650 38px -apple-system, system-ui; letter-spacing: -1.6px;
-                color: {'#162846' if light else '#fff'} }}
-      i {{ width: 43px; height: 43px; background: {'#365cd5' if light else '#91baff'};
+      img, aside {{ display: block; filter: drop-shadow(0 10px 14px #20112f30) drop-shadow(0 2px 3px #20112f18) }}
+      .hero {{ background-image: url('{sky}'); background-position: center; background-size: cover; padding: 38px }}
+      .hero section {{ align-items: stretch }}
+      aside {{ width: 438px; padding: 24px 26px; display: flex; flex-direction: column;
+               justify-content: space-between; gap: 12px; border-radius: 22px;
+               background: var(--surface); border: 1px solid var(--edge); font-size: 16px; letter-spacing: -.22px }}
+      header {{ display: flex; align-items: center; gap: 10px; font-size: 23px; letter-spacing: -.7px; font-weight: 650 }}
+      i {{ display: block; width: 24px; height: 24px; background: var(--accent);
            mask: url('{mark}') center / contain no-repeat }}
+      blockquote {{ margin: 0 0 0 24px; border-radius: 16px 16px 4px 16px; padding: 13px 16px;
+                    font-weight: 500; background: var(--tint) }}
+      small {{ font-size: 14px; text-align: center; color: var(--accent); font-weight: 550 }}
+      article {{ display: grid; grid-template-columns: 24px 1fr; gap: 12px }}
+      article i {{ background: var(--ink) }}
+      span {{ color: var(--secondary); font-size: 14px; margin-left: 9px }}
+      p {{ margin-top: 3px; color: var(--usage-text); text-wrap: pretty }}
     </style><main class="{name}">
-      {'<header><i></i>Swarmyard</header>' if name == 'hero' else ''}
-      <section>{''.join(images)}</section>
+      <section>{example(view) if name == 'hero' else ''}{''.join(images)}</section>
     </main>"""
     with tempfile.TemporaryDirectory() as tmp:
         layout = Path(tmp) / "picture.html"
         layout.write_text(scene)
         page.goto(layout.as_uri())
         assert page.evaluate("Array.from(document.images).every(i => i.naturalWidth > 0)")
+        if name == "hero":
+            assert page.locator(".pace").evaluate("i => Math.abs(i.height - i.naturalHeight / 2) <= 1")
         raw = page.locator("main").screenshot(omit_background=True)
     image = Image.open(io.BytesIO(raw))
     image.save(PICTURES / f"{name}-{theme}.webp", quality=94, method=6)
@@ -227,9 +265,9 @@ def main():
                                           viewport={"width": 1500, "height": 1250},
                                           device_scale_factor=2, reduced_motion="reduce")
             shots = capture(context, view)
-            for name, keys in {"hero": ["pace", "swarm"], "swarm": ["swarm", "run"],
+            for name, keys in {"hero": ["pace"], "swarm": ["swarm", "run"],
                                "levels": ["levels"], "pace": ["pace"], "card": ["settings", "pill", "handle", "open"]}.items():
-                write(context, theme, shots, name, keys)
+                write(context, theme, shots, name, keys, view)
             context.close()
         browser.close()
 

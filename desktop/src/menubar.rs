@@ -296,6 +296,7 @@ mod tests {
     fn pace_colors_match_the_popup_in_both_appearances() {
         for dark in [false, true] {
             for color in [
+                PaceColor::LILAC,
                 PaceColor::BLUE,
                 PaceColor::TEAL,
                 PaceColor::YELLOW,
@@ -434,7 +435,15 @@ mod tests {
     fn cases() -> Vec<(&'static str, Vec<Mark>)> {
         use fixtures::*;
         let zone = TimeZone::UTC;
-        let marks = |res, forecasts: &[_]| summary::view(&Ok(res), forecasts, &zone).marks;
+        let marks = |res, forecasts: &[_]| {
+            summary::view(
+                &Ok(res),
+                forecasts,
+                &zone,
+                swarmyard::config::AppTheme::Plum,
+            )
+            .marks
+        };
         let day = |claude: (f64, f64), codex: (f64, f64), agy: (f64, f64)| {
             status(vec![
                 provider("claude", "fresh", vec![quota("weekly", claude.0, claude.1)]),

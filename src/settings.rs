@@ -231,6 +231,13 @@ pub fn describe(cfg: &Config) -> Vec<Setting> {
         format_entries(&last_resort),
     ));
     out.push(setting("Usage records", on_off(cfg.usage.enabled)));
+    out.push(setting(
+        "Theme",
+        match cfg.app.theme {
+            crate::config::AppTheme::Plum => "Plum",
+            crate::config::AppTheme::Blue => "Classic Blue",
+        },
+    ));
     let card = cfg.app.card();
     let style = match card.card_style {
         crate::config::CardStyle::Bubble => "Floating bubble",
@@ -438,6 +445,11 @@ pub const CHANGES: &[ChangeKind] = &[
         op: "set_usage_keep_days",
         does: "How many days the local log is kept, from 1 to 3650.",
         example: r#"{"op":"set_usage_keep_days","days":30}"#,
+    },
+    ChangeKind {
+        op: "set_theme",
+        does: "Choose the app theme, plum (default) or blue (Classic Blue). Both follow system light and dark mode.",
+        example: r#"{"op":"set_theme","theme":"blue"}"#,
     },
     ChangeKind {
         op: "set_card_style",

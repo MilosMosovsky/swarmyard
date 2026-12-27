@@ -16,6 +16,14 @@ def click(page, key):
     page.locator(f'[data-key="{key}"]').click()
 
 
+def check_theme_event(page):
+    root = page.locator("html")
+    expect(root).to_have_attribute("data-theme", "plum")
+    for theme in ("blue", "plum"):
+        page.evaluate("theme => dispatchEvent(new CustomEvent('theme-changed', {detail:theme}))", theme)
+        expect(root).to_have_attribute("data-theme", theme)
+
+
 def check_picker(context, snapshot):
     page_for = pictures["page_for"]
     profiles = snapshot["modes"]["all"][:-1]
@@ -33,6 +41,7 @@ def check_picker(context, snapshot):
     }""")
     page.locator("#next").click()
     page.locator("#next").click()
+    check_theme_event(page)
     click(page, "card-dock")
     click(page, "card-left")
     click(page, "dock-hover")
@@ -49,6 +58,9 @@ def check_picker(context, snapshot):
       const host = __TAURI__.core;
       const send = host.invoke;
       host.invoke = async (name, args) => {
+        if (name === 'edit_config' && args.edit.op === 'set_theme') {
+          (await send('snapshot')).config.theme = args.edit.theme;
+        }
         if (name === 'edit_config' && args.edit.op === 'set_card_style') {
           Object.assign((await send('snapshot')).config, args.edit.card);
         }
@@ -57,6 +69,13 @@ def check_picker(context, snapshot):
     }""")
     page.locator("#config").click()
     click(page, "settings")
+    root = page.locator("html")
+    expect(root).to_have_attribute("data-theme", "plum")
+    for theme in ("blue", "plum"):
+        click(page, "theme-" + theme)
+        expect(root).to_have_attribute("data-theme", theme)
+        expect(page.get_by_role("group", name="Theme").get_by_role("button", pressed=True)).to_have_count(1)
+        expect(page.locator(f'[data-key="theme-{theme}"]')).to_have_attribute("aria-pressed", "true")
     expect(page.locator('[data-key="card-left"]')).to_have_attribute("aria-pressed", "true")
     click(page, "live-card")
     expect(page.locator(".card-styles")).to_have_count(0)
@@ -74,6 +93,7 @@ def check_dock(context, view, card):
     page = pictures["page_for"](context, "live.html", {"live_snapshot": live, "live_pointed": True})
     handle = page.locator(".dock-handle")
     expect(handle).to_have_text("3")
+    check_theme_event(page)
     assert page.locator(".frame").bounding_box()["width"] <= 50
     handle.hover()
     page.wait_for_timeout(450)

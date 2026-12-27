@@ -211,7 +211,7 @@ impl Tray {
             .as_ref()
             .and_then(|s| together(s, &self.reading.forecasts));
         let verdicts = (status.as_ref())
-            .map(|s| summary::verdicts(s, &self.reading.forecasts))
+            .map(|s| summary::verdicts(s, &self.reading.forecasts, self.reading.config.theme))
             .unwrap_or_default();
         Snapshot {
             status,
@@ -295,7 +295,13 @@ impl Tray {
             &self.reading.status,
             &self.reading.forecasts,
             &jiff::tz::TimeZone::system(),
+            self.reading.config.theme,
         );
+        // A palette change does not change the live groups or reopen the dock.
+        if self.live.theme != self.reading.config.theme {
+            self.live.theme = self.reading.config.theme;
+            app.emit("theme-changed", self.live.theme)?;
+        }
         if self.shown.as_ref() != Some(&view) {
             paint(&self.icon, &view)?;
             self.shown = Some(view);

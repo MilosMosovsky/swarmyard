@@ -443,7 +443,7 @@ function usageDialog(title, type, fill) {
 function usageInfo(together) {
   usageDialog('Usage forecast', 'info', dialog => {
     dialog.append(el('p', '', 'The solid part shows usage so far. The lighter part estimates additional use at your current pace. If you may reach 100% before reset, the time appears below the bar. The countdown is always to the reset.'));
-    dialog.append(el('p', '', 'Blue means well below pace, yellow near pace, orange above pace and red at the limit.'));
+    dialog.append(el('p', '', (snapshot.config?.theme === 'blue' ? 'Blue' : 'Lilac') + ' means well below pace, yellow near pace, orange above pace and red at the limit.'));
     if (!together) return;
     const reset = Date.parse(together.next_reset);
     dialog.append(el('h3', '', 'AI access'),
@@ -1195,7 +1195,7 @@ function renderHome(config) {
       : chooser.provider === 'auto' ? 'Automatic' : current?.label || chooser.cli_model_id));
   }
   if (advisor) settings.append(configRow('advisor', 'Advisor', advisor.enabled ? 'On' : 'Off'));
-  settings.append(configRow('settings', 'App settings', '', 'Agent activity, updates and setup'));
+  settings.append(configRow('settings', 'App settings', '', 'Theme, agent activity and updates'));
   content.append(group('cfg-home',
     configHeading('Configuration', total + ' across ' + configCount(companies.size, 'provider')),
     configRow('models', 'Models', '', 'Manage models, effort options and quotas'),
@@ -1208,7 +1208,9 @@ function renderHome(config) {
 }
 
 function renderAppSettings(config) {
-  const settings = group('cfg-settings');
+  const theme = segmentedControl('Theme', [['plum', 'Plum', 'theme-plum'], ['blue', 'Classic Blue', 'theme-blue']],
+    config.theme || 'plum', value => save([{ op: 'set_theme', theme: value }]));
+  const settings = group('cfg-settings', group('card-line theme-picker', el('h3', '', 'Theme'), theme));
   if (typeof config.live_card === 'boolean') {
     settings.append(cardPicker(config, card => save([{ op: 'set_card_style', card }])));
   }
@@ -2018,6 +2020,7 @@ function fieldActive() {
 
 function accept(data) {
   snapshot = { ...data, config: editorConfig(data?.config) };
+  applyTheme(snapshot.config?.theme);
   syncClock(snapshot.status?.now);
   // Leave native menus, a held button and in-progress text intact across periodic
   // readings. Defer other changes until the active control is finished.

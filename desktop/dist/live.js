@@ -68,6 +68,7 @@ async function invoke(command, args) {
 
 function accept(data) {
   received = true;
+  applyTheme(data.theme);
   setCard(data.card);
   syncClock(data.now);
   const next = new Map();
@@ -909,6 +910,7 @@ async function start() {
     tick();
     updateTimes();
   }, 1000);
+  await bridge.event.listen('theme-changed', event => applyTheme(event.payload));
   await bridge.event.listen('live', event => accept(event.payload));
   let told = false;
   await bridge.event.listen('setup', event => {

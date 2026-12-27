@@ -187,6 +187,10 @@ pub enum ConfigEdit {
     SetUsageKeepDays {
         days: u32,
     },
+    /// The desktop palette, in both light and dark mode.
+    SetTheme {
+        theme: crate::config::AppTheme,
+    },
     /// Whether new releases are installed without asking.
     SetAutoUpdate {
         enabled: bool,
@@ -625,6 +629,10 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
                 leaf: Leaf::Scalar(days.to_string()),
             }])
         }
+        ConfigEdit::SetTheme { theme } => Ok(vec![Plan {
+            path: vec![s("app"), s("theme")],
+            leaf: Leaf::Scalar(serde_json::to_string(theme).map_err(|e| e.to_string())?),
+        }]),
         ConfigEdit::SetAutoUpdate { enabled } => Ok(vec![flag(&["app", "auto_update"], *enabled)]),
         ConfigEdit::SetCardStyle { card } => {
             let previous = cfg.app.card();
