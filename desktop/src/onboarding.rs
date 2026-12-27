@@ -286,6 +286,7 @@ pub struct Snapshot {
     pub version: &'static str,
     /// Never closed or finished before on this computer.
     pub first: bool,
+    pub theme: swarmyard::config::AppTheme,
     pub card: CardPreferences,
     pub providers: Vec<ProviderView>,
     pub suggested: &'static str,
@@ -399,6 +400,7 @@ fn snapshot_of(
     Snapshot {
         version: swarmyard::VERSION,
         first,
+        theme: cfg.app.theme,
         card: cfg.app.card(),
         providers: providers_of(cfg, readings),
         suggested: profiles::suggest(cfg, readings),
