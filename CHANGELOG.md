@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.1
+
+### Fixed
+
+- **Fewer usage checks.** Every running swarm asked Claude, Codex and the others for your usage by itself, and Claude refused with “429 Too Many Requests”. Now all swarms share one stored reading. The macOS app renews it every 10 minutes while it is open.
+- When Claude limits usage checks, Swarmyard waits as long as Claude asks, or 15 minutes to 1 hour, and keeps the last good reading.
+
+### Changed
+
+- If you use Swarmyard without the app, run `swarmyard collect` every 10 minutes instead of every 30. See [Keep usage fresh](docs/install.md#keep-usage-fresh). A swarm still reads usage by itself when nothing else has for 15 minutes.
+
 ## 0.4.0
 
 ### Added

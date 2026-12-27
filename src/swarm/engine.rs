@@ -17,6 +17,7 @@ use crate::swarm::hold::{Held, may_try_again, plan_of};
 use crate::swarm::plan::{Plan, ReturnType};
 use crate::swarm::store::{self, Swarm, SwarmState, SwarmView, Task, TaskState};
 use crate::swarm::{SwarmDeps, SwarmError, answer, checks, prompt, report};
+use crate::usage_turn::{self, Need};
 use jiff::{SignedDuration, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -31,7 +32,10 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// A worker ends itself at its deadline. After this much more time the engine
 /// no longer counts on it.
 const BACKSTOP_MS: i64 = 60_000;
-const READ_USAGE_EVERY: SignedDuration = SignedDuration::from_mins(10);
+/// How often a swarm looks whether the shared reading is still kept fresh.
+const LOOK_AT_USAGE_EVERY: SignedDuration = SignedDuration::from_mins(5);
+/// Longer than most providers take to answer somebody else.
+const WAIT_FOR_OTHERS: Duration = Duration::from_secs(30);
 /// When nobody knows when a provider is free again.
 const LOOK_AGAIN: SignedDuration = SignedDuration::from_mins(30);
 const CHOOSE_AGAIN: Duration = Duration::from_secs(30);
@@ -161,7 +165,11 @@ impl<'a> Engine<'a> {
             clock_ms: (deps.awake_ms)(),
         };
         let state = pace::assess(&engine.input()?).providers;
-        engine.read_usage(|p| state.get(p) != Some(&pace::ProviderState::Fresh))?;
+        engine.read_usage(Need::Collect, |p| {
+            state.get(p) != Some(&pace::ProviderState::Fresh)
+        })?;
+        let names: Vec<String> = engine.cfg.providers.keys().cloned().collect();
+        usage_turn::wait_for_others(&deps.store, &names, (deps.now)(), WAIT_FOR_OTHERS)?;
         Ok(engine)
     }
 
@@ -172,9 +180,9 @@ impl<'a> Engine<'a> {
                 self.cfg = cfg;
             }
             self.count_awake_time()?;
-            if (self.deps.now)().duration_since(self.usage_read_at) >= READ_USAGE_EVERY {
+            if (self.deps.now)().duration_since(self.usage_read_at) >= LOOK_AT_USAGE_EVERY {
                 self.usage_read_at = (self.deps.now)();
-                self.read_usage(|_| true)?;
+                self.read_usage(Need::Swarm, |_| true)?;
             }
             let (swarm, tasks) = self.held.load()?;
             if swarm.stop_requested {
@@ -315,18 +323,22 @@ impl<'a> Engine<'a> {
             .view(|tx| plan_input(tx, &self.cfg, &[], now))?)
     }
 
-    /// Reads the usage of the providers that `wanted` names.
-    fn read_usage(&mut self, wanted: impl Fn(&str) -> bool) -> Result<(), SwarmError> {
+    /// Asks the providers that `wanted` names, unless the shared reading will do.
+    fn read_usage(&mut self, need: Need, wanted: impl Fn(&str) -> bool) -> Result<(), SwarmError> {
         let names: Vec<String> = (self.cfg.providers.keys())
             .filter(|p| self.cfg.enabled(p) && self.deps.readers.contains_key(*p) && wanted(p))
             .cloned()
             .collect();
-        for name in &names {
+        let store = &self.deps.store;
+        let mine = usage_turn::take(store, &names, need, (self.deps.now)())?;
+        for name in &mine {
             self.deps.readers[name].configure(&self.cfg);
         }
-        let read = read_all_concurrent(&names, &self.deps.readers, &mut Vec::new());
+        let read = read_all_concurrent(&mine, &self.deps.readers, &mut Vec::new());
         for reading in read.unwrap_or_default() {
-            self.deps.store.save_reading(&reading)?;
+            store.save_reading(&reading)?;
+            let limited = self.deps.readers[&reading.provider].limited();
+            usage_turn::finish(store, &reading, limited, (self.deps.now)())?;
         }
         let readings = self.deps.store.view(|tx| tx.latest_readings())?;
         if note_first_use(&mut self.usage, &readings) {
@@ -804,7 +816,7 @@ impl<'a> Engine<'a> {
         git::remove(&attempt.worktree);
         if failed {
             // Perhaps its quota is used up. The reading knows, the message may not.
-            self.read_usage(|p| p == attempt.provider)?;
+            self.read_usage(Need::AgentFailed, |p| p == attempt.provider)?;
         }
         Ok(())
     }

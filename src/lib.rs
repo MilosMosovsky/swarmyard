@@ -38,6 +38,7 @@ pub mod swarm;
 pub mod trigger;
 pub mod update;
 pub mod usage;
+pub mod usage_turn;
 
 use std::future::Future;
 use std::pin::Pin;

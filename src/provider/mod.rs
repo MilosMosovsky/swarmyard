@@ -135,6 +135,17 @@ pub trait ProviderReader: Send + Sync {
     fn read(&self) -> BoxFuture<'_, Reading>;
     /// Applies the loaded config before a read. Readers without settings ignore it.
     fn configure(&self, _cfg: &crate::config::Config) {}
+    /// Whether the provider refused the last read because it was asked too often.
+    fn limited(&self) -> Option<Limited> {
+        None
+    }
+}
+
+/// A provider wants to be asked less often.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limited {
+    /// As long as the provider says, when it says so.
+    pub retry_after: Option<jiff::SignedDuration>,
 }
 
 #[cfg(test)]

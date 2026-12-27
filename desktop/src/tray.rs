@@ -505,8 +505,8 @@ pub fn set_autostart(app: &AppHandle, enabled: bool) {
 }
 
 /// Rereads the database every minute, follows a running or paused swarm every
-/// two seconds, and rereads when the config file changes. It never collects:
-/// the scheduled `swarmyard collect` owns that.
+/// two seconds, and rereads when the config file changes. It collects when the
+/// shared reading is due.
 fn poll(app: AppHandle) {
     std::thread::spawn(move || {
         // Initial CLI check and swarm load happen off the main thread right away.
@@ -568,6 +568,9 @@ fn poll(app: AppHandle) {
                 });
                 last_poll = Instant::now();
                 last_swarm = Instant::now();
+                if refresh::is_due() {
+                    start_refresh(&app);
+                }
             } else if open_swarm && last_swarm.elapsed() >= SWARM_INTERVAL {
                 let swarms = swarm_view::load_swarms();
                 on_main(&app, move |app| {
