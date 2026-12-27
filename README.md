@@ -2,16 +2,14 @@
 
 # Swarmyard
 
+**Describe the job. Swarmyard automatically picks a model for each step.**
+
+Ask once in Claude Code, Codex or Antigravity. Agents share findings, review code and return one result using the subscriptions you already have.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.webp">
-  <img alt="Swarmyard on macOS with a weekly usage forecast and a running login review" src="assets/readme/hero-light.webp" width="900">
+  <img alt="Swarmyard picks models automatically. Astra builds a CSV export, Opus flags a problem, Gemini independently verifies it, and Astra fixes it. Advisor offers a second opinion. Usage tracks plan resets and expiring free Codex credits." src="assets/readme/hero-light.webp" width="900">
 </picture>
-
-<h3>Just swarm it.</h3>
-
-**The harness for the AI subscriptions you already have.**
-
-Run work across Claude Code, Codex and Antigravity. Swarmyard picks a model for each task<br>based on the job and how much of each subscription you have left.
 
 [![CI](https://github.com/MilosMosovsky/swarmyard/actions/workflows/ci.yml/badge.svg)](https://github.com/MilosMosovsky/swarmyard/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2F55B7)](LICENSE)
@@ -20,16 +18,18 @@ Run work across Claude Code, Codex and Antigravity. Swarmyard picks a model for 
 
 </div>
 
-## Say it, and it runs
+## Try it in one chat
 
-> Audit the login code, just swarm it
+Ask in Claude Code, Codex or Antigravity after [setup](#install).
 
-Your agent writes a plan and hands it over. From there Swarmyard runs it in the background:
+> Add CSV export to the orders page. Have two other models review it, fix any confirmed bugs and run the tests. Just swarm it.
 
-1. **It splits the work.** Three angles on the same code, for example, each with its own agent.
-2. **It picks the model for every step**, from what is left of each subscription at that moment.
-3. **It has findings checked**, by another provider than the one that made them when there is one. What is disproved is dropped.
-4. **It writes one result**, and tells the session that asked.
+It works like a group chat. Swarmyard passes work between agents so you never have to copy code from one chat to another. The example above illustrates the exchange next to the macOS app with sample usage data.
+
+- **Automatic model selection.** Your agent breaks the request into steps. Swarmyard chooses the provider, model and effort for each step based on the job and the quota left on each plan. You can name a model if you have a preference.
+- **Independent judges.** A separate agent tries to disprove each finding in a verification step. To reduce bias, Swarmyard picks a judge from another provider whenever possible. Only confirmed findings move on.
+- **Second opinions.** Ask your agent to consult the Advisor before making a decision. By default, a model from another company reviews the evidence and answers without running tools or editing files.
+- **Reset monitoring.** Open [Usage](#know-if-you-will-run-out) to see when each plan resets, whether it will last and when free Codex resets expire. You decide when to redeem one.
 
 You can close the session. Open **Swarm** in the menu bar to see what’s running. Select a run to see its steps, pause or stop it, or open a finished result. If the engine exits, it continues from the last finished step when it restarts.
 
@@ -38,7 +38,7 @@ You can close the session. Open **Swarm** in the menu bar to see what’s runnin
   <img alt="Swarm overview and run details showing which step is active, which model is working and what comes next" src="assets/readme/swarm-light.webp" width="760">
 </picture>
 
-Swarms review, research, hunt bugs, compare designs and change code. Each agent that changes code works in its own copy of the project, and the changes come back as a local branch. Nothing is pushed or merged for you.
+Claude Code and Codex can edit files in separate copies of your project. Antigravity handles read-only steps such as review. You get the combined changes on a local branch to inspect before you merge or push.
 
 [How swarms work, with example plans →](docs/swarms.md)
 
@@ -94,6 +94,8 @@ One provider is enough. In setup, check the apps you want under **Main** and cho
 
 ## See who is working
 
+The app opens in **Plum** after installation or upgrade. Switch to **Classic Blue** in **Config → App settings → Theme**. Both follow macOS light and dark mode.
+
 Choose how to follow agents during setup or in **Config → App settings**. The **Floating bubble** opens as agents join or finish and folds back after a few seconds. Drag it anywhere.
 
 **Swarm Dock** keeps the agent count on the left or right edge of your screen. Drag it up or down to leave room for other apps. Click to open it, or enable **Open on hover** for a temporary look. Click an agent to see its step.
@@ -114,11 +116,13 @@ Choose how to follow agents during setup or in **Config → App settings**. The 
 
 Open **Usage** to see whether you’ll have AI access over the next seven days. Swarmyard projects each plan at its own pace and checks its reset time. You’ll see an access warning only if all plans could be out of quota at the same time. When you switch providers, new readings update the forecast.
 
+**Track free resets.** If Codex reports a free reset, its row shows how many you have and when the next one expires. Click the count for the full list and any reset advice. Swarmyard never redeems a reset automatically.
+
 **See live output.** The number over the sky on **Usage** estimates output tokens per hour from the last minute of local Codex and Claude Code activity. It updates every second and includes work outside Swarmyard. When enough readings match, **Target** estimates how many output tokens per hour would stretch your remaining quota to reset. Click the sky for actual totals and each provider’s target. [How it’s counted →](docs/configuration.md#live-output)
 
 **Read the forecast.** The solid part of a bar is usage so far. The lighter part estimates additional use by reset. If you’re likely to hit 100% sooner, the row shows when. Open a provider to compare your current pace with the daily budget that would last until reset. The clock shows the local reset date and time, with a countdown from now.
 
-The menu bar icons and the primary usage bars share a color scale that compares usage with an even pace. Blue and teal are below pace, yellow is near pace, orange is ahead, and red means the quota is at its limit or paused.
+The menu bar icons and the primary usage bars share a color scale that compares usage with an even pace. Lilac (blue in Classic Blue) and teal are below pace, yellow is near pace, orange is ahead, and red means the quota is at its limit or paused.
 
 **Choose who goes first.** Set **Priority** to a provider to prefer it until it reaches your reserve. Return to **Automatic** to let Swarmyard choose. Explicit model and provider requests still take precedence.
 

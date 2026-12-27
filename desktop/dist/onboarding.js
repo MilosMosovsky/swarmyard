@@ -660,6 +660,7 @@ async function load() {
     if (mine !== loads) return;
     if (!got?.profiles?.length) throw 'The profiles could not be read.';
     snapshot = got;
+    applyTheme(got.theme);
     if (!picked || !profile()) {
       chosen = got.profiles.some(p => p.id === got.suggested) ? got.suggested : got.profiles[0].id;
     }
@@ -795,6 +796,7 @@ async function start() {
   load();
   seen();
   try {
+    await bridge.event.listen('theme-changed', event => applyTheme(event.payload));
     await bridge.event.listen('onboarding', reopened);
   } catch (error) {
     problem ||= String(error);

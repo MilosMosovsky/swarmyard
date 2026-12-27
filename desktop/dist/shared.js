@@ -2,6 +2,10 @@
 
 const $ = selector => document.querySelector(selector);
 const bridge = window.__TAURI__;
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme === 'blue' ? 'blue' : 'plum';
+}
+
 const content = $('#content');
 const providerCatalog = window.__SWARMYARD_PROVIDERS__;
 const providerFact = name => providerCatalog.find(p => p.name === name);
@@ -350,6 +354,18 @@ function toggle(key, name, checked, click) {
   return b;
 }
 
+function segmentedControl(label, choices, selected, change) {
+  const box = group('segmented');
+  box.setAttribute('role', 'group');
+  box.setAttribute('aria-label', label);
+  for (const [id, text, key] of choices) {
+    const item = button(key, '', text, () => { if (id !== selected) change(id); });
+    item.setAttribute('aria-pressed', String(id === selected));
+    box.append(item);
+  }
+  return box;
+}
+
 // Setup holds this draft until Finish. App settings save it as one undoable edit.
 function cardPicker({ live_card = true, card_style = 'bubble', dock_hover = false }, change) {
   const update = patch => change({ live_card, card_style, dock_hover, ...patch });
@@ -383,10 +399,8 @@ function cardPicker({ live_card = true, card_style = 'bubble', dock_hover = fals
     box.append(el('p', '', 'Opens as agents join. Drag the bubble anywhere and hover to see details.'));
     return box;
   }
-  const edge = group('card-edge', ...['left', 'right'].map(side =>
-    option(side, side === 'left' ? 'Left' : 'Right', card_style === 'dock_' + side, { card_style: 'dock_' + side })));
-  edge.setAttribute('role', 'group');
-  edge.setAttribute('aria-label', 'Screen edge');
+  const edge = segmentedControl('Screen edge', [['dock_left', 'Left', 'card-left'], ['dock_right', 'Right', 'card-right']],
+    card_style, side => update({ card_style: side }));
   box.append(group('card-line', 'Screen edge', edge),
     group('card-line', 'Open on hover', toggle('dock-hover', 'Open on hover', dock_hover,
       () => update({ dock_hover: !dock_hover }))),

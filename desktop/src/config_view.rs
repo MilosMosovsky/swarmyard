@@ -57,6 +57,7 @@ pub struct ConfigView {
     /// Whether the live card shows; `None` while the file cannot be read.
     #[serde(flatten)]
     pub card: Option<swarmyard::config::CardPreferences>,
+    pub theme: swarmyard::config::AppTheme,
     pub auto_update: Option<bool>,
 }
 
@@ -404,6 +405,7 @@ fn from_config(path: String, cfg: &Config) -> ConfigView {
         pace_slack: cfg.pace_slack,
         can_undo: false,
         card: Some(cfg.app.card()),
+        theme: cfg.app.theme,
         auto_update: Some(cfg.app.auto_update),
     }
 }
@@ -981,6 +983,7 @@ advisor:
             "live_card",
             "card_style",
             "dock_hover",
+            "theme",
             "auto_update",
         ] {
             assert!(obj.contains_key(key), "{key}");

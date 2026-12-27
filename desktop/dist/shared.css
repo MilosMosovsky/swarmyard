@@ -1,8 +1,17 @@
 :root {
-  --sky: url(moon-light.svg);
-  --flight: url(flight-light.svg);
-  --sun: url(warn-light.svg);
+  --sky: url(moon-light.svg#blue);
+  --flight: url(flight-light.svg#blue);
+  --sun: url(warn-light.svg#blue);
   --daylight: linear-gradient(#fceae4, #ffc7ac 40%, #ff895a 78%, #ffd691);
+  --usage-accent: var(--swatch-blue);
+  --usage-orange: #dd691d;
+  --usage-alert: #ba3308;
+  --usage-text: #384964;
+  --usage-hero: #172a4c;
+  --usage-track: #e4e9f2;
+  --usage-soft: #f0f3fa;
+  --swatch-blue: #395bd4;
+  --swatch-plum: #8752cd;
   color-scheme: light dark;
   --surface: #fbfbfd;
   --chrome: #f0f3f9;
@@ -33,10 +42,19 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --sky: url(moon-dark.svg);
-    --flight: url(flight-dark.svg);
-    --sun: url(warn-dark.svg);
+    --sky: url(moon-dark.svg#blue);
+    --flight: url(flight-dark.svg#blue);
+    --sun: url(warn-dark.svg#blue);
     --daylight: linear-gradient(#28273f, #8f4657 40%, #f47751 78%, #fead68);
+    --usage-accent: var(--swatch-blue);
+    --usage-orange: #ff9959;
+    --usage-alert: #ff9876;
+    --usage-text: #ccd6e6;
+    --usage-hero: #f2f5ff;
+    --usage-track: #303848;
+    --usage-soft: #1e2534;
+    --swatch-blue: #90b8ff;
+    --swatch-plum: #bd9afa;
     --surface: #141820;
     --chrome: #1f2634;
     --ink: #f3f6fc;
@@ -58,6 +76,65 @@
     --burn-tint: #462a26;
     --burn-active: #593530;
     --burn-ink: #ffb097;
+  }
+}
+
+:root:not([data-theme="blue"]) {
+  --sky: url(moon-light.svg);
+  --flight: url(flight-light.svg);
+  --sun: url(warn-light.svg);
+  --daylight: linear-gradient(#f0e8fa, #efc1e3 40%, #f9a4ac 78%, #ffe1b4);
+  --surface: #fcfaff;
+  --chrome: #f1ebfa;
+  --ink: #261c33;
+  --secondary: #67597b;
+  --hairline: #e6dff0;
+  --hover: #41255a0e;
+  --tint: #eadefa;
+  --track: #eae4f2;
+  --warning: #9e3b18;
+  --accent: #7441bd;
+  --switch: #80748f;
+  --burn: var(--warning);
+  --burn-tint: #fbe6e4;
+  --burn-active: #f8d7d4;
+  --burn-ink: #932e1a;
+  --success: #107057;
+  --usage-accent: var(--swatch-plum);
+  --usage-orange: #c35a34;
+  --usage-alert: var(--warning);
+  --usage-text: #4c3b60;
+  --usage-hero: var(--ink);
+  --usage-track: var(--track);
+  --usage-soft: var(--chrome);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="blue"]) {
+    --sky: url(moon-dark.svg);
+    --flight: url(flight-dark.svg);
+    --sun: url(warn-dark.svg);
+    --daylight: linear-gradient(#291e37, #824774 40%, #e97c8d 78%, #f8bd93);
+    --surface: #1b1921;
+    --chrome: #282432;
+    --ink: #f8f5fb;
+    --secondary: #bdb5cc;
+    --hairline: #393442;
+    --hover: #ffffff12;
+    --selected-ink: #261639;
+    --tint: #413050;
+    --track: #3c364a;
+    --warning: #ffb190;
+    --accent: #c6aaff;
+    --switch: #776b88;
+    --segment: #473e58;
+    --danger: #ffa39e;
+    --alert: #502934;
+    --burn-tint: #462831;
+    --burn-active: #5a313c;
+    --burn-ink: #ffb69e;
+    --success: #89ddc1;
+    --usage-orange: #f69a75;
+    --usage-text: #ded7e8;
   }
 }
 
@@ -330,6 +407,6 @@ button svg.flame, .flame { flex: none; width: 13px; height: 16px; fill: currentC
 .card-mini.dock .card-shape { width: 21px; height: 40px; flex-direction: column; gap: 5px; }
 .card-shape .mark { width: 11px; height: 11px; margin: 0; }
 .card-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
-.card-edge { display: flex; background: var(--chrome); padding: 3px; border-radius: 9px; }
-.card-edge button { height: 25px; padding-inline: 16px; justify-content: center; font-size: 13px; }
-.card-edge button[aria-pressed="true"] { background: var(--segment); box-shadow: 0 1px 3px #0002; }
+.segmented { display: flex; background: var(--chrome); padding: 3px; border-radius: 9px; }
+.segmented button { height: 25px; padding-inline: 16px; justify-content: center; font-size: 13px; }
+.segmented button[aria-pressed="true"] { background: var(--segment); box-shadow: 0 1px 3px #0002; }

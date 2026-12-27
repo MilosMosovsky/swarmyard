@@ -290,6 +290,8 @@ function drawOutput(panel, data) {
 function paintRate(toggle, data) {
   const available = finite(data?.per_hour) && (finite(data.codex) || finite(data.claude));
   const rate = available ? data.per_hour : null;
+  // On first launch the landscape stands on its own until there is output to show.
+  toggle.hidden = !available && !outputPanel && toggle.closest('.usage-starting') !== null;
   const formatted = available ? (data.partial ? '≥' : '') + rate.toLocaleString('en') : data === undefined ? '…' : '—';
   const number = toggle.querySelector('.output-rate');
   const previous = number.textContent;
@@ -375,8 +377,8 @@ function addOutlook(page, outlook) {
   const units = el('span', 'output-units');
   units.append(icon('pulse'), 'tokens/h', icon('down'));
   toggle.append(group('output-readout', el('span', 'output-rate'), units, el('span', 'output-target')));
-  paintRate(toggle, outputWatch?.data);
   hero.append(toggle);
+  paintRate(toggle, outputWatch?.data);
   page.append(outlook);
   if (outputPanel) page.append(outputPanel);
 }
@@ -443,7 +445,7 @@ function usageDialog(title, type, fill) {
 function usageInfo(together) {
   usageDialog('Usage forecast', 'info', dialog => {
     dialog.append(el('p', '', 'The solid part shows usage so far. The lighter part estimates additional use at your current pace. If you may reach 100% before reset, the time appears below the bar. The countdown is always to the reset.'));
-    dialog.append(el('p', '', 'Blue means well below pace, yellow near pace, orange above pace and red at the limit.'));
+    dialog.append(el('p', '', (snapshot.config?.theme === 'blue' ? 'Blue' : 'Lilac') + ' means well below pace, yellow near pace, orange above pace and red at the limit.'));
     if (!together) return;
     const reset = Date.parse(together.next_reset);
     dialog.append(el('h3', '', 'AI access'),
@@ -858,7 +860,9 @@ function renderPace() {
     if (!plans.length && !error) {
       const known = snapshot.config?.providers || [];
       const none = known.length && known.every(p => p.installed === false);
-      addOutlook(page, usageHero('Usage', 'No readings yet', none ? 'Install a coding app to see usage.' : 'Refresh after signing in to your coding app.'));
+      const hero = usageHero('Usage', 'No readings yet', none ? 'Install a coding app to see usage.' : 'Refresh usage to check your limits.');
+      hero.classList.add('usage-starting');
+      addOutlook(page, hero);
       const retry = button('read-usage', 'primary', 'Refresh usage', () => refresh.click());
       retry.disabled = requesting || !!snapshot.refreshing;
       const actions = group('usage-start', retry);
@@ -1194,7 +1198,7 @@ function renderHome(config) {
       : chooser.provider === 'auto' ? 'Automatic' : current?.label || chooser.cli_model_id));
   }
   if (advisor) settings.append(configRow('advisor', 'Advisor', advisor.enabled ? 'On' : 'Off'));
-  settings.append(configRow('settings', 'App settings', '', 'Agent activity, updates and setup'));
+  settings.append(configRow('settings', 'App settings', '', 'Theme, agent activity and updates'));
   content.append(group('cfg-home',
     configHeading('Configuration', total + ' across ' + configCount(companies.size, 'provider')),
     configRow('models', 'Models', '', 'Manage models, effort options and quotas'),
@@ -1207,7 +1211,9 @@ function renderHome(config) {
 }
 
 function renderAppSettings(config) {
-  const settings = group('cfg-settings');
+  const theme = segmentedControl('Theme', [['plum', 'Plum', 'theme-plum'], ['blue', 'Classic Blue', 'theme-blue']],
+    config.theme || 'plum', value => save([{ op: 'set_theme', theme: value }]));
+  const settings = group('cfg-settings', group('card-line theme-picker', el('h3', '', 'Theme'), theme));
   if (typeof config.live_card === 'boolean') {
     settings.append(cardPicker(config, card => save([{ op: 'set_card_style', card }])));
   }
@@ -2012,6 +2018,7 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
     header.hidden = content.dataset.detail === 'true';
     if (content.dataset.scene && !header.hidden) header.dataset.scene = content.dataset.scene;
     else delete header.dataset.scene;
+    fitUsageHeadline();
     if (editPage()) showIssue();
     if (saving || (view === 'config' && at.created)) lockEditor();
     else if (focus) {
@@ -2039,6 +2046,7 @@ function fieldActive() {
 
 function accept(data) {
   snapshot = { ...data, config: editorConfig(data?.config) };
+  applyTheme(snapshot.config?.theme);
   syncClock(snapshot.status?.now);
   // Leave native menus, a held button and in-progress text intact across periodic
   // readings. Defer other changes until the active control is finished.
@@ -2192,6 +2200,22 @@ function showSwarm(id) {
   if (id == null) return openConnectedApps();
   if (snapshot?.swarm?.swarms?.some(s => s.id === id)) openSwarm(id);
 }
+
+// A full reset date or a longer status must share one line with live output.
+// Measure the actual typeface once per render, independently of the token count.
+function fitUsageHeadline() {
+  const box = $('.usage-hero.interactive .usage-headline');
+  if (!box) return;
+  const title = box.querySelector('strong');
+  title.style.removeProperty('font-size');
+  const room = box.clientWidth - 8;
+  const width = title.offsetWidth;
+  if (room > 0 && width > room) {
+    const size = parseFloat(getComputedStyle(title).fontSize);
+    title.style.fontSize = Math.floor(size * room / width) + 'px';
+  }
+}
+window.addEventListener('resize', fitUsageHeadline);
 
 // Measure unconstrained content even when the host clips the window to the screen.
 function resize() {

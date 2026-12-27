@@ -12,6 +12,40 @@ from playwright.sync_api import expect, sync_playwright
 pictures = runpy.run_path(str(Path(__file__).with_name("readme-pictures.py")))
 
 
+def check_first_reading(context, snapshot):
+    snapshot["status"]["providers"] = []
+    snapshot["swarm"].update(swarms=[], clis=[dict(cli="codex", state="needs_you", changes=[], notes=[])])
+    page = pictures["page_for"](context, "index.html", {"snapshot": snapshot})
+    hero = page.locator(".usage-hero")
+    expect(hero).to_contain_text("No readings yet")
+    expect(hero.locator(".output-toggle")).to_be_hidden()
+    expect(page.get_by_role("button", name="Refresh usage", exact=True).last).to_be_visible()
+
+    def fits():
+        assert hero.evaluate("""node => {
+            const rect = selector => node.querySelector(selector).getBoundingClientRect();
+            const title = rect('.usage-headline strong');
+            const rate = rect('.output-readout');
+            const subtitle = rect('p');
+            return title.height <= 44 && (!rate.width || title.right < rate.left)
+                && title.bottom <= subtitle.top && subtitle.bottom <= node.getBoundingClientRect().top + 90;
+        }""")
+
+    fits()
+    # Local token counts may arrive before the first provider quota reading.
+    page.evaluate("""() => {
+        bridge.core.invoke = async name => name === 'live_output'
+            ? {codex: 120000, per_hour: 245660, targets: {codex: 245000}} : null;
+        popupShown();
+    }""")
+    expect(hero.locator(".output-rate")).to_have_text("245,660")
+    fits()
+    page.set_viewport_size({"width": 360, "height": 900})
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => resolve()))")
+    fits()
+    page.close()
+
+
 def check(context, snapshot):
     status = snapshot["status"]
     status["now"] = "2026-12-26T09:33:00Z"
@@ -121,5 +155,7 @@ if __name__ == "__main__":
             context = browser.new_context(viewport={"width": 408, "height": 900}, color_scheme=theme,
                                           timezone_id="Europe/Bratislava", reduced_motion="reduce")
             check(context, pictures["popup"](config))
+            for palette in ("plum", "blue"):
+                check_first_reading(context, pictures["popup"](dict(config, theme=palette)))
             context.close()
         browser.close()

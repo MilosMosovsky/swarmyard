@@ -42,10 +42,12 @@ type Size = (f64, f64);
 pub struct Snapshot {
     #[serde(flatten)]
     live: Live,
+    theme: swarmyard::config::AppTheme,
     card: CardPreferences,
 }
 
 pub struct LiveState {
+    pub theme: swarmyard::config::AppTheme,
     card: CardPreferences,
     /// Screen point at the centre of the dock. Never overwrites the free bubble position.
     dock: Option<(f64, f64)>,
@@ -69,12 +71,14 @@ impl LiveState {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             live: self.now.clone(),
+            theme: self.theme,
             card: self.card,
         }
     }
 
     pub fn new() -> Self {
         Self {
+            theme: Default::default(),
             card: swarmyard::config::AppConfig::default().card(),
             dock: read_corner(&dock_file()),
             now: nothing(),

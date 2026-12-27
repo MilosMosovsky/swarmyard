@@ -1900,6 +1900,33 @@ fn an_older_form_waits_until_old_sessions_ended() {
 }
 
 #[test]
+fn existing_installs_open_in_plum_and_can_keep_classic_blue() {
+    use crate::config::AppTheme;
+    for text in [
+        BLOCK.to_string(),
+        format!("{BLOCK}app:\n  live_card: false # quiet\n  auto_update: false\n"),
+    ] {
+        let f = fixture(&text);
+        let before = f.cfg().app;
+        assert_eq!(before.theme, AppTheme::Plum);
+        assert_eq!(f.text(), text);
+        f.edit(r#"{"op":"set_theme","theme":"blue"}"#).unwrap();
+        let mut blue = f.cfg().app;
+        assert_eq!(blue.theme, AppTheme::Blue);
+        blue.theme = AppTheme::Plum;
+        assert_eq!(blue, before);
+        undo(&f.path).unwrap();
+        assert_eq!(f.text(), text);
+        f.edit(r#"{"op":"set_theme","theme":"blue"}"#).unwrap();
+        f.edit(r#"{"op":"apply_profile","profile":"power"}"#)
+            .unwrap();
+        assert_eq!(f.cfg().app.theme, AppTheme::Blue);
+        f.edit(r#"{"op":"set_theme","theme":"plum"}"#).unwrap();
+        assert_eq!(f.cfg().app.theme, AppTheme::Plum);
+    }
+}
+
+#[test]
 fn dock_preferences_preserve_the_old_switch_and_undo_together() {
     use crate::config::{CardPreferences, CardStyle};
     let text = format!("{BLOCK}app:\n  live_card: false # quiet\n  auto_update: false\n");

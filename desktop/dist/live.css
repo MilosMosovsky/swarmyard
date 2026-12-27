@@ -98,9 +98,9 @@
 .live .work + .work { border-top: 1px solid var(--hairline); }
 .live .name { padding-block: 8px; line-height: 18px; font-size: 15px; font-weight: 600; }
 .live .agent { min-height: 51px; gap: 12px; margin-block: 4px; padding-block: 7px; }
-.live .done.good { --tone: #117653; }
+.live .done.good { --tone: var(--success, #117653); }
 @media (prefers-color-scheme: dark) {
-  .live .done.good { --tone: #83dcc2; }
+  .live .done.good { --tone: var(--success, #83dcc2); }
 }
 .live .state { flex: none; color: var(--tone); font-size: 12px; font-weight: 550; text-align: right; line-height: 20px; }
 .live .state .timed { display: block; margin-top: 3px; color: var(--secondary); font-weight: 400; line-height: 17px; }

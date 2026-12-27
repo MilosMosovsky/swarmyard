@@ -269,3 +269,16 @@ main:has(.config-head) { scroll-padding-top: 66px; }
 .cfg-history .level { width: auto; min-height: 32px; }
 .cfg-history .level-value { padding: 0 8px; gap: 16px; color: var(--secondary); font-size: 13px; }
 .cfg-history .description { padding-top: 6px; }
+
+.theme-picker { padding-bottom: 10px; border-bottom: 1px solid var(--hairline); }
+.theme-picker h3 { margin: 0; }
+.theme-picker button { padding-inline: 12px; gap: 7px; }
+.theme-picker button::before {
+  content: '';
+  border-radius: 50%;
+  width: 10px;
+  height: 10px;
+  background: var(--swatch-plum);
+}
+.theme-picker [data-key="theme-blue"]::before { background: var(--swatch-blue); }
+.theme-picker [aria-pressed="true"] { font-weight: 600; }

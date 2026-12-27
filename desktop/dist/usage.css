@@ -1,27 +1,8 @@
 .usage-page, .usage-dialog {
-  --usage-blue: #395bd4;
-  --usage-orange: #dd691d;
-  --usage-alert: #ba3308;
-  --usage-text: #384964;
-  --usage-hero: #172a4c;
-  --usage-track: #e4e9f2;
-  --usage-soft: #f0f3fa;
   font-size: 12px;
   line-height: 17px;
   color: var(--ink);
   letter-spacing: -.08px;
-}
-
-@media (prefers-color-scheme: dark) {
-  .usage-page, .usage-dialog {
-    --usage-blue: #90b8ff;
-    --usage-orange: #ff9959;
-    --usage-alert: #ff9876;
-    --usage-text: #ccd6e6;
-    --usage-hero: #f2f5ff;
-    --usage-track: #303848;
-    --usage-soft: #1e2534;
-  }
 }
 
 .usage-page :is(h2, strong), .usage-dialog :is(h2, strong) {
@@ -71,6 +52,7 @@
 
 .usage-hero.interactive { position: relative; }
 .usage-hero.interactive :is(h2, .usage-headline) { max-width: calc(100% - 128px); }
+.usage-hero.interactive .usage-headline strong { flex: none; white-space: nowrap; }
 .usage-hero .output-toggle {
   position: absolute;
   inset: 0 -12px;
@@ -127,9 +109,9 @@
 }
 .output-units svg:last-child { width: 11px; }
 .output-toggle[aria-expanded=true] .output-units svg:last-child { transform: rotate(180deg); }
-.output-toggle.flowing .output-units svg:first-child { color: var(--usage-blue); }
+.output-toggle.flowing .output-units svg:first-child { color: var(--usage-accent); }
 .output-toggle:hover .output-readout { background: color-mix(in srgb, var(--surface) 28%, transparent); }
-.output-toggle:hover .output-units svg:last-child { color: var(--usage-blue); }
+.output-toggle:hover .output-units svg:last-child { color: var(--usage-accent); }
 .live-output { padding-block: 12px; color: var(--secondary); }
 .live-output strong { color: var(--ink); }
 .output-totals { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 16px; justify-content: space-between; }
@@ -314,7 +296,7 @@
   width: 67%;
   min-height: 1px;
   border-radius: 3px;
-  background: linear-gradient(to top, var(--usage-blue) var(--below, 100%), var(--usage-orange) var(--below, 100%));
+  background: linear-gradient(to top, var(--usage-accent) var(--below, 100%), var(--usage-orange) var(--below, 100%));
 }
 .usage-page .usage-axis, .usage-page .usage-legend {
   display: flex;
