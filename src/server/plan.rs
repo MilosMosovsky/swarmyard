@@ -659,6 +659,7 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                     .models
                     .iter()
                     .filter(|(_, m)| m.provider == name && m.model_use == config::ModelUse::Tasks)
+                    .filter(|(id, _)| pace::select::unread_backup(&as_p, &cfg, id).is_none())
                     .map(|(id, _)| pace::select::priority_hold(&as_p, &cfg, id))
                     .min();
                 match hold {
@@ -989,6 +990,30 @@ mod tests {
             show(&cfg, reading).priority_state,
             Some(PriorityState::Active)
         );
+    }
+
+    #[test]
+    fn priority_pauses_when_backup_quota_is_unreadable() {
+        let (_support, cfg) = crate::providers::test_support::added(config::DEFAULT_YAML, "grok");
+        let cfg = crate::priority::applied(&cfg, "grok");
+        let now = Timestamp::now();
+        let show = |readings| {
+            status(&test_deps(cfg.clone(), now, readings, None))
+                .unwrap()
+                .priority_state
+        };
+        let good = week_reading("grok", QUOTA_WEEKLY, 20.0, 3.0, now);
+        let mut failed = good.clone();
+        failed.status = ReadingStatus::Failed;
+        failed.err = "reader unavailable".into();
+        failed.windows.clear();
+        assert_eq!(show(vec![]), Some(PriorityState::Unavailable));
+        let missing = week_reading("grok", "monthly", 20.0, 3.0, now);
+        assert_eq!(show(vec![missing]), Some(PriorityState::Unavailable));
+        let spent = week_reading("grok", QUOTA_WEEKLY, 100.0, 3.0, now);
+        assert_eq!(show(vec![spent]), Some(PriorityState::Spent));
+        assert_eq!(show(vec![good.clone()]), Some(PriorityState::Active));
+        assert_eq!(show(vec![good, failed]), Some(PriorityState::Unavailable));
     }
 
     #[test]

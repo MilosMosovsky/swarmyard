@@ -1,6 +1,4 @@
-//! Setup and the live card share the same list of choices and the same write.
-//! Only tools shown with a checkbox can get an answer. In particular, finding
-//! a tool before its runner ships does not count as declining it.
+//! Setup and the live card share provider choices and save them here.
 
 use crate::swarm_view;
 use jiff::Timestamp;
@@ -46,7 +44,16 @@ fn key(name: &str) -> String {
 }
 
 pub fn found(cfg: &Config, readings: &BTreeMap<String, Reading>, store: &Store) -> Vec<Found> {
+    scan(cfg, readings, store).0
+}
+
+fn scan(
+    cfg: &Config,
+    readings: &BTreeMap<String, Reading>,
+    store: &Store,
+) -> (Vec<Found>, Vec<Reading>) {
     let mut tools = detect::tools(readings);
+    let mut fresh = Vec::new();
     // Scheduled collections only read enabled providers. Before offering a
     // newly installed backup, ask its reader for sign-in and quota as well.
     let mut unadded = tools
@@ -58,21 +65,22 @@ pub fn found(cfg: &Config, readings: &BTreeMap<String, Reading>, store: &Store) 
         })
         .peekable();
     if unadded.peek().is_some() {
-        // The setup commands can themselves run in Tauri's async runtime.
-        // Wait for the readers on a separate thread, never inside that runtime.
+        // Tauri may already be running an async command on this thread.
         std::thread::scope(|scope| {
-            scope.spawn(move || {
+            scope.spawn(|| {
                 let env = swarmyard::cli::CliEnv::new_default();
                 for tool in unadded {
                     if let Some(reader) = env.readers.get(tool.provider) {
                         reader.configure(cfg);
-                        tool.update_reading(&tauri::async_runtime::block_on(reader.read()));
+                        let reading = tauri::async_runtime::block_on(reader.read());
+                        tool.update_reading(&reading);
+                        fresh.push(reading);
                     }
                 }
             });
         });
     }
-    describe(cfg, &tools, store)
+    (describe(cfg, &tools, store), fresh)
 }
 
 fn describe(cfg: &Config, tools: &[Tool], store: &Store) -> Vec<Found> {
@@ -146,12 +154,13 @@ pub fn apply(choices: &Choices) -> Result<(), String> {
     let readings = store
         .view(|tx| tx.latest_readings())
         .map_err(|e| e.to_string())?;
-    let tools = found(&cfg, &readings, &store);
+    let (tools, fresh) = scan(&cfg, &readings, &store);
     apply_in(
         &cfg,
         &tools,
         choices,
         &store,
+        &fresh,
         |provider| {
             let binary = swarm_view::command_for_setup()?;
             ensure_support(&binary, provider, swarm_view::update_command_at)
@@ -165,6 +174,7 @@ fn apply_in(
     tools: &[Found],
     choices: &Choices,
     store: &Store,
+    fresh: &[Reading],
     ensure: impl Fn(&str) -> Result<(), String>,
     save: impl Fn(&ConfigEdit) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -172,7 +182,7 @@ fn apply_in(
     for (name, &on) in choices {
         if !tools.iter().any(|t| t.offers(name)) {
             return Err(format!(
-                "The status of {name} has changed. Check your providers again."
+                "{name} is no longer available. Check your providers again."
             ));
         }
         if on == cfg.enabled(name) {
@@ -188,14 +198,18 @@ fn apply_in(
             });
         }
     }
-    // Check *all* additions before the first write, including a main switch
-    // and the setup profile. A Homebrew upgrade may need the user's help.
+    // A Homebrew upgrade can block setup. Check all additions before writing.
     for edit in &edits {
         if let ConfigEdit::AddProvider { provider } = edit {
             ensure(provider)?;
         }
     }
     for edit in &edits {
+        if let ConfigEdit::AddProvider { provider } = edit
+            && let Some(reading) = fresh.iter().find(|r| r.provider == *provider)
+        {
+            store.save_reading(reading).map_err(|e| e.to_string())?;
+        }
         save(edit)?;
     }
     for (name, &on) in choices {
@@ -275,6 +289,14 @@ mod tests {
             }
         }
 
+        fn reading() -> Reading {
+            serde_json::from_value(serde_json::json!({
+                "provider":"grok", "status":"ok", "taken_at": Timestamp::now(),
+                "windows":[{"quota":"weekly", "account":"", "used_pct":1, "resets_at":Timestamp::now(),
+                    "length":jiff::SignedDuration::from_hours(168), "read_at":Timestamp::now(), "ok":true, "active":true}]
+            })).unwrap()
+        }
+
         fn tools(&self, supported: bool) -> Vec<Tool> {
             let mut facts = PROVIDERS.to_vec();
             facts
@@ -282,15 +304,10 @@ mod tests {
                 .find(|p| p.name == "grok")
                 .unwrap()
                 .supported = supported;
-            let reading = serde_json::from_value(serde_json::json!({
-                "provider":"grok", "status":"ok", "taken_at": Timestamp::now(),
-                "windows":[{"quota":"weekly", "account":"", "used_pct":1, "resets_at":Timestamp::now(),
-                    "length":jiff::SignedDuration::from_hours(168), "read_at":Timestamp::now(), "ok":true, "active":true}]
-            })).unwrap();
             detect::tools_in(
                 &facts,
                 std::slice::from_ref(&self.dir),
-                &[("grok".into(), reading)].into(),
+                &[("grok".into(), Self::reading())].into(),
                 |_| panic!("no version check"),
             )
         }
@@ -317,6 +334,7 @@ mod tests {
                     &found,
                     &[("grok".into(), true)].into(),
                     &f.store,
+                    &[],
                     |_| panic!("no command"),
                     |_| panic!("no write")
                 )
@@ -346,6 +364,7 @@ mod tests {
                 &f.found(),
                 &[(name.into(), false)].into(),
                 &f.store,
+                &[Fixture::reading()],
                 |_| panic!("nothing to add"),
                 |edit| config_edit::apply(&path, edit),
             )
@@ -357,6 +376,7 @@ mod tests {
             );
         }
         assert_eq!(f.found()[1].checked, Some(false));
+        assert!(f.store.view(|tx| tx.latest_readings()).unwrap().is_empty());
     }
 
     #[test]
@@ -412,6 +432,7 @@ echo '{"tools":[{"provider":"grok","state":"name_only"}]}'"#;
                 &found,
                 &choices,
                 &f.store,
+                &[Fixture::reading()],
                 |name| {
                     ensure_support(&bin, name, |exe| {
                         steps.borrow_mut().push("update");
@@ -432,6 +453,8 @@ echo '{"tools":[{"provider":"grok","state":"name_only"}]}'"#;
             )
             .unwrap();
             assert_eq!(steps.into_inner(), ["update", "add"]);
+            let saved = f.store.view(|tx| tx.latest_readings()).unwrap();
+            assert!(saved["grok"].windows[0].ok);
             assert!(first(&f.cfg, &f.found(), &BTreeSet::new()).is_none());
             ensure_support(&bin, "grok", |_| panic!("already supported")).unwrap();
         }
@@ -449,6 +472,7 @@ echo '{"tools":[{"provider":"grok","state":"name_only"}]}'"#;
                 &f.found(),
                 &choices,
                 &f.store,
+                &[Fixture::reading()],
                 |name| ensure_support(&bin, name, |_| Ok(())),
                 |_| panic!("nothing may be saved"),
             )

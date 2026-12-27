@@ -224,12 +224,12 @@ function providerSections() {
   if (others.length) {
     const extra = section('Also found', group('plans', ...others.map(providerRow)));
     if (others.some(t => t.checked != null && t.state === 'ready')) {
-      extra.append(el('p', 'hint', 'Backups take work when no main provider at that level is within pace.'));
+      extra.append(el('p', 'hint', 'Backups take work when no main provider at that level can stay on pace.'));
     }
     sections.push(extra);
   }
   if (tools.some(t => t.checked != null)) {
-    sections.at(-1).append(el('p', 'hint', 'Finish setup to use the checked providers. Their companies receive prompts and project files for the work they do.'));
+    sections.at(-1).append(el('p', 'hint', 'When you finish setup, the companies behind the checked providers will receive prompts and project files for their tasks.'));
   }
   sections.at(-1).append(button('look-again', 'link', 'Look again', load));
   return sections;
@@ -329,15 +329,18 @@ function profileCard(each) {
   return card;
 }
 
-// The models a job has of its own, whatever its level; undefined when it has none.
-function ownModels(kind) {
+function automaticModels(models) {
   const on = choices();
-  return snapshot.own?.[kind]?.filter(model => on[model.provider]);
+  return models?.filter(model => on[model.provider] &&
+    snapshot.tools.some(t => t.name === model.provider && t.state === 'ready'));
+}
+
+function ownModels(kind) {
+  return automaticModels(snapshot.own?.[kind]);
 }
 
 function levelNames(tier) {
-  const on = choices();
-  return (snapshot.levels?.[tier] || []).filter(model => on[model.provider]).map(model => model.name);
+  return automaticModels(snapshot.levels?.[tier] || []).map(model => model.name);
 }
 
 function nextModels(models) {

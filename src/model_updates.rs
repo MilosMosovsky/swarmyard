@@ -93,7 +93,10 @@ pub(crate) fn shipped() -> &'static Config {
 
 /// A model by its name in the shipped config, or among the providers to add.
 fn described(model: &str) -> &'static ModelConfig {
-    (shipped().models.get(model)).unwrap_or_else(|| &more_providers().models[model])
+    shipped()
+        .models
+        .get(model)
+        .unwrap_or_else(|| &more_providers().models[model])
 }
 
 pub fn all() -> &'static [ModelUpdate] {

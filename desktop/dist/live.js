@@ -273,7 +273,7 @@ function providerQuestion(body, done) {
   const models = offer.models.join(', ');
   const use = offer.state === 'name_only'
     ? 'You can request ' + models + ' by name. Swarmyard can’t read the quota, so it won’t assign work automatically.'
-    : 'Swarmyard will use ' + models + ' as a backup when no main provider at that level is within pace.';
+    : 'Swarmyard will use ' + models + ' when no main provider at that level can stay on pace.';
   body.append(el('p', '', use),
     el('p', '', company + ' will receive prompts and project files for that work.'),
     el('p', '', 'Restart any sessions opened before Swarmyard 0.2.16.'));
@@ -281,7 +281,7 @@ function providerQuestion(body, done) {
 }
 
 function modelQuestion(body, done) {
-  body.append(el('p', '', done ? 'New work uses it from now on. Undo is in Config.' : offer.why));
+  body.append(el('p', '', done ? 'New tasks will use this model. You can undo the change in Config.' : offer.why));
   if (!done) body.append(...replaced(offer.changes));
   return done ? offer.name + ' is in use' : offer.known && !isNews(offer) ? 'Switch to ' + offer.name + '?'
     : offer.company + ' released ' + offer.name;
@@ -311,7 +311,7 @@ function offerSection() {
 
 document.addEventListener('keydown', event => {
   if (event.key === 'Enter' && event.repeat) event.preventDefault();
-  if (event.key === 'Escape' && !event.repeat && content.querySelector('[data-offer]')) closeOffer(false);
+  if (event.key === 'Escape' && !event.repeat && !confirmation.open && content.querySelector('[data-offer]')) closeOffer(false);
 });
 
 function acceptModes(next) {
@@ -894,7 +894,8 @@ async function change(face) {
   content.replaceChildren(next);
   next.classList.remove('measuring');
   if (previous && !changedMode) face.scrollTop = previous.scrollTop;
-  if (position >= 0) {
+  const offerId = node => node?.querySelector('[data-offer]')?.dataset.offer;
+  if (position >= 0 && offerId(previous) === offerId(face)) {
     const buttons = face.querySelectorAll('button');
     const target = buttons[position] || face.querySelector('.primary');
     if (target && !target.disabled) target.focus();
@@ -940,7 +941,7 @@ async function present(face) {
     drawing = false;
     if (focusQuestion) {
       focusQuestion = false;
-      content.querySelector('.notice button:not(:disabled)')?.focus();
+      content.querySelector('[data-offer] button:not(:disabled)')?.focus();
     }
   }
 }

@@ -4,7 +4,7 @@
 
 ### Added
 
-- Mac setup groups installed coding tools under **Main** and **Also found**. Choose which ready providers get work before finishing setup.
+- Mac setup groups installed coding tools under **Main** and **Also found**. Check the providers you want to use.
 - **Config → Providers** and `swarmyard status` show the state of each tool found. Grok, OpenCode, Cursor, Copilot and Kimi are listed as **Found, not supported yet**. Swarmyard doesn’t run them.
 
 ### Compatibility

@@ -66,7 +66,7 @@ pub(crate) fn raise(cfg: &Config, mut cell: Cell) -> Cell {
         .entries
         .iter()
         .filter(|e| by_level && cfg.enabled(&cfg.models[&e.model].provider))
-        // A backup changes nothing about where the star of a main provider counts.
+        // Backups cannot change which level a main provider star applies to.
         .filter(|e| !is_main(provider) || is_main(&cfg.models[&e.model].provider))
         .max_by_key(|e| e.weight)
         .map(|e| e.level.clone());

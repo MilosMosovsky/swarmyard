@@ -87,9 +87,7 @@ impl LiveState {
             on: None,
         }
     }
-}
 
-impl LiveState {
     /// Whether something waits for an answer on the card.
     fn asks(&self) -> bool {
         self.setup.is_some() || self.offer.is_some() || self.modes
@@ -266,6 +264,9 @@ pub fn offer(app: &AppHandle, offer: Option<Offer>) {
         new && offer.is_some()
     };
     let Some(window) = window(app) else { return };
+    if offer.is_none() {
+        let _ = window.set_focusable(false);
+    }
     if let Err(err) = app.emit_to(LABEL, OFFER_EVENT, offer) {
         eprintln!("swarmyard-desktop: send the offer: {err}");
     }
@@ -318,9 +319,9 @@ pub fn withdraw(app: &AppHandle) {
     if let Err(err) = app.emit_to(LABEL, OFFER_EVENT, None::<Offer>) {
         eprintln!("swarmyard-desktop: take the offer away: {err}");
     }
+    let _ = window.set_focusable(false);
     if hide {
         let _ = window.hide();
-        let _ = window.set_focusable(false);
     }
 }
 
@@ -489,9 +490,15 @@ pub fn pointed(app: &AppHandle) -> bool {
     over().unwrap_or(false)
 }
 
+pub fn release_offer_focus(app: &AppHandle) {
+    if let Some(window) = window(app) {
+        let _ = window.set_focusable(false);
+    }
+}
+
 /// Only an explicit keyboard request can take focus from the user's work.
 pub fn focus_offer(app: &AppHandle) {
-    if tray::lock(app).live.offer.is_none() {
+    if !tray::lock(app).can_review_offer() {
         return;
     }
     let Some(window) = window(app) else { return };
@@ -501,6 +508,7 @@ pub fn focus_offer(app: &AppHandle) {
         .and_then(|()| window.set_focus())
         .and_then(|()| window.emit("focus-offer", ()))
     {
+        let _ = window.set_focusable(false);
         eprintln!("swarmyard-desktop: focus the live card: {err}");
     }
 }

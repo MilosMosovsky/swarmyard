@@ -13,11 +13,13 @@ swarmyard config > ~/.config/swarmyard/config.yaml
 
 ## Providers
 
-On the Mac, open **Config → Providers** to see which tools Swarmyard found. The switch controls whether a provider gets work. The percentage keeps part of its weekly quota for you. To see the same tool states in a terminal, run `swarmyard status`.
+Open **Config → Providers** on your Mac to see which tools Swarmyard found. Switch providers on or off and set the percentage of each weekly quota to keep for yourself. Run `swarmyard status` to check tool states in a terminal.
 
 In setup, **Main** lists installed copies of Claude Code, Codex and Antigravity. Ready providers start checked unless you switched them off. Clear a checkbox to leave that provider out, then select **Finish setup**. You can finish without a main provider and choose **Run setup again** after installing one.
 
-If a tool says **Not signed in**, sign in through that tool and refresh usage. **Update needed** means the installed tool is too old. **Also found** lists Grok, OpenCode, Cursor, Copilot and Kimi when installed. They show as **Found, not supported yet**. Swarmyard only looks for their commands. It doesn’t launch them, offer to add them or send them any work.
+If a tool says **Not signed in**, sign in through that tool and refresh usage. **Update needed** means the installed tool is too old.
+
+**Also found** lists Grok, OpenCode, Cursor, Copilot and Kimi as **Found, not supported yet** when installed. Swarmyard checks for their commands without starting them or sending them work.
 
 ## Routing table
 

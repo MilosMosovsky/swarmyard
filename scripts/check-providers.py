@@ -18,6 +18,7 @@ shots = Path(sys.argv[1]) if len(sys.argv) > 1 else None
 ready = dict(state="ready", label="ready", checked=True)
 codex = dict(name="codex", **ready)
 grok = dict(name="grok", **ready)
+name_only = dict(grok, state="name_only", label="works by name only")
 unsupported = dict(name="grok", state="not_supported", label="found, not supported yet", checked=None)
 signed_out = dict(name="grok", state="not_signed_in", label="not signed in", checked=None)
 
@@ -75,7 +76,7 @@ def setup(context, tools, supported):
     else:
         expect(tick).to_be_checked()
         tick.hover()
-        capture(page, "both" if codex in tools else "only")
+        capture(page, "both" if codex in tools else "name-only" if name_only in tools else "only")
         if codex in tools:
             page.get_by_role("checkbox", name="Use Codex").focus()
             page.keyboard.press("Tab")
@@ -85,9 +86,12 @@ def setup(context, tools, supported):
             page.locator("#next").press("Enter")
             page.locator("#back").press("Enter")
             expect(tick).not_to_be_checked()
-    for _ in range(2):
-        page.locator("#next").press("Enter")
-    expect(page.get_by_text("Example backup", exact=True)).to_have_count(int(codex not in tools))
+    expected = int(grok in tools and codex not in tools)
+    page.locator("#next").press("Enter")
+    page.get_by_text("Who does what").click()
+    expect(page.get_by_text("Example backup", exact=True)).to_have_count(expected)
+    page.locator("#next").press("Enter")
+    expect(page.get_by_text("Example backup", exact=True)).to_have_count(expected)
     page.locator("#next").press("Enter")
     page.wait_for_function("sent.some(([name]) => name === 'onboarding_finish')")
     choices = page.evaluate("sent.find(([name]) => name === 'onboarding_finish')[1].providers")
@@ -183,6 +187,35 @@ def offer(context, button):
     page.close()
 
 
+def queued_offer(context):
+    news = dict(kind="model", id="news", name="New model", company="Company", why="Now available.", changes=[])
+    group = pictures["swarm"](config, 1, "running")
+    page = page_for(context, "live.html", {
+        "offer_snapshot": news, "setup_snapshot": dict(fresh=True, clis=[]),
+        "modes_snapshot": dict(notices=[dict(kind="burn_ended", id=1, to="power")]),
+        "live_snapshot": dict(now=pictures["NOW"], groups=[group])}, (436, 600))
+    for heading in ("Connect your coding apps", "Burn has ended"):
+        expect(page.get_by_text(heading)).to_be_visible()
+        page.evaluate("document.activeElement.blur(); listeners['focus-offer']()")
+        page.wait_for_function("!drawing")
+        expect(page.locator(".notice button:focus")).to_have_count(0)
+        page.locator(".notice .close").click()
+    title = page.get_by_text("Company released New model")
+    expect(title).to_be_visible()
+    page.evaluate("listeners['focus-offer']()")
+    expect(page.locator("[data-offer] .close")).to_be_focused()
+    page.get_by_role("button", name="Turn off card").click()
+    expect(page.get_by_role("dialog")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_be_hidden()
+    expect(title).to_be_visible()
+    assert not page.evaluate("sent.some(([name]) => name === 'offer_close')")
+    page.keyboard.press("Escape")
+    expect(title).to_be_hidden()
+    assert page.evaluate("sent.find(([name]) => name === 'offer_close')[1].forGood")
+    page.close()
+
+
 if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome", args=["--allow-file-access-from-files"])
@@ -191,7 +224,9 @@ if __name__ == "__main__":
             setup(context, [codex, unsupported], False)
             setup(context, [codex, grok], True)
             setup(context, [grok], True)
+            setup(context, [name_only], True)
             providers(context)
+            queued_offer(context)
             for button in ("Not now", "No", "Add"):
                 offer(context, button)
             context.close()

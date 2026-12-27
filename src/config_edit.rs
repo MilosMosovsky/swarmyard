@@ -1486,13 +1486,13 @@ fn plan_add_provider(cfg: &Config, provider: &str) -> R<Vec<Plan>> {
     };
     if !known.supported {
         return Err(format!(
-            "This version of Swarmyard cannot run {} yet, so it was not added.",
+            "This version of Swarmyard cannot run {} yet.",
             known.product
         ));
     }
     if !more.providers.contains_key(provider) {
         return Err(format!(
-            "Swarmyard has no list of models to add for {}; add the provider in the config file.",
+            "Swarmyard has no list of models for {}. Add the provider in the config file.",
             known.product
         ));
     }

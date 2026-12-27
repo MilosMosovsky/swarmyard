@@ -28,7 +28,7 @@ pub fn load_status(
     if let Some(p) = db_path {
         env.db_path = p.to_path_buf();
     }
-    load_status_with_env(&env)
+    Ok(load_with_store(&env)?.0)
 }
 
 /// The status and the limit forecasts, read from the same store.
@@ -46,21 +46,10 @@ pub fn load_status_and_history() -> Result<(StatusResult, Vec<crate::provider::R
     Ok((status, history))
 }
 
-/// The status and the coding tools on this computer. Looking at the tools may
-/// start a program and wait for it, so keep it off a thread that draws.
-pub fn load_status_and_tools() -> Result<(StatusResult, Vec<Tool>), CliError> {
-    status_and_tools(&CliEnv::new_default())
-}
-
 fn status_and_tools(env: &CliEnv) -> Result<(StatusResult, Vec<Tool>), CliError> {
     let (status, store) = load_with_store(env)?;
-    // The newest read of each provider, a failed one too: it says who signed out.
     let readings = store.view(|tx| tx.latest_readings())?;
     Ok((status, detect::tools(&readings)))
-}
-
-pub(crate) fn load_status_with_env(env: &CliEnv) -> Result<StatusResult, CliError> {
-    Ok(load_with_store(env)?.0)
 }
 
 fn load_with_store(env: &CliEnv) -> Result<(StatusResult, Store), CliError> {
@@ -122,9 +111,7 @@ struct StatusOutput<'a> {
     tools: &'a [Tool],
 }
 
-/// Check the command used by the coding agents, which may be older than the app.
-/// A pre-detection command has no `tools` field. A listed tool without a runner
-/// is not enough either.
+/// Older commands omit `tools` or list the provider as unsupported.
 pub fn command_supports(binary: &Path, provider: &str) -> Result<bool, String> {
     let mut command = std::process::Command::new(binary);
     command.args(["status", "--json"]);

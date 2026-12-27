@@ -148,42 +148,27 @@ impl ModelState {
 
 fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
     let m = &cfg.models[id];
-    match as_state.providers.get(&m.provider) {
-        Some(ProviderState::Unavailable) => {
-            return ModelState {
-                state: ProviderState::Unavailable,
-                ahead: 0.0,
-                speed: 0.0,
-                depleted: false,
-                reserve_until: None,
-                free_at: None,
-                limit: None,
-                why: as_state
-                    .reasons
-                    .get(&m.provider)
-                    .cloned()
-                    .unwrap_or_default(),
-                basis: String::new(),
-            };
-        }
-        Some(ProviderState::Unknown) | None => {
-            return ModelState {
-                state: ProviderState::Unknown,
-                ahead: 0.0,
-                speed: 0.0,
-                depleted: false,
-                reserve_until: None,
-                free_at: None,
-                limit: None,
-                why: as_state
-                    .reasons
-                    .get(&m.provider)
-                    .cloned()
-                    .unwrap_or_default(),
-                basis: String::new(),
-            };
-        }
-        Some(ProviderState::Fresh | ProviderState::Stale) => {}
+    let state = as_state
+        .providers
+        .get(&m.provider)
+        .copied()
+        .unwrap_or(ProviderState::Unknown);
+    if matches!(state, ProviderState::Unavailable | ProviderState::Unknown) {
+        return ModelState {
+            state,
+            ahead: 0.0,
+            speed: 0.0,
+            depleted: false,
+            reserve_until: None,
+            free_at: None,
+            limit: None,
+            why: as_state
+                .reasons
+                .get(&m.provider)
+                .cloned()
+                .unwrap_or_default(),
+            basis: String::new(),
+        };
     }
 
     let mut st = ModelState {
@@ -195,7 +180,7 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
         free_at: None,
         limit: None,
         why: String::new(),
-        basis: if as_state.providers.get(&m.provider) == Some(&ProviderState::Stale) {
+        basis: if state == ProviderState::Stale {
             as_state
                 .reasons
                 .get(&m.provider)
@@ -218,7 +203,7 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
     }
 
     for quota in &m.quotas {
-        let Some(q) = as_state.quota(&m.provider, quota) else {
+        let Some(q) = as_state.quota(&m.provider, quota).filter(|q| q.known) else {
             return ModelState {
                 state: ProviderState::Unknown,
                 ahead: 0.0,
@@ -231,19 +216,6 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
                 basis: String::new(),
             };
         };
-        if !q.known {
-            return ModelState {
-                state: ProviderState::Unknown,
-                ahead: 0.0,
-                speed: 0.0,
-                depleted: false,
-                reserve_until: None,
-                free_at: None,
-                limit: None,
-                why: format!("no {quota} reading"),
-                basis: String::new(),
-            };
-        }
         st.ahead = st.ahead.max(q.ahead);
         st.speed = st.speed.min(q.speed);
         if q.spent() {
@@ -289,19 +261,24 @@ pub(crate) fn priority_hold(state: &Assessment, cfg: &Config, id: &str) -> Optio
     st.limit.or(st.reserve_until)
 }
 
-/// Why a backup provider gets no automatic work: how much is left of its quota
-/// cannot be read now. An older reading is not enough, as it is for a main one.
 pub(crate) fn unread_backup(state: &Assessment, cfg: &Config, id: &str) -> Option<String> {
     let provider = &cfg.models[id].provider;
     if is_main(provider) {
         return None;
     }
-    let st = eval_model(state, cfg, id);
-    let old = state.providers.get(provider) == Some(&ProviderState::Stale);
-    if st.limit.is_some() || st.state != ProviderState::Unknown && !old {
+    unread_reason(state, provider, &eval_model(state, cfg, id))
+}
+
+fn unread_reason(state: &Assessment, provider: &str, st: &ModelState) -> Option<String> {
+    let stale = state.providers.get(provider) == Some(&ProviderState::Stale);
+    if st.limit.is_some() || st.state != ProviderState::Unknown && !stale {
         return None;
     }
-    let why = if st.why.is_empty() { st.basis } else { st.why };
+    let why = if st.why.is_empty() {
+        &st.basis
+    } else {
+        &st.why
+    };
     let name = product_name(provider);
     Some(format!(
         "{name} gets work only when the user asks for it by name, because its usage cannot be read ({why})"
@@ -477,8 +454,11 @@ fn pick(
     };
 
     for e in &cell.entries {
+        let st = eval_model(as_state, cfg, &e.model);
+        let provider = &cfg.models[&e.model].provider;
         if cell.source != CellSource::Named
-            && let Some(why) = unread_backup(as_state, cfg, &e.model)
+            && !is_main(provider)
+            && let Some(why) = unread_reason(as_state, provider, &st)
         {
             if noted.insert(why.clone()) {
                 notes.push(why);
@@ -486,8 +466,6 @@ fn pick(
             unread = true;
             continue;
         }
-        let st = eval_model(as_state, cfg, &e.model);
-        let provider = &cfg.models[&e.model].provider;
         if priority == Some(provider.as_str()) && st.reserve_until.is_some() {
             let reason = format!("only the reserve is left for {provider}");
             if noted.insert(reason.clone()) {
@@ -558,7 +536,7 @@ fn pick(
             why: notes.join("; "),
         });
     }
-    // Never the first listed when that could be a backup nobody asked for.
+    // The first-listed fallback is only safe for main providers.
     if avail.is_empty() && (unread || !is_main(&cfg.models[&cell.entries[0].model].provider)) {
         return Err(PaceError::NoneLeft {
             cell: cell.key.clone(),
@@ -622,7 +600,7 @@ fn pick(
         }
     }
 
-    // The user's own list has no main models and backups, only its order.
+    // Pinned lists keep their own order.
     let main = |e: &&Entry| is_main(&cfg.models[&e.model].provider);
     if cell.source == CellSource::Levels && known.iter().any(main) {
         known.retain(main);
@@ -2047,7 +2025,7 @@ kinds: {review: frontier}
         let pins = cfg.cells.get_mut("docs").unwrap();
         pins.insert("default".into(), vec![pin(GROK, 50), pin("sol", 20)]);
         assert_eq!(one(&use_of(&cfg, 10.0, Some(10.0)), "docs").model, GROK);
-        // R10 holds there too: a list in the settings is not a request by name.
+        // A pinned list is still automatic.
         assert_eq!(one(&use_of(&cfg, 10.0, None), "docs").model, "sol");
     }
 

@@ -1,5 +1,4 @@
-//! One live card for new providers and model releases. After each answer
-//! take a fresh look at the user's tools, settings and remaining updates.
+//! Show one provider or model offer at a time.
 
 use crate::{config_view, live, provider_offer, tray};
 use jiff::Timestamp;
@@ -13,7 +12,6 @@ use swarmyard::model_updates::{self, Offer};
 use swarmyard::store::{Store, StoreError, default_db_path};
 use tauri::AppHandle;
 
-/// One slot in the live window, shared by new providers and model updates.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Card {
@@ -30,7 +28,7 @@ impl Card {
     }
 }
 
-/// Closed without an answer: asked again when the app starts the next time.
+/// Offers deferred until the next launch.
 static LATER: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// The periodic look also finds tools installed while the app was open.
@@ -176,7 +174,10 @@ fn answered(app: &AppHandle, id: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id.to_string());
-    let _ = tray::lock(app).live.offer.take_if(|o| o.id() == id);
+    let removed = tray::lock(app).live.offer.take_if(|o| o.id() == id);
+    if removed.is_some() {
+        tray::on_main(app, live::release_offer_focus);
+    }
     look(app);
 }
 

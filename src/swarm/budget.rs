@@ -166,10 +166,8 @@ impl Budget<'_> {
             .filter(|e| cfg.models[&e.model].provider == provider)
             .find_map(|e| pace::select::unread_backup(self.state, cfg, &e.model));
         let named = cell.as_ref().is_ok_and(|c| c.source == CellSource::Named);
-        if let Some(why) = &unread
-            && !named
-        {
-            return Standing::Unread(why.clone());
+        if !named && let Some(why) = unread {
+            return Standing::Unread(why);
         }
         if Cli::from_provider(provider).is_none() || step.edits && !can_edit(provider) {
             return Standing::Out(format!("{name} is not used for this step"));
@@ -177,8 +175,7 @@ impl Budget<'_> {
         self.by_use(step, provider, cell.as_ref().ok(), unread.is_some())
     }
 
-    /// What its quota allows a provider that can run the step. `unread` is a backup
-    /// that the user named: nobody knows what is left, so only the share counts.
+    /// A named backup without a reading still counts against the swarm's share.
     fn by_use(
         &self,
         step: &PlanStepSpec,

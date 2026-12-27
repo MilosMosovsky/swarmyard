@@ -193,6 +193,10 @@ pub struct Tray {
 }
 
 impl Tray {
+    pub fn can_review_offer(&self) -> bool {
+        self.live.offer.is_some() && self.live.setup.is_none() && self.notices.is_empty()
+    }
+
     pub fn output_windows(&self) -> crate::output::Windows {
         self.reading.output_windows.clone()
     }
@@ -228,7 +232,7 @@ impl Tray {
             forecasts: self.reading.forecasts.clone(),
             config: self.reading.config.clone(),
             tools: self.tools.clone(),
-            has_offer: self.live.offer.is_some(),
+            has_offer: self.can_review_offer(),
             swarm: SwarmSnapshot {
                 clis: self.cli_check.clis.clone(),
                 ultracode: self.cli_check.ultracode.clone(),

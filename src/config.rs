@@ -974,7 +974,7 @@ pub fn split_agy_effort_suffix(cli_model_id: &str) -> Option<(&str, &'static str
 
 /// What the shipped config says about a CLI model.
 fn builtin_model(provider: &str, cli_model_id: &str) -> Option<&'static RawModelConfig> {
-    // Not a `Config`: that is made with this.
+    // Config construction itself needs these defaults.
     static BUILTIN: std::sync::OnceLock<[RawConfig; 2]> = std::sync::OnceLock::new();
     BUILTIN
         .get_or_init(|| {
@@ -1381,10 +1381,10 @@ impl Config {
             let why = if is_outdated() {
                 "Swarmyard was updated after this session started: restart the session, or reconnect the swarmyard MCP server in it"
             } else {
-                "They are from a newer version, then `swarmyard update` helps, or misspelled"
+                "Check the spelling or run `swarmyard update` if the file came from a newer version"
             };
             notes.push(format!(
-                "The config file has settings this version of Swarmyard does not know, and it works without them: {fields}. {why}. Do not edit the file unless the user asks."
+                "Swarmyard skipped these unknown settings: {fields}. {why}. Do not edit the file unless the user asks."
             ));
         }
         (!notes.is_empty()).then(|| notes.join(" "))
@@ -1398,14 +1398,10 @@ impl Config {
             "cheapest" => return ModelChoice::Cheapest,
             _ => {}
         }
-        if let Some((id, m)) = self.model_called(asked) {
-            // The only model of an added provider may be called like the provider.
-            let means_provider = !providers::is_main(&m.provider)
-                && m.provider == word
-                && !self.models.contains_key(asked);
-            if !means_provider {
-                return ModelChoice::Model(id.clone());
-            }
+        if let Some((id, _)) = self.model_called(asked)
+            && !self.names_provider(id, &word)
+        {
+            return ModelChoice::Model(id.clone());
         }
         let provider = self
             .providers
@@ -1486,6 +1482,11 @@ impl Config {
         })
     }
 
+    // A backup may have a single model whose family name is the provider's name.
+    fn names_provider(&self, id: &str, word: &str) -> bool {
+        word != id && word == self.models[id].provider && !providers::is_main(word)
+    }
+
     /// The models that a message of the user names: by name, by ID, or by a word that
     /// only one model has, also with an ending.
     pub fn models_named_in(&self, message: &str) -> Vec<String> {
@@ -1500,9 +1501,16 @@ impl Config {
         };
         let says = |id: &str, names: &[Vec<String>; 3]| {
             names.iter().any(|name| {
-                !name.is_empty() && said.windows(name.len()).any(|part| part == name.as_slice())
+                !name.is_empty()
+                    && !(name.len() == 1 && self.names_provider(id, &name[0]))
+                    && said.windows(name.len()).any(|part| part == name.as_slice())
             }) || (names.iter().flatten())
-                .filter(|w| w.len() >= 3 && w.chars().all(char::is_alphabetic) && only_in(id, w))
+                .filter(|w| {
+                    w.len() >= 3
+                        && w.chars().all(char::is_alphabetic)
+                        && !self.names_provider(id, w)
+                        && only_in(id, w)
+                })
                 .any(|w| {
                     said.iter().any(|s| {
                         s == w
@@ -2632,10 +2640,9 @@ pub fn origin_provider(origin: &str) -> Option<&'static str> {
 pub const DEFAULT_YAML: &str = include_str!("../config/default.yaml");
 
 /// The models of the providers that a user can add (`config/more-providers.yaml`).
-pub(crate) const MORE_PROVIDERS_YAML: &str = include_str!("../config/more-providers.yaml");
+const MORE_PROVIDERS_YAML: &str = include_str!("../config/more-providers.yaml");
 
-/// The same as a config. All its providers count as supported here, because this only
-/// describes them: whether one may be added is a question to `providers`.
+/// Read every catalog entry. The provider registry controls which ones can be added.
 pub fn more_providers() -> &'static Config {
     static MORE: std::sync::LazyLock<Config> = std::sync::LazyLock::new(|| {
         let facts: Vec<Provider> = (PROVIDERS.iter())
@@ -4390,6 +4397,10 @@ kinds: {docs: light}
     fn the_name_of_an_added_provider_means_the_provider() {
         let (_grok, cfg) = crate::providers::test_support::added(DEFAULT_YAML, "grok");
         for name in ["grok", "Grok", "xai"] {
+            assert!(
+                cfg.models_named_in(&format!("Ask {name} to review this"))
+                    .is_empty()
+            );
             assert_eq!(
                 cfg.model_choice(name),
                 ModelChoice::Provider("grok".into()),
@@ -4397,6 +4408,7 @@ kinds: {docs: light}
             );
         }
         for name in ["grok-4-7", "grok-4.7", "Grok 4.7"] {
+            assert_eq!(cfg.models_named_in(&format!("Use {name}")), ["grok-4-7"]);
             assert_eq!(
                 cfg.model_choice(name),
                 ModelChoice::Model("grok-4-7".into())

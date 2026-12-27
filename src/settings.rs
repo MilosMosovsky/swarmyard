@@ -326,7 +326,7 @@ pub const CHANGES: &[ChangeKind] = &[
     },
     ChangeKind {
         op: "add_provider",
-        does: "Add a further provider that Swarmyard supports, with its models. It gets work when the main providers (claude, codex, antigravity) are ahead of pace or not available. Its company then receives prompts and project files.",
+        does: "Add a supported backup provider and its models. When the main providers are ahead of pace or unavailable, the backup can take work. Its company receives prompts and project files for those tasks.",
         example: r#"{"op":"add_provider","provider":"grok"}"#,
     },
     ChangeKind {

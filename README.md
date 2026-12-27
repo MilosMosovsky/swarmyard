@@ -84,7 +84,7 @@ Use **Task assignments** to give a kind of work its own list. You can also ask i
 
 Every change can be undone, and it all lives in one commented YAML file.
 
-One provider is enough. In setup, **Main** lists the coding apps Swarmyard found. Leave the ones you want checked and choose **Finish setup**. Work sent to Claude Code goes to Anthropic, Codex to OpenAI and Antigravity to Google.
+One provider is enough. In setup, check the apps you want under **Main** and choose **Finish setup**. Work sent to Claude Code goes to Anthropic, Codex to OpenAI and Antigravity to Google.
 
 **Also found** lists other tools on your Mac. Grok (xAI), OpenCode, Cursor, Copilot and Kimi show as **Found, not supported yet**. Swarmyard doesn’t start them or send them work. Check **Config → Providers** or run `swarmyard status` to see each tool’s state.
 

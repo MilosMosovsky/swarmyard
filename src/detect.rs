@@ -1,9 +1,5 @@
-//! Which coding tools are on this computer, and whether each one can be used.
-//!
-//! A tool is looked up like any other command (see [`crate::installed`]). Only a
-//! supported tool is ever started, and only to ask for its version when
-//! Swarmyard needs a minimum one. Whether it is signed in comes from its usage
-//! reading; no sign-in file is read.
+//! Find installed coding tools. Only supported tools with a minimum version
+//! need to run. Sign-in status comes from usage readings.
 
 use crate::installed::{find_command, path_dirs};
 use crate::provider::{Reading, ReadingStatus};
@@ -17,7 +13,6 @@ use std::time::Duration;
 /// A usage reader puts these words in [`Reading::err`] when its tool has no
 /// account.
 pub const NOT_SIGNED_IN: &str = "not signed in";
-/// How Codex itself says it.
 const CODEX_SIGNED_OUT: &str = "codex account authentication required";
 
 const VERSION_LIMIT: Duration = Duration::from_secs(5);
@@ -30,12 +25,10 @@ pub enum State {
     NameOnly,
     NotSignedIn,
     UpdateNeeded,
-    /// Found, and Swarmyard cannot run it yet.
     NotSupported,
 }
 
 impl State {
-    /// What people read.
     pub fn label(self) -> &'static str {
         match self {
             Self::Ready => "ready",
@@ -47,7 +40,6 @@ impl State {
     }
 }
 
-/// A tool that was found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Tool {
     pub provider: &'static str,
@@ -72,15 +64,11 @@ impl Tool {
     }
 }
 
-/// The tools on this computer, in the order of the provider list.
-///
-/// `readings` holds the latest usage reading of each provider. It may start a
-/// program and wait for it, so keep it off a thread that draws.
+/// Returns tools in catalog order. Version checks can block the calling thread.
 pub fn tools(readings: &BTreeMap<String, Reading>) -> Vec<Tool> {
     tools_in(PROVIDERS, &path_dirs(), readings, version_of)
 }
 
-/// [`tools`] with the provider facts, the folders and the version lookup given.
 pub fn tools_in(
     providers: &[Provider],
     dirs: &[PathBuf],
@@ -111,11 +99,9 @@ fn state_of(
     reading: Option<&Reading>,
     version: &impl Fn(&Path) -> Option<String>,
 ) -> State {
-    // Before anything else: a tool without support is never started.
     if !provider.supported {
         return State::NotSupported;
     }
-    // A version that cannot be told is not called old.
     let old = provider.min_version.is_some_and(|min| {
         let found = version(path).and_then(|text| parse_version(&text));
         found
@@ -133,7 +119,6 @@ fn account(rank: Rank, reading: Option<&Reading>) -> State {
     if reading.is_some_and(signed_out) {
         State::NotSignedIn
     } else if rank == Rank::Backup && !reading.is_some_and(measured) {
-        // The router gives a main provider work without a reading, a backup none.
         State::NameOnly
     } else {
         State::Ready
@@ -155,10 +140,11 @@ fn signed_out(reading: &Reading) -> bool {
 }
 
 fn measured(reading: &Reading) -> bool {
-    reading.status == ReadingStatus::Ok && reading.windows.iter().any(|w| w.ok)
+    reading.status == ReadingStatus::Ok
+        && reading.newer_err.is_empty()
+        && reading.windows.iter().any(|w| w.ok)
 }
 
-/// What the program answers to `--version`.
 fn version_of(path: &Path) -> Option<String> {
     let mut command = Command::new(path);
     command.arg("--version");
@@ -331,6 +317,8 @@ mod tests {
 
         // Signed out after a good read: the store keeps the old numbers.
         let mut later = reading(Ok, "", true);
+        later.newer_err = "managed by your team".into();
+        assert_eq!(look(Some(later.clone())), State::NameOnly);
         later.newer_err = NOT_SIGNED_IN.into();
         assert_eq!(look(Some(later)), State::NotSignedIn);
         // Some other account of a measured reading does not sign the tool out.
