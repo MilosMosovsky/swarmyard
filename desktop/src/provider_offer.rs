@@ -43,7 +43,12 @@ fn key(name: &str) -> String {
     format!("provider:{name}")
 }
 
+// The tray polls every minute. Only collect and explicit setup may query usage.
 pub fn found(cfg: &Config, readings: &BTreeMap<String, Reading>, store: &Store) -> Vec<Found> {
+    describe(cfg, &detect::tools(readings), store)
+}
+
+pub fn setup(cfg: &Config, readings: &BTreeMap<String, Reading>, store: &Store) -> Vec<Found> {
     scan(cfg, readings, store).0
 }
 
@@ -52,40 +57,64 @@ fn scan(
     readings: &BTreeMap<String, Reading>,
     store: &Store,
 ) -> (Vec<Found>, Vec<Reading>) {
+    // When monitoring is off, keep the setup check in memory until Add or Finish.
+    static CHECKS: std::sync::Mutex<BTreeMap<String, Reading>> =
+        std::sync::Mutex::new(BTreeMap::new());
     let mut tools = detect::tools(readings);
     let mut fresh = Vec::new();
-    // Reuse a recent monitor reading. Otherwise verify sign-in before
-    // offering an unconfigured backup, including when monitoring is off.
-    let mut unadded = tools
-        .iter_mut()
-        .filter(|t| {
-            t.rank == Rank::Backup
-                && !cfg.providers.contains_key(t.provider)
-                && !readings.get(t.provider).is_some_and(|r| {
-                    r.newer_err.is_empty()
-                        && Timestamp::now().duration_since(r.taken_at)
-                            < jiff::SignedDuration::from_mins(cfg.stale_minutes(t.provider) as i64)
-                })
-                && !matches!(t.state, State::NotSupported | State::UpdateNeeded)
-        })
-        .peekable();
-    if unadded.peek().is_some() {
-        // Tauri may already be running an async command on this thread.
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let env = swarmyard::cli::CliEnv::new_default();
-                for tool in unadded {
-                    if let Some(reader) = env.readers.get(tool.provider) {
+    for tool in &mut tools {
+        let name = tool.provider;
+        if tool.rank != Rank::Backup
+            || cfg.providers.contains_key(name)
+            || matches!(tool.state, State::NotSupported | State::UpdateNeeded)
+        {
+            continue;
+        }
+        let mut checks = CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reading) = setup_reading(cfg, name, readings.get(name), &mut checks, || {
+            // A Tauri command can already be on the async runtime.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let env = swarmyard::cli::CliEnv::new_default();
+                        let reader = env.readers.get(name)?;
                         reader.configure(cfg);
-                        let reading = tauri::async_runtime::block_on(reader.read());
-                        tool.update_reading(&reading);
-                        fresh.push(reading);
-                    }
-                }
-            });
-        });
+                        Some(tauri::async_runtime::block_on(reader.read()))
+                    })
+                    .join()
+                    .unwrap()
+            })
+        }) {
+            tool.update_reading(&reading);
+            fresh.push(reading);
+        }
     }
     (describe(cfg, &tools, store), fresh)
+}
+
+fn setup_reading(
+    cfg: &Config,
+    name: &str,
+    stored: Option<&Reading>,
+    checks: &mut BTreeMap<String, Reading>,
+    read: impl FnOnce() -> Option<Reading>,
+) -> Option<Reading> {
+    let now = Timestamp::now();
+    let recent = |r: &Reading| {
+        now.duration_since(r.taken_at)
+            < jiff::SignedDuration::from_mins(cfg.stale_minutes(name) as i64)
+    };
+    // newer_err describes the latest attempt, but taken_at is the older success.
+    if stored.is_some_and(|r| recent(r) || !r.newer_err.is_empty()) {
+        checks.remove(name);
+        return None;
+    }
+    if let Some(r) = checks.get(name).filter(|r| recent(r)) {
+        return Some(r.clone());
+    }
+    let reading = read()?;
+    checks.insert(name.into(), reading.clone());
+    Some(reading)
 }
 
 fn describe(cfg: &Config, tools: &[Tool], store: &Store) -> Vec<Found> {
@@ -317,6 +346,30 @@ mod tests {
         fn found(&self) -> Vec<Found> {
             describe(&self.cfg, &self.tools(Some(Self::reading())), &self.store)
         }
+    }
+
+    #[test]
+    fn setup_and_finish_share_one_check_and_respect_newer_failures() {
+        let mut cfg = Config::from_yaml(config::DEFAULT_YAML, "test").unwrap();
+        cfg.app.monitor_grok = false;
+        let mut checks = BTreeMap::new();
+        let reading = Fixture::reading();
+        let first = setup_reading(&cfg, "grok", None, &mut checks, || Some(reading.clone()));
+        assert_eq!(first, Some(reading.clone()));
+        assert_eq!(
+            setup_reading(&cfg, "grok", None, &mut checks, || panic!("duplicate read")),
+            first
+        );
+        let mut failed = reading;
+        failed.taken_at -= jiff::SignedDuration::from_hours(3);
+        failed.newer_err = "not signed in".into();
+        assert_eq!(
+            setup_reading(&cfg, "grok", Some(&failed), &mut checks, || panic!(
+                "retry after collect"
+            )),
+            None
+        );
+        assert!(checks.is_empty());
     }
 
     #[test]

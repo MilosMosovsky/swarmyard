@@ -64,8 +64,7 @@ fn long_windows(reading: &Reading) -> impl Iterator<Item = &Window> {
     (reading.windows.iter()).filter(|w| w.quota != QUOTA_FIVE_HOUR)
 }
 
-/// How far the fullest window of a provider rose since the swarm began. All other
-/// work counts too: a reading cannot tell them apart.
+/// Largest increase since the swarm began, as a percentage of one week.
 fn risen(before: &[Window], reading: &Reading, now: Timestamp) -> f64 {
     let one_active = reading.windows.iter().any(|w| w.active);
     long_windows(reading)
@@ -73,7 +72,10 @@ fn risen(before: &[Window], reading: &Reading, now: Timestamp) -> f64 {
         .filter_map(|w| {
             let b = (before.iter()).find(|b| b.quota == w.quota && b.account == w.account)?;
             let same = w.resets_at.duration_since(b.resets_at).abs() <= SAME_WINDOW;
-            Some(w.used_at(now) - if same { b.used_pct } else { 0.0 })
+            let rise = w.used_at(now) - if same { b.used_pct } else { 0.0 };
+            // Both the limit and other swarms' estimates are percentages of a week.
+            let weeks = w.length.as_secs_f64() / (7.0 * 86_400.0);
+            Some(rise * weeks.max(1.0))
         })
         .fold(0.0, f64::max)
 }
@@ -205,7 +207,7 @@ impl Budget<'_> {
         let others = self.others.get(provider).copied().unwrap_or_default();
         if risen - others >= 2.0 * share {
             return Standing::Used(format!(
-                "{name}: its use rose by {risen:.0}%, twice the swarm's share of the week"
+                "{name}: usage rose by {risen:.0}% of a week, twice the swarm's share"
             ));
         }
         if unread {
@@ -324,6 +326,9 @@ mod tests {
         let risen = |r: Reading| risen(&usage["claude"], &r, now);
         assert_eq!(risen(week(42.0)), 12.0);
         assert_eq!(risen(week(20.0)), 0.0);
+        let mut month = week(37.0);
+        month.windows[0].length = day * 30;
+        assert_eq!(risen(month), 30.0);
         // Providers report the same reset a few seconds apart.
         let jitter = day + SignedDuration::from_secs(2);
         assert_eq!(risen(reading(42.0, jitter, "weekly")), 12.0);
@@ -495,7 +500,7 @@ mod tests {
                 others: &BTreeMap::new(),
             });
         };
-        let by_name = "Grok gets work only when the user asks for it by name";
+        let by_name = "Grok requires a request by name";
 
         with(&config, 10.0, 0.0, &|budget| {
             let Options::Start(free) = budget.options(&step(None)) else {

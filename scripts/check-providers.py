@@ -140,6 +140,24 @@ def providers(context):
     page.close()
 
 
+def advisors(context):
+    snap = pictures["popup"](config)
+    main = dict(next(p for p in config["providers"] if p["name"] == "codex"), enabled=True)
+    backup = dict(config["models"][0], provider="grok", id="backup", name="Example backup")
+    snap["config"] = dict(config, providers=[main, dict(main, name="grok")],
+                          models=[m for m in config["models"] if m["provider"] == "codex"] + [backup],
+                          advisor=dict(enabled=True, automatic=False, who="other_company", normal=[], last_resort=[]))
+    page = page_for(context, "index.html", {"snapshot": snap}, (408, 600))
+    page.locator("#config").click()
+    page.locator('[data-key="advisor"]').click()
+    expect(page.get_by_text("With one provider", exact=False)).to_be_visible()
+    page.locator('[data-key="add-normal"]').click()
+    page.locator('[data-key^="add-pick-"]').first.hover()
+    expect(page.get_by_text("Example backup")).to_have_count(0)
+    capture(page, "advisors")
+    page.close()
+
+
 def offer(context, button):
     card = dict(kind="provider", provider="grok", state="ready", id="provider:grok", models=["Example <model>"])
     page = page_for(context, "live.html", {"offer_snapshot": card,
@@ -226,6 +244,7 @@ if __name__ == "__main__":
             setup(context, [grok], True)
             setup(context, [name_only], True)
             providers(context)
+            advisors(context)
             queued_offer(context)
             for button in ("Not now", "No", "Add"):
                 offer(context, button)

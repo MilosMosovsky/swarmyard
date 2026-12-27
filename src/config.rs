@@ -1527,6 +1527,15 @@ impl Config {
         word != id && word == self.models[id].provider && !providers::is_main(word)
     }
 
+    pub(crate) fn request_label(&self, id: &str) -> Option<&str> {
+        if let Some(model) = self.models.get(id) {
+            return Some(&model.name);
+        }
+        let provider = providers::get(id)?;
+        (provider.rank == providers::Rank::Backup && self.providers.contains_key(id))
+            .then_some(provider.product)
+    }
+
     /// The prompt hook records a provider separately from any particular model.
     pub(crate) fn requests_named_in(&self, message: &str) -> Vec<String> {
         let mut named = self.models_named_in(message);
@@ -2047,6 +2056,9 @@ impl Config {
                                 "{which}: model {:?} is not defined under models",
                                 e.model
                             ));
+                        }
+                        Some(m) if !providers::is_main(&m.provider) => {
+                            errs.push(format!("{which}: {:?} cannot advise", e.model));
                         }
                         Some(m) => {
                             self.validate_entry_effort(which, &e.model, m, &e.effort, &mut errs);
@@ -4470,6 +4482,21 @@ kinds: {docs: light}
         assert_eq!(picks(&cfg), picks(&shipped));
         let main = ["claude", "codex", "antigravity"].map(String::from);
         assert!(!picks(&cfg.with_missing(main.into())).enabled);
+    }
+
+    #[test]
+    fn backup_models_cannot_be_manual_advisors() {
+        for list in ["normal", "last_resort"] {
+            let yaml = format!(
+                "{}\nadvisor:\n  {list}: [{{model: grok-4-7}}]\n",
+                include_str!("../config/more-providers.yaml")
+            );
+            let err = Config::from_yaml(&yaml, "manual").unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("advisor.{list}")) && err.contains("cannot advise"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

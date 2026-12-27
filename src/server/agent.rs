@@ -44,7 +44,7 @@ fn usual_kind(cfg: &Config, difficulty: &str, edits: bool) -> &'static str {
 pub struct AgentChoiceInput {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(
-        description = "auto (default; best means the same): Swarmyard chooses by the task and by what is left of each subscription; cheapest: a light model; a provider (claude, codex, gemini or grok after the user adds it); or one model by its name in the config or its CLI ID. You may choose it yourself, except a model that is only for use on request: that one the user must have named."
+        description = "auto (default) or best chooses by task and remaining quota. cheapest picks a light model. To limit the choice, pass a provider (claude, codex, gemini or grok after the user adds it), a model name or a CLI ID. You may choose a model yourself unless it is on_request, in which case the user must have named it."
     )]
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

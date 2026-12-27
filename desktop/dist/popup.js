@@ -858,9 +858,10 @@ function renderPace() {
   } else {
     usageDetail = null;
     if (plans.length) {
-      const together = routable.length > 1 ? snapshot.together : null;
-      addOutlook(page, routable.length
-        ? weeklyOutlook(routable, together, visible.some(pending))
+      const forecast = routable.filter(p => !p.stale || providerFact(p.provider.provider)?.rank !== 'backup');
+      const together = forecast.length > 1 ? snapshot.together : null;
+      addOutlook(page, forecast.length
+        ? weeklyOutlook(forecast, together, visible.some(p => pending(p) && providerFact(p.provider)?.rank !== 'backup'))
         : detailOutlook(plans[0]));
     }
     if (!plans.length && !error) {

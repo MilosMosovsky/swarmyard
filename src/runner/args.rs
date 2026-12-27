@@ -169,7 +169,6 @@ pub(crate) fn worker_args(
     let mut out: Vec<String> = own.iter().map(|s| (*s).to_string()).collect();
     out.extend(parsed.out);
 
-    // Without a mode, sandbox or list of tools, the user's own settings count.
     match cli {
         "claude" | "grok" => {}
         "codex" => out.extend(CODEX_LOCK.iter().map(|s| (*s).to_string())),

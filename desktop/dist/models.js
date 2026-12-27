@@ -368,8 +368,9 @@ function modelRows(rows, empty, placeholder, suggestions = false, help = '') {
   content.append(search, none, box);
 }
 
-function catalog(config) {
-  return (config.models || []).filter(m => m?.id && isHere(config, m.provider));
+function catalog(config, advisors = false) {
+  return (config.models || []).filter(m => m?.id && isHere(config, m.provider)
+    && (!advisors || providerFact(m.provider)?.rank === 'main'));
 }
 
 // The native select remains the keyboard and pointer target.
@@ -391,7 +392,7 @@ function renderPicker(config, head) {
   const advisors = page.page === 'advisor';
   const taken = advisors ? [...entries, ...entriesFor(config, page, otherList(slot))] : entries;
   const rows = [];
-  for (const model of catalog(config).sort((a, b) => alphabet.compare(a.name || a.id, b.name || b.id))) {
+  for (const model of catalog(config, advisors).sort((a, b) => alphabet.compare(a.name || a.id, b.name || b.id))) {
     if (!advisors && model.use === 'on_request') continue;
     if (page.page !== 'level' && taken.some(p => p.model === model.id)) continue;
     const available = availableEfforts(model, entries);
@@ -769,7 +770,7 @@ function renderAdvisor(config) {
     { op: 'set_advisor_enabled', enabled: !enabled }));
   content.append(settings);
   if (!enabled) return;
-  const models = catalog(config).filter(m => !config.providers.some(p => p.name === m.provider && p.enabled === false));
+  const models = catalog(config, true).filter(m => !config.providers.some(p => p.name === m.provider && p.enabled === false));
   const companies = new Set(models.map(m => m.provider));
   const policy = select('advisor-who', 'Who can advise?', [
     ['other_company', 'Another provider'], ['any_other_model', 'Any other model'],

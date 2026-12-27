@@ -7,14 +7,14 @@ use crate::provider::grok::{AUTH_INFO, check_worker_account, initialize_params};
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::ChildStdin;
+use std::process::{ChildStdin, Command};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::Duration;
 
 // Grok silently skips the server when it is called "swarmyard".
 const SERVER: &str = "swarmyard_worker";
-pub(super) const MALFORMED: &str = "Grok: sent an unreadable ACP message";
+pub(super) const MALFORMED: &str = "Grok: unreadable ACP message";
 
 pub(super) fn args(access: Access, refused: Vec<String>) -> Vec<String> {
     let sandbox = match access {
@@ -34,7 +34,6 @@ pub(super) fn args(access: Access, refused: Vec<String>) -> Vec<String> {
     if access == Access::Read {
         args.extend(["--deny", "Edit", "--deny", "Write"].map(String::from));
     }
-    // A second copy of our server may be installed under its usual name.
     args.extend(["--deny", "MCPTool(swarmyard__*)"].map(String::from));
     for tool in refused {
         args.extend(["--deny".into(), format!("MCPTool({SERVER}__{tool})")]);
@@ -43,11 +42,65 @@ pub(super) fn args(access: Access, refused: Vec<String>) -> Vec<String> {
     args
 }
 
-fn check_directory(dir: &Path) -> Result<(), RunnerError> {
-    if dir.starts_with("/tmp") || dir.starts_with("/private/tmp") {
-        return Err(RunnerError::Invalid(
-            "Grok: choose a worktree outside /tmp and /private/tmp. The sandbox allows writes there".into(),
-        ));
+// Grok discovers plugins in HOME even with compatibility servers off.
+// Keep its own login in place. Native and project servers have no off
+// switch in the environment overlay, so check discovery before starting ACP.
+pub(super) fn command(
+    base: impl Fn() -> Command,
+    scratch: &Path,
+    spec: &WorkerSpec,
+) -> Result<Command, RunnerError> {
+    let home = super::lockdown::home_dir()?.join(".grok");
+    let grok = std::env::var_os("GROK_HOME")
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| home.clone(), |path| spec.dir.join(path));
+    // Fixture workers run in temporary directories, without a real sandbox.
+    if !cfg!(test) {
+        check_directory(&spec.dir.canonicalize()?, &home, &grok)?;
+    }
+    let isolated = || {
+        let mut cmd = base();
+        cmd.env("HOME", scratch)
+            .env("TMPDIR", scratch)
+            .env("GROK_HOME", &grok)
+            .envs(super::lockdown::GROK_OFF.iter().map(|key| (key, "false")))
+            .env_remove(crate::TOKEN_ENV)
+            .env_remove(crate::DB_ENV)
+            .env_remove(crate::CONFIG_ENV);
+        cmd
+    };
+    let mut inspect = isolated();
+    inspect.args(["--no-auto-update", "inspect", "--json"]);
+    let report = crate::git::output_within(inspect, &[], Duration::from_secs(5))?
+        .filter(|out| out.status.success())
+        .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok());
+    match report.as_ref().and_then(|r| r["mcpServers"].as_array()) {
+        Some(servers) if servers.is_empty() => Ok(isolated()),
+        Some(_) => Err(RunnerError::Invalid(
+            "Grok: disable extra MCP servers in Grok or the project before running a worker".into(),
+        )),
+        None => Err(RunnerError::Invalid(
+            "Grok: could not check MCP servers with grok inspect".into(),
+        )),
+    }
+}
+
+fn check_directory(dir: &Path, home: &Path, grok: &Path) -> Result<(), RunnerError> {
+    for root in [
+        Path::new("/tmp"),
+        Path::new("/private/tmp"),
+        Path::new("/var/tmp"),
+        Path::new("/private/var/tmp"),
+        &std::env::temp_dir(),
+        home,
+        grok,
+    ] {
+        if dir.starts_with(root) || root.canonicalize().is_ok_and(|path| dir.starts_with(path)) {
+            return Err(RunnerError::Invalid(format!(
+                "Grok: choose a worktree outside {}. The sandbox allows writes there",
+                root.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -89,10 +142,6 @@ impl Session {
             return Err(RunnerError::Invalid(
                 "Grok: the folder is outside the worktree".into(),
             ));
-        }
-        // Unit tests replay fixtures with a stand-in in a temporary directory.
-        if !cfg!(test) {
-            check_directory(&dir)?;
         }
         let path = |p: &Path| {
             p.to_str()
@@ -211,7 +260,6 @@ impl Session {
             {
                 self.update(&params["update"])?;
             }
-            // Includes Grok's many _x.ai/ notifications.
             return Ok(());
         }
         if let Some(error) = message.get("error") {
@@ -237,8 +285,6 @@ impl Session {
                 (Request::Account, AUTH_INFO, json!({}))
             }
             Request::Account => {
-                // The user may have changed accounts since the plan. Check
-                // this process before it gets the workspace or a prompt.
                 check_worker_account(result)?;
                 (Request::New, "session/new", self.open.take())
             }
@@ -528,7 +574,17 @@ mod tests {
 
     #[test]
     fn grok_must_not_work_under_a_writable_temporary_root() {
-        for dir in ["/tmp", "/tmp/work", "/private/tmp/work"] {
+        let check_directory =
+            |dir: &Path| check_directory(dir, Path::new("/home/u/.grok"), Path::new("/grok-state"));
+        assert!(check_directory(&std::env::temp_dir().join("work")).is_err());
+        for dir in [
+            "/tmp",
+            "/tmp/work",
+            "/private/tmp/work",
+            "/var/tmp/work",
+            "/home/u/.grok/work",
+            "/grok-state/work",
+        ] {
             assert!(check_directory(Path::new(dir)).is_err());
         }
         assert!(check_directory(Path::new("/tmp-project")).is_ok());

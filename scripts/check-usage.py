@@ -90,6 +90,18 @@ def check_grok(context, snapshot):
     expect(page.get_by_text("Monitor Grok usage", exact=True)).to_have_count(0)
     page.close()
 
+    snapshot["together"]["providers"].pop()
+    status.update(prioritized="grok", priority_state="unavailable")
+    for state, reason in [("unknown", "Grok is managed by your team"), ("unavailable", "disabled in config")]:
+        status["providers"][-1].update(state=state, reason=reason, quotas=[])
+        page = pictures["page_for"](context, "index.html", {"snapshot": snapshot})
+        expect(page.locator(".usage-hero")).to_contain_text("2 plans should last until reset")
+        row = page.locator('[data-key="provider-grok"]')
+        row.hover()
+        expect(row.locator("..")).to_contain_text(reason)
+        expect(row.locator("..")).to_contain_text("Priority paused")
+        page.close()
+
 
 def check(context, snapshot):
     status = snapshot["status"]

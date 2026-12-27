@@ -114,7 +114,7 @@ For a large job that several models should work on in parallel, or when the user
 1. Call `plan` once with all steps and `run: true`. If the user named a model for
    this work in their own message, pass it as `model` of those steps (and `effort`,
    if named): it then goes ahead of the pace. Named for the whole job, it goes on
-   every step. For a request for Grok by provider, pass `model: "grok"`.
+   every step. If the user asks for Grok, pass `model: "grok"`.
    Otherwise leave both out, also when you would prefer a model. If
    Swarmyard refuses their model, tell them before you go on without it. Give `project` (absolute path),
    `name` (what the work is for, in a few words) and a `title` for each step: the user

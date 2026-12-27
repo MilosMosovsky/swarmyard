@@ -1401,7 +1401,11 @@ advisor:
             .expect("workspace root");
         let shipped = Config::from_yaml(YAML, "config/default.yaml").unwrap();
         let mut forbidden = BTreeSet::new();
-        for (id, m) in &shipped.models {
+        for (id, m) in shipped
+            .models
+            .iter()
+            .chain(&swarmyard::config::more_providers().models)
+        {
             forbidden.insert(id.to_lowercase());
             forbidden.insert(m.name.to_lowercase());
             forbidden.insert(m.cli_model_id.to_lowercase());

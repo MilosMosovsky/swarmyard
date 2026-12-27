@@ -7,7 +7,7 @@
 - Mac setup groups installed coding tools under **Main** and **Also found**. Check the providers you want to use.
 - **Config → Providers** and `swarmyard status` show the state of each tool found. OpenCode, Cursor, Copilot and Kimi are listed as **Found, not supported yet**. Swarmyard doesn’t run them.
 - **Grok as a backup for Claude, Codex and Gemini.** Sign in with Grok CLI 1.0.116 or later, then add it in setup, in the popup or with `config_change`. xAI receives prompts and project files for Grok tasks. Grok supports plans, one-off agents and swarms, including edits. Run `swarmyard sync` to refresh your agents’ instructions.
-- Enabled Grok usage counts toward the combined access forecast. Without a readable quota Grok works by name only. API-key accounts are blocked. You can still monitor usage without adding Grok.
+- When you enable Grok, its fresh readings count toward the combined access forecast. Without a readable quota, Grok works by name only. API-key accounts are blocked. You can still monitor usage without adding Grok.
 
 ### Compatibility
 

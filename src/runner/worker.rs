@@ -12,7 +12,7 @@ use crate::runner::args::is_agy_model;
 use crate::runner::codex::{TRUST_FILE, codex_mailbox};
 use crate::runner::instructions::Instructions;
 use crate::runner::lockdown::{
-    AGY_AGENT_TOOLS, AGY_LOCK, CLAUDE_AGENT_TOOLS, CODEX_LOCK, GROK_OFF, agy_settings, claude_lock,
+    AGY_AGENT_TOOLS, AGY_LOCK, CLAUDE_AGENT_TOOLS, CODEX_LOCK, agy_settings, claude_lock,
     exec_env_removals, home_dir,
 };
 use crate::runner::user_mcp::AgyRules;
@@ -255,31 +255,35 @@ impl CliWorkers {
             input = agy_input(&input)?;
         }
 
-        let mut cmd = Command::new(program);
+        let command = || {
+            let mut cmd = Command::new(&program);
+            cmd.current_dir(&spec.dir).env("PATH", &path);
+            for key in exec_env_removals() {
+                cmd.env_remove(key);
+            }
+            cmd
+        };
+        let mut cmd = match spec.cli {
+            Cli::Grok => acp::command(command, scratch.path(), &spec)?,
+            cli => {
+                let mut cmd = command();
+                cmd.env(crate::TOKEN_ENV, &spec.token)
+                    .env(crate::DB_ENV, &self.db_path)
+                    .env(crate::CONFIG_ENV, &self.config_path);
+                if cli == Cli::Claude {
+                    cmd.env("CLAUDE_CODE_TMPDIR", scratch.path());
+                } else if cli == Cli::Codex {
+                    cmd.env("TMPDIR", scratch.path().join(CODEX_TEMP));
+                } else {
+                    cmd.env("TMPDIR", scratch.path());
+                }
+                cmd
+            }
+        };
         cmd.args(args)
-            .current_dir(&spec.dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // The user's own environment, as in a session they start themselves, but
-        // not the variables of the session that started Swarmyard, nor API keys
-        // that would bill an account instead of the subscription.
-        for key in exec_env_removals() {
-            cmd.env_remove(key);
-        }
-        cmd.env("PATH", path)
-            .env(crate::TOKEN_ENV, &spec.token)
-            .env(crate::DB_ENV, &self.db_path)
-            .env(crate::CONFIG_ENV, &self.config_path);
-        // Others keep files in the usual folders for temporary files.
-        match spec.cli {
-            Cli::Claude => cmd.env("CLAUDE_CODE_TMPDIR", scratch.path()),
-            Cli::Codex => cmd.env("TMPDIR", scratch.path().join(CODEX_TEMP)),
-            Cli::Agy => cmd.env("TMPDIR", scratch.path()),
-            Cli::Grok => cmd
-                .env("TMPDIR", scratch.path())
-                .envs(GROK_OFF.iter().map(|key| (key, "false"))),
-        };
 
         let group = Group::new(GRACE)?;
         let mut child = group.spawn(&mut cmd).map_err(|e| {
@@ -957,7 +961,11 @@ mod tests {
             let dir = self.dir.path().display();
             let input = match cli {
                 Cli::Grok => {
-                    r#"receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"#
+                    r#"if [ "$2" = inspect ]; then
+  if [ -f "$D/inspect" ]; then cat "$D/inspect"; else echo '{"mcpServers":[]}'; fi
+  exit 0
+fi
+receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"#
                 }
                 _ => r#"cat > "$D/stdin""#,
             };
@@ -1087,11 +1095,28 @@ mod tests {
     }
 
     #[test]
+    fn grok_stops_before_session_if_other_servers_cannot_be_excluded() {
+        let s = Scene::new();
+        s.grok(GROK_READ, None);
+        for report in [r#"{"mcpServers":[{"name":"plugin"}]}"#, "{}", "bad"] {
+            fs::write(s.path("inspect"), report).unwrap();
+            let Err(err) = s.workers.start(s.spec(Cli::Grok)) else {
+                panic!("unexpected Grok session");
+            };
+            assert!(err.contains("MCP"), "{err}");
+            assert!(!s.path("stdin").exists());
+        }
+    }
+
+    #[test]
     fn grok_replays_both_sessions_with_a_private_mailbox_and_the_requested_sandbox() {
         let mut guard = ProcessGuard::acquire();
         guard.set_env("XAI_API_KEY", "paid");
         guard.set_env("GROK_CODE_XAI_API_KEY", "also-paid");
         guard.set_env("GROK_CURSOR_HOOKS_ENABLED", "true");
+        for key in [crate::TOKEN_ENV, crate::CONFIG_ENV, crate::DB_ENV] {
+            guard.set_env(key, "parent");
+        }
         for (access, sandbox, fixture, answer) in [
             (
                 Access::Read,
@@ -1143,7 +1168,11 @@ mod tests {
             }
 
             let env = s.read("env");
-            assert!(env.contains(&format!("SWARMYARD_TOKEN={TOKEN}\n")));
+            for key in [crate::TOKEN_ENV, crate::CONFIG_ENV, crate::DB_ENV] {
+                assert!(!env.contains(&format!("{key}=")));
+            }
+            let home = env.lines().find_map(|s| s.strip_prefix("HOME=")).unwrap();
+            assert!(env.contains(&format!("TMPDIR={home}\n")));
             assert!(env.contains(&format!("GROK_HOME={}\n", s.path("state").display())));
             assert!(!env.contains("XAI_API_KEY="));
             for key in [
@@ -1247,10 +1276,7 @@ mod tests {
         for (turn, why) in [
             (denied, "403 permission-denied for [token]"),
             ("exit 0".into(), "before finishing"),
-            (
-                "echo \"no $SWARMYARD_TOKEN\" >&2; exit 7".into(),
-                "no [token]",
-            ),
+            (format!("echo 'no {TOKEN}' >&2; exit 7"), "no [token]"),
             (stop_reason("cancelled"), "cancelled"),
             (stop_reason("max_tokens"), "max_tokens"),
             ("echo broken".into(), "ACP message"),

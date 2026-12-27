@@ -466,14 +466,13 @@ fn load() -> Result<(Config, BTreeMap<String, Reading>), String> {
 static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
 const ASK_AGAIN: Duration = Duration::from_secs(60);
 
-/// Whether the plan of a provider that is used here was never read. Antigravity
-/// may not tell its plan.
+/// Only Claude and Codex consistently report a plan name.
 fn plans_missing(cfg: &Config, readings: &BTreeMap<String, Reading>) -> bool {
     (PROVIDER_ORDER.iter())
         .filter(|p| cfg.enabled(p))
         .any(|p| match readings.get(*p) {
             None => true,
-            Some(r) => *p != "antigravity" && r.plan.is_empty(),
+            Some(r) => matches!(*p, "claude" | "codex") && r.plan.is_empty(),
         })
 }
 
@@ -501,7 +500,7 @@ pub fn snapshot() -> Result<Snapshot, String> {
     Ok(snapshot_of(
         &cfg,
         &readings,
-        provider_offer::found(&cfg, &readings, &store),
+        provider_offer::setup(&cfg, &readings, &store),
         swarm_view::check_clis().clis,
         is_due(&store),
     ))
@@ -697,12 +696,19 @@ mod tests {
 
     #[test]
     fn plans_are_asked_for_until_they_are_known() {
-        let cfg = config();
+        let mut cfg = config();
         let mut readings = BTreeMap::new();
         assert!(plans_missing(&cfg, &readings));
         for (name, plan) in [("claude", "max"), ("codex", "pro"), ("antigravity", "")] {
             readings.insert(name.to_string(), reading(name, plan));
         }
+        assert!(!plans_missing(&cfg, &readings));
+        cfg.providers.insert(
+            "grok".into(),
+            swarmyard::config::more_providers().providers["grok"].clone(),
+        );
+        assert!(plans_missing(&cfg, &readings));
+        readings.insert("grok".into(), reading("grok", ""));
         assert!(!plans_missing(&cfg, &readings));
         // Read by a version that did not ask for the plan.
         readings.insert("codex".to_string(), reading("codex", ""));

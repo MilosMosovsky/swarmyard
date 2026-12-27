@@ -480,7 +480,7 @@ const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "exec",
-        summary: "run a Claude, Codex, agy or added Grok worker with mailbox access",
+        summary: "run a Claude, Codex, agy or Grok worker with mailbox access",
         run: exec::run,
     },
     CommandDef {

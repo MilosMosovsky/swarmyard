@@ -573,23 +573,25 @@ fn sort_by_priority(cfg: &Config, providers: &mut [ProviderStatus]) {
 }
 
 pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
-    let mut cfg = (deps.config)()?;
-    // Only the status snapshot gets the extra quota. Planning, priority
-    // and worker discovery continue to use the original configuration.
-    let monitor = cfg.grok_monitor() == Some(true);
-    if monitor {
-        std::sync::Arc::make_mut(&mut cfg).providers.insert(
-            crate::provider::GROK.into(),
-            config::ProviderConfig {
-                enabled: Some(true),
-                stale_minutes: config::DEFAULT_STALE_MINUTES,
-                ..Default::default()
-            },
-        );
-    }
+    let original = (deps.config)()?;
     let now = (deps.now)();
     deps.store.view(|tx| {
-        let in_p = load_input(tx, &cfg, now)?;
+        let mut in_p = load_input(tx, &original, now)?;
+        // Only the status snapshot gets the extra quota.
+        let monitor = original.grok_monitor() == Some(true)
+            && in_p.readings.contains_key(crate::provider::GROK);
+        let mut cfg = original.clone();
+        if monitor {
+            std::sync::Arc::make_mut(&mut cfg).providers.insert(
+                crate::provider::GROK.into(),
+                config::ProviderConfig {
+                    enabled: Some(true),
+                    stale_minutes: config::DEFAULT_STALE_MINUTES,
+                    ..Default::default()
+                },
+            );
+            in_p.config = &cfg;
+        }
         let as_p = pace::assess(&in_p);
         let reset_advice = advice_for(&cfg, &in_p.readings, now);
         let mut providers = Vec::with_capacity(cfg.providers.len());
@@ -597,16 +599,12 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
         for name in cfg.providers.keys() {
             let monitor_only = monitor && name == crate::provider::GROK;
             if name == crate::provider::GROK
-                && (!cfg.enabled(name) || monitor_only && !in_p.readings.contains_key(name))
+                && !cfg.enabled(name)
+                && cfg.prioritized.as_ref() != Some(name)
             {
                 continue;
             }
-            let state = as_p
-                .providers
-                .get(name)
-                .map(|s| s.as_str())
-                .unwrap_or("")
-                .to_string();
+            let state = as_p.providers[name].as_str().to_string();
             let reason = as_p.reasons.get(name).cloned().unwrap_or_default();
             let mut ps = ProviderStatus {
                 monitor_only,
@@ -1042,6 +1040,18 @@ mod tests {
         assert_eq!(show(vec![good.clone()]), Some(PriorityState::Active));
         let mut off = cfg.clone();
         off.providers.get_mut("grok").unwrap().enabled = Some(false);
+        let mut unmonitored = off.clone();
+        unmonitored.app.monitor_grok = false;
+        for paused in [
+            off.clone(),
+            unmonitored,
+            cfg.clone().with_missing(["grok".into()].into()),
+        ] {
+            let snapshot = status(&test_deps(paused, now, vec![], None)).unwrap();
+            assert_eq!(snapshot.priority_state, Some(PriorityState::Unavailable));
+            assert_eq!(snapshot.providers[0].provider, "grok");
+            assert_eq!(snapshot.providers[0].state, "unavailable");
+        }
         let snapshot = status(&test_deps(off, now, vec![good.clone()], None)).unwrap();
         assert_eq!(snapshot.priority_state, Some(PriorityState::Unavailable));
         assert!(snapshot.providers[0].monitor_only);

@@ -155,7 +155,7 @@ An agent that starts its own subagents does not need a swarm. It asks `plan` whi
    | Claude Code | Your permission mode and your rules for MCP tools. In `auto` mode Claude decides by itself. Servers from plugins and claude.ai connectors are included. |
    | Codex | Your `config.toml`: its sandbox, approvals, servers and hooks. |
    | Antigravity | Your `permissions` rules. A call that would have to ask ends the run, and `exec` reports a failure if there is no answer. |
-   | Grok | Swarmyard supplies a private mailbox server. The sandbox is `read-only` by default and `workspace` with `--edits`. See [sandbox limits](../SECURITY.md). |
+   | Grok | Grok workers use only the private mailbox, with or without `--no-mcp`. If `grok inspect` still finds other servers, the worker stops before opening a session. The sandbox is `read-only` by default and `workspace` with `--edits`. See [sandbox limits](../SECURITY.md). |
 
    A server can act outside your computer: it can send a message or place an order if your settings let it. `--no-mcp` leaves only Swarmyard's own. Claude, Codex and Antigravity workers of a [swarm](swarms.md) get your servers too.
 3. **Coordinate**: Agents exchange findings with `post` and `inbox`. Unread messages are also delivered at tool boundaries as `<swarmyard-messages>` blocks.

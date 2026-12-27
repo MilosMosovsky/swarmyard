@@ -201,7 +201,7 @@ fn note(hit: &Hit) -> String {
 /// How an agent passes on a model the user named, which it otherwise tends to forget.
 fn model_note(cfg: &Config, named: &[String]) -> Option<String> {
     let names: Vec<String> = (named.iter())
-        .filter_map(|id| Some(format!("{} (`model: \"{id}\"`)", cfg.models.get(id)?.name)))
+        .filter_map(|id| Some(format!("{} (`model: \"{id}\"`)", cfg.request_label(id)?)))
         .collect();
     (!names.is_empty()).then(|| {
         format!(
@@ -504,6 +504,17 @@ mod tests {
             &[(crate::CONFIG_ENV, &cfg_str)],
         );
         assert!(note_of(&out).contains("\"swarm\""));
+    }
+
+    #[test]
+    fn naming_a_backup_reminds_the_agent_to_pass_the_provider() {
+        let cfg = crate::providers::test_support::added(crate::config::DEFAULT_YAML, "grok");
+        let named = cfg.requests_named_in("Use xAI");
+        assert!(
+            model_note(&cfg, &named)
+                .unwrap()
+                .contains(r#"Grok (`model: "grok"`)"#)
+        );
     }
 
     #[test]

@@ -217,6 +217,7 @@ mod tests {
             &program,
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo 1.0.116; exit 0; fi
+if [ "$2" = inspect ]; then echo '{"mcpServers":[]}'; exit 0; fi
 echo "$*" >> "$0.starts"
 while IFS= read -r line; do
   case "$line" in
@@ -227,7 +228,7 @@ while IFS= read -r line; do
     *reasoning_effort*) id=4; result='{}'; echo "$line" >> "$0.calls" ;;
     *configId*model*) id=5; result='{}'; echo "$line" >> "$0.calls" ;;
     *session/prompt*question*) id=6; result='{"stopReason":"end_turn"}'
-        case "$line" in *"$SWARMYARD_TOKEN"*) exit 12 ;; esac
+        case "$line" in *"join self"*) ;; *) exit 12 ;; esac
         echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"planned answer"}}}}' ;;
     *) exit 11 ;;
   esac
@@ -255,8 +256,11 @@ done
                 test_cli_env(format!("{}\njoin {}\nquestion", step.token, step.token));
             env.config_path = file.clone();
             env.db_path = db.clone();
-            let args = ["--", "grok"]
+            let args = options
+                .is_empty()
+                .then_some("--no-mcp")
                 .into_iter()
+                .chain(["--", "grok"])
                 .chain(options.iter().copied())
                 .map(str::to_string)
                 .collect::<Vec<_>>();

@@ -1,6 +1,4 @@
-//! What a worker gets besides the user's own setup, for `swarmyard exec` and for
-//! swarms alike: Swarmyard's server and hook, and no agents of its own. Every
-//! other setting is the user's, except for Grok's sandbox and permissions.
+//! Worker settings shared by `swarmyard exec` and swarms.
 
 use crate::runner::{RunnerError, hook_command};
 use serde_json::{Value, json};
@@ -74,8 +72,7 @@ pub(crate) const CODEX_LOCK: &[&str] = &[
 /// Its own language server for each worker, not one that others share.
 pub(crate) const AGY_LOCK: &[&str] = &["--no-server"];
 
-/// Keep hooks and servers from other clients out of Grok, even if the user
-/// enabled them. The user's own Grok settings stay in place.
+/// Disable imported hooks and servers and managed MCP discovery.
 pub(super) const GROK_OFF: &[&str] = &[
     "GROK_CLAUDE_HOOKS_ENABLED",
     "GROK_CLAUDE_MCPS_ENABLED",

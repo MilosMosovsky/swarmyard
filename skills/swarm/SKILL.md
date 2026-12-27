@@ -55,8 +55,7 @@ Result types are fixed. A `list` is items of `{key, title, detail, location}`; a
 ### When the user names a model
 
 Grok works only after the user adds it. It backs up Claude, Codex and Gemini.
-For a user request for Grok by provider, pass `"model": "grok"` on the steps
-they named. xAI receives those prompts and project files. Grok can edit files
+When the user asks for Grok, pass `"model": "grok"` on the steps they named. xAI receives those prompts and project files. Grok can edit files
 on steps with `edits: true` and cannot make images.
 
 "Run this in a swarm with opus" means: `"model": "opus"` on **every** step. "Let astra do the design" means: on the design steps only, and the others stay without one. Use the model's name in the config, its CLI ID, or the name the user wrote, such as "Opus 5.6". A named model goes ahead of the pace, and the step waits for it when its quota is used up.

@@ -37,7 +37,7 @@ To use Grok as a backup for Claude, Codex and Gemini, check it under **Also foun
 
 Grok needs a readable quota for automatic work. You can ask for it by name with a team account. Swarmyard refuses API-key accounts even by name. OpenCode, Cursor, Copilot and Kimi appear as **Found, not supported yet**.
 
-While Grok is absent from your settings or switched off, **Config → App settings → Monitor Grok usage** controls usage checks and visibility. When enabled for work, Grok always reports usage and counts toward the combined access forecast.
+While Grok is absent from your settings or switched off, **Config → App settings → Monitor Grok usage** controls usage checks and visibility. Setup can still check sign-in. When Grok is enabled for work, its fresh readings count toward the combined access forecast.
 
 ## Connect your CLIs
 

@@ -83,7 +83,7 @@ pub struct SwarmStepInput {
     pub difficulty: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(
-        description = "Pass a model name or CLI ID only when the user named it for this work. Use grok for a request for Grok after the user adds it. Apply the choice to every step it covers, ahead of pace."
+        description = "Pass a model name or CLI ID only when the user named it for this work. If the user has added Grok and asks for it, pass grok. Apply the choice to every step it covers, ahead of pace."
     )]
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

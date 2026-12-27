@@ -27,7 +27,7 @@ To add **Grok** (CLI 1.0.116 or later), sign in, check Grok under **Also found**
 
 This adds Grok and its models in one change. `config_undo` reverses it. **xAI receives prompts and project files for Grok tasks.** Claude, Codex and Gemini get first choice at each level. Grok can step in before a more expensive level when the main providers are ahead of pace or unavailable.
 
-You can prioritize Grok or ask for it by name. A priority star still requires a readable quota. A team account with no readable quota works by name only. An API-key account never gets work. Grok cannot make images, advise automatically or act as the chooser.
+You can prioritize Grok or ask for it by name. A priority star still requires a readable quota. A team account with no readable quota works by name only. An API-key account never gets work. Grok cannot make images, advise or choose models.
 
 OpenCode, Cursor, Copilot and Kimi appear as **Found, not supported yet**.
 
@@ -103,7 +103,7 @@ Two things cannot be done this way, on purpose: turning on paid usage, and putti
 
 ## Updates
 
-Swarmyard monitors [personal Grok usage](install.md#grok-usage) by default. When Grok is missing from your settings or disabled, set `app.monitor_grok` to `false` to stop monitoring and hide its usage. When Grok is enabled, Swarmyard always reads its quota and includes it in the combined access forecast.
+Swarmyard monitors [personal Grok usage](install.md#grok-usage) by default. When Grok is missing from your settings or disabled, set `app.monitor_grok` to `false` to stop monitoring and hide its usage. When Grok is enabled, Swarmyard checks its quota and includes fresh readings in the combined access forecast.
 
 New releases are installed by themselves. `app: {auto_update: false}` in the config turns that off; see [Updates](install.md#updates).
 

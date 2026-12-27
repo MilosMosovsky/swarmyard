@@ -178,7 +178,6 @@ pub fn get(name: &str) -> Option<&'static Provider> {
     PROVIDERS.iter().find(|p| p.name == name)
 }
 
-/// Whether work goes there first. The others get it when no main one can take it.
 pub fn is_main(name: &str) -> bool {
     rank(name) == Rank::Main
 }
