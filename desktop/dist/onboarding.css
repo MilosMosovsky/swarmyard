@@ -109,8 +109,13 @@
 .onboarding .value { flex: 0 1 auto; max-width: 50%; text-align: right; }
 .onboarding .connected .value { max-width: none; }
 .onboarding .plans .row, .onboarding .levels .row { min-height: 60px; }
-.onboarding .absent .logo { opacity: .45; }
-.onboarding .absent strong { color: var(--secondary); }
+.onboarding .plans input {
+  appearance: auto;
+  -webkit-appearance: checkbox;
+  accent-color: var(--accent);
+}
+.onboarding .plans + .hint { margin-bottom: 8px; }
+.onboarding .plans ~ .link { margin: 4px 0 0 -11px; }
 .onboarding .ring {
   flex: none;
   width: 13px;

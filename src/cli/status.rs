@@ -122,6 +122,41 @@ struct StatusOutput<'a> {
     tools: &'a [Tool],
 }
 
+/// Check the command used by the coding agents, which may be older than the app.
+/// A pre-detection command has no `tools` field. A listed tool without a runner
+/// is not enough either.
+pub fn command_supports(binary: &Path, provider: &str) -> Result<bool, String> {
+    let mut command = std::process::Command::new(binary);
+    command.args(["status", "--json"]);
+    let out = crate::git::output_within(command, &[], std::time::Duration::from_secs(30))
+        .map_err(|e| format!("Could not start the swarmyard command. {e}"))?
+        .ok_or("The swarmyard command did not answer in time.")?;
+    if !out.status.success() {
+        return Err(format!(
+            "Could not check the swarmyard command. {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    #[derive(serde::Deserialize)]
+    struct Found {
+        #[serde(default)]
+        tools: Vec<CommandTool>,
+    }
+    #[derive(serde::Deserialize)]
+    struct CommandTool {
+        provider: String,
+        state: State,
+    }
+    let status: Found = serde_json::from_slice(&out.stdout)
+        .map_err(|_| "Could not read the response from swarmyard status.")?;
+    // The app checks sign-in and the tool version with a fresh reading.
+    // The command only knows the last stored one.
+    Ok(status
+        .tools
+        .iter()
+        .any(|t| t.provider == provider && t.state != State::NotSupported))
+}
+
 fn format_tools(tools: &[Tool], stdout: &mut dyn Write) -> std::io::Result<()> {
     if tools.is_empty() {
         return writeln!(stdout, "found tools: none");

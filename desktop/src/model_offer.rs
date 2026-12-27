@@ -1,34 +1,81 @@
-//! The card that tells about a new model: what it would change in the user's own
-//! config, with yes and no, or that it is in use already. Both come with the
-//! release (`swarmyard::model_updates`), so an update of the app brings the card.
+//! One live card for new providers and model releases. After each answer
+//! take a fresh look at the user's tools, settings and remaining updates.
 
-use crate::{config_view, live, tray};
+use crate::{config_view, live, provider_offer, tray};
 use jiff::Timestamp;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use swarmyard::config::{self, Config, ModelConfig};
 use swarmyard::config_edit::{self, ConfigEdit};
 use swarmyard::model_updates::{self, Offer};
 use swarmyard::store::{Store, StoreError, default_db_path};
 use tauri::AppHandle;
 
+/// One slot in the live window, shared by new providers and model updates.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Card {
+    Model(Offer),
+    Provider(provider_offer::Offer),
+}
+
+impl Card {
+    fn id(&self) -> &str {
+        match self {
+            Self::Model(model) => &model.id,
+            Self::Provider(provider) => &provider.id,
+        }
+    }
+}
+
 /// Closed without an answer: asked again when the app starts the next time.
 static LATER: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-/// Looks whether there is something to ask, and brings or takes away the card.
-/// Reads files, so not on the main thread.
+/// The periodic look also finds tools installed while the app was open.
+/// Neither a version check nor a usage reader should hold up the live feed.
 pub fn look(app: &AppHandle) {
-    let offer = current();
-    tray::on_main(app, move |app| live::offer(app, offer));
+    // A refresh, an answer or closing setup can overtake a slow reader.
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    let check = LATEST.fetch_add(1, Ordering::Relaxed) + 1;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let Some((tools, offer)) = current() else {
+            return;
+        };
+        tray::on_main(&app, move |app| {
+            if LATEST.load(Ordering::Relaxed) != check {
+                return;
+            }
+            tray::lock(app).tools = tools;
+            live::offer(app, offer);
+            tray::emit_snapshot(app);
+        });
+    });
 }
 
-fn current() -> Option<Offer> {
+fn current() -> Option<(Vec<provider_offer::Found>, Option<Card>)> {
     let store = Store::open(default_db_path()).ok()?;
     let cfg = Config::load_or_builtin(&config::default_path()).ok()?;
     let cfg = cfg.with_missing(swarmyard::installed::missing());
+    let readings = store.view(|tx| tx.latest_readings()).ok()?;
+    let tools = provider_offer::found(&cfg, &readings, &store);
     let later = LATER.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    first(&store, &cfg, &later, can_run)
+    let offer = next(&store, &cfg, &tools, &later, can_run);
+    Some((tools, offer))
+}
+
+pub(super) fn next(
+    store: &Store,
+    cfg: &Config,
+    tools: &[provider_offer::Found],
+    later: &BTreeSet<String>,
+    can_run: impl Fn(&ModelConfig) -> bool,
+) -> Option<Card> {
+    provider_offer::first(cfg, tools, later)
+        .map(Card::Provider)
+        .or_else(|| first(store, cfg, later, can_run).map(Card::Model))
 }
 
 /// The first update that is not answered yet and that the user's CLI can run,
@@ -88,26 +135,49 @@ fn codex_has(list: &str, id: &str) -> bool {
         .any(|m| m["slug"] == id && m["visibility"] == "list")
 }
 
-/// Yes: changes the config. One undo in the app takes all of it back.
+fn shown(app: &AppHandle, id: &str) -> Result<Card, String> {
+    tray::lock(app)
+        .live
+        .offer
+        .clone()
+        .filter(|o| o.id() == id)
+        .ok_or_else(|| "This offer is no longer available.".to_string())
+}
+
+/// One undo in the app takes the change back.
 pub fn accept(app: &AppHandle, id: &str) -> Result<(), String> {
-    let update = id.to_string();
-    config_edit::apply(&config::default_path(), &ConfigEdit::AdoptModel { update })?;
-    remember(id);
-    tray::lock(app).live.offer = None;
+    match shown(app, id)? {
+        Card::Provider(o) => provider_offer::apply(&[(o.provider.to_string(), true)].into())?,
+        Card::Model(_) => {
+            let update = id.to_string();
+            config_edit::apply(&config::default_path(), &ConfigEdit::AdoptModel { update })?;
+            remember(id);
+        }
+    }
+    answered(app, id);
     tray::reread(app);
     Ok(())
 }
 
-/// No, or not now. No is for good.
-pub fn close(app: &AppHandle, id: &str, for_good: bool) {
+pub fn close(app: &AppHandle, id: &str, for_good: bool) -> Result<(), String> {
+    let card = shown(app, id)?;
     if for_good {
-        remember(id);
+        match card {
+            Card::Provider(o) => provider_offer::decline(o.provider)?,
+            Card::Model(_) => remember(id),
+        }
     }
-    // Also after a no: the store may not have taken it.
-    let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
-    later.insert(id.to_string());
-    drop(later);
-    tray::lock(app).live.offer = None;
+    answered(app, id);
+    Ok(())
+}
+
+fn answered(app: &AppHandle, id: &str) {
+    LATER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_string());
+    let _ = tray::lock(app).live.offer.take_if(|o| o.id() == id);
+    look(app);
 }
 
 fn remember(id: &str) {

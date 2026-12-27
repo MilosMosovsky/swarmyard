@@ -1,0 +1,470 @@
+//! Setup and the live card share the same list of choices and the same write.
+//! Only tools shown with a checkbox can get an answer. In particular, finding
+//! a tool before its runner ships does not count as declining it.
+
+use crate::swarm_view;
+use jiff::Timestamp;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use swarmyard::config::{self, Config};
+use swarmyard::config_edit::{self, ConfigEdit};
+use swarmyard::detect::{self, State, Tool};
+use swarmyard::provider::Reading;
+use swarmyard::providers::Rank;
+use swarmyard::store::{Store, default_db_path};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Found {
+    name: &'static str,
+    state: State,
+    label: &'static str,
+    min_version: Option<&'static str>,
+    /// None means this is an informational row, not a choice.
+    checked: Option<bool>,
+}
+
+impl Found {
+    pub fn offers(&self, name: &str) -> bool {
+        self.name == name && self.checked.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Offer {
+    pub id: String,
+    pub provider: &'static str,
+    models: Vec<&'static str>,
+    state: State,
+}
+
+pub type Choices = BTreeMap<String, bool>;
+
+/// No version in this key. An update must not ask again after a No.
+fn key(name: &str) -> String {
+    format!("provider:{name}")
+}
+
+pub fn found(cfg: &Config, readings: &BTreeMap<String, Reading>, store: &Store) -> Vec<Found> {
+    let mut tools = detect::tools(readings);
+    // Scheduled collections only read enabled providers. Before offering a
+    // newly installed backup, ask its reader for sign-in and quota as well.
+    let mut unadded = tools
+        .iter_mut()
+        .filter(|t| {
+            t.rank == Rank::Backup
+                && !cfg.providers.contains_key(t.provider)
+                && !matches!(t.state, State::NotSupported | State::UpdateNeeded)
+        })
+        .peekable();
+    if unadded.peek().is_some() {
+        // The setup commands can themselves run in Tauri's async runtime.
+        // Wait for the readers on a separate thread, never inside that runtime.
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let env = swarmyard::cli::CliEnv::new_default();
+                for tool in unadded {
+                    if let Some(reader) = env.readers.get(tool.provider) {
+                        reader.configure(cfg);
+                        tool.update_reading(&tauri::async_runtime::block_on(reader.read()));
+                    }
+                }
+            });
+        });
+    }
+    describe(cfg, &tools, store)
+}
+
+fn describe(cfg: &Config, tools: &[Tool], store: &Store) -> Vec<Found> {
+    tools
+        .iter()
+        .map(|tool| {
+            let name = tool.provider;
+            let checked = if !matches!(tool.state, State::Ready | State::NameOnly) {
+                None
+            } else if cfg.providers.contains_key(name) {
+                Some(cfg.enabled(name))
+            } else if config::more_providers().providers.contains_key(name) {
+                Some(matches!(store.is_claimed(&key(name)), Ok(false)))
+            } else {
+                // A custom file may omit a main provider and all of its models.
+                None
+            };
+            Found {
+                name,
+                state: tool.state,
+                label: tool.state.label(),
+                min_version: tool.min_version,
+                checked,
+            }
+        })
+        .collect()
+}
+
+/// Only a new provider needs an offer. A saved off switch is a choice too.
+pub fn first(cfg: &Config, tools: &[Found], later: &BTreeSet<String>) -> Option<Offer> {
+    let tool = tools.iter().find(|t| {
+        t.checked == Some(true)
+            && !cfg.providers.contains_key(t.name)
+            && !later.contains(&key(t.name))
+    })?;
+    let models = config::more_providers()
+        .models
+        .values()
+        .filter(|m| m.provider == tool.name)
+        .map(|m| m.name.as_str())
+        .collect();
+    Some(Offer {
+        id: key(tool.name),
+        provider: tool.name,
+        models,
+        state: tool.state,
+    })
+}
+
+pub fn decline(provider: &str) -> Result<(), String> {
+    let store = Store::open(default_db_path()).map_err(|e| e.to_string())?;
+    remember(&store, provider)
+}
+
+fn remember(store: &Store, provider: &str) -> Result<(), String> {
+    store
+        .claim_notification(&key(provider), Timestamp::now())
+        .map(|_| ())
+        .map_err(|e| format!("Could not save your answer. {e}"))
+}
+
+/// Never infer an answer from a missing name. A new tool may have appeared
+/// while the user was on another page of setup.
+pub fn apply(choices: &Choices) -> Result<(), String> {
+    if choices.is_empty() {
+        return Ok(());
+    }
+    let path = config::default_path();
+    let cfg = Config::load_or_builtin(&path).map_err(|e| e.to_string())?;
+    let store = Store::open(default_db_path()).map_err(|e| e.to_string())?;
+    let readings = store
+        .view(|tx| tx.latest_readings())
+        .map_err(|e| e.to_string())?;
+    let tools = found(&cfg, &readings, &store);
+    apply_in(
+        &cfg,
+        &tools,
+        choices,
+        &store,
+        |provider| {
+            let binary = swarm_view::command_for_setup()?;
+            ensure_support(&binary, provider, swarm_view::update_command_at)
+        },
+        |edit| config_edit::apply(&path, edit),
+    )
+}
+
+fn apply_in(
+    cfg: &Config,
+    tools: &[Found],
+    choices: &Choices,
+    store: &Store,
+    ensure: impl Fn(&str) -> Result<(), String>,
+    save: impl Fn(&ConfigEdit) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut edits = Vec::new();
+    for (name, &on) in choices {
+        if !tools.iter().any(|t| t.offers(name)) {
+            return Err(format!(
+                "The status of {name} has changed. Check your providers again."
+            ));
+        }
+        if on == cfg.enabled(name) {
+            continue;
+        }
+        let provider = name.clone();
+        if on && !cfg.providers.contains_key(name) {
+            edits.push(ConfigEdit::AddProvider { provider });
+        } else {
+            edits.push(ConfigEdit::SetProviderEnabled {
+                provider,
+                enabled: on,
+            });
+        }
+    }
+    // Check *all* additions before the first write, including a main switch
+    // and the setup profile. A Homebrew upgrade may need the user's help.
+    for edit in &edits {
+        if let ConfigEdit::AddProvider { provider } = edit {
+            ensure(provider)?;
+        }
+    }
+    for edit in &edits {
+        save(edit)?;
+    }
+    for (name, &on) in choices {
+        if !on || !cfg.providers.contains_key(name) {
+            remember(store, name)?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_support(
+    binary: &Path,
+    provider: &str,
+    update: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    use swarmyard::cli::status::command_supports;
+    if command_supports(binary, provider)? {
+        return Ok(());
+    }
+    let target = binary.canonicalize().map_err(|e| e.to_string())?;
+    swarmyard::update::replaceable(&target)
+        .map_err(|e| format!("The swarmyard command needs an update. {e}"))?;
+    update(binary)?;
+    if command_supports(binary, provider)? {
+        Ok(())
+    } else {
+        Err(format!(
+            "The swarmyard command still cannot run {}. Update it and try again.",
+            swarmyard::provider::product_name(provider)
+        ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use swarmyard::providers::PROVIDERS;
+
+    struct Fixture {
+        dir: PathBuf,
+        cfg: Config,
+        store: Store,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn program(path: &Path, script: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "provider-offer-{}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+                Timestamp::now().as_nanosecond()
+            ));
+            fs::create_dir(&dir).unwrap();
+            program(&dir.join("grok"), "exit 1");
+            Self {
+                cfg: Config::from_yaml(config::DEFAULT_YAML, "test").unwrap(),
+                store: Store::open(dir.join("answers.db")).unwrap(),
+                dir,
+            }
+        }
+
+        fn tools(&self, supported: bool) -> Vec<Tool> {
+            let mut facts = PROVIDERS.to_vec();
+            facts
+                .iter_mut()
+                .find(|p| p.name == "grok")
+                .unwrap()
+                .supported = supported;
+            let reading = serde_json::from_value(serde_json::json!({
+                "provider":"grok", "status":"ok", "taken_at": Timestamp::now(),
+                "windows":[{"quota":"weekly", "account":"", "used_pct":1, "resets_at":Timestamp::now(),
+                    "length":jiff::SignedDuration::from_hours(168), "read_at":Timestamp::now(), "ok":true, "active":true}]
+            })).unwrap();
+            detect::tools_in(
+                &facts,
+                std::slice::from_ref(&self.dir),
+                &[("grok".into(), reading)].into(),
+                |_| panic!("no version check"),
+            )
+        }
+
+        fn found(&self) -> Vec<Found> {
+            describe(&self.cfg, &self.tools(true), &self.store)
+        }
+    }
+
+    #[test]
+    fn only_ready_choices_can_be_added_or_answered() {
+        let f = Fixture::new();
+        let mut tools = f.tools(false);
+        assert_eq!(tools[0].state, State::NotSupported);
+        for state in [State::NotSupported, State::NotSignedIn, State::UpdateNeeded] {
+            tools[0].state = state;
+            let found = describe(&f.cfg, &tools, &f.store);
+            assert_eq!(found[0].label, state.label());
+            assert_eq!(found[0].checked, None);
+            assert!(first(&f.cfg, &found, &BTreeSet::new()).is_none());
+            assert!(
+                apply_in(
+                    &f.cfg,
+                    &found,
+                    &[("grok".into(), true)].into(),
+                    &f.store,
+                    |_| panic!("no command"),
+                    |_| panic!("no write")
+                )
+                .is_err()
+            );
+        }
+        assert!(!f.store.is_claimed(&key("grok")).unwrap());
+        let only = f.found();
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].checked, Some(true));
+        program(&f.dir.join("codex"), "exit 1");
+        let both = f.found();
+        assert_eq!(
+            both.iter().map(|t| (t.name, t.checked)).collect::<Vec<_>>(),
+            [("codex", Some(true)), ("grok", Some(true))]
+        );
+    }
+
+    #[test]
+    fn unticked_is_remembered_but_unseen_is_not() {
+        let f = Fixture::new();
+        program(&f.dir.join("codex"), "exit 1");
+        let path = f.dir.join("settings.yaml");
+        for name in ["codex", "grok"] {
+            apply_in(
+                &f.cfg,
+                &f.found(),
+                &[(name.into(), false)].into(),
+                &f.store,
+                |_| panic!("nothing to add"),
+                |edit| config_edit::apply(&path, edit),
+            )
+            .unwrap();
+            assert!(!Config::load(&path).unwrap().enabled("codex"));
+            assert_eq!(
+                first(&f.cfg, &f.found(), &BTreeSet::new()).is_some(),
+                name == "codex"
+            );
+        }
+        assert_eq!(f.found()[1].checked, Some(false));
+    }
+
+    #[test]
+    fn model_and_provider_share_a_single_card() {
+        use crate::model_offer::{Card, next};
+        let f = Fixture::new();
+        let pick = |later| next(&f.store, &f.cfg, &f.found(), &later, |_| true).unwrap();
+        let Card::Provider(provider) = pick(BTreeSet::new()) else {
+            panic!("expected provider first");
+        };
+        let card = pick(BTreeSet::from([provider.id]));
+        assert!(matches!(card, Card::Model(_)));
+        assert_eq!(serde_json::to_value(card).unwrap()["kind"], "model");
+    }
+
+    #[test]
+    fn not_now_lasts_one_start_and_no_outlasts_an_update() {
+        let f = Fixture::new();
+        let empty = BTreeSet::new();
+        let offer = first(&f.cfg, &f.found(), &empty).unwrap();
+        assert_eq!(offer.state, State::Ready);
+        assert!(!offer.models.is_empty());
+        let later = BTreeSet::from([offer.id.clone()]);
+        assert!(first(&f.cfg, &f.found(), &later).is_none());
+        assert_eq!(first(&f.cfg, &f.found(), &empty).unwrap(), offer);
+        remember(&f.store, offer.provider).unwrap();
+        let reopened = Store::open(f.dir.join("answers.db")).unwrap();
+        let next = describe(&f.cfg, &f.tools(true), &reopened);
+        assert!(first(&f.cfg, &next, &empty).is_none());
+    }
+
+    const OLD: &str = r#"echo '{"providers":[]}'"#;
+    const NEW: &str = r#"test "$*" = "status --json" || exit 1
+echo '{"tools":[{"provider":"grok","state":"name_only"}]}'"#;
+
+    #[test]
+    fn finish_and_add_check_the_specific_runner_before_the_single_edit() {
+        for with_main in [true, false] {
+            let f = Fixture::new();
+            if with_main {
+                program(&f.dir.join("codex"), "exit 1");
+            }
+            let bin = f.dir.join("swarmyard");
+            program(&bin, OLD);
+            let found = f.found();
+            let choices = found
+                .iter()
+                .map(|t| (t.name.into(), t.checked.unwrap()))
+                .collect();
+            let steps = RefCell::new(Vec::new());
+            apply_in(
+                &f.cfg,
+                &found,
+                &choices,
+                &f.store,
+                |name| {
+                    ensure_support(&bin, name, |exe| {
+                        steps.borrow_mut().push("update");
+                        program(exe, NEW);
+                        Ok(())
+                    })
+                },
+                |edit| {
+                    assert_eq!(
+                        edit,
+                        &ConfigEdit::AddProvider {
+                            provider: "grok".into()
+                        }
+                    );
+                    steps.borrow_mut().push("add");
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(steps.into_inner(), ["update", "add"]);
+            assert!(first(&f.cfg, &f.found(), &BTreeSet::new()).is_none());
+            ensure_support(&bin, "grok", |_| panic!("already supported")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_upgrade_or_a_homebrew_link_leaves_all_settings_and_answers_alone() {
+        let f = Fixture::new();
+        program(&f.dir.join("codex"), "exit 1");
+        let bin = f.dir.join("swarmyard");
+        let choices = [("codex".into(), false), ("grok".into(), true)].into();
+        let attempt = || {
+            apply_in(
+                &f.cfg,
+                &f.found(),
+                &choices,
+                &f.store,
+                |name| ensure_support(&bin, name, |_| Ok(())),
+                |_| panic!("nothing may be saved"),
+            )
+            .unwrap_err()
+        };
+        program(
+            &bin,
+            r#"echo '{"tools":[{"provider":"codex","state":"ready"},{"provider":"grok","state":"not_supported"}]}'"#,
+        );
+        assert!(attempt().contains("still cannot run"));
+        fs::remove_file(&bin).unwrap();
+        let brew = f.dir.join("Cellar/swarmyard/0.3.2/bin/swarmyard");
+        program(&brew, OLD);
+        symlink(brew, &bin).unwrap();
+        assert!(attempt().contains("brew upgrade swarmyard"));
+        assert!(!f.store.is_claimed(&key("grok")).unwrap());
+        assert!(!f.store.is_claimed(&key("codex")).unwrap());
+    }
+}

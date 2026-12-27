@@ -13,7 +13,7 @@
 //! its own (`WORK`), never held while anything slow runs.
 
 use crate::swarm_view::{self, CliCheck};
-use crate::{live, model_offer, popup, refresh, tray};
+use crate::{live, model_offer, popup, provider_offer, refresh, tray};
 use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -238,7 +238,11 @@ pub fn dismiss(app: &AppHandle) {
         let _ = window.hide();
     }
     // The store waits for the disk: not on the main thread.
-    std::thread::spawn(remember);
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        remember();
+        model_offer::look(&handle);
+    });
 }
 
 /// Makes this app the active one: the system gives a window of an app without
@@ -288,10 +292,11 @@ pub struct Snapshot {
     pub first: bool,
     pub card: CardPreferences,
     pub providers: Vec<ProviderView>,
+    pub tools: Vec<provider_offer::Found>,
     pub suggested: &'static str,
     pub profiles: &'static [Profile],
     pub current: Current,
-    pub levels: BTreeMap<&'static str, Vec<String>>,
+    pub levels: BTreeMap<&'static str, Vec<OwnModel>>,
     /// The jobs with models of their own once Finish is done, first choice first.
     /// Empty: no installed app can do the job.
     pub own: BTreeMap<String, Vec<OwnModel>>,
@@ -299,7 +304,7 @@ pub struct Snapshot {
     pub clis: Vec<CliSync>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct OwnModel {
     name: String,
     provider: String,
@@ -371,17 +376,21 @@ fn providers_of(cfg: &Config, readings: &BTreeMap<String, Reading>) -> Vec<Provi
 }
 
 /// The names the user gave the models of each level, in the order of the level.
-fn levels_of(cfg: &Config) -> BTreeMap<&'static str, Vec<String>> {
+fn levels_of(cfg: &Config) -> BTreeMap<&'static str, Vec<OwnModel>> {
     TIERS
         .iter()
         .map(|tier| {
-            let mut names: Vec<String> = Vec::new();
+            let mut names = Vec::new();
             for entry in cfg.levels.get(*tier).into_iter().flatten() {
                 let Some(model) = cfg.models.get(&entry.model) else {
                     continue;
                 };
-                if !names.contains(&model.name) {
-                    names.push(model.name.clone());
+                let entry = OwnModel {
+                    name: model.name.clone(),
+                    provider: model.provider.clone(),
+                };
+                if !names.contains(&entry) {
+                    names.push(entry);
                 }
             }
             (*tier, names)
@@ -392,22 +401,35 @@ fn levels_of(cfg: &Config) -> BTreeMap<&'static str, Vec<String>> {
 fn snapshot_of(
     cfg: &Config,
     readings: &BTreeMap<String, Reading>,
+    tools: Vec<provider_offer::Found>,
     clis: Vec<CliSync>,
     first: bool,
 ) -> Snapshot {
     let current = profiles::of_config(cfg);
+    // Let the page preview a tick or untick without changing the file.
+    let mut levels = levels_of(cfg);
+    for (tier, models) in levels_of(swarmyard::config::more_providers()) {
+        levels
+            .entry(tier)
+            .or_default()
+            .extend(models.into_iter().filter(|model| {
+                !cfg.providers.contains_key(&model.provider)
+                    && tools.iter().any(|t| t.offers(&model.provider))
+            }));
+    }
     Snapshot {
         version: swarmyard::VERSION,
         first,
         card: cfg.app.card(),
         providers: providers_of(cfg, readings),
+        tools,
         suggested: profiles::suggest(cfg, readings),
         profiles: profiles::all(),
         current: Current {
             limits: current.limits,
             kinds: current.kinds,
         },
-        levels: levels_of(cfg),
+        levels,
         own: own_models(cfg),
         picker: instructions_check::picker(cfg, readings).map(|(who, label)| Picker {
             provider: who.provider,
@@ -473,14 +495,13 @@ fn load_with_plans() -> Result<(Config, BTreeMap<String, Reading>), String> {
 /// the main thread.
 pub fn snapshot() -> Result<Snapshot, String> {
     let (cfg, readings) = load_with_plans()?;
-    let first = Store::open_read_only_or_empty(default_db_path())
-        .map(|store| is_due(&store))
-        .unwrap_or(false);
+    let store = Store::open_read_only_or_empty(default_db_path()).map_err(|e| e.to_string())?;
     Ok(snapshot_of(
         &cfg,
         &readings,
+        provider_offer::found(&cfg, &readings, &store),
         swarm_view::check_clis().clis,
-        first,
+        is_due(&store),
     ))
 }
 
@@ -585,7 +606,8 @@ fn setup_agents(app: &AppHandle) -> Result<(), String> {
     res
 }
 
-/// Does what Finish asks, part by part. A part that fails does not stop the
+/// Provider compatibility must be settled before any file changes. After
+/// that, do what Finish asks, part by part. A part that fails does not stop the
 /// others, and a part that is done is not done again on the next try. The
 /// answer is a sentence when any part failed; then it is not remembered as done.
 pub fn finish(
@@ -595,8 +617,10 @@ pub fn finish(
     kinds: Option<BTreeMap<String, String>>,
     card: Option<CardPreferences>,
     edits: &[usize],
+    providers: &provider_offer::Choices,
 ) -> Result<(), String> {
     let _busy = Busy::take()?;
+    provider_offer::apply(providers)?;
     let mut problems = Vec::new();
     if let Err(err) = apply_instructions(edits) {
         problems.push(sentence("Your instructions were left as they are", &err));
@@ -802,12 +826,13 @@ mod tests {
     #[test]
     fn the_snapshot_has_what_the_page_reads() {
         let cfg = config();
-        let snap = snapshot_of(&cfg, &BTreeMap::new(), Vec::new(), true);
+        let snap = snapshot_of(&cfg, &BTreeMap::new(), Vec::new(), Vec::new(), true);
         let json = serde_json::to_value(&snap).unwrap();
         for key in [
             "version",
             "first",
             "providers",
+            "tools",
             "suggested",
             "profiles",
             "current",

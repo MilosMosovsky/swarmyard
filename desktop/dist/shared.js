@@ -4,6 +4,7 @@ const $ = selector => document.querySelector(selector);
 const bridge = window.__TAURI__;
 const content = $('#content');
 const providerCatalog = window.__SWARMYARD_PROVIDERS__;
+const providerFact = name => providerCatalog.find(p => p.name === name);
 const providers = providerCatalog.filter(p => p.supported).map(p => p.name);
 const hosts = Object.fromEntries(providerCatalog.filter(p => p.host)
   .map(p => [p.program, { name: p.host, provider: p.name }]));
@@ -97,7 +98,7 @@ function burnLeft(modes) {
 function label(value) {
   if (!value) return '';
   if (roles[value]) return roles[value];
-  const provider = providerCatalog.find(p => p.name === value);
+  const provider = providerFact(value);
   if (provider) return provider.product;
   if (value === 'ui') return 'UI';
   if (value === 'xhigh') return 'X-high';
@@ -133,7 +134,26 @@ function taskName(key) {
   return Object.hasOwn(taskNames, key) ? taskNames[key][0] : words(key);
 }
 
+function toolName(name) {
+  return providerFact(name)?.host || label(name);
+}
+
+function toolState(tool) {
+  const title = words(tool.label);
+  if (tool.state === 'not_signed_in') return title + '. Sign in to ' + toolName(tool.name) + '.';
+  if (tool.state === 'update_needed' && tool.min_version) return title + '. Install ' + tool.min_version + ' or later.';
+  if (tool.state === 'name_only') return title + '. Swarmyard can’t read the quota.';
+  if (tool.state === 'ready' && tool.checked == null) return title + ', missing from your settings';
+  return title;
+}
+
 function providerLogo(name, tinted = false) {
+  // Only the coding apps that host Swarmyard have a bundled icon.
+  if (!providerFact(name)?.host) {
+    const letter = el('span', 'logo initial', label(name).slice(0, 1));
+    letter.setAttribute('aria-hidden', 'true');
+    return letter;
+  }
   if (tinted) {
     const logo = el('span', 'logo tinted');
     logo.setAttribute('aria-hidden', 'true');

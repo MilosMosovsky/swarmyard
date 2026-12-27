@@ -902,7 +902,7 @@ let shownPace;
 let shownConfig;
 let shownSwarm;
 
-const settingsShown = () => JSON.stringify([snapshot?.config, snapshot?.modes?.auto, snapshot?.modes?.warn]);
+const settingsShown = () => JSON.stringify([snapshot?.config, snapshot?.tools, snapshot?.modes?.auto, snapshot?.modes?.warn]);
 
 function outdated() {
   if (view === 'pace') return snapshot !== shownPace;
@@ -1183,11 +1183,10 @@ function renderHome(config) {
   const tasks = config.kinds || [];
   const custom = tasks.filter(task => levelOf(task) === 'own').length;
   const installed = config.providers.filter(p => isHere(config, p.name));
-  const enabled = installed.filter(p => p.enabled).length;
+  const found = installed.length + otherTools(installed).length;
   const { chooser, advisor } = config;
   const settings = group('cfg-section cfg-preferences', el('h3', '', 'Preferences'),
-    configRow('providers', 'Providers', !installed.length ? 'None installed'
-      : enabled === installed.length ? enabled + ' connected' : enabled + ' of ' + installed.length + ' on'));
+    configRow('providers', 'Providers', found ? found + ' found' : 'None installed'));
   if (chooser) {
     const current = chooser.options.find(option => isChosen(chooser, option));
     const active = chooser.enabled && (chooser.found || isHere(config, chooser.provider));
@@ -1569,10 +1568,21 @@ function renderChooser(chooser) {
     'Each pick uses a little of the selected plan’s quota.'));
 }
 
+function otherTools(installed) {
+  return (snapshot.tools || []).filter(t => !installed.some(p => p.name === t.name));
+}
+
+function providerTitle(name, tool) {
+  const title = el('span', 'cfg-label', toolName(name));
+  if (tool) title.append(el('span', 'cfg-detail', toolState(tool)));
+  return title;
+}
+
 function renderProviders(config) {
-  content.append(configHeading('Weekly reserves', 'Keep part of each plan for your own sessions.'));
   const installed = config.providers.filter(p => isHere(config, p.name));
-  if (!installed.length) return content.append(el('p', 'empty', 'No providers installed.'));
+  const others = otherTools(installed);
+  if (!installed.length && !others.length) return content.append(el('p', 'empty', 'No providers installed.'));
+  if (installed.length) content.append(configHeading('Weekly reserves', 'Keep part of each plan for your own sessions.'));
   for (const p of installed) {
     const name = label(p.name);
     const enabled = toggle('enable-' + p.name, name, p.enabled, () =>
@@ -1596,11 +1606,22 @@ function renderProviders(config) {
     field.addEventListener('keydown', e => {
       if (e.key === 'Enter' && !e.isComposing) field.blur();
     });
-    content.append(group('row cfg-provider', el('span', '', name), enabled,
+    const tool = snapshot.tools?.find(t => t.name === p.name);
+    content.append(group('row cfg-provider', providerTitle(p.name, tool), enabled,
       group('cfg-reserve', field, el('span', '', '%'))));
   }
-  content.append(el('p', 'cfg-note', 'Reserve up to 90% per provider.' + (config.pace_slack > 0
+  if (installed.length) content.append(el('p', 'cfg-note', 'Reserve up to 90% per provider.' + (config.pace_slack > 0
     ? ' Swarmyard can go ' + config.pace_slack + '% over pace before switching providers.' : '')));
+  if (others.length) {
+    const tools = group('cfg-section', el('h3', '', installed.length ? 'Also found' : 'Found on this Mac'));
+    for (const tool of others) {
+      tools.append(group('row cfg-provider', providerTitle(tool.name, tool)));
+    }
+    if (others.some(t => t.checked != null)) {
+      tools.append(button('choose-providers', 'cfg-row link', 'Run setup again', () => action('onboarding_open')));
+    }
+    content.append(tools);
+  }
 }
 
 // --- Activity
@@ -2136,7 +2157,12 @@ addEventListener('blur', () => {
 });
 dismissOnBackdrop(options);
 
+$('#focus-offer').addEventListener('click', () => {
+  options.close();
+  action('focus_offer');
+});
 more.addEventListener('click', () => {
+  $('#focus-offer').hidden = !snapshot?.has_offer;
   for (const id of ['providers', 'chooser']) {
     $('#' + id + '-page').hidden = !snapshot?.config?.[id] || !!snapshot.config.error;
   }

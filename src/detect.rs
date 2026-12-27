@@ -22,7 +22,7 @@ const CODEX_SIGNED_OUT: &str = "codex account authentication required";
 
 const VERSION_LIMIT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Ready,
@@ -59,6 +59,17 @@ pub struct Tool {
     /// The version to update to, with [`State::UpdateNeeded`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_version: Option<&'static str>,
+}
+
+impl Tool {
+    /// Refresh the account state without running the version check again.
+    pub fn update_reading(&mut self, reading: &Reading) {
+        if self.provider == reading.provider
+            && !matches!(self.state, State::NotSupported | State::UpdateNeeded)
+        {
+            self.state = account(self.rank, Some(reading));
+        }
+    }
 }
 
 /// The tools on this computer, in the order of the provider list.
@@ -113,9 +124,15 @@ fn state_of(
     });
     if old {
         State::UpdateNeeded
-    } else if reading.is_some_and(signed_out) {
+    } else {
+        account(provider.rank, reading)
+    }
+}
+
+fn account(rank: Rank, reading: Option<&Reading>) -> State {
+    if reading.is_some_and(signed_out) {
         State::NotSignedIn
-    } else if provider.rank == Rank::Backup && !reading.is_some_and(measured) {
+    } else if rank == Rank::Backup && !reading.is_some_and(measured) {
         // The router gives a main provider work without a reading, a backup none.
         State::NameOnly
     } else {

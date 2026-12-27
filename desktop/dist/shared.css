@@ -133,6 +133,14 @@ button svg.flame, .flame { flex: none; width: 13px; height: 16px; fill: currentC
 .strength .off { fill: var(--track); }
 @keyframes spin { to { transform: rotate(360deg); } }
 .logo { display: block; width: 19px; height: 19px; flex: none; }
+.logo.initial {
+  display: grid;
+  place-items: center;
+  font-size: 15px;
+  line-height: 1;
+  font-weight: 650;
+  filter: none;
+}
 .logo.tinted { background: currentColor; filter: none; }
 @media (prefers-color-scheme: dark) {
   .logo { filter: invert(1); }

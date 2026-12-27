@@ -46,10 +46,11 @@ let received = false;
 let setup = null;
 let setupStep = 'asked';
 let setupError = '';
-// The question about a new model, and how far the answer is.
+// The question about a new provider or model, and how far the answer is.
 let offer = null;
 let offerStep = 'asked';
 let offerError = '';
+let focusQuestion = false;
 // Which mode is on, and what the app has to say about the pace, oldest first.
 let modes = null;
 let notices = [];
@@ -197,12 +198,16 @@ function setupSection() {
 }
 
 function acceptOffer(next) {
-  // The answer stays on the card until it is closed.
-  if (offerStep === 'asked') offer = next;
+  // A new question waits behind the answer until the user closes it.
+  if (offerStep !== 'asked') return;
+  if (next?.id !== offer?.id) offerError = '';
+  offer = next;
   refresh();
 }
 
 async function adopt() {
+  if (offerStep !== 'asked') return;
+  const keyboard = !!document.activeElement.closest('[data-offer]');
   offerStep = 'running';
   offerError = '';
   refresh();
@@ -213,20 +218,31 @@ async function adopt() {
     offerError = String(error);
     offerStep = 'asked';
   }
+  // The disabled buttons lost focus while the command was running.
+  focusQuestion = keyboard;
   refresh();
 }
 
 async function closeOffer(forGood) {
-  if (offerStep !== 'done') await invoke('offer_close', { id: offer.id, forGood: forGood || isNews(offer) });
-  offerStep = 'asked';
-  offerError = '';
-  // Another one may have come while this one was answered.
-  offer = await bridge.core.invoke('offer_snapshot').catch(() => null);
+  if (!offer || !['asked', 'done'].includes(offerStep)) return;
+  const done = offerStep === 'done';
+  offerStep = 'closing';
+  try {
+    if (!done) await bridge.core.invoke('offer_close', { id: offer.id, forGood: forGood || isNews(offer) });
+    offerError = '';
+    offer = null;
+    offerStep = 'asked';
+    // An event that arrives after this request wins over its snapshot.
+    const next = await bridge.core.invoke('offer_snapshot').catch(() => null);
+    if (!offer) offer = next;
+  } catch (error) {
+    offerError = String(error);
+    offerStep = 'asked';
+  }
   refresh();
 }
 
-// Nothing to answer: the model is in use already.
-const isNews = offer => !offer.changes.length;
+const isNews = offer => offer.kind !== 'provider' && !offer.changes.length;
 
 // What changes, a line for each place in the user's own lists.
 function replaced(changes) {
@@ -248,26 +264,55 @@ function replaced(changes) {
   });
 }
 
+function providerQuestion(body, done) {
+  const { company, product } = providerFact(offer.provider);
+  if (done) {
+    body.append(el('p', '', 'You can undo this change in Config.'));
+    return product + ' added';
+  }
+  const models = offer.models.join(', ');
+  const use = offer.state === 'name_only'
+    ? 'You can request ' + models + ' by name. Swarmyard can’t read the quota, so it won’t assign work automatically.'
+    : 'Swarmyard will use ' + models + ' as a backup when no main provider at that level is within pace.';
+  body.append(el('p', '', use),
+    el('p', '', company + ' will receive prompts and project files for that work.'),
+    el('p', '', 'Restart any sessions opened before Swarmyard 0.2.16.'));
+  return 'Add ' + product + '?';
+}
+
+function modelQuestion(body, done) {
+  body.append(el('p', '', done ? 'New work uses it from now on. Undo is in Config.' : offer.why));
+  if (!done) body.append(...replaced(offer.changes));
+  return done ? offer.name + ' is in use' : offer.known && !isNews(offer) ? 'Switch to ' + offer.name + '?'
+    : offer.company + ' released ' + offer.name;
+}
+
 function offerSection() {
   const done = offerStep === 'done';
-  const running = offerStep === 'running';
-  const news = isNews(offer);
-  const title = done ? offer.name + ' is in use' : offer.known && !news ? 'Switch to ' + offer.name + '?'
-    : offer.company + ' released ' + offer.name;
-  const body = group('setup', el('p', '', done ? 'New work uses it from now on. Undo is in Config.' : offer.why));
-  if (!done) body.append(...replaced(offer.changes));
+  const running = offerStep === 'running' || offerStep === 'closing';
+  const provider = offer.kind === 'provider';
+  const body = group('setup');
+  const title = provider ? providerQuestion(body, done) : modelQuestion(body, done);
   if (offerError) body.append(failure(offerError));
   const buttons = group('buttons');
-  if (done || news) buttons.append(choice('primary', 'Got it', () => closeOffer(false)));
+  if (done || isNews(offer)) buttons.append(choice('primary', 'Got it', () => closeOffer(false)));
   else {
-    const yes = choice('primary', running ? 'Switching…' : 'Switch', adopt);
-    const no = choice('secondary', 'No, keep mine', () => closeOffer(true));
-    yes.disabled = no.disabled = running;
-    buttons.append(yes, no);
+    const yes = provider ? (running ? 'Adding…' : 'Add') : (running ? 'Switching…' : 'Switch');
+    buttons.append(choice('primary', yes, adopt));
+    if (provider) buttons.append(choice('secondary', 'Not now', () => closeOffer(false)));
+    buttons.append(choice('secondary', provider ? 'No' : 'No, keep mine', () => closeOffer(true)));
   }
+  for (const button of buttons.children) button.disabled = running;
   body.append(buttons);
-  return nudge(title, body, !running && closeAction(() => closeOffer(false), done || news ? 'Close' : 'Ask me later'));
+  const card = nudge(title, body, !running && closeAction(() => closeOffer(false), done || isNews(offer) ? 'Close' : 'Ask me later'));
+  card.dataset.offer = offer.id;
+  return card;
 }
+
+document.addEventListener('keydown', event => {
+  if (event.key === 'Enter' && event.repeat) event.preventDefault();
+  if (event.key === 'Escape' && !event.repeat && content.querySelector('[data-offer]')) closeOffer(false);
+});
 
 function acceptModes(next) {
   modes = next?.modes;
@@ -485,7 +530,6 @@ async function checkPointer() {
 
 function action(classes, click) {
   const node = el('button', classes);
-  node.tabIndex = -1;
   node.addEventListener('click', click);
   return node;
 }
@@ -845,9 +889,16 @@ async function change(face) {
     old.setAttribute('aria-hidden', 'true');
     document.body.append(old);
   }
+  const focused = document.activeElement;
+  const position = previous ? [...previous.querySelectorAll('button')].indexOf(focused) : -1;
   content.replaceChildren(next);
   next.classList.remove('measuring');
   if (previous && !changedMode) face.scrollTop = previous.scrollTop;
+  if (position >= 0) {
+    const buttons = face.querySelectorAll('button');
+    const target = buttons[position] || face.querySelector('.primary');
+    if (target && !target.disabled) target.focus();
+  }
   if (!old) {
     animations.push(motion(next, { opacity: 0, transform: 'translate(12px,-9px)' }, { opacity: 1 }, 260));
   } else if (changedMode) {
@@ -887,6 +938,10 @@ async function present(face) {
     }
   } finally {
     drawing = false;
+    if (focusQuestion) {
+      focusQuestion = false;
+      content.querySelector('.notice button:not(:disabled)')?.focus();
+    }
   }
 }
 
@@ -919,6 +974,10 @@ async function start() {
   await bridge.event.listen('offer', event => {
     asked = true;
     acceptOffer(event.payload);
+  });
+  await bridge.event.listen('focus-offer', () => {
+    focusQuestion = true;
+    expand();
   });
   let paced = false;
   await bridge.event.listen('modes', event => {

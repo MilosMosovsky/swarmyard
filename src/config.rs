@@ -2636,7 +2636,7 @@ pub(crate) const MORE_PROVIDERS_YAML: &str = include_str!("../config/more-provid
 
 /// The same as a config. All its providers count as supported here, because this only
 /// describes them: whether one may be added is a question to `providers`.
-pub(crate) fn more_providers() -> &'static Config {
+pub fn more_providers() -> &'static Config {
     static MORE: std::sync::LazyLock<Config> = std::sync::LazyLock::new(|| {
         let facts: Vec<Provider> = (PROVIDERS.iter())
             .map(|p| Provider {

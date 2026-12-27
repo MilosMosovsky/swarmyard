@@ -29,6 +29,7 @@ const COMMANDS: &[&str] = &[
     "setup_close",
     "setup_open",
     "offer_snapshot",
+    "focus_offer",
     "offer_accept",
     "offer_close",
     "set_mode",
