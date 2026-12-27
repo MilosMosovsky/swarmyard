@@ -290,6 +290,8 @@ function drawOutput(panel, data) {
 function paintRate(toggle, data) {
   const available = finite(data?.per_hour) && (finite(data.codex) || finite(data.claude));
   const rate = available ? data.per_hour : null;
+  // On first launch the landscape stands on its own until there is output to show.
+  toggle.hidden = !available && !outputPanel && toggle.closest('.usage-starting') !== null;
   const formatted = available ? (data.partial ? '≥' : '') + rate.toLocaleString('en') : data === undefined ? '…' : '—';
   const number = toggle.querySelector('.output-rate');
   const previous = number.textContent;
@@ -375,8 +377,8 @@ function addOutlook(page, outlook) {
   const units = el('span', 'output-units');
   units.append(icon('pulse'), 'tokens/h', icon('down'));
   toggle.append(group('output-readout', el('span', 'output-rate'), units, el('span', 'output-target')));
-  paintRate(toggle, outputWatch?.data);
   hero.append(toggle);
+  paintRate(toggle, outputWatch?.data);
   page.append(outlook);
   if (outputPanel) page.append(outputPanel);
 }
@@ -858,7 +860,9 @@ function renderPace() {
     if (!plans.length && !error) {
       const known = snapshot.config?.providers || [];
       const none = known.length && known.every(p => p.installed === false);
-      addOutlook(page, usageHero('Usage', 'No readings yet', none ? 'Install a coding app to see usage.' : 'Refresh after signing in to your coding app.'));
+      const hero = usageHero('Usage', 'No readings yet', none ? 'Install a coding app to see usage.' : 'Refresh usage to check your limits.');
+      hero.classList.add('usage-starting');
+      addOutlook(page, hero);
       const retry = button('read-usage', 'primary', 'Refresh usage', () => refresh.click());
       retry.disabled = requesting || !!snapshot.refreshing;
       const actions = group('usage-start', retry);
@@ -1993,6 +1997,7 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
     header.hidden = content.dataset.detail === 'true';
     if (content.dataset.scene && !header.hidden) header.dataset.scene = content.dataset.scene;
     else delete header.dataset.scene;
+    fitUsageHeadline();
     if (editPage()) showIssue();
     if (saving || (view === 'config' && at.created)) lockEditor();
     else if (focus) {
@@ -2169,6 +2174,22 @@ function showSwarm(id) {
   if (id == null) return openConnectedApps();
   if (snapshot?.swarm?.swarms?.some(s => s.id === id)) openSwarm(id);
 }
+
+// A full reset date or a longer status must share one line with live output.
+// Measure the actual typeface once per render, independently of the token count.
+function fitUsageHeadline() {
+  const box = $('.usage-hero.interactive .usage-headline');
+  if (!box) return;
+  const title = box.querySelector('strong');
+  title.style.removeProperty('font-size');
+  const room = box.clientWidth - 8;
+  const width = title.offsetWidth;
+  if (room > 0 && width > room) {
+    const size = parseFloat(getComputedStyle(title).fontSize);
+    title.style.fontSize = Math.floor(size * room / width) + 'px';
+  }
+}
+window.addEventListener('resize', fitUsageHeadline);
 
 // Measure unconstrained content even when the host clips the window to the screen.
 function resize() {

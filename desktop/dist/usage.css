@@ -52,6 +52,7 @@
 
 .usage-hero.interactive { position: relative; }
 .usage-hero.interactive :is(h2, .usage-headline) { max-width: calc(100% - 128px); }
+.usage-hero.interactive .usage-headline strong { flex: none; white-space: nowrap; }
 .usage-hero .output-toggle {
   position: absolute;
   inset: 0 -12px;
