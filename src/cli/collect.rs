@@ -4,8 +4,9 @@ use crate::advice::{self, Claimer, Notifier};
 use crate::cli::{CliEnv, parse_flags};
 use crate::config::{Config, ResetAdviceConfig};
 use crate::hub::Hub;
-use crate::provider::{ProviderReader, Reading, ReadingStatus};
+use crate::provider::{Limited, ProviderReader, Reading, ReadingStatus};
 use crate::store::{Store, StoreError};
+use crate::usage_turn::{self, Need};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use std::collections::HashMap;
@@ -14,6 +15,12 @@ use std::sync::Arc;
 
 trait CollectStore: Claimer {
     fn save_reading(&self, reading: &Reading) -> Result<i64, StoreError>;
+    fn finish_turn(
+        &self,
+        reading: &Reading,
+        limited: Option<Limited>,
+        now: Timestamp,
+    ) -> Result<(), StoreError>;
     fn expire_hub(&self) -> Result<(), String>;
 }
 
@@ -35,6 +42,15 @@ impl Claimer for StoreAndHub<'_> {
 impl CollectStore for StoreAndHub<'_> {
     fn save_reading(&self, reading: &Reading) -> Result<i64, StoreError> {
         self.store.save_reading(reading)
+    }
+
+    fn finish_turn(
+        &self,
+        reading: &Reading,
+        limited: Option<Limited>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        usage_turn::finish(self.store, reading, limited, now)
     }
 
     fn expire_hub(&self) -> Result<(), String> {
@@ -69,7 +85,28 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
         store: &store,
         now: Arc::clone(&env.now),
     };
+    let names = names(&cfg);
+    let mine = match usage_turn::take(&store, &names, Need::Collect, (env.now)()) {
+        Ok(mine) => mine,
+        Err(e) => {
+            let _ = writeln!(env.stderr, "collect: {e}");
+            return 1;
+        }
+    };
+    for name in names.iter().filter(|name| !mine.contains(name)) {
+        let now = (env.now)();
+        let why = match usage_turn::refused_until(&store, name, now) {
+            Ok(Some(until)) => format!(
+                "asked too often, next look after {}",
+                until.to_zoned(TimeZone::system()).strftime("%H:%M")
+            ),
+            _ => "read a moment ago".into(),
+        };
+        let now = now.to_zoned(TimeZone::system()).strftime("%Y-%m-%d %H:%M");
+        let _ = writeln!(env.stdout, "{now} {name} kept: {why}");
+    }
     let collected = collect_with(
+        mine,
         &cfg,
         &env.readers,
         &backend,
@@ -92,7 +129,23 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     0
 }
 
+/// The providers whose usage is read.
+pub fn names(cfg: &Config) -> Vec<String> {
+    let mut names: Vec<String> = cfg
+        .providers
+        .keys()
+        .filter(|name| cfg.enabled(name))
+        .cloned()
+        .collect();
+    if cfg.grok_monitor() == Some(true) {
+        names.push(crate::provider::GROK.into());
+    }
+    names
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_with(
+    names: Vec<String>,
     cfg: &Config,
     readers: &HashMap<String, Arc<dyn ProviderReader>>,
     store: &dyn CollectStore,
@@ -101,20 +154,16 @@ fn collect_with(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), String> {
-    let mut names: Vec<String> = cfg
-        .providers
-        .keys()
-        .filter(|name| cfg.enabled(name))
-        .cloned()
-        .collect();
-
-    if cfg.grok_monitor() == Some(true) {
-        names.push(crate::provider::GROK.into());
-    }
     let mut errs = Vec::new();
     let readings = read_all_concurrent(&names, readers, &mut errs)?;
 
     let now = now_fn();
+    for reading in &readings {
+        let limited = readers[&reading.provider].limited();
+        if let Err(e) = store.finish_turn(reading, limited, now) {
+            errs.push(format!("note the {} reading: {e}", reading.provider));
+        }
+    }
     collect_readings(
         &cfg.reset_advice,
         readings,
@@ -327,8 +376,15 @@ done
                 .count()
         };
         assert_eq!(calls(), 1);
+        // Asked again at once, the reading of a moment ago will do.
         assert_eq!(run(&mut env, &[]), 0);
         assert_eq!(calls(), 1);
+        let mut later = 0;
+        let mut wait = |env: &mut CliEnv| {
+            later += 3;
+            let ahead = SignedDuration::from_mins(later);
+            env.now = Arc::new(move || Timestamp::now() + ahead);
+        };
         apply(
             &env.config_path,
             &ConfigEdit::AddProvider {
@@ -355,6 +411,7 @@ done
                 &ConfigEdit::SetMonitorGrok { enabled: monitor },
             )
             .unwrap();
+            wait(&mut env);
             assert_eq!(run(&mut env, &[]), 0);
             assert_eq!(calls(), count);
             let status = crate::cli::status::load_status_with_env(&env).unwrap();
@@ -420,6 +477,15 @@ done
     }
 
     impl CollectStore for FakeCollectStore {
+        fn finish_turn(
+            &self,
+            _reading: &Reading,
+            _limited: Option<Limited>,
+            _now: Timestamp,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+
         fn save_reading(&self, reading: &Reading) -> Result<i64, StoreError> {
             let mut guard = self.readings.lock().unwrap();
             guard.push(reading.clone());

@@ -3,11 +3,15 @@
 //! A child, not a thread, so that a hang can be ended, a crash cannot reach the
 //! app.
 
+use jiff::Timestamp;
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use swarmyard::cli::{CliEnv, collect};
+use swarmyard::config::{self, Config};
+use swarmyard::store::{Store, default_db_path};
+use swarmyard::usage_turn;
 
 /// First argument that makes this binary collect once and exit.
 const COLLECT_ARG: &str = "--collect-once";
@@ -25,6 +29,25 @@ pub fn run_if_child() -> Option<i32> {
         Box::new(io::stderr()),
     );
     Some(collect::run(&mut env, &[]))
+}
+
+/// Whether the reading that all swarms share is due. The app keeps it fresh once
+/// setup or the scheduled job has read something.
+pub fn is_due() -> bool {
+    let Ok(cfg) = Config::load_or_builtin(&config::default_path()) else {
+        return false;
+    };
+    Store::open_read_only_or_empty(default_db_path()).is_ok_and(|store| due(&store, &cfg))
+}
+
+fn due(store: &Store, cfg: &Config) -> bool {
+    store
+        .view(|tx| tx.latest_readings())
+        .is_ok_and(|readings| !readings.is_empty())
+        && matches!(
+            usage_turn::due(store, &collect::names(cfg), Timestamp::now()),
+            Ok(true)
+        )
 }
 
 /// Collects once. Blocks for at most `DEADLINE`; call it off the main thread.

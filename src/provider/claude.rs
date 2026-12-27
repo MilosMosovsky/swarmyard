@@ -2,7 +2,9 @@
 
 use crate::BoxFuture;
 use crate::config::ClaudeAccount;
-use crate::provider::{ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, plan_size};
+use crate::provider::{
+    Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, plan_size,
+};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -10,7 +12,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 const CREDENTIALS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -56,7 +58,22 @@ pub trait UsageClient: Send + Sync {
     fn fetch_usage<'a>(
         &'a self,
         access_token: &'a str,
-    ) -> BoxFuture<'a, Result<UsageResponse, String>>;
+    ) -> BoxFuture<'a, Result<UsageResponse, FetchError>>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FetchError {
+    text: String,
+    limited: Option<Limited>,
+}
+
+impl From<String> for FetchError {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            limited: None,
+        }
+    }
 }
 
 /// Default read-only credential store reading macOS Keychain first, then `<config_dir>/.credentials.json`.
@@ -120,7 +137,7 @@ impl UsageClient for HttpUsageClient {
     fn fetch_usage<'a>(
         &'a self,
         access_token: &'a str,
-    ) -> BoxFuture<'a, Result<UsageResponse, String>> {
+    ) -> BoxFuture<'a, Result<UsageResponse, FetchError>> {
         Box::pin(async move {
             let resp = self
                 .client
@@ -135,14 +152,24 @@ impl UsageClient for HttpUsageClient {
                 .await
                 .map_err(|e| format!("request {}: {e}", self.url))?;
             let status = resp.status();
+            let limited = (status == reqwest::StatusCode::TOO_MANY_REQUESTS).then(|| Limited {
+                retry_after: (resp.headers().get(reqwest::header::RETRY_AFTER))
+                    .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+                    .filter(|secs| *secs > 0)
+                    .map(SignedDuration::from_secs),
+            });
             let body = resp
                 .bytes()
                 .await
                 .map_err(|e| format!("read {} response: {e}", self.url))?;
             if !status.is_success() {
-                return Err(format!("GET {} returned HTTP {status}", self.url));
+                return Err(FetchError {
+                    text: format!("GET {} returned HTTP {status}", self.url),
+                    limited,
+                });
             }
-            serde_json::from_slice(&body).map_err(|e| format!("parse {} response: {e}", self.url))
+            serde_json::from_slice(&body)
+                .map_err(|e| format!("parse {} response: {e}", self.url).into())
         })
     }
 }
@@ -154,6 +181,8 @@ pub struct ClaudeReader {
     creds: Arc<dyn CredentialStore>,
     client: Arc<dyn UsageClient>,
     now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    /// Of the last read.
+    limited: Mutex<Option<Limited>>,
 }
 
 impl ClaudeReader {
@@ -181,6 +210,7 @@ impl ClaudeReader {
             creds,
             client,
             now,
+            limited: Mutex::default(),
         }
     }
 
@@ -240,6 +270,7 @@ impl ClaudeReader {
         let mut hard_errors = Vec::new();
         let mut any_success = false;
         let mut plan = String::new();
+        let mut limited = None;
 
         for (acct, creds_res) in resolved.iter().zip(loaded_creds) {
             let active = acct.is_default
@@ -296,7 +327,8 @@ impl ClaudeReader {
                     windows.extend(parse_usage_windows(&resp, &acct.label, now, active));
                 }
                 Err(err) => {
-                    hard_errors.push(format_account_error(&acct.label, &err));
+                    limited = err.limited.or(limited);
+                    hard_errors.push(format_account_error(&acct.label, &err.text));
                     windows.push(unmeasured_window(
                         QUOTA_WEEKLY,
                         &acct.label,
@@ -307,6 +339,7 @@ impl ClaudeReader {
                 }
             }
         }
+        *self.limited.lock().unwrap_or_else(|e| e.into_inner()) = limited;
 
         // A real error fails the reading unless some account was measured; an
         // account without a usable token is unmeasured, not a failure. Errors
@@ -386,6 +419,10 @@ impl ProviderReader for ClaudeReader {
 
     fn configure(&self, cfg: &crate::config::Config) {
         *self.accounts.write().unwrap_or_else(|e| e.into_inner()) = cfg.claude_accounts();
+    }
+
+    fn limited(&self) -> Option<Limited> {
+        *self.limited.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -808,7 +845,7 @@ mod tests {
         fn fetch_usage<'a>(
             &'a self,
             access_token: &'a str,
-        ) -> BoxFuture<'a, Result<UsageResponse, String>> {
+        ) -> BoxFuture<'a, Result<UsageResponse, FetchError>> {
             self.seen_tokens
                 .lock()
                 .unwrap()
@@ -817,7 +854,32 @@ mod tests {
                 Some(r) => r.clone(),
                 None => Err(format!("unexpected token {access_token}")),
             };
-            Box::pin(async move { res })
+            Box::pin(async move { res.map_err(FetchError::from) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_says_how_long_to_wait() {
+        use std::io::{Read, Write};
+        for (header, asked) in [
+            ("retry-after: 1200\r\n", Some(1200)),
+            ("retry-after: 0\r\n", None),
+            ("", None),
+        ] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/usage", server.local_addr().unwrap());
+            let answer = format!(
+                "HTTP/1.1 429 Too Many Requests\r\n{header}content-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            std::thread::spawn(move || {
+                let (mut conn, _) = server.accept().unwrap();
+                let _ = conn.read(&mut [0; 4096]);
+                conn.write_all(answer.as_bytes()).unwrap();
+            });
+            let err = (HttpUsageClient::with_url(url).fetch_usage("t").await).unwrap_err();
+            assert!(err.text.contains("429"), "{}", err.text);
+            let retry_after = asked.map(SignedDuration::from_secs);
+            assert_eq!(err.limited, Some(Limited { retry_after }));
         }
     }
 

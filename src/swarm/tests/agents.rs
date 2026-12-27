@@ -378,3 +378,42 @@ fn an_editing_agent_uses_a_branch_and_refuses_antigravity_only_choices() {
         "mine"
     );
 }
+
+struct CountingReader(Reading, Arc<AtomicUsize>);
+
+impl ProviderReader for CountingReader {
+    fn name(&self) -> &str {
+        &self.0.provider
+    }
+
+    fn read(&self) -> BoxFuture<'_, Reading> {
+        self.1.fetch_add(1, SeqCst);
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            self.0.clone()
+        })
+    }
+}
+
+#[test]
+fn swarms_that_run_together_share_one_reading() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    let ids: Vec<i64> = (0..6)
+        .map(|n| env.begin(vec![step(&format!("s{n}"))]))
+        .collect();
+    // All start after a night without a reading.
+    let now = env.later(SignedDuration::from_hours(4));
+    let asked = Arc::new(AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        for id in ids {
+            let mut deps = env.deps();
+            let reader = CountingReader(fresh("claude", now, 5.0, 10.0), Arc::clone(&asked));
+            deps.readers.insert("claude".into(), Arc::new(reader));
+            scope.spawn(move || {
+                let view = run(&deps, id).unwrap().unwrap();
+                assert_eq!(view.state, SwarmState::Done, "{}", view.why);
+            });
+        }
+    });
+    assert_eq!(asked.load(SeqCst), 1);
+}
