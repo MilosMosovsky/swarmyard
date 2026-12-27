@@ -299,6 +299,7 @@ mod tests {
             priority_state: None,
             reset_advice: Vec::new(),
             providers: vec![ProviderStatus {
+                monitor_only: false,
                 provider: "claude".into(),
                 state: "fresh".into(),
                 reason: String::new(),

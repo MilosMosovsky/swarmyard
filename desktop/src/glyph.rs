@@ -2,7 +2,7 @@
 //!
 //! `dist/*.svg` owns the shapes. This module turns each file's one path into
 //! moves, lines and cubic curves in the file's 24 by 24 box, so the menu bar can
-//! fill them with its own colours. All three files fill with the even-odd rule.
+//! fill them with its own colours. All files fill with the even-odd rule.
 
 use crate::summary::Brand;
 use std::sync::LazyLock;
@@ -28,7 +28,9 @@ pub fn outline(brand: Brand) -> &'static [Seg] {
         LazyLock::new(|| from_svg(include_str!("../dist/codex.svg")));
     static ANTIGRAVITY: LazyLock<Vec<Seg>> =
         LazyLock::new(|| from_svg(include_str!("../dist/antigravity.svg")));
+    static GROK: LazyLock<Vec<Seg>> = LazyLock::new(|| from_svg(include_str!("../dist/grok.svg")));
     match brand {
+        Brand::Grok => &GROK,
         Brand::Claude => &CLAUDE,
         Brand::Codex => &CODEX,
         Brand::Antigravity => &ANTIGRAVITY,
@@ -307,7 +309,7 @@ fn arc(
 mod tests {
     use super::*;
 
-    const BRANDS: [Brand; 3] = [Brand::Claude, Brand::Codex, Brand::Antigravity];
+    const BRANDS: [Brand; Brand::ALL.len()] = Brand::ALL;
 
     /// Closed polygons, the curves cut into short straight pieces.
     fn polygons(segs: &[Seg]) -> Vec<Vec<Point>> {
@@ -418,6 +420,7 @@ mod tests {
             include_str!("../dist/claude.svg"),
             include_str!("../dist/codex.svg"),
             include_str!("../dist/antigravity.svg"),
+            include_str!("../dist/grok.svg"),
         ] {
             assert!(file.contains("viewBox=\"0 0 24 24\""));
             assert!(file.contains("fill-rule=\"evenodd\""));

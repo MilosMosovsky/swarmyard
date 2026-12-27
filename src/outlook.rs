@@ -57,7 +57,11 @@ pub fn all_of(status: &StatusResult, forecasts: &[Forecast]) -> Option<Together>
     let mut providers = Vec::new();
     let mut measured = false;
     let mut provisional = false;
-    for p in status.providers.iter().filter(|p| p.state == "fresh") {
+    for p in status
+        .providers
+        .iter()
+        .filter(|p| !p.monitor_only && p.state == "fresh")
+    {
         let Some((q, a)) = week(p) else { continue };
         if !a.used_pct.is_finite() || !a.line_pct.is_finite() || a.resets_at <= status.now {
             continue;
@@ -202,6 +206,7 @@ mod tests {
         let providers = cases
             .iter()
             .map(|&(name, used, line, resets_in, _)| ProviderStatus {
+                monitor_only: false,
                 provider: name.into(),
                 state: "fresh".into(),
                 reason: String::new(),
@@ -259,6 +264,20 @@ mod tests {
         assert_eq!(t.gap, None);
         assert_eq!(t.next_reset, hours(49));
         assert_eq!(t.providers.len(), 3);
+    }
+
+    #[test]
+    fn a_monitor_cannot_cover_a_gap_or_move_the_next_reset() {
+        let (mut s, f) = world(&[
+            ("codex", 99.0, 3.4, 162, 95.0),
+            ("grok", 1.0, 46.0, 81, 0.0),
+        ]);
+        s.providers[1].monitor_only = true;
+        let t = all_of(&s, &f).unwrap();
+        assert_eq!(t.providers, ["Codex"]);
+        assert_eq!(t.next_reset, hours(162));
+        assert!(t.gap.is_some());
+        assert!(together(&s, &f).is_none());
     }
 
     #[test]

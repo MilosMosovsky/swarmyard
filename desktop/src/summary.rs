@@ -35,17 +35,19 @@ pub enum Brand {
     Claude,
     Codex,
     Antigravity,
+    Grok,
 }
 
 impl Brand {
     /// In the order they stand in the menu bar.
-    pub const ALL: [Brand; 3] = [Brand::Claude, Brand::Codex, Brand::Antigravity];
+    pub const ALL: [Brand; 4] = [Brand::Claude, Brand::Codex, Brand::Antigravity, Brand::Grok];
 
     fn key(self) -> &'static str {
         match self {
             Brand::Claude => "claude",
             Brand::Codex => "codex",
             Brand::Antigravity => "antigravity",
+            Brand::Grok => swarmyard::provider::GROK,
         }
     }
 
@@ -210,6 +212,9 @@ pub fn resets_at(p: &ProviderStatus, quota: &str) -> Option<Timestamp> {
 pub fn best_first(status: &mut StatusResult, forecasts: &[Forecast]) {
     let now = status.now;
     status.providers.sort_by_cached_key(|p| {
+        if p.monitor_only {
+            return 5;
+        }
         if status.prioritized.as_deref() == Some(&p.provider) {
             return 0;
         }
@@ -605,6 +610,7 @@ pub(crate) mod fixtures {
 
     pub fn provider(name: &str, state: &str, quotas: Vec<QuotaStatus>) -> ProviderStatus {
         ProviderStatus {
+            monitor_only: false,
             provider: name.to_string(),
             state: state.to_string(),
             reason: String::new(),

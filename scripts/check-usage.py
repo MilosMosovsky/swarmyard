@@ -46,6 +46,35 @@ def check_first_reading(context, snapshot):
     page.close()
 
 
+def check_grok(context, snapshot):
+    status = snapshot["status"]
+    claude = status["providers"][0]
+    status["providers"].append(dict(claude, provider="grok", monitor_only=True))
+    for key in ("forecasts", "verdicts"):
+        snapshot[key].append(dict(snapshot[key][0], provider="grok"))
+    page = pictures["page_for"](context, "index.html", {"snapshot": snapshot})
+    expect(page.locator(".usage-hero")).to_contain_text("2 plans should last until reset")
+    row = page.locator('[data-key="provider-grok"]')
+    row.hover()
+    expect(row).to_contain_text("Grok")
+    expect(row).to_contain_text("Monitor only")
+    expect(row).to_contain_text("Est. 67% used at reset")
+    expect(row.locator("time")).to_be_visible()
+    assert row.evaluate("r => r.scrollWidth <= r.clientWidth")
+    page.locator('[data-key="priority-provider"]').click()
+    expect(page.get_by_role("dialog")).to_contain_text("Claude")
+    expect(page.get_by_role("dialog")).not_to_contain_text("Grok")
+    page.keyboard.press("Escape")
+    row.click()
+    expect(page.locator(".usage-detail")).to_contain_text("Swarmyard tracks Grok usage")
+    expect(page.locator(".usage-back img")).to_have_attribute("src", "grok.svg")
+    page.locator('[data-key="back"]').click()
+    page.locator("#config").click()
+    page.locator('[data-key="settings"]').click()
+    expect(page.get_by_text("Monitor Grok usage", exact=True)).to_be_visible()
+    page.close()
+
+
 def check(context, snapshot):
     status = snapshot["status"]
     status["now"] = "2026-12-26T09:33:00Z"
@@ -155,6 +184,7 @@ if __name__ == "__main__":
             context = browser.new_context(viewport={"width": 408, "height": 900}, color_scheme=theme,
                                           timezone_id="Europe/Bratislava", reduced_motion="reduce")
             check(context, pictures["popup"](config))
+            check_grok(context, pictures["popup"](dict(config, monitor_grok=True)))
             for palette in ("plum", "blue"):
                 check_first_reading(context, pictures["popup"](dict(config, theme=palette)))
             context.close()

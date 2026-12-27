@@ -1900,6 +1900,19 @@ fn an_older_form_waits_until_old_sessions_ended() {
 }
 
 #[test]
+fn grok_monitor_is_independent_of_routing() {
+    let f = fixture(BLOCK);
+    let original = f.cfg();
+    assert!(original.app.monitor_grok);
+    f.edit(r#"{"op":"set_monitor_grok","enabled":false}"#)
+        .unwrap();
+    assert!(!f.cfg().app.monitor_grok);
+    assert_eq!(f.cfg().providers, original.providers);
+    undo(&f.path).unwrap();
+    assert_eq!(f.cfg(), original);
+}
+
+#[test]
 fn existing_installs_open_in_plum_and_can_keep_classic_blue() {
     use crate::config::AppTheme;
     for text in [

@@ -3,6 +3,9 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod grok;
+
+pub const GROK: &str = "grok";
 
 use crate::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
@@ -18,6 +21,7 @@ pub fn product_name(provider: &str) -> &str {
     match provider {
         "claude" => "Claude",
         "codex" => "Codex",
+        GROK => "Grok",
         "antigravity" => "Antigravity",
         other => other,
     }

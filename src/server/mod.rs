@@ -1351,6 +1351,7 @@ pub(crate) mod test_support {
                 let mut providers = Vec::new();
                 for name in cfg.providers.keys() {
                     let mut ps = ProviderStatus {
+                        monitor_only: false,
                         provider: name.clone(),
                         state: "unknown".to_string(),
                         reason: String::new(),

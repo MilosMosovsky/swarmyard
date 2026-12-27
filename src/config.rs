@@ -538,6 +538,8 @@ pub struct AppConfig {
     pub dock_hover: bool,
     /// Install new releases of the app and of the command by themselves.
     pub auto_update: bool,
+    /// Read personal Grok usage when its CLI is installed.
+    pub monitor_grok: bool,
 }
 
 impl AppConfig {
@@ -558,6 +560,7 @@ impl Default for AppConfig {
             card_style: CardStyle::Bubble,
             dock_hover: false,
             auto_update: true,
+            monitor_grok: true,
         }
     }
 }
@@ -643,6 +646,7 @@ fn misspelled_switch(path: &str) -> Option<String> {
         "reserve",
         "use",
         "auto_update",
+        "monitor_grok",
         "live_card",
         "dock_hover",
         "weekly_share",
