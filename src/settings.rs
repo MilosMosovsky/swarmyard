@@ -325,6 +325,11 @@ pub const CHANGES: &[ChangeKind] = &[
         example: r#"{"op":"add_model","name":"Fast","provider":"claude","cli_model_id":"claude-fast","efforts":["low","medium","high"],"quotas":null,"use":"tasks","levels":[{"level":"light","effort":"auto"}]}"#,
     },
     ChangeKind {
+        op: "add_provider",
+        does: "Add a further provider that Swarmyard supports, with its models. It gets work when the main providers (claude, codex, antigravity) are ahead of pace or not available. Its company then receives prompts and project files.",
+        example: r#"{"op":"add_provider","provider":"grok"}"#,
+    },
+    ChangeKind {
         op: "edit_model",
         does: "Edit an existing model's display name, CLI model ID, supported efforts, quotas or use (switching to on_request removes it from levels, tasks and chooser).",
         example: r#"{"op":"edit_model","model":"fast","name":"Fast Coder","efforts":["medium","high"]}"#,

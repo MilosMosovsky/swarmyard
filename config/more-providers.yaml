@@ -1,0 +1,21 @@
+# Providers beside the main three, which a user can add.
+#
+# Nobody has them until they ask: `add_provider` copies the entries of one provider
+# from here into the user's settings, and nothing reads them from here for routing.
+# So `default.yaml` stays as it is for everybody else. The format is the same.
+#
+# TO CONFIRM: the maintainer confirms this table of models, levels and efforts.
+
+providers:
+  grok: {}
+
+# Each name is the one that adding the model by hand would give it.
+models:
+  grok-4-7: {name: Grok 4.7, provider: grok, cli_model_id: grok-4.7, efforts: [low, medium, high, xhigh], quotas: [weekly]}
+
+# Within a level they come after the main providers.
+levels:
+  standard:
+    - {model: grok-4-7, effort: auto}
+  frontier:
+    - {model: grok-4-7, effort: xhigh}

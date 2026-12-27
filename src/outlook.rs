@@ -430,4 +430,21 @@ mod tests {
         s.providers[1].state = "stale".into();
         assert_eq!(together(&s, &f), None);
     }
+
+    #[test]
+    fn an_added_provider_is_one_more_way_to_go_on() {
+        let main = [
+            ("claude", 80.0, 50.0, 84, 40.0),
+            ("codex", 80.0, 50.0, 84, 40.0),
+        ];
+        assert!(gap(&main).is_some());
+        let cases = [main[0], main[1], ("grok", 10.0, 50.0, 84, 5.0)];
+        assert_eq!(gap(&cases), None);
+        let (mut s, f) = world(&cases);
+        assert_eq!(together(&s, &f).unwrap().providers[2], "Grok");
+        // One that cannot be read promises nothing.
+        s.providers[2].state = "unknown".into();
+        let t = together(&s, &f).unwrap();
+        assert!(t.gap.is_some() && t.providers.len() == 2);
+    }
 }

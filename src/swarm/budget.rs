@@ -1,7 +1,7 @@
 //! What a swarm may spend: its fixed limits, and whether a provider may take a
 //! step now.
 
-use crate::config::{Config, SwarmConfig};
+use crate::config::{Cell, CellSource, Config, SwarmConfig};
 use crate::forecast::SAME_WINDOW;
 use crate::pace::{self, ProviderState};
 use crate::provider::claude::QUOTA_FIVE_HOUR;
@@ -90,6 +90,8 @@ pub(crate) enum Standing {
     Used(String),
     /// Disabled, not installed or not made for this step.
     Out(String),
+    /// A backup whose usage cannot be read. It works only when it is named.
+    Unread(String),
 }
 
 /// What a step can do.
@@ -127,22 +129,28 @@ impl Budget<'_> {
             .collect();
         let (mut free, mut later, mut used, mut out) =
             (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut unread = Vec::new();
         for provider in providers {
             match self.standing(step, provider) {
                 Standing::Free => drop(free.insert(provider.clone())),
                 Standing::Later(at, why) => later.push((at, why)),
                 Standing::Used(why) => used.push(why),
                 Standing::Out(why) => out.push((None, why)),
+                Standing::Unread(why) => unread.push(why),
             }
         }
         if !free.is_empty() {
             Options::Start(free)
-        } else if !later.is_empty() {
+        } else if let Some(&(at, _)) = later.first() {
+            // Said too, but it does not change how long to wait.
+            later.extend(unread.into_iter().map(|why| (at, why)));
             Options::Wait(later)
-        } else if !used.is_empty() {
+        } else if !used.is_empty() || out.is_empty() && !unread.is_empty() {
+            used.extend(unread);
             Options::Never(used.join("; "))
         } else {
             // The user may enable or install one.
+            out.extend(unread.into_iter().map(|why| (None, why)));
             Options::Wait(out)
         }
     }
@@ -153,9 +161,33 @@ impl Budget<'_> {
         if let Some(why) = cfg.provider_problem(provider) {
             return Standing::Out(why);
         }
+        let cell = step.cell(cfg);
+        let unread = (cell.iter().flat_map(|c| &c.entries))
+            .filter(|e| cfg.models[&e.model].provider == provider)
+            .find_map(|e| pace::select::unread_backup(self.state, cfg, &e.model));
+        let named = cell.as_ref().is_ok_and(|c| c.source == CellSource::Named);
+        if let Some(why) = &unread
+            && !named
+        {
+            return Standing::Unread(why.clone());
+        }
         if Cli::from_provider(provider).is_none() || step.edits && !can_edit(provider) {
             return Standing::Out(format!("{name} is not used for this step"));
         }
+        self.by_use(step, provider, cell.as_ref().ok(), unread.is_some())
+    }
+
+    /// What its quota allows a provider that can run the step. `unread` is a backup
+    /// that the user named: nobody knows what is left, so only the share counts.
+    fn by_use(
+        &self,
+        step: &PlanStepSpec,
+        provider: &str,
+        cell: Option<&Cell>,
+        unread: bool,
+    ) -> Standing {
+        let cfg = self.input.config;
+        let name = product_name(provider);
         let share = self.limits.weekly_share;
         let spent = self.spent.get(provider).copied().unwrap_or_default();
         if spent + estimate(cfg, step) > share + 1e-9 {
@@ -172,6 +204,9 @@ impl Budget<'_> {
             return Standing::Used(format!(
                 "{name}: its use rose by {risen:.0}%, twice the swarm's share of the week"
             ));
+        }
+        if unread {
+            return Standing::Free;
         }
         match self.state.providers.get(provider) {
             Some(ProviderState::Fresh) => {}
@@ -200,10 +235,7 @@ impl Budget<'_> {
                 return Standing::Later(Some(reset), why);
             }
         }
-        let cell = step.cell(cfg);
-        let prioritized = cell
-            .as_ref()
-            .is_ok_and(|c| crate::priority::provider(cfg, c) == Some(provider));
+        let prioritized = cell.is_some_and(|c| crate::priority::provider(cfg, c) == Some(provider));
         let full = (cell.iter().flat_map(|c| &c.entries))
             .filter(|e| cfg.models[&e.model].provider == provider)
             .map(|e| {
@@ -236,6 +268,7 @@ pub(crate) fn estimate(cfg: &Config, step: &PlanStepSpec) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ModelChoice;
 
     #[test]
     fn a_plan_can_only_lower_the_configured_worker_limit() {
@@ -401,5 +434,109 @@ mod tests {
         assert!(is_out("antigravity", true));
         assert!(!is_out("antigravity", false));
         assert!(!is_out("claude", true));
+    }
+
+    #[test]
+    fn a_swarm_does_not_wait_for_an_unread_backup() {
+        let yaml = crate::config::DEFAULT_YAML;
+        let (_grok, config) = crate::providers::test_support::added(yaml, "grok");
+        let now: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
+        let reading = |provider: &str, quota: &str, used_pct: f64| Reading {
+            provider: provider.into(),
+            taken_at: now,
+            status: ReadingStatus::Ok,
+            err: String::new(),
+            windows: vec![Window {
+                quota: quota.into(),
+                account: String::new(),
+                used_pct,
+                resets_at: now + SignedDuration::from_hours(84),
+                length: SignedDuration::from_hours(168),
+                read_at: now,
+                ok: true,
+                active: false,
+            }],
+            credits: Vec::new(),
+            available_credits: 0,
+            newer_err: String::new(),
+            plan: String::new(),
+        };
+        let step = |choice: Option<ModelChoice>| PlanStepSpec {
+            kind: "implementation".into(),
+            difficulty: "medium".into(),
+            choice,
+            ..Default::default()
+        };
+        let main = [
+            ("claude", "weekly"),
+            ("codex", "weekly"),
+            ("antigravity", "gemini"),
+        ];
+        let with = |config: &Config, used: f64, share: f64, look: &dyn Fn(&Budget)| {
+            let readings = main.map(|(p, quota)| (p.to_string(), reading(p, quota, used)));
+            let input = pace::Input {
+                config,
+                now,
+                readings: readings.into(),
+                pending: Vec::new(),
+                cursors: Default::default(),
+                prefer: Vec::new(),
+                exclude: BTreeSet::new(),
+            };
+            look(&Budget {
+                input: &input,
+                state: &pace::assess(&input),
+                limits: SwarmLimits::new(&config.swarm, None),
+                usage: &Usage::new(),
+                spent: &main.map(|(p, _)| (p.to_string(), share)).into(),
+                others: &BTreeMap::new(),
+            });
+        };
+        let by_name = "Grok gets work only when the user asks for it by name";
+
+        with(&config, 10.0, 0.0, &|budget| {
+            let Options::Start(free) = budget.options(&step(None)) else {
+                panic!("the main ones are free");
+            };
+            assert_eq!(free.len(), 3);
+        });
+        // The share of the swarm is used: no reading of Grok would help.
+        with(&config, 10.0, 10.0, &|budget| {
+            let Options::Never(why) = budget.options(&step(None)) else {
+                panic!("it waits");
+            };
+            assert!(
+                why.contains("used its share") && why.contains(by_name),
+                "{why}"
+            );
+        });
+        // The main ones come back: it waits for them and no less long.
+        with(&config, 97.0, 0.0, &|budget| {
+            let Options::Wait(why) = budget.options(&step(None)) else {
+                panic!("it does not wait");
+            };
+            assert_eq!(why.len(), 4);
+            assert!(why.iter().all(|(at, _)| at.is_some()));
+            assert!(why.iter().any(|(_, why)| why.contains(by_name)));
+        });
+        let alone = (config.clone()).with_missing(main.map(|(p, _)| p.to_string()).into());
+        with(&alone, 10.0, 0.0, &|budget| {
+            assert!(
+                matches!(budget.options(&step(None)), Options::Never(why) if why.contains(by_name))
+            );
+        });
+        // By name it runs without a reading, within the share of the swarm.
+        with(&config, 10.0, 0.0, &|budget| {
+            for choice in ["grok", "grok-4.7"] {
+                let step = step(Some(config.model_choice(choice)));
+                assert!(!matches!(
+                    budget.standing(&step, "grok"),
+                    Standing::Unread(_)
+                ));
+                let cell = step.cell(&config).unwrap();
+                let free = budget.by_use(&step, "grok", Some(&cell), true);
+                assert!(matches!(free, Standing::Free), "{choice}");
+            }
+        });
     }
 }

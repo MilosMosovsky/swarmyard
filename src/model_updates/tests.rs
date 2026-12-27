@@ -267,3 +267,31 @@ fn an_update_for_one_level_leaves_the_same_model_elsewhere_alone() {
     assert!(has("light", "gemini-helium") && !has("light", "gemini-4-neon"));
     assert!(has("standard", "gemini-4-neon"));
 }
+
+#[test]
+fn a_new_model_of_an_added_provider_is_offered_only_to_who_added_it() {
+    let update = ModelUpdate {
+        id: "test".into(),
+        company: "xAI".into(),
+        model: "grok-4-7".into(),
+        why: "It is newer.".into(),
+        replaces: vec![Replaces {
+            cli_model_id: "grok-old".into(),
+            effort: None,
+            level: None,
+            with_effort: None,
+        }],
+    };
+    let updates = [update];
+    assert!(offers_of(&updates, shipped()).is_empty());
+
+    let (_grok, mut cfg) = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+    assert!(offers_of(&updates, &cfg).is_empty(), "it is there already");
+    cfg.models.get_mut("grok-4-7").unwrap().cli_model_id = "grok-old".into();
+    let offer = offers_of(&updates, &cfg).remove(0);
+    assert_eq!((offer.name.as_str(), offer.known), ("Grok 4.7", false));
+    let places: Vec<_> = offer.changes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(places, ["standard", "frontier"]);
+    cfg.providers.get_mut("grok").unwrap().enabled = Some(false);
+    assert!(offers_of(&updates, &cfg).is_empty());
+}

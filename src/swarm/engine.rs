@@ -571,7 +571,10 @@ impl<'a> Engine<'a> {
                         Standing::Free => {
                             return refuse(format!("no model is free for {}", step.id));
                         }
-                        Standing::Later(_, why) | Standing::Used(why) | Standing::Out(why) => {
+                        Standing::Later(_, why)
+                        | Standing::Used(why)
+                        | Standing::Out(why)
+                        | Standing::Unread(why) => {
                             // A provider that was free before the choice is now blocked.
                             // Roll back the pick and check all providers again.
                             if self.plan.request.one_shot && !model.unavailable {

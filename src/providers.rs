@@ -173,7 +173,68 @@ pub const PROVIDERS: &[Provider] = &[
 ];
 
 pub fn get(name: &str) -> Option<&'static Provider> {
-    PROVIDERS.iter().find(|p| p.name == name)
+    facts().iter().find(|p| p.name == name)
+}
+
+/// Whether work goes there first. The others get it when no main one can take it.
+pub fn is_main(name: &str) -> bool {
+    rank(name) == Rank::Main
+}
+
+pub fn rank(name: &str) -> Rank {
+    get(name).map_or(Rank::Main, |p| p.rank)
+}
+
+#[cfg(not(test))]
+pub(crate) fn facts() -> &'static [Provider] {
+    PROVIDERS
+}
+
+#[cfg(test)]
+pub(crate) use test_support::facts;
+
+/// Lets a test treat a provider as supported before its runner exists.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{PROVIDERS, Provider};
+    use crate::config::Config;
+    use crate::config_edit::{ConfigEdit, apply};
+    use std::cell::Cell;
+
+    thread_local! {
+        static FACTS: Cell<&'static [Provider]> = const { Cell::new(PROVIDERS) };
+    }
+
+    pub(crate) fn facts() -> &'static [Provider] {
+        FACTS.get()
+    }
+
+    /// Ends the support when it is dropped. It holds for the thread of the test only.
+    pub(crate) struct Supported;
+
+    pub(crate) fn support(name: &str) -> Supported {
+        let mut facts = PROVIDERS.to_vec();
+        facts.iter_mut().find(|p| p.name == name).unwrap().supported = true;
+        FACTS.set(facts.leak());
+        Supported
+    }
+
+    /// The settings of somebody who added this provider, while it counts as supported.
+    pub(crate) fn added(yaml: &str, provider: &str) -> (Supported, Config) {
+        let supported = support(provider);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        std::fs::write(&file, yaml).unwrap();
+        let provider = provider.to_string();
+        apply(&file, &ConfigEdit::AddProvider { provider }).unwrap();
+        (supported, Config::load(&file).unwrap())
+    }
+
+    impl Drop for Supported {
+        fn drop(&mut self) {
+            FACTS.set(PROVIDERS);
+        }
+    }
 }
 
 // Keep the existing slice API without maintaining separate lists of names.

@@ -276,6 +276,7 @@ pub(crate) fn candidate_cell_with(
         AdvisorWho::AnyOtherModel => format!("advise/{caller_id}/{difficulty}"),
     };
     let mut cell = Cell {
+        source: Default::default(),
         stand_in: false,
         key,
         entries: Vec::new(),
