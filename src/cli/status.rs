@@ -1,6 +1,8 @@
-//! `swarmyard status [--json]` command: print pools, pace lines, credits, and reset advice.
+//! `swarmyard status [--json]` command: print pools, pace lines, credits, reset advice,
+//! and the coding tools found on this computer.
 
 use crate::cli::{CliEnv, CliError, Flag, parse_flags};
+use crate::detect::{self, State, Tool};
 use crate::forecast::{self, Forecast};
 use crate::provider::Credit;
 use crate::server::{self, StatusResult};
@@ -44,6 +46,19 @@ pub fn load_status_and_history() -> Result<(StatusResult, Vec<crate::provider::R
     Ok((status, history))
 }
 
+/// The status and the coding tools on this computer. Looking at the tools may
+/// start a program and wait for it, so keep it off a thread that draws.
+pub fn load_status_and_tools() -> Result<(StatusResult, Vec<Tool>), CliError> {
+    status_and_tools(&CliEnv::new_default())
+}
+
+fn status_and_tools(env: &CliEnv) -> Result<(StatusResult, Vec<Tool>), CliError> {
+    let (status, store) = load_with_store(env)?;
+    // The newest read of each provider, a failed one too: it says who signed out.
+    let readings = store.view(|tx| tx.latest_readings())?;
+    Ok((status, detect::tools(&readings)))
+}
+
 pub(crate) fn load_status_with_env(env: &CliEnv) -> Result<StatusResult, CliError> {
     Ok(load_with_store(env)?.0)
 }
@@ -69,8 +84,8 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     if let Some(note) = env.load_config().ok().and_then(|cfg| cfg.unknown_note()) {
         let _ = writeln!(env.stderr, "{note}");
     }
-    let res = match load_status_with_env(env) {
-        Ok(r) => r,
+    let (res, tools) = match status_and_tools(env) {
+        Ok(loaded) => loaded,
         Err(e) => {
             let _ = writeln!(env.stderr, "{e}");
             return 1;
@@ -78,7 +93,11 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     };
 
     if json {
-        if let Err(e) = serde_json::to_writer_pretty(&mut env.stdout, &res) {
+        let out = StatusOutput {
+            status: &res,
+            tools: &tools,
+        };
+        if let Err(e) = serde_json::to_writer_pretty(&mut env.stdout, &out) {
             let _ = writeln!(env.stderr, "status: {e}");
             return 1;
         }
@@ -86,11 +105,38 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
         return 0;
     }
 
-    if let Err(e) = format_status(&res, &mut env.stdout) {
+    let written =
+        format_status(&res, &mut env.stdout).and_then(|()| format_tools(&tools, &mut env.stdout));
+    if let Err(e) = written {
         let _ = writeln!(env.stderr, "status: {e}");
         return 1;
     }
     0
+}
+
+/// What `status --json` prints: the status, with the found tools beside it.
+#[derive(serde::Serialize)]
+struct StatusOutput<'a> {
+    #[serde(flatten)]
+    status: &'a StatusResult,
+    tools: &'a [Tool],
+}
+
+fn format_tools(tools: &[Tool], stdout: &mut dyn Write) -> std::io::Result<()> {
+    if tools.is_empty() {
+        return writeln!(stdout, "found tools: none");
+    }
+    writeln!(stdout, "found tools:")?;
+    for t in tools {
+        write!(stdout, "  {}: {}", t.product, t.state.label())?;
+        match (t.state, t.min_version) {
+            (State::NameOnly, _) => write!(stdout, " (its quota cannot be read)")?,
+            (State::UpdateNeeded, Some(min)) => write!(stdout, " (to {min} or newer)")?,
+            _ => {}
+        }
+        writeln!(stdout)?;
+    }
+    Ok(())
 }
 
 pub fn format_status(res: &StatusResult, stdout: &mut dyn Write) -> std::io::Result<()> {
@@ -295,6 +341,54 @@ mod tests {
         assert!(text.contains("used 80.0%, line 74.8%, resets "));
         assert!(text.contains("credit credit-1: available, expires "));
         assert!(text.contains("reset advice: none"));
+    }
+
+    #[test]
+    fn found_tools_are_listed_and_json_only_gains_a_field() {
+        let tool = |product, state, min_version| Tool {
+            provider: "grok",
+            product,
+            company: "xAI",
+            rank: crate::providers::Rank::Backup,
+            path: "/bin/grok".into(),
+            state,
+            min_version,
+        };
+        let tools = [
+            tool("One", State::NotSupported, None),
+            tool("Two", State::NameOnly, None),
+            tool("Three", State::UpdateNeeded, Some("2.0")),
+        ];
+        let mut out = Vec::new();
+        format_tools(&tools, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "found tools:\n  One: found, not supported yet\n  \
+             Two: works by name only (its quota cannot be read)\n  \
+             Three: update needed (to 2.0 or newer)\n"
+        );
+
+        let status = StatusResult {
+            now: "2026-12-07T17:30:00Z".parse().unwrap(),
+            prioritized: None,
+            priority_state: None,
+            providers: vec![],
+            reset_advice: vec![],
+        };
+        let before = serde_json::to_value(&status).unwrap();
+        let mut after = serde_json::to_value(StatusOutput {
+            status: &status,
+            tools: &tools[..1],
+        })
+        .unwrap();
+        assert_eq!(
+            after.as_object_mut().unwrap().remove("tools").unwrap(),
+            serde_json::json!([{
+                "provider": "grok", "product": "One", "company": "xAI", "rank": "backup",
+                "path": "/bin/grok", "state": "not_supported",
+            }])
+        );
+        assert_eq!(after, before);
     }
 
     #[test]

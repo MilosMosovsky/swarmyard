@@ -523,7 +523,11 @@ fn finish(cmd: Command, sub: &str, input: &[u8], limit: Duration) -> Result<Vec<
 }
 
 /// `None` when the time is over.
-fn output_within(mut cmd: Command, input: &[u8], limit: Duration) -> io::Result<Option<Output>> {
+pub(crate) fn output_within(
+    mut cmd: Command,
+    input: &[u8],
+    limit: Duration,
+) -> io::Result<Option<Output>> {
     cmd.stdin(if input.is_empty() {
         Stdio::null()
     } else {

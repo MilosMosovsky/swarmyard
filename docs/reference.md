@@ -105,7 +105,7 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard uninstall [--home DIR] [--db PATH] [--dry-run] [--reset-instructions]` | Remove Swarmyard from CLI files, optionally resetting global instructions to their saved originals |
 | `swarmyard install-codex-trust` | Cache the Codex `PostToolUse` hook trust hash |
 | `swarmyard collect` | Take one usage snapshot per enabled provider and expire old messages |
-| `swarmyard status [--json]` | Print pools, pace lines, credits, and reset advice |
+| `swarmyard status [--json]` | Print pools, pace lines, credits, reset advice, and the [coding tools found](#found-tools) |
 | `swarmyard redeem codex [--credit ID]` | Redeem a free Codex quota reset credit |
 | `swarmyard usage [--days N] [--json] [--clear]` | Show the local log of the last days and the size of the database, or delete the log |
 | `swarmyard usage export [--out FILE] [--days N] [--no-text] [--note TEXT]` | Write the log to a JSON Lines file to read or send (see [The local log](configuration.md#the-local-log)) |
@@ -114,6 +114,22 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard version` | Print the version (also `--version`) |
 
 The `status` tool and `swarmyard status --json` show the starred provider in `prioritized`. Its `priority_state` is `active`, `spent` when all its task models have reached a limit or reserve, or `unavailable` when the provider is disabled or unavailable. Both fields are absent when priority is off.
+
+### Found tools
+
+`swarmyard status` also lists the coding tools on this computer: Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`), Grok (`grok`), OpenCode (`opencode`), Cursor (`cursor-agent`), Copilot (`copilot`) and Kimi (`kimi`). A tool counts when its command is on your `PATH` or in a usual install folder, such as `~/.local/bin`, `~/.grok/bin`, `~/.opencode/bin` or `/opt/homebrew/bin`. Folders inside an app are not searched.
+
+| State | In `--json` | What it means |
+|---|---|---|
+| ready | `ready` | Swarmyard can run it, and nothing says that you are signed out |
+| works by name only | `name_only` | A backup provider whose quota cannot be read. It gets no automatic work |
+| not signed in | `not_signed_in` | Its last usage read says that it has no account. Sign in with the tool itself |
+| update needed | `update_needed` | It is older than the version Swarmyard needs, given as `min_version` |
+| found, not supported yet | `not_supported` | Swarmyard cannot run it yet. It is looked up and never started |
+
+Of the supported tools only Codex reports today that you are signed out. A signed-out Claude Code or Antigravity still shows as ready.
+
+Grok, OpenCode, Cursor, Copilot and Kimi are not supported yet. With `--json` the list is in `tools`, each with its `provider`, `product`, `company`, `rank` (`main`, `backup` or `local`), `path` and `state`. The `status` tool of the MCP server does not include it.
 
 ## Planning your own subagents
 

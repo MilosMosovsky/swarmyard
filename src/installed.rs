@@ -83,6 +83,8 @@ fn completed(mut dirs: Vec<PathBuf>, home: Option<&Path>) -> OsString {
                 ".asdf/shims",
                 ".local/share/mise/shims",
                 "Library/pnpm",
+                ".grok/bin",
+                ".opencode/bin",
             ]
             .map(|d| home.join(d)),
         );
@@ -144,6 +146,27 @@ mod tests {
         );
         std::fs::remove_file(tmp.path().join("codex")).unwrap();
         assert_eq!(missing_in(&dirs), all);
+    }
+
+    #[test]
+    fn a_tool_counts_in_its_install_folder_and_not_inside_an_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let app = home.join("Library/Application Support/OpenBot/bin");
+        put(&app, "grok", 0o755);
+        let found = |name| {
+            let dirs: Vec<PathBuf> =
+                std::env::split_paths(&completed(Vec::new(), Some(home))).collect();
+            // Only the folders of this home: the Mac's own could hold a real one.
+            let dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| d.starts_with(home)).collect();
+            find_command(&dirs, name)
+        };
+        assert_eq!(found("grok"), None);
+
+        for (folder, name) in [(".grok/bin", "grok"), (".opencode/bin", "opencode")] {
+            put(&home.join(folder), name, 0o755);
+            assert_eq!(found(name), Some(home.join(folder).join(name)));
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod chooser;
 pub mod cli;
 pub mod config;
 pub mod config_edit;
+pub mod detect;
 pub mod forecast;
 mod foreign;
 pub mod git;
