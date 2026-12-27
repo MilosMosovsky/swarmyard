@@ -28,7 +28,7 @@ swarmyard config > ~/.config/swarmyard/config.yaml
 ## Files of other versions
 
 - **Older:** every form since 0.1.0 is read. A week after a version first ran, its server writes an older form in the current one, so that old sessions can end first, and keeps the old file as `config.yaml.old-form`.
-- **Newer, or misspelled:** settings this version does not know are ignored and named in `plan`, `swarmyard status` and `config_show`. A misspelled `enabled`, `reserve`, `use`, `auto_update`, `live_card`, `dock_hover` or `weekly_share` is an error, and so is an unknown value of a known setting.
+- **Newer, or misspelled:** settings this version does not know are ignored and named in `plan`, `swarmyard status` and `config_show`. A misspelled `enabled`, `reserve`, `use`, `auto_update`, `monitor_grok`, `live_card`, `dock_hover` or `weekly_share` is an error, and so is an unknown value of a known setting.
 
 New settings must therefore be optional, leaving one out must be safe, and a setting must not get a new kind of value: older versions would refuse the file. There is no version number in the file, because versions up to 0.2.8 refuse every setting they do not know.
 
@@ -81,6 +81,8 @@ Your own Claude Code, Codex or Antigravity session can read and change the routi
 Two things cannot be done this way, on purpose: turning on paid usage, and putting a premium model such as `fable` into a task for good. Edit the config file yourself for those. For one piece of work you can name any model: "use Fable for this". An agent can then ask for it, and Swarmyard refuses that if you did not name it in the session. Workers, advisors and swarm tasks never see these tools.
 
 ## Updates
+
+Swarmyard monitors [personal Grok usage](install.md#grok-usage) automatically when it finds the Grok CLI. Set `app.monitor_grok` to `false` to turn it off. This setting is independent of task routing.
 
 New releases are installed by themselves. `app: {auto_update: false}` in the config turns that off; see [Updates](install.md#updates).
 

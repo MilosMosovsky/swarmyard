@@ -101,15 +101,22 @@ fn collect_with(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), String> {
-    let names: Vec<String> = cfg
+    let mut names: Vec<String> = cfg
         .providers
         .keys()
         .filter(|name| cfg.enabled(name))
         .cloned()
         .collect();
 
+    // A monitor never enters CliEnv's registry of dispatch adapters.
+    let mut readers = readers.clone();
+    if cfg.app.monitor_grok && crate::installed::grok_installed() {
+        let reader = crate::provider::grok::GrokReader::new();
+        names.push(reader.name().into());
+        readers.insert(reader.name().into(), Arc::new(reader));
+    }
     let mut errs = Vec::new();
-    let readings = read_all_concurrent(&names, readers, &mut errs)?;
+    let readings = read_all_concurrent(&names, &readers, &mut errs)?;
 
     let now = now_fn();
     collect_readings(
@@ -244,6 +251,75 @@ mod tests {
     use jiff::SignedDuration;
     use std::collections::HashSet;
     use std::sync::Mutex;
+
+    #[test]
+    fn personal_grok_usage_reaches_status_but_never_becomes_a_worker() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut guard = crate::runner::test_support::ProcessGuard::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("grok");
+        let now = Timestamp::now();
+        let start = now - SignedDuration::from_hours(144);
+        let reset = now + SignedDuration::from_hours(24);
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *initialize*) result='{"protocolVersion":1}' ;;
+    *_x.ai/auth/info*) result='{"methodId":"cached_token","principalType":"User"}' ;;
+    *_x.ai/billing*) result='{"config":{"creditUsagePercent":96,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"START","end":"END"}},"subscription_tier":"SuperGrok"}' ;;
+    *) exit 1 ;;
+  esac
+  id=$(printf '%s' "$line" | /usr/bin/sed 's/.*"id":\([0-9]*\).*/\1/')
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#.replace("START", &start.to_string()).replace("END", &reset.to_string());
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        guard.prepend_path(dir.path());
+        let mut env = CliEnv::with_io(
+            Box::new(std::io::empty()),
+            Box::new(std::io::sink()),
+            Box::new(std::io::sink()),
+        );
+        env.missing = Arc::new(|| crate::installed::missing_in(&[]));
+        env.config_path = dir.path().join("config.yaml");
+        env.db_path = dir.path().join("test.db");
+        std::fs::write(&env.config_path, crate::config::DEFAULT_YAML).unwrap();
+        assert!(!env.load_config().unwrap().enabled("grok"));
+        assert!(!env.readers.contains_key("grok"));
+        assert_eq!(run(&mut env, &[]), 0);
+        let status = crate::cli::status::load_status_with_env(&env).unwrap();
+        let grok = status
+            .providers
+            .iter()
+            .find(|p| p.provider == "grok")
+            .unwrap();
+        assert!(grok.monitor_only);
+        assert_eq!(grok.state, "fresh", "{}", grok.reason);
+        let q = &grok.quotas[0];
+        assert_eq!(q.accounts[0].used_pct, 96.0);
+        assert_eq!(q.accounts[0].resets_at.as_second(), reset.as_second());
+        assert!(q.speed.is_none() && q.stopped_until.is_none());
+        let history = crate::forecast::load(&Store::open(&env.db_path).unwrap(), &status).unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|f| f.provider == "grok" && f.pct_per_day > 0.)
+        );
+        let mut text = vec![];
+        crate::cli::status::format_status(&status, &mut text).unwrap();
+        assert!(String::from_utf8(text).unwrap().contains("monitoring only"));
+        std::fs::write(
+            &env.config_path,
+            format!(
+                "{}\napp: {{monitor_grok: false}}\n",
+                crate::config::DEFAULT_YAML
+            ),
+        )
+        .unwrap();
+        let off = crate::cli::status::load_status_with_env(&env).unwrap();
+        assert!(!off.providers.iter().any(|p| p.provider == "grok"));
+    }
 
     fn fixed_now() -> Timestamp {
         "2026-12-07T17:30:00Z".parse().unwrap()

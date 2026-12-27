@@ -251,6 +251,7 @@ pub fn describe(cfg: &Config) -> Vec<Setting> {
     if card.live_card && card.card_style != crate::config::CardStyle::Bubble {
         out.push(setting("Open dock on hover", on_off(card.dock_hover)));
     }
+    out.push(setting("Monitor Grok usage", on_off(cfg.app.monitor_grok)));
     out.push(setting("Automatic updates", on_off(cfg.app.auto_update)));
     out
 }
@@ -460,6 +461,11 @@ pub const CHANGES: &[ChangeKind] = &[
         op: "set_live_card",
         does: "Show a small card in the app while agents are at work, or not.",
         example: r#"{"op":"set_live_card","enabled":false}"#,
+    },
+    ChangeKind {
+        op: "set_monitor_grok",
+        does: "Read personal usage and reset times from the Grok CLI. Grok receives no tasks.",
+        example: r#"{"op":"set_monitor_grok","enabled":false}"#,
     },
     ChangeKind {
         op: "set_auto_update",
