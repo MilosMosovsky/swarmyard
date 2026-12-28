@@ -13,7 +13,8 @@ use crate::config::{
     AUTO_CHOOSER, AdvisorWho, CHOOSER_PROVIDERS, ChooserConfig, Config, DEFAULT_CHOOSER_PROVIDER,
     DEFAULT_DIFFICULTY, DEFAULT_YAML, DIFFICULTIES, EFFORT_AUTO, KNOWN_EFFORTS,
     MAX_DESCRIPTION_CHARS, MAX_SWARM_WEEKLY_SHARE, ModelConfig, ModelEntry, ModelUse, TIERS,
-    default_quotas_for_provider, is_agy_model_id, more_providers, split_agy_effort_suffix,
+    default_pin_weight, default_quotas_for_provider, is_agy_model_id, more_providers,
+    split_agy_effort_suffix,
 };
 use crate::model_updates::ModelUpdate;
 use crate::providers;
@@ -240,6 +241,15 @@ fn priority_flow(on: bool) -> &'static str {
 }
 
 impl Pin {
+    fn of(e: &crate::config::Entry) -> Self {
+        Self {
+            model: e.model.clone(),
+            weight: e.weight,
+            effort: e.effort.clone(),
+            prioritize: e.prioritize,
+        }
+    }
+
     fn flow(&self) -> String {
         format!(
             "{{model: {}, weight: {}, effort: {}{}}}",
@@ -308,14 +318,6 @@ enum Leaf {
 struct Plan {
     path: Vec<String>,
     leaf: Leaf,
-}
-
-fn pin_weight(i: usize) -> i32 {
-    match i {
-        0 => 50,
-        1 => 20,
-        _ => (20 - i as i32).max(1),
-    }
 }
 
 fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
@@ -610,18 +612,19 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
                 }
             }
             for own in crate::profiles::missing_own_models(cfg) {
+                let models = own.models.iter().map(ModelEntry::of).collect();
                 let edit = if names.contains(&own.kind) {
                     ConfigEdit::SetPins {
                         kind: own.kind,
                         difficulty: DEFAULT_DIFFICULTY.to_string(),
-                        models: own.models,
+                        models,
                     }
                 } else {
                     ConfigEdit::AddKind {
                         tier: profile.kinds.get(&own.kind).cloned(),
                         kind: own.kind,
                         description: own.description,
-                        models: own.models,
+                        models,
                     }
                 };
                 plans.extend(plan(&edit, cfg, raw)?);
@@ -821,15 +824,7 @@ fn migrate_joined_models(cfg: &Config, raw: &Value) -> Vec<Plan> {
                 .filter_map(|v| v.get("model")?.as_str())
                 .any(|id| gone.iter().any(|g| *g == id));
             if renamed {
-                let pins = entries
-                    .iter()
-                    .map(|e| Pin {
-                        model: e.model.clone(),
-                        weight: e.weight,
-                        effort: e.effort.clone(),
-                        prioritize: e.prioritize,
-                    })
-                    .collect();
+                let pins = entries.iter().map(Pin::of).collect();
                 plans.push(Plan {
                     path,
                     leaf: Leaf::Pins(pins),
@@ -1447,7 +1442,7 @@ fn append_task_and_level_removal_plans(cfg: &Config, model_id: &str, plans: &mut
                     .enumerate()
                     .map(|(idx, e)| Pin {
                         model: e.model.clone(),
-                        weight: pin_weight(idx),
+                        weight: default_pin_weight(idx),
                         effort: e.effort.clone(),
                         prioritize: e.prioritize,
                     })
@@ -1960,7 +1955,7 @@ fn validate_pins(cfg: &Config, models: &[ModelEntry]) -> R<Vec<Pin>> {
         let effort = check_entry_effort(&pm.model, m, &pm.effort)?;
         pins.push(Pin {
             model: pm.model.clone(),
-            weight: pin_weight(i),
+            weight: default_pin_weight(i),
             effort,
             prioritize: pm.prioritize,
         });
@@ -1969,24 +1964,30 @@ fn validate_pins(cfg: &Config, models: &[ModelEntry]) -> R<Vec<Pin>> {
 }
 
 /// The same models in the same order keep their own weights and their place in
-/// the file: changing an effort must not change which model is preferred.
+/// the file: changing an effort must not change which model is preferred. More models
+/// at the end come after them.
 fn keep_weights(pins: Vec<Pin>, current: &[crate::config::Entry]) -> Vec<Pin> {
     let preferred = crate::config::by_preference(current);
-    let same = preferred.len() == pins.len()
+    let same = preferred.len() <= pins.len()
         && preferred.iter().zip(&pins).all(|(e, p)| e.model == p.model);
-    if !same {
+    let Some(last) = preferred.last().filter(|_| same) else {
         return pins;
-    }
-    current
-        .iter()
-        .filter_map(|e| {
-            let pin = pins.iter().find(|p| p.model == e.model)?;
-            Some(Pin {
-                weight: e.weight,
-                ..pin.clone()
-            })
+    };
+    let added = pins[preferred.len()..].iter().enumerate();
+    let added = added.map(|(i, pin)| Pin {
+        weight: default_pin_weight(preferred.len() + i)
+            .min(last.weight - 1 - i as i32)
+            .max(1),
+        ..pin.clone()
+    });
+    let kept = current.iter().filter_map(|e| {
+        let pin = pins.iter().find(|p| p.model == e.model)?;
+        Some(Pin {
+            weight: e.weight,
+            ..pin.clone()
         })
-        .collect()
+    });
+    kept.chain(added).collect()
 }
 
 fn plan_pins(cfg: &Config, kind: &str, difficulty: &str, models: &[ModelEntry]) -> R<Plan> {
@@ -1999,7 +2000,9 @@ fn plan_pins(cfg: &Config, kind: &str, difficulty: &str, models: &[ModelEntry]) 
         ));
     }
     let current = cfg.cells.get(kind).and_then(|by| by.get(difficulty));
-    let pins = keep_weights(validate_pins(cfg, models)?, current.map_or(&[], |v| v));
+    let shipped = (current.is_none()).then(|| crate::profiles::shipped_list(cfg, kind));
+    let known = current.or(shipped.as_ref().and_then(Option::as_ref));
+    let pins = keep_weights(validate_pins(cfg, models)?, known.map_or(&[], |v| v));
     let hardest = if difficulty == DEFAULT_DIFFICULTY {
         "medium"
     } else {
@@ -2089,7 +2092,8 @@ fn plan_add_kind(
     } else if models.is_empty() {
         return Err("Pick a minimum tier or at least one model.".to_string());
     }
-    let pins = validate_pins(cfg, models)?;
+    let shipped = crate::profiles::shipped_list(cfg, &key).unwrap_or_default();
+    let pins = keep_weights(validate_pins(cfg, models)?, &shipped);
     check_local_pins(cfg, tier == Some(TIERS[0]), &pins)?;
 
     let mut plans = Vec::new();
@@ -3393,7 +3397,8 @@ fn edit_text(text: &str, edit: &ConfigEdit) -> R<Option<String>> {
     }
 }
 
-/// The provider first, then each of its models with its places in the levels.
+/// The provider first, then each of its models with its places in the levels, and
+/// last its places in the lists that tasks have of their own.
 fn add_provider_text(text: &str, provider: &str, edit: &ConfigEdit) -> R<Option<String>> {
     let Some(mut now) = planned_text(text, edit)? else {
         return Ok(None);
@@ -3414,7 +3419,55 @@ fn add_provider_text(text: &str, provider: &str, edit: &ConfigEdit) -> R<Option<
             .collect();
         now = planned_text(&now, &add_model(new, levels))?.unwrap_or(now);
     }
-    Ok(Some(now))
+    // The provider works without these places, so a list that cannot be edited safely,
+    // such as one with settings of a newer version, stays as it is.
+    let pinned = text_with(&now, &|cfg, _| Ok(plan_added_pins(cfg, more, provider)));
+    Ok(Some(pinned.ok().flatten().unwrap_or(now)))
+}
+
+/// An added backup goes to the end of the lists it has a place in. The user's own
+/// weights stay, and a list that is not there is not made.
+fn plan_added_pins(cfg: &Config, more: &Config, provider: &str) -> Vec<Plan> {
+    let of = |e: &crate::config::Entry| cfg.models[&e.model].provider.as_str();
+    let mut plans = Vec::new();
+    for (kind, by) in &more.cells {
+        for (difficulty, added) in by {
+            let Some(current) = cfg.cells.get(kind).and_then(|by| by.get(difficulty)) else {
+                continue;
+            };
+            // A main provider that the list leaves out stands in when the others are
+            // not in use. A backup in the list would get the work before it, also when
+            // that provider is switched on again later.
+            let left_out = (cfg.providers.keys())
+                .filter(|p| providers::is_main(p))
+                .any(|p| !current.iter().any(|e| of(e) == p));
+            if left_out {
+                continue;
+            }
+            let mut pins: Vec<Pin> = current.iter().map(Pin::of).collect();
+            for e in added {
+                let theirs = more.models[&e.model].provider == provider;
+                if theirs && pins.len() < MAX_PINS && !pins.iter().any(|p| p.model == e.model) {
+                    let last = pins
+                        .iter()
+                        .map(|p| p.weight)
+                        .min()
+                        .unwrap_or(default_pin_weight(0));
+                    pins.push(Pin {
+                        weight: (last - 1).max(1),
+                        ..Pin::of(e)
+                    });
+                }
+            }
+            if pins.len() > current.len() {
+                plans.push(Plan {
+                    path: vec!["cells".into(), kind.clone(), difficulty.clone()],
+                    leaf: Leaf::Pins(pins),
+                });
+            }
+        }
+    }
+    plans
 }
 
 /// Adds a model as Swarmyard's own files describe it.

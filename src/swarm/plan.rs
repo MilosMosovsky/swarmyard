@@ -2,6 +2,7 @@
 
 use crate::config::{Cell, Config, ConfigError, ModelChoice};
 use crate::pace::Step;
+use crate::provider::product_name;
 use crate::runner::worker::check_command;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -108,17 +109,30 @@ impl PlanStepSpec {
     /// The same candidates for the budget and for pacing.
     pub fn cell(&self, cfg: &Config) -> Result<Cell, ConfigError> {
         let (kind, difficulty) = (&self.kind, &self.difficulty);
-        let cell = match &self.choice {
-            Some(ModelChoice::Cheapest) if self.effort.is_empty() => {
-                cfg.light_cell(kind, difficulty)
-            }
-            Some(ModelChoice::Provider(provider)) if self.effort.is_empty() => {
-                cfg.provider_cell(kind, difficulty, provider)
-            }
+        let model = self.named_model();
+        if !model.is_empty() || !self.effort.is_empty() {
             // cell_for also refuses effort without a named model.
-            _ => cfg.cell_for(kind, difficulty, self.named_model(), &self.effort),
+            let cell = cfg.cell_for(kind, difficulty, model, &self.effort)?;
+            if let Some(entry) = cell.entries.first()
+                && let Some(why) = self.edit_problem(&cfg.models[&entry.model].provider)
+            {
+                return Err(ConfigError::Message(why));
+            }
+            return cfg.for_access(cell, Some(self.edits));
+        }
+        let cell = match &self.choice {
+            Some(ModelChoice::Cheapest) => cfg.light_cell_for_edits(kind, difficulty, self.edits),
+            Some(ModelChoice::Provider(provider)) => {
+                crate::eligibility::provider_cell(cfg, kind, difficulty, provider, self.edits)
+            }
+            _ => cfg.cell_for_edits(kind, difficulty, self.edits),
         }?;
         cfg.for_access(cfg.spare_local(kind, cell), Some(self.edits))
+    }
+
+    pub(super) fn edit_problem(&self, provider: &str) -> Option<String> {
+        (self.edits && !crate::eligibility::can_edit(provider))
+            .then(|| format!("{} cannot edit files", product_name(provider)))
     }
 
     pub(super) fn may_use_local(&self, cfg: &Config) -> bool {
@@ -213,17 +227,7 @@ impl Plan {
         }
         request.name = crate::live::checked_name("name", &request.name)?;
         for s in &request.steps {
-            let cell = s.cell(cfg).map_err(|e| format!("step {:?}: {e}", s.id))?;
-            if request.one_shot
-                && s.edits
-                && !cell.entries.is_empty()
-                && cell
-                    .entries
-                    .iter()
-                    .all(|e| !super::budget::can_edit(&cfg.models[&e.model].provider))
-            {
-                return Err("Antigravity cannot be used for edits".into());
-            }
+            s.cell(cfg).map_err(|e| format!("step {:?}: {e}", s.id))?;
         }
         let plan = Self::of(request)?;
         let workers = plan.fixed_workers();
@@ -513,6 +517,21 @@ mod tests {
         ] {
             let error = check(steps.clone()).expect_err(&steps.to_string());
             assert!(error.contains(reason), "{steps}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_named_model_must_be_able_to_edit_even_in_a_later_step() {
+        let steps = json!([
+            {"id": "look"},
+            {"id": "write", "after": ["look"], "model": "neon", "edits": true}
+        ]);
+        let plan = check(steps);
+        if crate::eligibility::can_edit("antigravity") {
+            assert!(plan.is_ok(), "{plan:?}");
+        } else {
+            let err = plan.unwrap_err();
+            assert_eq!(err, "step \"write\": Antigravity cannot edit files");
         }
     }
 

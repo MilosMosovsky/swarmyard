@@ -1,4 +1,5 @@
-# add_provider copies the selected provider into the user's settings.
+# add_provider copies the selected provider into the user's settings. The lists under
+# `cells` go to the end of the user's own lists.
 
 providers:
   grok: {}
@@ -11,8 +12,17 @@ models:
 
 levels:
   light:
+    - {model: grok-4-7, effort: low}
     - {model: opencode-local, effort: auto}
   standard:
     - {model: grok-4-7, effort: auto}
   frontier:
     - {model: grok-4-7, effort: xhigh}
+
+cells:
+  ui:
+    default: [{model: grok-4-7, effort: high}]
+  animation:
+    default: [{model: grok-4-7, effort: high}]
+  critique:
+    default: [{model: grok-4-7, effort: high}]

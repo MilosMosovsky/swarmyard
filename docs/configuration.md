@@ -25,9 +25,21 @@ To add **Grok** (CLI 1.0.116 or later), sign in, check Grok under **Also found**
 {"edit":{"op":"add_provider","provider":"grok"}}
 ```
 
-This adds Grok and its models in one change. `config_undo` reverses it. **xAI receives prompts and project files for Grok tasks.** Claude, Codex and Gemini get first choice at each level. Grok can step in before a more expensive level when the main providers are ahead of pace or unavailable.
+Or run this in a terminal:
 
-You can prioritize Grok or ask for it by name. A priority star still requires a readable quota. A team account with no readable quota works by name only. An API-key account never gets work. Grok cannot make images, advise or choose models.
+```sh
+swarmyard provider add grok
+```
+
+This adds Grok and its models in one change. It also adds Grok at the end of your own `ui`, `animation` and `critique` lists, except a list that leaves out a main provider you use. `config_undo` reverses it. **xAI receives prompts and project files for Grok tasks.** Claude, Codex and Gemini get first choice at each level. Grok can step in before a more expensive level when the main providers are ahead of pace or unavailable.
+
+You can prioritize Grok or ask for it by name. While Claude, Codex or Antigravity is in use, automatic work and the priority star need a readable quota, so a team account works by name only. With none of them in use, Grok gets work on its own also while its quota cannot be read, such as with a team account or before the first reading. A swarm still keeps to its share. An API-key account and a signed-out one never get work. Grok cannot make images, advise or choose models.
+
+### One provider
+
+Any one of Claude Code, Codex, Antigravity or Grok is enough for work. A list that names only providers that are missing or switched off is not left empty: a model from the closest level stands in, a same or higher level first, and `plan` says so. A list whose models are only out of quota waits for them. Images have no stand-in, so they need a provider listed under `image`. `cheapest` takes the lightest level that has a model you can use. Your file is not rewritten.
+
+Swarmyard refuses a swarm or `agent_run` with a step nothing can do, before anything starts, and says why. A step that only has to wait for quota is accepted.
 
 Cursor, Copilot and Kimi appear as **Found, not supported yet**.
 
@@ -50,9 +62,9 @@ To switch models, open the local model in **Config** or repeat `add_provider` wi
 - **`models`**: each model once, with its `name`, `provider`, `cli_model_id`, the `efforts` it supports, the `quotas` it counts against (default `[weekly]`) and its `use`: `tasks` (the default) or `on_request`, which `plan` never proposes for a step.
 - **`levels`**: three lists, `light`, `standard` and `frontier`, of `{model, effort}`. `auto` follows the difficulty of the step: `low` is medium effort, `medium` is high, `ultrahard` is x-high. A model with a `usual_effort` works at that instead, and one higher on an `ultrahard` step; Opus and Astra have `medium`. For the kinds listed under the model’s `raise_for`, `medium` steps get that higher effort too: Astra has it for `ui`, `animation` and `critique`. With your own `usual_effort` in the file, only your own `raise_for` counts. A model can be in several levels with different efforts.
 - **`kinds`**: the lowest level for each kind of task. Every level from there up can be used, and lower ones are preferred while they are under pace. An `ultrahard` step always uses `frontier`.
-- **`cells`**: your own list of models for one kind, or for one kind at one difficulty. The first model gets the work; the next one steps in when it is out of quota, ahead of pace or not installed. With `prioritize: true`, here or under `levels`, a model goes before the others of its list even when it is ahead of pace, until its quota is used up (the reserve is kept). In a level it counts for the tasks that start at that level. Several prioritized models share the work by pace. By default design work (`ui`, `animation`, `critique`) has Astra (prioritized), then Opus, and `image` has Sol, then Gemini.
+- **`cells`**: your own list of models for one kind, or for one kind at one difficulty. The model with the highest `weight` gets the work; the next one steps in when it is out of quota, ahead of pace or not installed. Models with the same weight share the work by pace. Without weights the order of the list counts. With `prioritize: true`, here or under `levels`, a model goes before the others of its list even when it is ahead of pace, until its quota is used up (the reserve is kept). In a level it counts for the tasks that start at that level. Several prioritized models share the work by pace. By default GPT-6.3 Astra leads design work (`ui`, `animation`), and when it is ahead of pace, Opus and Gemini Neon at x-high effort share it. All three share the judging of designs (`critique`), and `image` has GPT-6.2 Sol at medium, then Gemini Helium at high. Adding Grok puts Grok 4.7 at high after the design models and at low in `light` ([config/more-providers.yaml](../config/more-providers.yaml)).
 - **`descriptions`**: what each kind is for, up to 500 characters. Agents and the chooser read them.
-- **`advisor`**: who gives second opinions: `enabled`, `who` (`other_company` or `any_other_model`), and the lists `normal` and `last_resort`. Without lists, frontier models from the main providers are asked, and `on_request` models only as a last resort.
+- **`advisor`**: who gives second opinions: `enabled`, `who` (`other_company` or `any_other_model`), and the lists `normal` and `last_resort`. Without lists, frontier models from the main providers are asked, and `on_request` models only as a last resort. While the file does not set `who`, another company is asked first. When none can answer, because you use one provider or the others are at a limit, another model of the same company does, and the answer says so. If the lists are automatic and hold no other model of that company, one from `standard`, else `light`, answers. A written `who: other_company` is strict: then nobody of the same company answers. Choosing it in the app or with `config_change` writes it. To get the default back, delete the line, or take the change back with `config_undo` right away. A model never advises itself.
 - **`swarm`**: `weekly_share`, the part of each provider's week one swarm may use (default `10`), `limits` (defaults: `at_once: 4` for all swarms together, `agents: 20` and `hours: 2` for each), and `keywords`, your own words that start a swarm (`add`) and built-in ones you do not want (`off`).
 - **`app`** controls the desktop theme and activity display. Choose `theme: plum` (default) or `theme: blue` (Classic Blue) in the file or under **Config → App settings → Theme**. Existing files without a theme open in Plum. Both palettes follow macOS light and dark mode. Set `live_card: false` to hide agent activity without losing the style. The default is `true`. Choose `card_style: bubble` (default), `dock_left` or `dock_right`. The dock opens on click. Set `dock_hover: true` to also open it on hover.
 - **`usage`** — The local log described under [The local log](#the-local-log): `enabled` (default true), `text` (default true) and `keep_days` (default 90).
@@ -108,7 +120,7 @@ When omitted or empty, `swarmyard` reads `~/.claude`. Whichever entry matches `~
 
 Swarmyard does not spend extra usage or credits by default. Once a weekly, 5-hour or model limit is 95% used, that provider gets no more steps until the limit resets, and it is not used as chooser or advisor either. If no other model can run a step, `plan` returns an error that names the limit instead of a model. CLIs started by Swarmyard do not receive API keys such as `ANTHROPIC_API_KEY` from the environment.
 
-To keep using a main provider past its limit, set `allow_paid_usage: true` under it in `providers`. Grok ignores this setting. The check relies on the last reading, so keep `swarmyard collect` running.
+To keep using a provider past its limit, set `allow_paid_usage: true` under it in `providers`. The check relies on the last reading, so keep `swarmyard collect` running.
 
 ## Change settings by talking
 

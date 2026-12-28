@@ -1,8 +1,9 @@
-//! AppKit draws the same pace colour as the popup for the current appearance
-//! of the menu bar, with a small level mark under each provider.
+//! AppKit draws a provider that needs attention in the colour of its bar in the
+//! popup and the others like any icon of the menu bar, with a small level mark
+//! under each.
 
 use crate::glyph::{self, Seg};
-use crate::summary::{Mark, PaceColor};
+use crate::summary::{Mark, Tone};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::Bool;
@@ -76,18 +77,20 @@ fn draw(marks: &[Mark]) {
         == Some(dark_aqua);
     for (i, mark) in marks.iter().enumerate() {
         let x = i as f64 * (GLYPH + GAP);
-        let tone = tone(mark.color, dark);
-        tone.setFill();
+        let color = color(mark.tone, dark);
+        color.setFill();
         fill_shape(mark, x);
-        draw_level(x, mark.used_pct, &tone);
+        draw_level(x, mark.used_pct, &color);
     }
 }
 
-fn tone(color: Option<PaceColor>, dark: bool) -> Retained<NSColor> {
-    let Some(color) = color else {
-        return NSColor::secondaryLabelColor();
+fn color(tone: Tone, dark: bool) -> Retained<NSColor> {
+    let pace = match tone {
+        Tone::Unknown => return NSColor::secondaryLabelColor(),
+        Tone::Calm => return NSColor::labelColor(),
+        Tone::Alert(pace) => pace,
     };
-    let [r, g, b] = if dark { color.dark } else { color.light };
+    let [r, g, b] = if dark { pace.dark } else { pace.light };
     NSColor::colorWithSRGBRed_green_blue_alpha(
         r as f64 / 255.0,
         g as f64 / 255.0,
@@ -116,12 +119,12 @@ fn fill_shape(mark: &Mark, x: f64) {
 }
 
 /// A bar under the icon, filled from the left to the share used.
-fn draw_level(x: f64, used_pct: Option<f64>, tone: &NSColor) {
+fn draw_level(x: f64, used_pct: Option<f64>, color: &NSColor) {
     let bar = |width: f64| {
         let rect = NSRect::new(NSPoint::new(x, LEVEL_TOP), NSSize::new(width, LEVEL));
         NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, LEVEL / 2.0, LEVEL / 2.0)
     };
-    tone.colorWithAlphaComponent(TRACK_ALPHA).setFill();
+    color.colorWithAlphaComponent(TRACK_ALPHA).setFill();
     bar(GLYPH).fill();
 
     let Some(used) = used_pct.filter(|pct| *pct > 0.0) else {
@@ -129,14 +132,14 @@ fn draw_level(x: f64, used_pct: Option<f64>, tone: &NSColor) {
     };
     // Never narrower than the round end of the bar, so a little shows as a little.
     let width = (used.min(100.0) / 100.0 * GLYPH).max(LEVEL);
-    tone.setFill();
+    color.setFill();
     bar(width).fill();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::summary::{self, Brand, fixtures};
+    use crate::summary::{self, Brand, PaceColor, fixtures};
     use block2::RcBlock;
     use jiff::tz::TimeZone;
     use objc2::AllocAnyThread;
@@ -275,7 +278,7 @@ mod tests {
     fn mark(brand: Brand, color: Option<PaceColor>, used_pct: Option<f64>) -> Mark {
         Mark {
             brand,
-            color,
+            tone: color.map_or(Tone::Unknown, Tone::Alert),
             used_pct,
         }
     }
@@ -331,14 +334,22 @@ mod tests {
     }
 
     #[test]
-    fn a_dimmed_icon_is_fainter_than_a_fine_one() {
-        let fine = strongest(&shoot(
-            &[mark(Brand::Codex, Some(PaceColor::BLUE), None)],
-            false,
-            2,
-        ));
-        let dim = strongest(&shoot(&[mark(Brand::Codex, None, None)], false, 2));
-        assert!(luma(dim) > luma(fine) + 15.0, "{dim:?} against {fine:?}");
+    fn a_calm_icon_has_no_colour_and_a_dimmed_one_is_fainter() {
+        let calm = Mark {
+            tone: Tone::Calm,
+            ..mark(Brand::Codex, None, None)
+        };
+        for dark in [false, true] {
+            let shot = shoot(&[calm], dark, 2);
+            let fine = strongest(&shot);
+            let spread = fine.iter().cloned().fold(f64::MIN, f64::max)
+                - fine.iter().cloned().fold(f64::MAX, f64::min);
+            assert!(spread < 12.0, "white or black, not a tint: {fine:?}");
+            assert_eq!(luma(fine) > 200.0, dark, "{fine:?}");
+            let dim = strongest(&shoot(&[mark(Brand::Codex, None, None)], dark, 2));
+            let away = |c| (luma(c) - luma(shot.bar)).abs();
+            assert!(away(dim) + 15.0 < away(fine), "{dim:?} against {fine:?}");
+        }
     }
 
     #[test]

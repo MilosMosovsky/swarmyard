@@ -74,7 +74,7 @@ Each worker edits its own copy of the project. The engine merges the copies one 
 - If two changes do not fit together, the second worker does its step again on top of the first. If that fails too, its version stays on a branch of its own and the result says so.
 - If tests could not run, the result says "not tested".
 
-Antigravity only gets steps that read.
+A swarm with a step that no provider of yours can do, such as an image with only Claude, is refused before anything starts, also with a dry run.
 
 ## Limits
 
@@ -91,6 +91,8 @@ Antigravity only gets steps that read.
 The usage profiles in setup set these configurable limits. Edit them in `swarm.limits` and `swarm.weekly_share` in your config. A change of the workers at a time counts at once, also for swarms that run. The other limits are for each swarm, which keeps the ones it started with, including when resumed. Two swarms can therefore use twice the share of a week.
 
 Swarms that run at the same time take turns: a free place goes to the one with the fewest workers. A swarm without any waits, and that time does not count.
+
+When a provider’s worker does not start, the step keeps its try and another provider can take it. The swarm gives the refusing provider no more steps until its engine starts again, such as after you pause and resume it or when it goes on by itself after a pause. With no other provider for the step, the swarm fails and says why. A local model is the exception: it uses up a try.
 
 When no provider has room, the swarm pauses, says why and when it goes on, and then continues by itself. It never spends paid credits unless you allowed that for a provider.
 
@@ -147,7 +149,7 @@ Workers are models, and what they write can be wrong. The result marks their tex
 - Grok can take read-only and editing steps after you [add it](configuration.md#providers). xAI receives its prompts and project files. Grok uses its own [sandbox](../SECURITY.md).
 - After you [add a local model](configuration.md#local-models), OpenCode can use it for light, read-only steps such as looking up a function or summarizing a log. The model runs through Ollama or LM Studio on this computer. It can read, list and search files in its copy and use the mailbox. It cannot run commands or edit files. With only a local model available, a research step fails under the default settings.
 - Claude, Codex and Antigravity start as you set them up: your settings, permission mode, sandbox, MCP servers, connectors, hooks, and the environment of the Swarmyard that starts it (your CLI session's, or the app's, which has fewer variables when it was opened from the Finder). What your setup allows, a worker may do, the web and your servers included. In Claude's `default` mode nobody is there to approve an edit or a command, so set `defaultMode` (for example `auto` or `acceptEdits`) if workers should edit; Codex needs a sandbox that may write.
-- Swarmyard takes away the tools for agents, swarms, schedules and other worktrees, since a worker ends with its step. A command it runs could still start a CLI of its own. Antigravity takes no step that edits files.
+- Swarmyard takes away the tools for agents, swarms, schedules and other worktrees, since a worker ends with its step. A command it runs could still start a CLI of its own. Antigravity runs its shell commands in agy’s sandbox, and Swarmyard’s own files stay off the branch with its edits.
 - The plan's checks run as plain commands in the merged copy, with the same environment.
 
 [SECURITY.md](../SECURITY.md) has the details and what is not covered.

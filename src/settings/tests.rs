@@ -137,6 +137,20 @@ fn advisor_view_matches_contract_i_automatic_and_explicit_lists() {
 }
 
 #[test]
+fn a_written_other_company_rule_reads_as_strict() {
+    let yaml = format!("{DEFAULT_YAML}\nadvisor: {{who: other_company}}\n");
+    let written = Config::from_yaml(&yaml, "written").unwrap();
+    for (cfg, explicit) in [(default_config(), false), (written, true)] {
+        // The app reads the field by this name.
+        let view = serde_json::to_value(advisor_view(&cfg)).unwrap();
+        assert_eq!(view["who"], "other_company");
+        assert_eq!(view["who_explicit"], explicit);
+        let said = value_of(&describe(&cfg), "Advisor: who may advise");
+        assert_eq!(said.starts_with("only"), explicit, "{said}");
+    }
+}
+
+#[test]
 fn every_change_is_listed_once_and_its_example_decodes() {
     let schema = serde_json::to_value(schemars::schema_for!(ConfigEdit)).unwrap();
     let mut ops: BTreeSet<String> = BTreeSet::new();

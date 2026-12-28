@@ -325,7 +325,7 @@ fn a_provider_choice_survives_the_agents_only_retry_and_has_its_own_cursor() {
 }
 
 #[test]
-fn an_editing_agent_uses_a_branch_and_refuses_antigravity_only_choices() {
+fn an_editing_agent_uses_a_branch_and_leaves_uncommitted_changes_alone() {
     let env = TestEnv::new(|_, spec| {
         assert_eq!(spec.access, Access::Edit);
         assert_eq!(
@@ -340,11 +340,6 @@ fn an_editing_agent_uses_a_branch_and_refuses_antigravity_only_choices() {
         edits: true,
         ..env.agent(choice)
     };
-    for choice in ["gemini", "neon"] {
-        let err = start_agent(&deps, edit(choice), Starter::default()).unwrap_err();
-        assert!(err.to_string().contains("Antigravity"), "{err}");
-    }
-    assert!(env.launched.lock().unwrap().is_empty());
     let begin = || {
         start_agent(&deps, edit("best"), Starter::default())
             .unwrap()
@@ -377,6 +372,25 @@ fn an_editing_agent_uses_a_branch_and_refuses_antigravity_only_choices() {
         std::fs::read_to_string(env.repo.join("README.md")).unwrap(),
         "mine"
     );
+}
+
+#[test]
+fn an_editing_agent_can_name_gemini_or_neon() {
+    let env = TestEnv::new(|_, _| panic!("use the fake agy program"));
+    env.read(single_provider::usage("antigravity"));
+    let mut guard = crate::runner::test_support::ProcessGuard::acquire();
+    guard.set_env("HOME", &env.state_dir);
+    let deps = single_provider::with_agy(&env);
+    for choice in ["gemini", "neon"] {
+        let request = AgentRequest {
+            edits: true,
+            ..env.agent(choice)
+        };
+        let result = single_provider::run_agent(&env, &deps, request, "antigravity");
+        if choice == "neon" {
+            assert_eq!(result.model, "neon");
+        }
+    }
 }
 
 struct CountingReader(Reading, Arc<AtomicUsize>);
@@ -496,13 +510,8 @@ fn local_triage_and_agent_run_start_without_a_quota() {
 
     drop(server);
     env.later(SignedDuration::from_secs(16));
-    let id = start_agent(&deps, agent, Starter::default())
-        .unwrap()
-        .swarm_id
-        .unwrap();
-    let stopped = run_engine(&deps, id).unwrap();
-    assert_eq!(stopped.state, SwarmState::Failed);
-    assert!(stopped.why.contains("does not answer"), "{}", stopped.why);
+    let refused = start_agent(&deps, agent, Starter::default()).unwrap_err();
+    assert!(refused.to_string().contains("does not answer"), "{refused}");
     assert_eq!(env.started().len(), 2);
 }
 
@@ -575,7 +584,7 @@ kinds: {triage: light}
     drop(server);
     env.later(SignedDuration::from_secs(16));
     run_job(false, false, Cli::Claude);
-    // With only the stopped server left, the swarm should explain and finish.
+    // With only the stopped server left, the start says so and leaves no swarm.
     for provider in ["claude", "grok"] {
         env.config
             .lock()
@@ -589,8 +598,6 @@ kinds: {triage: light}
         kind: "triage".into(),
         ..step("offline")
     };
-    let started = start(&deps, env.request(vec![task]), Starter::default()).unwrap();
-    let done = run_engine(&deps, started.swarm_id.unwrap()).unwrap();
-    assert_eq!(done.state, SwarmState::Failed);
-    assert!(done.why.contains("does not answer"), "{}", done.why);
+    let refused = start(&deps, env.request(vec![task]), Starter::default()).unwrap_err();
+    assert!(refused.to_string().contains("does not answer"), "{refused}");
 }

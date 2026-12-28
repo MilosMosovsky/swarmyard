@@ -90,7 +90,7 @@ def setup(context, tools, supported):
             page.locator("#next").press("Enter")
             page.locator("#back").press("Enter")
             expect(tick).not_to_be_checked()
-    expected = int(grok in tools and codex not in tools)
+    expected = int((grok in tools or name_only in tools) and codex not in tools)
     page.locator("#next").press("Enter")
     page.get_by_text("Who does what").click()
     expect(page.get_by_text("Example backup", exact=True)).to_have_count(expected)

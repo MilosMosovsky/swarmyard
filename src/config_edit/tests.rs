@@ -846,8 +846,9 @@ fn concurrent_edits_lose_nothing() {
     assert_eq!(cfg.advisor.who, AdvisorWho::AnyOtherModel);
     assert_eq!(cfg.providers["codex"].enabled, Some(false));
     assert!(!cfg.chooser.enabled);
-    assert_eq!(pins(&cfg, "ui", "low").len(), 1);
-    assert_eq!(pins(&cfg, "critique", "low").len(), 1);
+    // As written: with Codex off, other models stand in for both lists.
+    assert_eq!(cfg.cells["ui"]["low"].len(), 1);
+    assert_eq!(cfg.cells["critique"]["default"].len(), 1);
     assert!(can_undo(&f.path));
 }
 
@@ -1776,7 +1777,18 @@ fn a_profile_gives_design_and_images_their_models() {
     assert!(f.cfg().cells.is_empty() && !f.cfg().kinds.contains_key("image"));
     f.edit(apply).unwrap();
     for kind in ["ui", "animation", "critique"] {
-        assert_eq!(names(&f.cfg(), kind), ["astra", "opus"], "{kind}");
+        assert_eq!(names(&f.cfg(), kind), ["astra", "opus", "neon"], "{kind}");
+        // Pace decides between equal weights, so they must survive.
+        let weights = f.cfg().cells[kind]["default"]
+            .iter()
+            .map(|e| e.weight)
+            .collect::<Vec<_>>();
+        let judges = kind == "critique";
+        assert_eq!(
+            weights,
+            if judges { [50, 50, 50] } else { [50, 20, 20] },
+            "{kind}"
+        );
     }
     assert_eq!(names(&f.cfg(), "image"), ["sol", "helium"]);
     assert_eq!(f.cfg().kinds["image"], "standard");
@@ -2015,14 +2027,16 @@ fn adding_a_provider_keeps_what_the_user_wrote_and_one_undo_takes_it_back() {
     let f = fixture(OWN_LEVELS);
     let before = f.cfg();
     let text = f.edit(ADD_GROK).unwrap();
-    assert_untouched_but(OWN_LEVELS, &text, 0);
+    // The light level is a list in one line, so its new model changes that line.
+    assert_untouched_but(OWN_LEVELS, &text, 1);
+    assert!(text.contains("# cheap"));
     let mut cfg = f.cfg();
     assert!(cfg.enabled("grok"));
     let added = cfg.models.remove("grok-4-7").unwrap();
     assert_eq!(&added, &more_providers().models["grok-4-7"]);
     assert_eq!(cfg.models, before.models);
     for (level, effort) in [
-        ("light", None),
+        ("light", Some("low")),
         ("standard", Some("auto")),
         ("frontier", Some("xhigh")),
     ] {
@@ -2051,7 +2065,21 @@ fn a_provider_is_added_to_a_file_of_any_form() {
         }
         let cfg = f.cfg();
         let has = |level: &str| cfg.levels[level].iter().any(|e| e.model == "grok-4-7");
-        assert!(has("standard") && has("frontier") && !has("light"));
+        assert!(has("light") && has("standard") && has("frontier"));
+        // Last in the lists of the default; no list is made or changed in the others.
+        for kind in ["ui", "animation", "critique"] {
+            let list = cfg.cells.get(kind).and_then(|by| by.get("default"));
+            let last = list.and_then(|l| l.last()).map(|e| (&*e.model, e.weight));
+            let weight = if kind == "critique" { 49 } else { 19 };
+            let expected = (text == DEFAULT_YAML).then_some(("grok-4-7", weight));
+            assert_eq!(last, expected, "{kind}");
+            if text == DEFAULT_YAML {
+                let shipped = Config::from_yaml(text, "default").unwrap();
+                let own = &cfg.cells[kind]["default"][..3];
+                assert_eq!(own, shipped.cells[kind]["default"], "{kind}");
+                assert_eq!(own[0].model, "astra");
+            }
+        }
         undo(&f.path).unwrap();
         assert_eq!(f.text(), text);
     }
@@ -2063,6 +2091,82 @@ fn a_provider_is_added_to_a_file_of_any_form() {
     assert!(Config::load(&path).unwrap().enabled("grok"));
     undo(&path).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_YAML);
+}
+
+#[test]
+fn an_added_backup_goes_last_in_the_users_own_lists() {
+    // Equal weights, a star and a comment of the user stay.
+    let list = "      - {model: opus, weight: 30, effort: high} # look
+      - {model: sol, weight: 30, effort: medium, prioritize: true}
+";
+    let text = OWN_LEVELS.replace("cells:\n", &format!("cells:\n  ui:\n    default:\n{list}"));
+    let f = fixture(&text);
+    let new = f.edit(ADD_GROK).unwrap();
+    assert_untouched_but(&text, &new, 1); // the light level, a list in one line
+    assert!(new.contains("# cheap") && new.contains("# look"));
+    let ui = f.cfg().cells["ui"]["default"].clone();
+    let got: Vec<_> = (ui.iter())
+        .map(|e| (&*e.model, e.weight, e.prioritize))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("opus", 30, false),
+            ("sol", 30, true),
+            ("grok-4-7", 29, false)
+        ]
+    );
+    undo(&f.path).unwrap();
+    assert_eq!(f.text(), text);
+
+    // A list that would lose a setting of a newer version stays; the provider is added.
+    let newer = text.replace(
+        &format!("\n{list}"),
+        " [{model: opus, effort: high, shiny: 1}, {model: sol, effort: medium}]\n",
+    );
+    assert_ne!(newer, text);
+    let f = fixture(&newer);
+    let new = f.edit(ADD_GROK).unwrap();
+    assert!(new.contains("shiny: 1") && f.cfg().enabled("grok"));
+}
+
+/// The lists of the last release leave Antigravity out: without Claude and Codex its
+/// models stand in, and an added backup must not come before them.
+#[test]
+fn an_added_backup_does_not_take_the_place_of_a_main_provider() {
+    let saved = include_str!("../../tests/fixtures/configs/v0.4.3.yaml");
+    let f = fixture(saved);
+    let before = f.cfg();
+    f.edit(ADD_GROK).unwrap();
+    assert_eq!(f.cfg().cells, before.cells);
+    let gone = |names: &[&str]| {
+        let missing = names.iter().map(|n| n.to_string()).collect();
+        f.cfg().with_missing(missing).cell("ui", "medium").unwrap()
+    };
+    let cell = gone(&["claude", "codex"]);
+    let best = cell.entries.iter().max_by_key(|e| e.weight).unwrap();
+    assert!(cell.stand_in && ["neon", "helium"].contains(&&*best.model));
+    let cell = gone(&["claude", "codex", "antigravity"]);
+    assert!(cell.stand_in && cell.entries.iter().all(|e| e.model == "grok-4-7"));
+
+    // One that is switched off when Grok is added may come back.
+    let mut off = Config::from_yaml(saved, "saved").unwrap();
+    off.providers.get_mut("antigravity").unwrap().enabled = Some(false);
+    let more = crate::providers::test_support::added(saved, "grok");
+    assert!(super::plan_added_pins(&off, &more, "grok").is_empty());
+}
+
+#[test]
+fn a_backup_can_be_added_to_the_config_of_every_release() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/configs");
+    for file in std::fs::read_dir(dir).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        let f = fixture(&text);
+        f.edit(ADD_GROK).unwrap();
+        assert!(f.cfg().enabled("grok"));
+        undo(&f.path).unwrap();
+        assert_eq!(f.text(), text);
+    }
 }
 
 #[test]

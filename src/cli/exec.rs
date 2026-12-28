@@ -90,7 +90,7 @@ where
     };
 
     // A refused command is no failed step: the caller corrects it and starts again.
-    if let Err(err) = runner.check(&agent, cli, worker_args) {
+    if let Err(err) = runner.check(&agent, cli, worker_args, &(env.missing)()) {
         env.restore_outputs(runner.stdout, runner.stderr);
         let _ = writeln!(env.stderr, "{err}");
         return 1;
@@ -176,6 +176,13 @@ mod tests {
             workspace: String::new(),
             workspace_identity: String::new(),
         }
+    }
+
+    /// Settings of the test's own, never the user's.
+    fn settings(dir: &Path, yaml: &str) -> PathBuf {
+        let file = dir.join("routing.yaml");
+        fs::write(&file, yaml).unwrap();
+        file
     }
 
     fn write_executable(path: &Path, contents: &str) {
@@ -343,6 +350,7 @@ done
 
         let token = "step-token-stream";
         let (mut env, out, diag) = test_cli_env(format!("{token}\nprompt"));
+        env.config_path = settings(tmp.path(), crate::config::DEFAULT_YAML);
         let agent = make_agent("openai", "sol", "gpt-6.2-sol");
         let code = run_with(
             &mut env,
@@ -379,6 +387,7 @@ done
             .create_run(&who("openai", "sol"), &[who("anthropic", "opus")])
             .unwrap();
         let token = run_ids.step_tokens[0].clone();
+        let config = settings(tmp.path(), crate::config::DEFAULT_YAML);
         let noted = || -> Vec<Option<bool>> {
             let conn = rusqlite::Connection::open(&db).unwrap();
             let mut stmt = conn.prepare("SELECT ok FROM agent_work").unwrap();
@@ -388,6 +397,7 @@ done
         let exec = |args: &[&str]| {
             let (mut env, out, diag) = test_cli_env(format!("{token}\nprompt"));
             env.db_path = db.clone();
+            env.config_path = config.clone();
             let args: Vec<String> = ["--", "claude"]
                 .iter()
                 .chain(args)
@@ -408,6 +418,75 @@ done
         let (code, out, diag) = exec(&["--output-format", "json"]);
         assert_eq!((code, out.as_str()), (0, "ran"), "{diag}");
         assert_eq!(noted(), [Some(true)]);
+    }
+
+    #[test]
+    fn a_provider_that_is_out_of_use_starts_nothing() {
+        let mut guard = ProcessGuard::acquire();
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("swarmyard.db");
+        let bin = tempfile::tempdir().unwrap();
+        let ran = bin.path().join("ran");
+        for program in ["claude", "codex", "agy"] {
+            let fake = format!("#!/bin/sh\ntouch '{}'\n", ran.display());
+            write_executable(&bin.path().join(program), &fake);
+        }
+        guard.prepend_path(bin.path());
+
+        let who = |origin: &str, model: &str| Participant {
+            cli_model_id: model.into(),
+            model: model.into(),
+            origin: origin.into(),
+        };
+        let hub = Hub::new(Store::open(&db).unwrap(), Arc::new(jiff::Timestamp::now));
+        for (provider, origin, command) in [
+            ("claude", "anthropic", &["claude"][..]),
+            ("codex", "openai", &["codex", "exec"]),
+            ("antigravity", "google", &["agy"]),
+        ] {
+            let token = hub
+                .create_run(&who("openai", "sol"), &[who(origin, "some-model")])
+                .unwrap()
+                .step_tokens
+                .remove(0);
+            let off = format!("  {provider}:\n    enabled: false\n");
+            let off = match provider {
+                "claude" => crate::config::DEFAULT_YAML.replace("  claude:\n", &off),
+                "codex" => crate::config::DEFAULT_YAML.replace("  codex: {}\n", &off),
+                _ => crate::config::DEFAULT_YAML.replace("  antigravity: {}", &off),
+            };
+            assert_ne!(off, crate::config::DEFAULT_YAML);
+            for (yaml, missing, why) in [
+                (off.as_str(), None, "is switched off"),
+                (
+                    crate::config::DEFAULT_YAML,
+                    Some(provider),
+                    "is not installed",
+                ),
+            ] {
+                let (mut env, _, diag) = test_cli_env(format!("{token}\nprompt"));
+                env.db_path = db.clone();
+                env.config_path = settings(tmp.path(), yaml);
+                env.missing = Arc::new(move || missing.map(str::to_string).into_iter().collect());
+                let args: Vec<String> = ["--"]
+                    .iter()
+                    .chain(command)
+                    .map(|a| (*a).to_string())
+                    .collect();
+                assert_eq!(run(&mut env, &args), 1);
+                assert!(
+                    diag.to_string_lossy().contains(why),
+                    "{}",
+                    diag.to_string_lossy()
+                );
+            }
+        }
+        assert!(!ran.exists(), "a CLI was started");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let joined: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_work", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(joined, 0);
     }
 
     #[test]
@@ -525,9 +604,11 @@ done
             ),
         ];
 
+        let config = settings(tmp.path(), crate::config::DEFAULT_YAML);
         for (args, want_code) in cases {
             let (mut env, out, diag) = test_cli_env(format!("{token}\njoin {token}\n"));
             env.db_path = db.clone();
+            env.config_path = config.clone();
             let agent = make_agent("openai", "sol", "gpt-6.2-sol");
             let expected_tok = token.clone();
             let code = run_with(&mut env, &args, move |_db, tok| {
@@ -555,7 +636,7 @@ done
         let mut guard = ProcessGuard::acquire();
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("swarmyard.db");
-        let cfg = tmp.path().join("routing.yaml");
+        let cfg = settings(tmp.path(), crate::config::DEFAULT_YAML);
         let bin = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         guard.chdir(work.path());

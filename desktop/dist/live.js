@@ -307,7 +307,7 @@ function providerQuestion(body, done) {
   }
   const models = offer.models.join(', ');
   const use = offer.state === 'name_only'
-    ? 'You can request ' + models + ' by name. Swarmyard can’t read the quota, so it won’t assign work automatically.'
+    ? 'You can request ' + models + ' by name. Swarmyard can’t read the quota, so it assigns work on its own only while no main provider is in use.'
     : 'Swarmyard will use ' + models + ' when no main provider at that level can stay on pace.';
   body.append(el('p', '', use),
     el('p', '', company + ' will receive prompts and project files for that work.'),
@@ -384,14 +384,15 @@ function noticeWords(notice) {
   const room = ['At current rates, you should have AI access for the next 7 days.'];
   const from = Date.parse(gap?.from);
   const until = Date.parse(gap?.until);
+  // The card does not know how many plans there are, so the words fit one and more.
   const runsOut = verb => finite(from) && finite(until)
-    ? ['At this rate all your plans ' + verb + ' ', strong(usageTime(from)),
-      '. First plan back ', strong(calendarTime(until)), '.']
-    : ['A lighter mode can help your plans last until the next reset.'];
+    ? ['At this rate AI access ' + verb + ' ', strong(usageTime(from)),
+      '. Back ', strong(calendarTime(until)), '.']
+    : ['A lighter mode can help AI access last until the next reset.'];
   const save = wish?.why === 'save';
   const to = modeName(wish?.to || notice.to);
   if (notice.kind === 'suggest') {
-    if (save) return ['Switch to ' + to + ' for now?', runsOut('run out'), 'Switch to ' + to, 'Not now'];
+    if (save) return ['Switch to ' + to + ' for now?', runsOut('runs out'), 'Switch to ' + to, 'Not now'];
     if (wish.why === 'room') return ['Back to ' + to + '?', room, 'Switch back', 'Stay on ' + modeName(notice.from)];
     return ['Room for ' + to, [to + ' uses stronger models and larger swarms. It uses quota faster.'],
       'Switch to ' + to, 'Keep ' + modeName(notice.from)];

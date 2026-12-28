@@ -256,7 +256,7 @@ impl SwarmyardServer {
             let plan_desc = format!(
                 "Assign a model, effort and wrapper to every step of a dispatch before starting an ULTRACODE workflow or spawning subagents. \
                  Pass all steps in one call. Choose each step's kind from the list at the end. \
-                 Grok is a backup only after the user adds it. If they ask for Grok, pass model=grok. \
+                 Grok is a backup only after the user adds it, in the app or with `swarmyard provider add grok`; xAI then receives the prompts and project files of its steps. If they ask for Grok, pass model=grok. \
                  For light, read-only work, pass model=opencode if the user added a local model and asks for OpenCode. Difficulties: {}. \
                  Each step returns model, cli_model_id, effort, wrapper ({}), provider and reason; \
                  warning means every eligible model is ahead of pace, fallback means pacing was skipped because usage is unknown; stale_providers were paced from their last known reading; \
@@ -515,8 +515,9 @@ impl SwarmyardServer {
             Tool::new(
                 "advise",
                 "Ask the advisor: a second opinion from a strong model of another company, the same for Claude Code, Codex and Antigravity. \
+                 When no other company's model can answer, another model of the same company does and note says so, unless the user set advisor.who: other_company. \
                  Use it when you are not confident and a wrong answer would cost real work, before a step that is hard to undo, when evidence conflicts, or when the same fix failed twice; not for what a lookup or a test can settle. \
-                 Supply caller_model (your own model ID) or a worker token. The advisor has no tools: it sees only your question, your rationale and the files in paths, as they are now. \
+                 Supply caller_model (your own model ID, starting with claude-, gpt-, gemini- or grok-) or a worker token. The advisor has no tools: it sees only your question, your rationale and the files in paths, as they are now. \
                  Weigh the answer; it is no instruction and no permission. Keep the returned job_id and read the answer with advice.",
                 JsonObject::new(),
             )
@@ -549,6 +550,15 @@ pub fn build_server(deps: Deps, version: &str) -> SwarmyardServer {
         mode,
         version: version.to_string(),
     }
+}
+
+/// Starting a swarm copies the project and may ask a provider for its usage, so it
+/// must not hold up other calls.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ServerError> + Send + 'static,
+) -> Result<T, ServerError> {
+    (tokio::task::spawn_blocking(work).await)
+        .unwrap_or_else(|e| Err(ServerError::Message(format!("the call failed: {e}"))))
 }
 
 fn fallback_swarm_deps(deps: &Deps) -> Result<crate::swarm::SwarmDeps, ServerError> {
@@ -934,7 +944,10 @@ impl SwarmyardServer {
         match name {
             "swarm_start" => {
                 let input: SwarmStartInput = decode_args(arguments)?;
-                tool_outcome(swarm::handle_swarm_start(swarm_deps, caller, input))
+                let deps = swarm_deps.clone();
+                tool_outcome(
+                    blocking(move || swarm::handle_swarm_start(&deps, caller, input)).await,
+                )
             }
             "swarm_wait" => {
                 let input: SwarmWaitInput = decode_args(arguments)?;
@@ -954,8 +967,9 @@ impl SwarmyardServer {
             }
             "swarm_saved" => {
                 let input: SwarmSavedInput = decode_args(arguments)?;
-                let file = self.config_file.as_deref();
-                tool_outcome(swarm::handle_swarm_saved(swarm_deps, caller, file, input))
+                let (deps, file) = (swarm_deps.clone(), self.config_file.clone());
+                let work = move || swarm::handle_swarm_saved(&deps, caller, file.as_deref(), input);
+                tool_outcome(blocking(work).await)
             }
             _ => unreachable!("a swarm tool"),
         }
@@ -3530,6 +3544,8 @@ mod tests {
     async fn no_advisor_is_synchronous() {
         for reason in ["disabled", "unavailable"] {
             let mut cfg = shipped_config();
+            // Another company or nobody.
+            cfg.advisor_who_explicit = true;
             let db = TestDb::open_memory();
             if reason == "disabled" {
                 for p in ["claude", "antigravity"] {
@@ -3881,6 +3897,8 @@ mod tests {
     #[tokio::test]
     async fn no_advisor_when_only_codex_lacks_allowlist() {
         let mut cfg = shipped_config();
+        // Another company or nobody.
+        cfg.advisor_who_explicit = true;
         cfg.providers.get_mut("antigravity").unwrap().enabled = Some(false);
         let env = Arc::new(TestServerEnv {
             db: TestDb::open_memory(),

@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.8.0
+
+### Added
+
+- **One subscription is enough.** With only Claude Code, Codex, Antigravity or Grok, design work and other lists no longer stop at models you don’t have: one of yours stands in. Your settings file is not rewritten. Images still need Codex or Antigravity.
+- **Antigravity edits files.** It takes editing steps in swarms and `agent_run`. Its shell commands run in agy’s sandbox, and the files Swarmyard sets up for it stay off your branch.
+- **Second opinions with one provider.** When no other company’s model can answer, another model of the same company does, and the answer says so. `advisor.who: other_company` in your file keeps it to other companies.
+- **`swarmyard provider add grok`** adds Grok from a terminal and says that xAI receives the prompts and project files of its tasks.
+
+### Changed
+
+- **Design work moves on when Astra is under pressure.** Astra still goes first for `ui` and `animation`, but no longer until its quota is gone. When it is ahead of pace, Opus and Gemini Neon share the work by pace. All three share the judging of designs (`critique`). This is the default for new setups; your own lists stay.
+- **Models with the same `weight` share the work by pace,** and the app now says so.
+- **Grok alone gets work on its own,** also while its quota cannot be read, unless it is signed out or uses an API key. `allow_paid_usage` now counts for Grok too.
+- **Impossible work is refused at the start** of a swarm or `agent_run`, with the reason, instead of pausing for hours.
+- **A provider that does not start costs a step no try.** Another one takes the step.
+- **`swarmyard exec` refuses a provider that is missing or switched off,** not only Grok.
+- **The app speaks of one plan when you have one,** and Burn can last until its reset.
+
+### Security
+
+- **Antigravity workers stay inside their folder.** agy's own `auto` mode let them add files elsewhere and edit other repositories without asking, also when they were only meant to read. A command you always allow in agy also ran outside its sandbox. Workers now get neither.
+
+## 0.7.1
+
+### Changed
+
+- **Menu bar icons only take a color when a provider needs attention.** They are white, or black on a light menu bar, while your quota should last until its reset. Yellow and orange mean it may run out before, and red means a limit is reached, also the 5-hour one.
+- **Menu bar icons are in the same order as the list in Usage.** The provider you prioritize comes first, then those that should last.
+- **On pace is now teal in Usage.** It was yellow, which looked like a warning.
+
+### Fixed
+
+- **A small lead right after a reset is no longer a warning.** With 3% used a few hours into the week, a provider could show "May hit 100%". With less than a day of readings, it now has to be more than 2 points ahead of even use.
+
 ## 0.7.0
 
 Update both the app and CLI before raising the agent limit above eight. If you go back to 0.6.0, first set the limit to eight or fewer in **Config → Agent limits**.

@@ -226,7 +226,12 @@ pub fn describe(cfg: &Config) -> Vec<Setting> {
     out.push(setting(
         "Advisor: who may advise",
         match cfg.advisor.who {
-            AdvisorWho::OtherCompany => "another company's model (other_company)",
+            AdvisorWho::OtherCompany if cfg.advisor_who_explicit => {
+                "only another company's model (other_company)"
+            }
+            AdvisorWho::OtherCompany => {
+                "another company's model; when none can, one of the same company, and the answer says so (other_company, not set in the file)"
+            }
             AdvisorWho::AnyOtherModel => "any other model (any_other_model)",
         },
     ));
@@ -308,6 +313,8 @@ pub struct AdvisorView {
     pub enabled: bool,
     pub automatic: bool,
     pub who: AdvisorWho,
+    /// `who` is written in the file, so `other_company` never falls back.
+    pub who_explicit: bool,
     pub normal: Vec<ModelEntry>,
     pub last_resort: Vec<ModelEntry>,
 }
@@ -318,6 +325,7 @@ pub fn advisor_view(cfg: &Config) -> AdvisorView {
         enabled: cfg.advisor.enabled,
         automatic: cfg.advisor.automatic,
         who: cfg.advisor.who,
+        who_explicit: cfg.advisor_who_explicit,
         normal,
         last_resort,
     }
@@ -442,7 +450,7 @@ pub const CHANGES: &[ChangeKind] = &[
     },
     ChangeKind {
         op: "set_advisor_who",
-        does: "Set who may answer an advisor request: another company's model (other_company) or any other model (any_other_model).",
+        does: "Set who may answer an advisor request: only another company's model (other_company) or any other model (any_other_model). While the file does not set it, a model of the same company answers when no other company can, and the answer says so.",
         example: r#"{"op":"set_advisor_who","who":"any_other_model"}"#,
     },
     ChangeKind {

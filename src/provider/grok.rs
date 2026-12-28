@@ -326,15 +326,26 @@ pub(crate) fn check_worker_account(info: &Value) -> Result<(), String> {
     }
 }
 
-pub(crate) fn signed_in(reading: &Reading) -> bool {
-    let err = if !reading.newer_err.is_empty() {
-        &reading.newer_err
+fn last_error(reading: &Reading) -> Option<&str> {
+    if !reading.newer_err.is_empty() {
+        Some(&reading.newer_err)
     } else if reading.status == ReadingStatus::Ok {
-        return true;
+        None
     } else {
-        &reading.err
-    };
-    err.starts_with(SIGNED_IN) || err == &GrokError::Team.to_string()
+        Some(&reading.err)
+    }
+}
+
+pub(crate) fn signed_in(reading: &Reading) -> bool {
+    last_error(reading)
+        .is_none_or(|err| err.starts_with(SIGNED_IN) || err == GrokError::Team.to_string())
+}
+
+/// Why no task can run, also not one the user asked for by name. A check that only
+/// failed says nothing about the account.
+pub(crate) fn cannot_run(reading: &Reading) -> Option<&str> {
+    let known = [GrokError::Missing, GrokError::Account, GrokError::ApiKey];
+    last_error(reading).filter(|err| known.iter().any(|e| e.to_string() == *err))
 }
 
 struct Usage {

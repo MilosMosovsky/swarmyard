@@ -13,7 +13,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use swarmyard::config::AppTheme;
-use swarmyard::forecast::{Basis, Forecast};
+use swarmyard::forecast::{Basis, Forecast, ON_TRACK};
 use swarmyard::provider::antigravity::QUOTA_GEMINI;
 use swarmyard::provider::claude::QUOTA_FIVE_HOUR;
 use swarmyard::provider::{QUOTA_WEEKLY, product_name};
@@ -26,9 +26,6 @@ const PROVIDER_WIDE: [&str; 3] = [QUOTA_GEMINI, QUOTA_WEEKLY, QUOTA_FIVE_HOUR];
 /// A run-out this close, and before the reset, is the worst kind of warning.
 const SOON: SignedDuration = SignedDuration::from_hours(24);
 
-/// Points off even use that still count as on track.
-const ON_TRACK: f64 = 2.0;
-
 /// The providers with a place in the menu bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Brand {
@@ -39,7 +36,6 @@ pub enum Brand {
 }
 
 impl Brand {
-    /// In the order they stand in the menu bar.
     pub const ALL: [Brand; 4] = [Brand::Claude, Brand::Codex, Brand::Antigravity, Brand::Grok];
 
     fn key(self) -> &'static str {
@@ -49,6 +45,10 @@ impl Brand {
             Brand::Antigravity => "antigravity",
             Brand::Grok => swarmyard::provider::GROK,
         }
+    }
+
+    fn of(provider: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|brand| brand.key() == provider)
     }
 
     pub fn name(self) -> &'static str {
@@ -212,11 +212,15 @@ pub fn resets_at(p: &ProviderStatus, quota: &str) -> Option<Timestamp> {
 pub fn best_first(status: &mut StatusResult, forecasts: &[Forecast]) {
     let now = status.now;
     status.providers.sort_by_cached_key(|p| {
+        if status.prioritized.as_deref() == Some(&p.provider) {
+            return 0;
+        }
         if p.monitor_only {
             return 5;
         }
-        if status.prioritized.as_deref() == Some(&p.provider) {
-            return 0;
+        // The list names these below all others.
+        if p.state == "unknown" && p.reason == "no reading yet" {
+            return 6;
         }
         match assess(p, forecasts, now).outlook.heat() {
             Heat::Fine => 1,
@@ -269,6 +273,11 @@ fn judge(
         None if a.line_pct.is_finite() => Outlook::Fine,
         None => Outlook::Unknown,
     }
+}
+
+/// Used evenly, less than that, or a little more.
+fn on_pace(a: &AccountStatus) -> bool {
+    a.used_pct - a.line_pct <= ON_TRACK
 }
 
 /// The short words beside a quota. They never contradict the verdict.
@@ -363,10 +372,11 @@ fn pace_color(
         cool
     } else if off < -10.0 {
         cool.mix(PaceColor::TEAL, (off + 25.0) / 15.0)
-    } else if off < 0.0 {
-        PaceColor::TEAL.mix(PaceColor::YELLOW, (off + 10.0) / 10.0)
+    } else if on_pace(a) {
+        PaceColor::TEAL
     } else {
-        PaceColor::YELLOW.mix(PaceColor::ORANGE, (off / 24.0).min(1.0))
+        // No blend from teal: a warning must not start out green.
+        PaceColor::YELLOW.mix(PaceColor::ORANGE, ((off - ON_TRACK) / 22.0).min(1.0))
     })
 }
 
@@ -447,13 +457,40 @@ fn primary_account(q: &QuotaStatus) -> Option<&AccountStatus> {
     q.accounts.first()
 }
 
+/// How an icon in the menu bar is painted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tone {
+    /// No reading, or an old one: faded.
+    Unknown,
+    /// Nothing to act on: like every other icon there, white on a dark menu bar.
+    Calm,
+    /// Ahead of pace or at the limit: the colour of its bar in the popup.
+    Alert(PaceColor),
+}
+
 /// One icon in the menu bar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mark {
     pub brand: Brand,
-    pub color: Option<PaceColor>,
+    pub tone: Tone,
     /// For the level mark under the icon; `None` draws an empty one.
     pub used_pct: Option<f64>,
+}
+
+/// The verdict that orders the list and writes the tooltip decides here too. `ahead`
+/// is the colour of the main bar while it is ahead of pace.
+fn tone(outlook: Outlook, ahead: impl Fn() -> Option<PaceColor>) -> Tone {
+    match outlook {
+        Outlook::Unknown | Outlook::Stale => Tone::Unknown,
+        Outlook::Fine => Tone::Calm,
+        Outlook::AtLimit { .. } => Tone::Alert(PaceColor::RED),
+        Outlook::RunsOut {
+            within_a_day: true, ..
+        } => Tone::Alert(ahead().unwrap_or(PaceColor::ORANGE)),
+        Outlook::RunsOut { .. } | Outlook::AheadOfPace => {
+            Tone::Alert(ahead().unwrap_or(PaceColor::YELLOW))
+        }
+    }
 }
 
 /// Everything the menu bar item shows and says.
@@ -488,23 +525,28 @@ pub fn view(
 
     let mut marks = Vec::new();
     let mut sentences = Vec::new();
-    for brand in Brand::ALL {
-        let Some(p) = res.providers.iter().find(|p| p.provider == brand.key()) else {
+    // The popup lists them in this order too.
+    let mut sorted = res.clone();
+    best_first(&mut sorted, forecasts);
+    for p in &sorted.providers {
+        let Some(brand) = Brand::of(&p.provider) else {
             continue;
         };
         if p.state == "unavailable" {
             continue;
         }
         let a = assess(p, forecasts, res.now);
-        // The icon and fill follow the main bar. A shorter window can
-        // still explain an interruption in the tooltip and the secondary row.
+        // The fill follows the main bar, the colour the worst of all quotas.
         let primary = PROVIDER_WIDE
             .iter()
             .find_map(|name| p.quotas.iter().find(|q| q.quota == *name))
             .and_then(|q| primary_account(q).map(|account| (q, account)));
         marks.push(Mark {
             brand,
-            color: primary.and_then(|(q, account)| pace_color(theme, p, q, account, res.now)),
+            tone: tone(a.outlook, || {
+                let (q, account) = primary.filter(|(_, account)| !on_pace(account))?;
+                pace_color(theme, p, q, account, res.now)
+            }),
             used_pct: primary
                 .map(|(_, account)| account.used_pct)
                 .filter(|v| v.is_finite()),
@@ -933,13 +975,18 @@ mod tests {
     }
 
     #[test]
-    fn the_marks_follow_the_menu_bar_order_and_leave_out_what_is_off() {
+    fn the_marks_stand_in_the_order_of_the_popup_and_leave_out_what_is_off() {
         let (mut res, forecasts) = real_day();
-        res.providers.reverse();
-        res.prioritized = Some("antigravity".into());
-        let v = view(&Ok(res), &forecasts, &TimeZone::UTC, AppTheme::Plum);
-        let brands: Vec<_> = v.marks.iter().map(|m| m.brand).collect();
-        assert_eq!(brands, [Brand::Claude, Brand::Codex, Brand::Antigravity]);
+        for priority in [None, Some("codex"), Some("antigravity")] {
+            res.prioritized = priority.map(String::from);
+            let v = view(&Ok(res.clone()), &forecasts, &TimeZone::UTC, AppTheme::Plum);
+            let marks: Vec<_> = v.marks.iter().map(|m| m.brand.key()).collect();
+            let mut popup = res.clone();
+            best_first(&mut popup, &forecasts);
+            assert_eq!(marks.join(" "), names(&popup));
+            // Codex runs out before its reset, so it stands last unless it has priority.
+            assert_eq!(marks[2] == "codex", priority != Some("codex"));
+        }
 
         let (mut res, forecasts) = real_day();
         res.providers[2].state = "unavailable".to_string();
@@ -994,6 +1041,21 @@ mod tests {
     }
 
     #[test]
+    fn on_pace_is_teal_and_calm_and_a_warning_starts_yellow() {
+        let paint = |used, ahead| {
+            let res = status(vec![weekly(used, ahead)]);
+            let color = verdicts(&res, &[], AppTheme::Plum)[0].color.unwrap();
+            let tone = view(&Ok(res), &[], &TimeZone::UTC, AppTheme::Plum).marks[0].tone;
+            (color, tone)
+        };
+        assert_eq!(paint(3.2, 0.8), (PaceColor::TEAL, Tone::Calm));
+        let (color, tone) = paint(50.0, 2.1);
+        assert_eq!(tone, Tone::Alert(color));
+        let [r, g, _] = color.dark;
+        assert!(r >= g, "not a shade of green: {color:?}");
+    }
+
+    #[test]
     fn icon_and_popup_share_pace_even_when_the_forecast_is_urgent() {
         let soon = [forecast(
             "codex",
@@ -1015,10 +1077,46 @@ mod tests {
                     assert_eq!(row.color, Some(below));
                 }
                 assert_eq!(mark.used_pct, Some(used));
-                assert_eq!(mark.color, row.color);
-                assert_eq!(mark.color == Some(PaceColor::RED), used == 100.0);
+                // The full 5-hour window stops all work, whatever the week says.
+                let expected = Tone::Alert(PaceColor::RED);
+                assert_eq!(mark.tone, expected);
+                assert_eq!(row.color == Some(PaceColor::RED), used == 100.0);
             }
         }
+    }
+
+    #[test]
+    fn the_icon_says_the_same_as_the_verdict() {
+        let tone = |p, forecasts: &[Forecast]| {
+            let view = view(
+                &Ok(status(vec![p])),
+                forecasts,
+                &TimeZone::UTC,
+                AppTheme::Plum,
+            );
+            view.marks[0].tone
+        };
+        // Far below pace this week, but the 5-hour window is full.
+        let mut paused = weekly(8.0, -24.0);
+        paused.quotas.push(quota("five_hour", 100.0, 40.0));
+        assert_eq!(tone(paused, &[]), Tone::Alert(PaceColor::RED));
+        // Runs out within a day: in the colour of the main bar, unless that is calm.
+        let soon = [forecast(
+            "codex",
+            "weekly",
+            "",
+            Some("2026-12-18T20:15:00Z"),
+        )];
+        let ahead = status(vec![weekly(76.0, 22.0)]);
+        let row = verdicts(&ahead, &soon, AppTheme::Plum)[0].color.unwrap();
+        assert_eq!(tone(weekly(76.0, 22.0), &soon), Tone::Alert(row));
+        assert_eq!(
+            tone(weekly(55.0, -2.0), &soon),
+            Tone::Alert(PaceColor::ORANGE)
+        );
+        // Ahead of even use, but slow enough lately to last.
+        let lasts = [forecast("codex", "weekly", "", None)];
+        assert_eq!(tone(weekly(63.0, 9.0), &lasts), Tone::Calm);
     }
 
     #[test]
@@ -1027,12 +1125,16 @@ mod tests {
         let v = view(&Ok(res), &forecasts, &TimeZone::UTC, AppTheme::Plum);
         assert_eq!(
             v.words,
-            "Claude: 8% used, fine. Codex: 54% used, likely to run out Mon 10:58. \
-             Antigravity: 37% used, fine."
+            "Claude: 8% used, fine. Antigravity: 37% used, fine. \
+             Codex: 54% used, likely to run out Mon 10:58."
         );
-        assert!(v.marks.iter().all(|m| m.color.is_some()));
+        assert_eq!(
+            v.marks[..2].iter().map(|m| m.tone).collect::<Vec<_>>(),
+            [Tone::Calm; 2]
+        );
+        assert!(matches!(v.marks[2].tone, Tone::Alert(_)));
         let used: Vec<_> = v.marks.iter().map(|m| m.used_pct).collect();
-        assert_eq!(used, [Some(8.0), Some(54.0), Some(37.0)]);
+        assert_eq!(used, [Some(8.0), Some(37.0), Some(54.0)]);
     }
 
     #[test]
@@ -1162,7 +1264,7 @@ mod tests {
         assert!(
             v.marks
                 .iter()
-                .all(|m| m.color.is_none() && m.used_pct.is_none())
+                .all(|m| m.tone == Tone::Unknown && m.used_pct.is_none())
         );
         assert_eq!(
             v.words,

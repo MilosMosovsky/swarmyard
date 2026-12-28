@@ -17,6 +17,7 @@ mod agents;
 mod edits;
 mod proofs;
 mod shared;
+mod single_provider;
 
 fn t0() -> Timestamp {
     "2026-12-10T12:00:00Z".parse().unwrap()
@@ -25,6 +26,8 @@ fn t0() -> Timestamp {
 /// What a fake worker does.
 enum Fake {
     Ends(WorkerEnd),
+    /// Does not start at all.
+    Refuses,
     /// The engine dies while this worker runs.
     Kills,
     /// Runs until the flag is set or it is stopped.
@@ -83,6 +86,7 @@ impl RunningWorker for FakeWorker {
 
     fn wait(&mut self, at_most: Duration) -> Option<WorkerEnd> {
         match &self.fake {
+            Fake::Refuses => unreachable!("it never started"),
             Fake::Ends(end) => return Some(end.clone()),
             Fake::Kills => panic!("killed"),
             Fake::EndsAtStop(end) if self.stopped => return Some(end.clone()),
@@ -103,6 +107,8 @@ impl RunningWorker for FakeWorker {
     }
 }
 
+const REFUSAL: &str = "Codex: disable extra MCP servers before running a worker";
+
 type Handler = dyn Fn(usize, &WorkerSpec) -> Fake + Send + Sync;
 
 struct FakeWorkers {
@@ -119,11 +125,15 @@ impl Workers for FakeWorkers {
             started.push(spec.clone());
             started.len() - 1
         };
+        let handler = Arc::clone(&self.handler.lock().unwrap());
+        let fake = handler(number, &spec);
+        if matches!(fake, Fake::Refuses) {
+            return Err(REFUSAL.into());
+        }
         let active = self.active.fetch_add(1, SeqCst) + 1;
         self.most_active.fetch_max(active, SeqCst);
-        let handler = Arc::clone(&self.handler.lock().unwrap());
         Ok(Box::new(FakeWorker {
-            fake: handler(number, &spec),
+            fake,
             process: ProcessId {
                 group: 1000 + number as i32,
                 started: 7,
@@ -572,6 +582,95 @@ fn a_failed_worker_gets_one_more_try_at_another_provider() {
     );
 }
 
+/// Codex never starts, and every other worker does what `others` says.
+fn codex_refuses(
+    others: impl Fn(usize) -> Fake + Send + Sync + 'static,
+) -> impl Fn(usize, &WorkerSpec) -> Fake + Send + Sync + 'static {
+    move |n, spec| match spec.cli {
+        Cli::Codex => Fake::Refuses,
+        _ => others(n),
+    }
+}
+
+fn clis(env: &TestEnv) -> Vec<Cli> {
+    env.started().iter().map(|w| w.cli).collect()
+}
+
+#[test]
+fn a_provider_that_refuses_to_start_costs_no_step_a_try() {
+    // The first try fails, so the second goes to Codex.
+    let env = TestEnv::new(codex_refuses(|n| match n {
+        0 => Fake::Ends(WorkerEnd::TimedOut),
+        _ => end("ok"),
+    }));
+    let id = env.begin(vec![step("a"), after("b", &["a"]), after("c", &["b"])]);
+    let view = finish(&env, id);
+    assert_eq!(
+        (view.state, view.done),
+        (SwarmState::Done, 3),
+        "{}",
+        view.why
+    );
+    // Offered once, and not to the later steps.
+    let claude = Cli::Claude;
+    assert_eq!(clis(&env), [claude, Cli::Codex, claude, claude, claude]);
+    let spent = env.store.view(|tx| store::swarm(tx, id)).unwrap();
+    assert_eq!(spent.unwrap().spent.get("codex").copied(), Some(0.0));
+}
+
+#[test]
+fn steps_chosen_together_offer_a_refusing_provider_only_once() {
+    let env = TestEnv::new(codex_refuses(|_| end("ok")));
+    env.read(fresh("claude", t0(), 75.0, 10.0));
+    let id = env.begin(["a", "b", "c"].map(step).into());
+    assert_eq!(finish(&env, id).state, SwarmState::Paused);
+    assert_eq!(clis(&env), [Cli::Codex]);
+}
+
+#[test]
+fn a_swarm_fails_at_once_when_its_only_provider_refuses() {
+    let env = TestEnv::new(codex_refuses(|_| end("ok")));
+    env.read(no_reading("claude", t0(), ReadingStatus::Unavailable));
+    let id = env.begin(vec![step("a"), after("b", &["a"]), step("c")]);
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Failed);
+    assert!(view.why.contains(REFUSAL), "{}", view.why);
+    assert_eq!(clis(&env), [Cli::Codex]);
+}
+
+#[test]
+fn a_refusal_waits_for_the_others_and_a_resume_asks_again() {
+    let env = TestEnv::new(codex_refuses(|_| end("ok")));
+    env.read(fresh("claude", t0(), 75.0, 10.0));
+    let id = env.begin(vec![step("a")]);
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Paused, "{}", view.why);
+    assert_eq!(view.resume_at, Some(t0() + SignedDuration::from_hours(2)));
+    assert!(view.why.contains(REFUSAL), "{}", view.why);
+    assert_eq!(clis(&env), [Cli::Codex]);
+
+    // A pause that ends by itself asks once more. A refusal is no progress, so
+    // that ends after twelve hours.
+    let now = env.later(SignedDuration::from_mins(121));
+    env.read(fresh("claude", now, 75.0, 10.0));
+    env.read(fresh("codex", now, 10.0, 10.0));
+    assert_eq!(env.revive_until_quiet(&env.deps()), 1);
+    let now = env.later(SignedDuration::from_hours(13));
+    assert_eq!(env.revive_until_quiet(&env.deps()), 0);
+    assert_eq!(env.stored(id).resume_at, None);
+    assert_eq!(clis(&env), [Cli::Codex, Cli::Codex]);
+    env.read(fresh("codex", now, 10.0, 10.0));
+
+    control(&env.deps(), id, Action::Stop).unwrap();
+    control(&env.deps(), id, Action::Resume).unwrap();
+    env.on(|_, _| end("ok"));
+    assert_eq!(finish(&env, id).state, SwarmState::Done);
+    assert_eq!(clis(&env), [Cli::Codex, Cli::Codex, Cli::Codex]);
+    // Its first try, after all.
+    let tasks = env.store.view(|tx| store::tasks(tx, id)).unwrap();
+    assert_eq!(tasks[0].attempt, 1);
+}
+
 #[test]
 fn a_swarm_waits_for_a_provider_and_gives_up_waiting_after_twelve_hours() {
     let env = TestEnv::new(|_, _| end("ok"));
@@ -603,12 +702,19 @@ fn a_swarm_waits_for_a_provider_and_gives_up_waiting_after_twelve_hours() {
     let view = run(&offline, id).unwrap().unwrap();
     assert_eq!(view.state, SwarmState::Paused);
     assert_eq!(view.resume_at, Some(now + SignedDuration::from_mins(30)));
+    let before = view.why;
+    assert!(!before.is_empty());
     let now = env.later(SignedDuration::from_hours(13));
     assert_eq!(env.revive_until_quiet(&offline), 0);
     let view = env.stored(id);
     assert_eq!((view.state, view.resume_at), (SwarmState::Paused, None));
+    assert_eq!(
+        view.why,
+        format!("nothing happened for 12 hours ({before})")
+    );
     let note = env.notes.0.lock().unwrap().last().unwrap().1.clone();
     assert!(note.contains("12 hours"), "{note}");
+    assert!(note.contains(&before), "{note}");
 
     env.read(fresh("claude", now, 5.0, 10.0));
     let view = control(&env.deps(), id, Action::Resume).unwrap();
@@ -1136,6 +1242,148 @@ fn a_saved_swarm_starts_again_in_another_project_without_what_was_for_one_start(
     assert!(saved::load(&folder, "weekly audit", &env.repo).is_err());
 }
 
+#[test]
+fn an_old_failure_of_the_only_backup_is_checked_again_before_a_refusal() {
+    let mut env = TestEnv::new(|_, _| panic!("should not start"));
+    let mut cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+    for (name, provider) in &mut cfg.providers {
+        provider.enabled = Some(name == "grok");
+    }
+    *env.config.lock().unwrap() = cfg;
+    let failed = Reading {
+        err: "grok did not answer in time".into(),
+        ..no_reading("grok", t0(), ReadingStatus::Failed)
+    };
+    env.store.save_reading(&failed).unwrap();
+    let now = env.later(SignedDuration::from_hours(48));
+    let grok = Arc::new(Mutex::new(failed));
+    env.readings.insert("grok".into(), Arc::clone(&grok));
+    let try_it = || {
+        let mut request = env.request(vec![step("look")]);
+        request.dry_run = true;
+        start(&env.deps(), request, Starter::default())
+    };
+    // Still failing: refused, and not asked again at once.
+    let err = try_it().unwrap_err().to_string();
+    assert!(err.contains("signed in"), "{err}");
+    *grok.lock().unwrap() = single_provider::usage("grok");
+    grok.lock().unwrap().taken_at = now;
+    assert!(try_it().is_err());
+    env.later(SignedDuration::from_mins(1));
+    try_it().unwrap();
+}
+
+#[test]
+fn a_plan_too_big_for_its_only_provider_is_refused_before_it_starts() {
+    let env = TestEnv::new(|_, _| panic!("should not start"));
+    let try_it = |count: usize| {
+        let steps = (0..count).map(|i| PlanStepSpec {
+            difficulty: "ultrahard".into(),
+            ..step(&format!("s{i}"))
+        });
+        let mut request = env.request(steps.collect());
+        request.dry_run = true;
+        start(&env.deps(), request, Starter::default())
+    };
+    // Two providers may share the work.
+    try_it(7).unwrap();
+    let mut cfg = env.config.lock().unwrap();
+    for (name, provider) in &mut cfg.providers {
+        provider.enabled = Some(name == "codex");
+    }
+    drop(cfg);
+    try_it(6).unwrap();
+    let err = try_it(7).unwrap_err().to_string();
+    assert!(err.contains("only Codex can do these steps"), "{err}");
+}
+
+#[test]
+fn an_impossible_step_leaves_no_run_or_copy_of_the_project() {
+    let env = TestEnv::new(|_, _| panic!("should not start"));
+    let deps = env.deps();
+    let refused = |steps, reason: &str| {
+        let mut request = env.request(steps);
+        for dry_run in [true, false] {
+            request.dry_run = dry_run;
+            let err = start(&deps, request.clone(), Starter::default()).unwrap_err();
+            assert!(matches!(err, SwarmError::Invalid(_)), "{err}");
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+    };
+    for provider in env.config.lock().unwrap().providers.values_mut() {
+        provider.enabled = Some(false);
+    }
+    refused(vec![step("look")], "missing or switched off");
+
+    env.config
+        .lock()
+        .unwrap()
+        .providers
+        .get_mut("claude")
+        .unwrap()
+        .enabled = Some(true);
+    let mut draw = after("draw", &["look"]);
+    draw.kind = "image".into();
+    refused(
+        vec![step("look"), draw],
+        "step \"draw\": no enabled model here can make images",
+    );
+    env.config.lock().unwrap().swarm.weekly_share = 0.01;
+    refused(vec![step("look")], "this step alone would exceed");
+
+    // Both steps have models, but the second provider is not set up.
+    *env.config.lock().unwrap() = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+    env.read(no_reading("codex", t0(), ReadingStatus::Unavailable));
+    let mut edit = after("edit", &["look"]);
+    edit.edits = true;
+    edit.model = "sol".into();
+    refused(
+        vec![step("look"), edit],
+        "step \"edit\" cannot run: Codex is not set up",
+    );
+
+    let mut cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+    for (name, provider) in &mut cfg.providers {
+        provider.enabled = Some(name == "grok");
+    }
+    *env.config.lock().unwrap() = cfg;
+    let api_key = Reading {
+        err: "Swarmyard cannot run Grok with an API key".into(),
+        ..no_reading("grok", t0(), ReadingStatus::Unavailable)
+    };
+    env.store.save_reading(&api_key).unwrap();
+    refused(vec![step("look")], "Grok with an API key");
+    let err = start_agent(&deps, env.agent("best"), Starter::default()).unwrap_err();
+    assert!(matches!(err, SwarmError::Invalid(why) if why.contains("Grok with an API key")));
+
+    assert!(env.started().is_empty());
+    assert!(env.launched.lock().unwrap().is_empty());
+    assert!(!env.state_dir.join("swarms").exists());
+    assert!(views(&env.store, 1).unwrap().is_empty());
+    assert!(
+        Hub::new(env.store.clone(), deps.now)
+            .runs()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_missing_reading_can_be_collected_and_a_full_week_can_reset() {
+    let mut env = TestEnv::new(|_, _| end("ok"));
+    env.store = Store::open(env.state_dir.join("empty.db")).unwrap();
+    let mut task = step("look");
+    task.model = "sol".into();
+    let id = env.begin(vec![task.clone()]);
+    assert_eq!(finish(&env, id).state, SwarmState::Done);
+    env.read(fresh("codex", t0(), 10.0, 100.0));
+    let id = env.begin(vec![task]);
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Paused);
+    assert_eq!(view.resume_at, Some(t0() + SignedDuration::from_hours(72)));
+    assert_eq!(env.started().len(), 1);
+}
+
 /// Reasons are for people: product names, and nothing only a programmer knows.
 #[test]
 fn reasons_are_in_plain_words() {
@@ -1160,15 +1408,31 @@ fn reasons_are_in_plain_words() {
     ] {
         let env = TestEnv::new(|_, _| end("ok"));
         env.read(fresh("claude", t0(), 90.0, 10.0));
+        let unavailable = reading.status == ReadingStatus::Unavailable;
         env.read(reading);
-        if expected.contains("set up") {
-            let mut cfg = env.config.lock().unwrap();
-            cfg.providers.get_mut("claude").unwrap().enabled = Some(false);
-        }
-        let id = env.begin(vec![step("a")]);
-        let view = finish(&env, id);
-        assert_eq!(view.state, SwarmState::Paused, "{expected}");
-        assert!(view.why.contains(expected), "{expected}: {}", view.why);
+        let why = if unavailable {
+            env.config
+                .lock()
+                .unwrap()
+                .providers
+                .get_mut("claude")
+                .unwrap()
+                .enabled = Some(false);
+            let err = start(
+                &env.deps(),
+                env.request(vec![step("a")]),
+                Starter::default(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, SwarmError::Invalid(_)), "{err}");
+            err.to_string()
+        } else {
+            let id = env.begin(vec![step("a")]);
+            let view = finish(&env, id);
+            assert_eq!(view.state, SwarmState::Paused, "{expected}");
+            view.why
+        };
+        assert!(why.contains(expected), "{expected}: {why}");
         for raw in [
             "codex",
             "claude",
@@ -1178,7 +1442,7 @@ fn reasons_are_in_plain_words() {
             "EOF",
             "quota",
         ] {
-            assert!(!view.why.contains(raw), "{raw}: {}", view.why);
+            assert!(!why.contains(raw), "{raw}: {why}");
         }
     }
 }

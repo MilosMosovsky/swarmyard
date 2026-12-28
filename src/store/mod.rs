@@ -96,7 +96,7 @@ impl Store {
             }
             tx.commit()?;
         }
-        ensure_added_tables(&mut conn)?;
+        ensure_added_schema(&mut conn)?;
 
         Ok(Self {
             inner: Arc::new(StoreInner {
@@ -115,7 +115,7 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA_SQL)?;
-        ensure_added_tables(&mut conn)?;
+        ensure_added_schema(&mut conn)?;
         Ok(Self {
             inner: Arc::new(StoreInner {
                 path: PathBuf::from(":memory:"),
@@ -579,9 +579,15 @@ fn table_names(sql: &str) -> impl Iterator<Item = &str> {
         .filter_map(|rest| rest.split([' ', '(']).next())
 }
 
-/// The tables that came after version 1. They are created without raising
-/// `user_version`, so an older Swarmyard can still open the file.
-fn ensure_added_tables(conn: &mut Connection) -> Result<(), StoreError> {
+fn has_advice_note(conn: &Connection) -> Result<bool, StoreError> {
+    let mut column =
+        conn.prepare("SELECT 1 FROM pragma_table_info('advise_jobs') WHERE name = 'note'")?;
+    column.exists([]).map_err(StoreError::from)
+}
+
+/// The tables and columns that came after version 1. They are added without
+/// raising `user_version`, so an older Swarmyard can still open the file.
+fn ensure_added_schema(conn: &mut Connection) -> Result<(), StoreError> {
     let complete = {
         let mut exists =
             conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?;
@@ -589,12 +595,16 @@ fn ensure_added_tables(conn: &mut Connection) -> Result<(), StoreError> {
         for name in ADDED_SQL.iter().flat_map(|sql| table_names(sql)) {
             complete &= exists.exists([name])?;
         }
-        complete
+        complete && has_advice_note(conn)?
     };
     if !complete {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for sql in ADDED_SQL {
             tx.execute_batch(sql)?;
+        }
+        // Asked again under the lock: another process may have added it just now.
+        if !has_advice_note(&tx)? {
+            tx.execute_batch("ALTER TABLE advise_jobs ADD COLUMN note TEXT NOT NULL DEFAULT ''")?;
         }
         tx.commit()?;
     }
@@ -964,6 +974,61 @@ mod tests {
             .view::<_, _, StoreError>(|tx| tx.cursor("review/medium"))
             .unwrap();
         assert_eq!(final_cur.as_deref(), Some("8"));
+    }
+
+    #[test]
+    fn an_older_advice_table_gets_the_note_and_older_copies_still_use_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("old.db");
+        let add = "INSERT INTO advise_jobs(job_key, model, state, question, evidence, created_at) \
+                   VALUES (?1, 'opus', 'done', 'q', 'e', 1)";
+        {
+            // The table as 0.5.0 made it.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_SQL).unwrap();
+            conn.execute_batch(
+                "DROP TABLE advise_jobs; CREATE TABLE advise_jobs (
+                   id INTEGER PRIMARY KEY, job_key TEXT NOT NULL UNIQUE,
+                   run_id INTEGER REFERENCES runs(id), requester INTEGER REFERENCES agents(id),
+                   model TEXT NOT NULL, cli_model_id TEXT NOT NULL DEFAULT '',
+                   effort TEXT NOT NULL DEFAULT '', wrapper TEXT NOT NULL DEFAULT '',
+                   provider TEXT NOT NULL DEFAULT '',
+                   state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'failed')),
+                   question TEXT NOT NULL, rationale TEXT NOT NULL DEFAULT '',
+                   evidence TEXT NOT NULL, answer TEXT, error TEXT, created_at INTEGER NOT NULL,
+                   started_at INTEGER, finished_at INTEGER, worker_pid INTEGER)",
+            )
+            .unwrap();
+            conn.execute(add, ["before"]).unwrap();
+        }
+
+        for _ in 0..2 {
+            let s = Store::open(&path).unwrap();
+            let (version, note): (i32, String) = s
+                .view::<_, _, StoreError>(|tx| {
+                    let note = tx.conn().query_row(
+                        "SELECT note FROM advise_jobs WHERE job_key = 'before'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    Ok((read_user_version(tx.conn())?, note))
+                })
+                .unwrap();
+            assert_eq!((version, note.as_str()), (SCHEMA_VERSION, ""));
+        }
+
+        // An older copy names its columns, so the new one changes nothing for it.
+        let conn = Connection::open(&path).unwrap();
+        check_version(&conn).unwrap();
+        conn.execute(add, ["after"]).unwrap();
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM advise_jobs WHERE note = ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2);
     }
 
     #[test]

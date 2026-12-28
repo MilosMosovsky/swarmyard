@@ -33,9 +33,9 @@ Turn it off in the app under **Settings**, **Automatic updates**, or with `app: 
 
 Install Grok CLI **1.0.116 or later** on your `PATH` or in `~/.grok/bin` and sign in. Click **Refresh** in **Usage** or run `swarmyard collect` and `swarmyard status`. With a personal plan you can see your usage and next reset without adding Grok for work.
 
-To use Grok as a backup for Claude, Codex and Gemini, check it under **Also found** and finish setup, click **Add** in the popup or ask your agent to add Grok with [`config_change`](configuration.md#providers). **xAI receives prompts and project files for tasks Grok takes.** Run `swarmyard sync` to update the dispatch instructions in your coding apps.
+To use Grok as a backup for Claude, Codex and Gemini, check it under **Also found** and finish setup, click **Add** in the popup or ask your agent to add Grok with [`config_change`](configuration.md#providers) or run `swarmyard provider add grok`. **xAI receives prompts and project files for tasks Grok takes.** Run `swarmyard sync` to update the dispatch instructions in your coding apps.
 
-Grok needs a readable quota for automatic work. You can ask for it by name with a team account. Swarmyard refuses API-key accounts even by name.
+While Claude, Codex or Antigravity is in use, Grok needs a readable quota for automatic work, and you can ask for it by name with a team account. With none of them in use, Grok gets work on its own. Swarmyard refuses API-key accounts even by name.
 
 While Grok is absent from your settings or switched off, **Config → App settings → Monitor Grok usage** controls usage checks and visibility. Setup can still check sign-in. When Grok is enabled for work, its fresh readings count toward the combined access forecast.
 
@@ -136,7 +136,7 @@ On Linux, a cron line does the same:
 
 New installations and upgrades from 0.3.2 or earlier open in Plum. Select **Config → App settings → Theme → Classic Blue** to restore the previous palette. The app remembers your choice.
 
-`Swarmyard.app` puts one icon in the menu bar for each enabled provider with a quota, in the order Claude, Codex and Antigravity, followed by Grok when enabled or monitored. Each icon and its small bar follow the primary quota shown in **Usage**. Lilac (blue in Classic Blue) and teal mean below pace, yellow means near pace and orange means ahead. Red means the quota has reached its limit or is paused. Missing or stale readings appear faded.
+`Swarmyard.app` puts one icon in the menu bar for each enabled or monitored provider with a quota, in the order of the list in **Usage**. The small bar follows the primary quota shown there. An icon is white, or black on a light menu bar, while its provider should last until the reset. Yellow and orange mean it may run out before. Red means one of its limits is reached, also the 5-hour one. Missing or stale readings appear faded.
 
 The bar fills to the share already used. Hover over the icons for a forecast, including any shorter window that could interrupt work. If the app cannot read usage or no provider is enabled, the Swarmyard mark appears and its tooltip says why.
 

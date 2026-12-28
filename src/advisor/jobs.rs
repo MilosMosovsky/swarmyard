@@ -30,6 +30,9 @@ pub struct AdvisorResult {
     pub answer: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// What the reader must know about who answered.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 impl AdvisorResult {
@@ -38,11 +41,30 @@ impl AdvisorResult {
     }
 }
 
+/// The note of a job row selected with `*`. Only `Store::open` adds the column,
+/// and a reader or a worker can meet the database before that.
+pub(crate) fn note_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+    match row.get("note") {
+        Err(rusqlite::Error::InvalidColumnName(_)) => Ok(String::new()),
+        note => note,
+    }
+}
+
 pub(crate) fn insert_job(
     tx: &Tx<'_>,
     now: Timestamp,
     p: &Prepared,
     a: &Assignment,
+) -> Result<AdvisorResult, AdvisorError> {
+    insert_job_with_note(tx, now, p, a, "")
+}
+
+pub(crate) fn insert_job_with_note(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    p: &Prepared,
+    a: &Assignment,
+    note: &str,
 ) -> Result<AdvisorResult, AdvisorError> {
     let mut random = [0u8; 20];
     SysRng
@@ -56,8 +78,8 @@ pub(crate) fn insert_job(
         .execute(
             "INSERT INTO advise_jobs(\
                 job_key, run_id, requester, model, cli_model_id, effort, wrapper, provider, \
-                state, question, rationale, evidence, created_at\
-            ) VALUES (?1, NULLIF(?2, 0), NULLIF(?3, 0), ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12)",
+                state, question, rationale, evidence, created_at, note\
+            ) VALUES (?1, NULLIF(?2, 0), NULLIF(?3, 0), ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13)",
             params![
                 job_id,
                 run_id,
@@ -71,6 +93,7 @@ pub(crate) fn insert_job(
                 p.rationale,
                 p.evidence,
                 now.as_millisecond(),
+                note,
             ],
         )
         .map_err(|e| AdvisorError::Execution(format!("queue advisor: {e}")))?;
@@ -81,6 +104,7 @@ pub(crate) fn insert_job(
         state: String::new(),
         answer: String::new(),
         error: String::new(),
+        note: note.to_string(),
     })
 }
 
@@ -92,6 +116,7 @@ pub(crate) struct ClaimedJob {
     pub(crate) question: String,
     pub(crate) rationale: String,
     pub(crate) evidence: String,
+    pub(crate) note: String,
 }
 
 pub(crate) fn fail_job_tx(
@@ -138,18 +163,18 @@ pub(crate) fn claim_job_tx(
         .query_row(
             "UPDATE advise_jobs SET state = 'running', started_at = ?1, worker_pid = ?2 \
              WHERE job_key = ?3 AND state = 'queued' \
-             RETURNING id, run_id, requester, model, cli_model_id, effort, wrapper, provider, question, rationale, evidence",
+             RETURNING *",
             params![now.as_millisecond(), pid, id],
             |row| {
-                let model: String = row.get(3)?;
-                let cli_model_id: String = row.get(4)?;
-                let effort: String = row.get(5)?;
-                let wrapper: String = row.get(6)?;
-                let provider: String = row.get(7)?;
+                let model: String = row.get("model")?;
+                let cli_model_id: String = row.get("cli_model_id")?;
+                let effort: String = row.get("effort")?;
+                let wrapper: String = row.get("wrapper")?;
+                let provider: String = row.get("provider")?;
                 Ok(ClaimedJob {
-                    row_id: row.get(0)?,
-                    run_id: row.get(1)?,
-                    requester: row.get(2)?,
+                    row_id: row.get("id")?,
+                    run_id: row.get("run_id")?,
+                    requester: row.get("requester")?,
                     assignment: Assignment {
                         kind: "advise".to_string(),
                         difficulty: String::new(),
@@ -164,9 +189,10 @@ pub(crate) fn claim_job_tx(
                         fallback: false,
                         unavailable: false,
                     },
-                    question: row.get(8)?,
-                    rationale: row.get(9)?,
-                    evidence: row.get(10)?,
+                    question: row.get("question")?,
+                    rationale: row.get("rationale")?,
+                    evidence: row.get("evidence")?,
+                    note: note_of(row)?,
                 })
             },
         )
@@ -207,6 +233,7 @@ pub(crate) fn complete_job_tx(
                 model: claimed.assignment.model.clone(),
                 origin: origin.to_string(),
             },
+            &claimed.note,
             answer,
             id,
         )?;
@@ -223,21 +250,20 @@ pub(crate) struct RawLookup {
 pub(crate) fn lookup_raw_tx(tx: &Tx<'_>, id: &str) -> Result<RawLookup, AdvisorError> {
     tx.conn()
         .query_row(
-            "SELECT model, state, COALESCE(answer, ''), COALESCE(error, ''), \
-                    COALESCE(started_at, created_at), worker_pid \
-             FROM advise_jobs WHERE job_key = ?1",
+            "SELECT *, COALESCE(started_at, created_at) AS since_ms FROM advise_jobs WHERE job_key = ?1",
             params![id],
             |row| {
                 Ok(RawLookup {
                     result: AdvisorResult {
                         job_id: id.to_string(),
-                        model: row.get(0)?,
-                        state: row.get(1)?,
-                        answer: row.get(2)?,
-                        error: row.get(3)?,
+                        model: row.get("model")?,
+                        state: row.get("state")?,
+                        answer: row.get::<_, Option<_>>("answer")?.unwrap_or_default(),
+                        error: row.get::<_, Option<_>>("error")?.unwrap_or_default(),
+                        note: note_of(row)?,
                     },
-                    since_ms: row.get(4)?,
-                    worker_pid: row.get(5)?,
+                    since_ms: row.get("since_ms")?,
+                    worker_pid: row.get("worker_pid")?,
                 })
             },
         )
@@ -535,8 +561,7 @@ mod tests {
         (TestJobs { db, now: now_fn }, clock)
     }
 
-    fn queue_job(j: &TestJobs, agent: Option<Agent>) -> AdvisorResult {
-        let now = (j.now)();
+    fn job(agent: Option<Agent>) -> (Prepared, Assignment) {
         let p = Prepared {
             cell: Cell {
                 source: Default::default(),
@@ -568,6 +593,12 @@ mod tests {
             fallback: false,
             unavailable: false,
         };
+        (p, a)
+    }
+
+    fn queue_job(j: &TestJobs, agent: Option<Agent>) -> AdvisorResult {
+        let now = (j.now)();
+        let (p, a) = job(agent);
         j.db.write_tx(|tx| p.enqueue(tx, now, &a)).unwrap()
     }
 
@@ -793,5 +824,72 @@ mod tests {
 
         let mail = h.inbox(&run.step_tokens[0], 0, 0).unwrap();
         assert!(mail.last().unwrap().body.contains(&job.job_id));
+    }
+
+    #[tokio::test]
+    async fn a_note_is_kept_and_leads_the_mailbox_message() {
+        const NOTE: &str = "Same-company second opinion (Anthropic).";
+        for (note, answer) in [("", "short".to_string()), (NOTE, "€".repeat(7000))] {
+            let (j, _) = make_jobs();
+            let h = Hub::new_test(Arc::clone(&j.db), Arc::clone(&j.now));
+            let run = h
+                .create_run(&Participant::default(), &[Participant::default()])
+                .unwrap();
+            let agent = h.resolve(&run.step_tokens[0]).unwrap();
+            let (p, a) = job(Some(agent));
+            let now = (j.now)();
+            let receipt =
+                j.db.write_tx(|tx| insert_job_with_note(tx, now, &p, &a, note))
+                    .unwrap();
+            assert_eq!(receipt.note, note);
+
+            let full = answer.clone();
+            j.run_with_timeout(&receipt.job_id, JOB_TIMEOUT, move |_, _| {
+                Box::pin(async move { Ok(full) })
+            })
+            .await
+            .unwrap();
+
+            let got = j.lookup(&receipt.job_id).unwrap();
+            assert_eq!(
+                (got.note.as_str(), &got.answer),
+                (note, &answer),
+                "the answer stays as given"
+            );
+            assert_eq!(j.for_run(run.run_id).unwrap()[0].result.note, note);
+            let json = serde_json::to_value(&got).unwrap();
+            assert_eq!(json.get("note").is_some(), !note.is_empty());
+
+            let mail = h.inbox(&run.step_tokens[0], 0, 0).unwrap();
+            if note.is_empty() {
+                assert_eq!(mail.len(), 1);
+                assert_eq!(mail[0].body, answer);
+            } else {
+                assert!(mail[0].body.starts_with(&format!("{NOTE}\n\n€")));
+                assert!(mail.last().unwrap().body.contains(&receipt.job_id));
+                assert!(mail.iter().all(|m| m.body.len() <= 4096));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_without_the_note_column_still_serves_jobs() {
+        let (j, _) = make_jobs();
+        j.db.write_tx::<_, _, StoreError>(|tx| {
+            tx.conn().execute_batch(
+                "ALTER TABLE advise_jobs DROP COLUMN note; \
+                 INSERT INTO advise_jobs(job_key, model, state, question, evidence, created_at) \
+                 VALUES ('old', 'opus', 'queued', 'q', 'e', 0);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        j.run_with_timeout("old", JOB_TIMEOUT, |_, _| {
+            Box::pin(async { Ok("fine".to_string()) })
+        })
+        .await
+        .unwrap();
+        let got = j.lookup("old").unwrap();
+        assert_eq!((got.answer.as_str(), got.note.as_str()), ("fine", ""));
     }
 }

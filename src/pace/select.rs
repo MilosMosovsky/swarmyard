@@ -3,12 +3,12 @@
 use crate::config::{Cell, CellSource, Config, ConfigError, Entry, PRIORITY_WEIGHT};
 use crate::pace::{Assessment, Choice, Input, ProviderState, Use, assess};
 use crate::priority;
-use crate::provider::product_name;
+use crate::provider::{Reading, grok, product_name};
 use crate::providers::is_main;
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -272,13 +272,18 @@ pub(crate) fn priority_hold(state: &Assessment, cfg: &Config, id: &str) -> Optio
 
 pub(crate) fn unread_backup(state: &Assessment, cfg: &Config, id: &str) -> Option<String> {
     let provider = &cfg.models[id].provider;
-    if is_main(provider) {
-        return None;
-    }
-    unread_reason(state, provider, &eval_model(state, cfg, id))
+    let st = eval_model(state, cfg, id);
+    unread_backup_in(state, provider, &st).map(|why| needs_name(provider, &why))
 }
 
-fn unread_reason(state: &Assessment, provider: &str, st: &ModelState) -> Option<String> {
+fn unread_backup_in(state: &Assessment, provider: &str, st: &ModelState) -> Option<String> {
+    (!is_main(provider))
+        .then(|| unread_cause(state, provider, st))
+        .flatten()
+}
+
+/// Why the usage of a backup cannot be read, or why a local model cannot run now.
+fn unread_cause(state: &Assessment, provider: &str, st: &ModelState) -> Option<String> {
     if crate::providers::is_local(provider) {
         if st.state == ProviderState::NoQuota {
             return None;
@@ -293,15 +298,32 @@ fn unread_reason(state: &Assessment, provider: &str, st: &ModelState) -> Option<
     if st.limit.is_some() || st.state != ProviderState::Unknown && !stale {
         return None;
     }
-    let why = if st.why.is_empty() {
-        &st.basis
+    Some(if st.why.is_empty() {
+        st.basis.clone()
     } else {
-        &st.why
-    };
+        st.why.clone()
+    })
+}
+
+fn needs_name(provider: &str, why: &str) -> String {
+    if crate::providers::is_local(provider) {
+        // Asking for it by name does not start its server.
+        return why.to_string();
+    }
     let name = product_name(provider);
-    Some(format!(
-        "{name} requires a request by name because its usage cannot be read ({why})"
-    ))
+    format!("{name} requires a request by name because its usage cannot be read ({why})")
+}
+
+/// Whether a backup whose usage cannot be read may still get work on its own: no main
+/// provider is in use to take it, and nothing says that the backup is signed out.
+pub(crate) fn may_run_unread(
+    cfg: &Config,
+    readings: &BTreeMap<String, Reading>,
+    provider: &str,
+) -> bool {
+    !crate::providers::is_local(provider)
+        && !cfg.providers.keys().any(|p| is_main(p) && cfg.enabled(p))
+        && readings.get(provider).is_none_or(grok::signed_in)
 }
 
 pub fn plan(input: &Input<'_>, steps: &[Step]) -> Result<Output, PaceError> {
@@ -330,7 +352,8 @@ pub fn plan_cells(input: &Input<'_>, steps: &[Step], cells: &[Cell]) -> Result<O
             return Err(PaceError::Invalid(format!("empty cell {:?}", cell.key)));
         }
         let pref = input.prefer.get(i).cloned().unwrap_or_default();
-        let (entry, mut a, step_opts) = pick(cfg, &as_state, cell, &cursors, &pref)?;
+        let (entry, mut a, step_opts) =
+            pick(cfg, &input.readings, &as_state, cell, &cursors, &pref)?;
         out.options.push(step_opts);
         let m = &cfg.models[&entry.model];
         a.kind = s.kind.clone();
@@ -346,7 +369,7 @@ pub fn plan_cells(input: &Input<'_>, steps: &[Step], cells: &[Cell]) -> Result<O
         }
         if cell.stand_in && a.warning.is_empty() {
             a.warning = format!(
-                "the models chosen for {} are not installed on this Mac; {} stands in",
+                "the models chosen for {} are not in use; {} stands in",
                 cell.key, entry.model
             );
         }
@@ -447,6 +470,7 @@ fn empty_assignment() -> Assignment {
 
 fn pick(
     cfg: &Config,
+    readings: &BTreeMap<String, Reading>,
     as_state: &Assessment,
     cell: &Cell,
     cursors: &HashMap<String, String>,
@@ -457,7 +481,7 @@ fn pick(
     let mut notes: Vec<String> = Vec::new();
     let mut noted: HashSet<String> = HashSet::new();
     let mut stopped = false;
-    let mut unread = false;
+    let mut alone = false;
     let priority = priority::provider(cfg, cell);
 
     let skip = |noted: &mut HashSet<String>,
@@ -475,14 +499,25 @@ fn pick(
     for e in &cell.entries {
         let st = eval_model(as_state, cfg, &e.model);
         let provider = &cfg.models[&e.model].provider;
-        if (cell.source != CellSource::Named || cfg.local_model(&e.model))
-            && !is_main(provider)
-            && let Some(why) = unread_reason(as_state, provider, &st)
+        if provider == crate::provider::GROK
+            && let Some(why) = readings.get(provider).and_then(grok::cannot_run)
         {
+            let why = format!("{why}. Then run `{} collect`", crate::APP_NAME);
             if noted.insert(why.clone()) {
                 notes.push(why);
             }
-            unread = true;
+            continue;
+        }
+        let unread = (cell.source != CellSource::Named || cfg.local_model(&e.model))
+            .then(|| unread_backup_in(as_state, provider, &st))
+            .flatten();
+        if let Some(why) = &unread
+            && !may_run_unread(cfg, readings, provider)
+        {
+            let why = needs_name(provider, why);
+            if noted.insert(why.clone()) {
+                notes.push(why);
+            }
             continue;
         }
         if priority == Some(provider.as_str()) && st.reserve_until.is_some() {
@@ -504,6 +539,16 @@ fn pick(
         }
         if !st.basis.is_empty() && noted.insert(provider.clone()) {
             notes.push(format!("{provider} {}", st.basis));
+        }
+        if let Some(why) = unread {
+            alone = true;
+            let name = product_name(provider);
+            let why = format!(
+                "{name} usage cannot be read ({why}); using it because no other enabled provider can run this step"
+            );
+            if noted.insert(why.clone()) {
+                notes.push(why);
+            }
         }
         states.insert(e.model.clone(), st);
         avail.push(e);
@@ -549,29 +594,13 @@ fn pick(
         ));
     }
 
-    if avail.is_empty() && stopped {
-        return Err(PaceError::AtLimit {
-            cell: cell.key.clone(),
-            why: notes.join("; "),
-        });
-    }
-    // The first-listed fallback is only safe for main providers.
-    if avail.is_empty() && (unread || !is_main(&cfg.models[&cell.entries[0].model].provider)) {
-        return Err(PaceError::NoneLeft {
-            cell: cell.key.clone(),
-            why: notes.join("; "),
-        });
-    }
     if avail.is_empty() {
-        let mut a = empty_assignment();
-        a.fallback = true;
-        a.unavailable = true;
-        a.reason = note(&notes, "every model in the cell is unavailable".to_string());
-        a.warning = format!(
-            "no model in {} can run now; returned the first listed",
-            cell.key
-        );
-        return Ok((cell.entries[0].clone(), a, step_opts));
+        let (cell, why) = (cell.key.clone(), notes.join("; "));
+        return Err(if stopped {
+            PaceError::AtLimit { cell, why }
+        } else {
+            PaceError::NoneLeft { cell, why }
+        });
     }
 
     let top = avail.iter().map(|e| e.weight).max().unwrap_or(0);
@@ -580,7 +609,8 @@ fn pick(
         let st = &states[&e.model];
         if matches!(st.state, ProviderState::Fresh | ProviderState::NoQuota) {
             known.push(e);
-        } else {
+        } else if !alone {
+            // A backup that is alone is taken, not skipped, and its note says why.
             skip(&mut noted, &mut notes, e, "skipped, usage unknown", st);
         }
     }
@@ -1211,6 +1241,59 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
         );
     }
 
+    /// Astra leads design while it is on pace. Then Opus and Gemini share the work by
+    /// pace. All three judge.
+    #[test]
+    fn design_leaves_astra_when_it_is_ahead_of_pace_and_judging_is_shared() {
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let picks = |kind: &str, codex: f64, claude: f64, gemini: f64| {
+            let window = |quota: &str, used| vec![win(quota, "", used, 0.5)];
+            let input = Input {
+                config: &cfg,
+                now: now(),
+                readings: BTreeMap::from([
+                    ("codex".into(), ok_reading("codex", window("weekly", codex))),
+                    (
+                        "claude".into(),
+                        ok_reading("claude", window("weekly", claude)),
+                    ),
+                    (
+                        "antigravity".into(),
+                        ok_reading("antigravity", window("gemini", gemini)),
+                    ),
+                ]),
+                pending: vec![],
+                cursors: HashMap::new(),
+                prefer: vec![],
+                exclude: Default::default(),
+            };
+            let out = plan(&input, &steps(kind, "medium", 12)).unwrap();
+            let models = out.assignments.into_iter().map(|a| a.model);
+            models.collect::<std::collections::BTreeSet<_>>()
+        };
+        for kind in ["ui", "animation"] {
+            assert_eq!(
+                picks(kind, 10.0, 10.0, 10.0),
+                ["astra".into()].into(),
+                "{kind}"
+            );
+            let both = ["neon".into(), "opus".into()];
+            assert_eq!(picks(kind, 70.0, 10.0, 10.0), both.into(), "{kind}");
+            assert_eq!(
+                picks(kind, 70.0, 70.0, 10.0),
+                ["neon".into()].into(),
+                "{kind}"
+            );
+            assert_eq!(
+                picks(kind, 70.0, 10.0, 70.0),
+                ["opus".into()].into(),
+                "{kind}"
+            );
+        }
+        let all = ["astra".into(), "neon".into(), "opus".into()];
+        assert_eq!(picks("critique", 10.0, 10.0, 10.0), all.into());
+    }
+
     #[test]
     fn a_priority_counts_only_in_the_level_that_was_asked_for() {
         let mut cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
@@ -1228,7 +1311,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
         };
         assert_eq!(first("review"), ["opus"]);
         assert!(first("implementation").is_empty() && first("triage").is_empty());
-        assert_eq!(first("critique"), ["astra"]);
+        assert!(first("critique").is_empty());
     }
 
     #[test]
@@ -1948,9 +2031,9 @@ kinds: {review: frontier}
         assert!(out.options.iter().flatten().all(|o| o.model != "astra"));
 
         inp.exclude.insert("claude".to_string());
-        let all_excluded = plan(&inp, &steps("review", "medium", 1)).unwrap();
-        assert!(all_excluded.assignments[0].unavailable);
-        assert!(all_excluded.assignments[0].fallback);
+        let err = plan(&inp, &steps("review", "medium", 1)).unwrap_err();
+        assert!(matches!(err, PaceError::NoneLeft { .. }), "{err}");
+        assert!(err.to_string().contains("excluded"), "{err}");
     }
 
     const GROK: &str = "grok-4-7";
@@ -2147,15 +2230,131 @@ kinds: {review: frontier}
                 let step = steps(&kind, difficulty, 1);
                 if kind == crate::config::IMAGE_KIND {
                     assert!(plan(&input, &step).is_err());
+                    assert!(plan(&unread, &step).is_err());
                     continue;
                 }
-                let out = plan(&input, &step).unwrap();
-                assert_eq!(out.assignments[0].model, GROK, "{kind} {difficulty}");
-                let err = plan(&unread, &step).unwrap_err();
-                assert!(matches!(err, PaceError::NoneLeft { .. }), "{err}");
-                assert!(err.to_string().contains("by name"), "{err}");
+                for input in [&input, &unread] {
+                    let out = plan(input, &step).unwrap();
+                    assert_eq!(out.assignments[0].model, GROK, "{kind} {difficulty}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_name_does_not_help_an_account_that_cannot_run() {
+        let cfg = with_grok();
+        let named = |err: &str| {
+            let mut input = use_of(&cfg, 10.0, None);
+            let reading = Reading {
+                status: ReadingStatus::Failed,
+                err: err.into(),
+                ..ok_reading("grok", vec![])
+            };
+            input.readings.insert("grok".into(), reading);
+            let step = steps("implementation", "medium", 1);
+            let cell = cfg
+                .provider_cell("implementation", "medium", "grok")
+                .unwrap();
+            plan_cells(&input, &step, &[cell])
+        };
+        let out =
+            named("Grok is not signed in. Sign in to a personal plan in the Grok CLI to see usage");
+        let said = out.unwrap_err().to_string();
+        assert!(
+            said.contains("not signed in") && said.contains("collect"),
+            "{said}"
+        );
+        for only_failed in [
+            "grok did not answer in time",
+            "Grok is managed by your team. Its quota cannot be read",
+        ] {
+            assert_eq!(named(only_failed).unwrap().assignments[0].model, GROK);
+        }
+    }
+
+    #[test]
+    fn a_backup_alone_runs_unread_only_while_it_may_be_signed_in() {
+        let cfg = with_grok();
+        let main = ["claude", "codex", "antigravity"].map(String::from);
+        let alone = cfg.with_missing(main.into());
+        let run = |reading: Option<Reading>| {
+            let mut input = use_of(&alone, 10.0, None);
+            input
+                .readings
+                .extend(reading.map(|r| ("grok".to_string(), r)));
+            plan(&input, &steps("implementation", "medium", 1))
+        };
+        let failed = |err: &str| Reading {
+            status: ReadingStatus::Failed,
+            err: err.into(),
+            ..ok_reading("grok", vec![])
+        };
+        let team = failed("Grok is managed by your team. Its quota cannot be read");
+        let transient = failed("Grok is signed in. Usage could not be read");
+        for reading in [None, Some(team), Some(transient)] {
+            let a = run(reading).unwrap().assignments.remove(0);
+            assert_eq!(a.model, GROK);
+            assert!(
+                a.reason.contains("using it because no other enabled"),
+                "{}",
+                a.reason
+            );
+            assert!(!a.reason.contains("by name"), "{}", a.reason);
+            assert!(!a.reason.contains("grok skipped"), "{}", a.reason);
+        }
+        let signed_out = failed(
+            "Grok is not signed in. Sign in to a personal plan in the Grok CLI to see usage",
+        );
+        let old = Reading {
+            newer_err: signed_out.err.clone(),
+            ..ok_reading("grok", vec![win("weekly", "", 10.0, 0.5)])
+        };
+        for reading in [signed_out, old] {
+            let err = run(Some(reading)).unwrap_err();
+            assert!(matches!(err, PaceError::NoneLeft { .. }), "{err}");
+            assert!(err.to_string().contains("not signed in"), "{err}");
+        }
+        let api_key = Reading {
+            status: ReadingStatus::Unavailable,
+            ..failed("Swarmyard cannot run Grok with an API key")
+        };
+        let err = run(Some(api_key)).unwrap_err();
+        assert!(matches!(err, PaceError::NoneLeft { .. }), "{err}");
+        assert!(err.to_string().contains("API key"), "{err}");
+    }
+
+    #[test]
+    fn a_list_with_only_a_backup_does_not_run_it_unread_while_a_main_provider_is_in_use() {
+        let mut cfg = with_grok();
+        let pin = Entry {
+            model: GROK.into(),
+            weight: 50,
+            effort: "high".into(),
+            prioritize: false,
+            level: String::new(),
+        };
+        (cfg.cells).insert(
+            "docs".into(),
+            BTreeMap::from([("default".into(), vec![pin])]),
+        );
+        let others = ["claude", "codex"].map(String::from);
+        let cfg = cfg.with_missing(others.into());
+        let err = plan(&use_of(&cfg, 10.0, None), &steps("docs", "medium", 1)).unwrap_err();
+        assert!(matches!(err, PaceError::NoneLeft { .. }), "{err}");
+        assert!(err.to_string().contains("by name"), "{err}");
+    }
+
+    #[test]
+    fn a_stand_in_for_switched_off_models_is_said() {
+        let saved = include_str!("../../tests/fixtures/configs/v0.4.3.yaml");
+        let mut cfg = Config::from_yaml(saved, "saved").unwrap();
+        for name in ["claude", "codex"] {
+            cfg.providers.get_mut(name).unwrap().enabled = Some(false);
+        }
+        let a = one(&use_of(&cfg, 10.0, None), "ui");
+        assert_eq!(a.provider, "antigravity");
+        assert!(a.warning.contains("are not in use"), "{}", a.warning);
     }
 
     #[test]

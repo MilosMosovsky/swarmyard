@@ -776,6 +776,27 @@ pub(crate) fn begin_attempt(
     Ok(token)
 }
 
+/// Takes back an attempt whose worker never started: the task waits as before,
+/// with its tries, and `spent` is without the worker's share.
+pub(crate) fn drop_attempt(
+    tx: &Tx<'_>,
+    id: i64,
+    task: &Task,
+    spent: &BTreeMap<String, f64>,
+) -> Result<(), StoreError> {
+    end_task(tx, id, task.id, TaskState::Waiting, &task.error)?;
+    let sql = "UPDATE swarm_tasks SET attempt = ?1 WHERE id = ?2";
+    tx.conn().execute(sql, params![task.attempt, task.id])?;
+    // The next try avoids the provider of the last worker that did run.
+    if let Some(agent) = task.agent_id {
+        let origin = crate::config::provider_origin(&task.provider).unwrap_or_default();
+        let sql = "UPDATE agents SET model = ?1, origin = ?2 WHERE id = ?3";
+        tx.conn().execute(sql, params![task.model, origin, agent])?;
+    }
+    update(tx, id, "spent_json = ?1", "1", &[&to_json(spent)?])?;
+    Ok(())
+}
+
 pub(crate) fn set_process(tx: &Tx<'_>, task: i64, process: &ProcessId) -> Result<(), StoreError> {
     let sql = "UPDATE swarm_tasks SET process_json = ?1 WHERE id = ?2";
     tx.conn().execute(sql, params![to_json(process)?, task])?;

@@ -65,7 +65,7 @@ pub(crate) fn raise(cfg: &Config, mut cell: Cell) -> Cell {
     let first_level = cell
         .entries
         .iter()
-        .filter(|e| by_level && cfg.enabled(&cfg.models[&e.model].provider))
+        .filter(|_| by_level)
         // Backups cannot change which level a main provider star applies to.
         .filter(|e| !is_main(provider) || is_main(&cfg.models[&e.model].provider))
         .max_by_key(|e| e.weight)
@@ -212,7 +212,10 @@ mod tests {
             raised.map(|e| e.model).collect::<Vec<_>>()
         };
         assert_eq!(first(&cfg, "grok", "implementation"), ["grok-4-7"]);
-        // It has no light model, and a star does not promote a stronger one.
+        assert_eq!(first(&cfg, "grok", "exploration"), ["grok-4-7"]);
+        // Without a light model, a star does not promote a stronger one.
+        let light = cfg.levels.get_mut("light").unwrap();
+        light.retain(|e| e.model != "grok-4-7");
         assert!(first(&cfg, "grok", "exploration").is_empty());
 
         let standard = cfg.levels.get_mut("standard").unwrap();

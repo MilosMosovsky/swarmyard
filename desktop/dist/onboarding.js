@@ -330,6 +330,9 @@ function suggestedReason() {
   const there = selectedPlans();
   const large = there.filter(p => p.size >= 2);
   const name = snapshot.profiles.find(p => p.id === snapshot.suggested)?.name;
+  const unread = worksUnread() &&
+    snapshot.tools.find(t => choices()[t.name] && t.state === 'name_only');
+  if (unread) return 'Swarmyard can’t read ' + toolName(unread.name) + '’s quota, but still gives it work.';
   if (!name) return 'Choose how much of each plan a swarm can use.';
   if (large.length) return name + ' fits ' + list(large.map(planOf)) + '.';
   return name + (there.some(p => p.plan) ? ' fits your current plans.' : ' is the default when plan sizes are unknown.');
@@ -353,14 +356,25 @@ function profileCard(each) {
   return card;
 }
 
-function automaticModels(models) {
+// A backup whose quota cannot be read gets work on its own only while no main
+// provider is on. A main provider without a checkbox stays as the settings have it.
+function worksUnread() {
   const on = choices();
-  return models?.filter(model => on[model.provider] &&
-    snapshot.tools.some(t => t.name === model.provider && t.state === 'ready'));
+  return !snapshot.providers.some(p => providerFact(p.name)?.rank === 'main' && (on[p.name] ?? p.size > 0));
 }
 
+function automaticModels(models) {
+  const on = choices();
+  const unread = worksUnread();
+  return models?.filter(model => on[model.provider] && snapshot.tools.some(t => t.name === model.provider &&
+    (t.state === 'ready' || unread && t.state === 'name_only')));
+}
+
+// As the router does it: while no model of a job's own list is in use, its level
+// decides, except for images.
 function ownModels(kind) {
-  return automaticModels(snapshot.own?.[kind]);
+  const models = automaticModels(snapshot.own?.[kind]);
+  return models?.length || kind === 'image' ? models : undefined;
 }
 
 function levelNames(tier) {

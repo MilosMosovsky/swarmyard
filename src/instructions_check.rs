@@ -1064,7 +1064,12 @@ mod tests {
         cfg.chooser.cli_model_id = model.unwrap().cli_model_id.clone();
         cfg.chooser.provider = "claude".to_string();
         assert_eq!(told(&cfg, 100.0), None);
+        // Switched off is as good as gone: another provider picks, if one is left.
         cfg.providers.get_mut("claude").unwrap().enabled = Some(false);
+        assert_eq!(told(&cfg, 20.0).as_deref(), Some("codex"));
+        for provider in cfg.providers.values_mut() {
+            provider.enabled = Some(false);
+        }
         assert_eq!(told(&cfg, 20.0), None);
     }
 }

@@ -22,7 +22,7 @@ Tool visibility depends on process environment variables:
 | `post` | Yes | Yes | No | Send a message to a step, `coord`, or `all` |
 | `inbox` | Yes | Yes | No | Read messages after `after_id`, optionally waiting up to 50 seconds |
 | `run_close` | Yes | Yes | No | Close a run with `coordinator_token` and return unread counts per step |
-| `advise` | Yes | Yes | No | Ask the advisor: a second opinion from a strong model of another company, without tools |
+| `advise` | Yes | Yes | No | Ask the advisor: a second opinion from a strong model, of another company when it can, without tools |
 | `advice` | Yes | Yes | No | Read an advisor job by `job_id`, optionally waiting up to 50 seconds |
 | `config_show` | Yes | No | No | Show the routing settings in plain words with the allowed values (your own session only) |
 | `config_change` | Yes | No | No | Make one change to the config file, undoably; never paid usage or a premium model in a task (your own session only) |
@@ -31,7 +31,7 @@ Tool visibility depends on process environment variables:
 
 ## Ask one agent
 
-Call `agent_run` directly for one question or one bounded job, such as classifying, extracting or summarizing. Say how hard the task is with `difficulty` and leave the model to Swarmyard; no `plan` or `agent_pick` comes first. It shares the swarm worker pool and its quota and time limits. It waits for a free worker and may retry a failed worker once. If no fitting model can run, it fails with a reason. If a worker failed and the retry was blocked, `why` explains both.
+Call `agent_run` directly for one question or one bounded job, such as classifying, extracting or summarizing. Say how hard the task is with `difficulty` and leave the model to Swarmyard; no `plan` or `agent_pick` comes first. It shares the swarm worker pool and its quota and time limits. It waits for a free worker and may retry a failed worker once. If no fitting model can run, it fails with a reason. When the worker of a provider other than a local model does not start, that costs no try, and another provider can take the step. If a worker failed and the retry was blocked, `why` explains both.
 
 For a subagent you start yourself, `agent_pick` returns the model, CLI model ID, effort and wrapper, and counts as a `plan` call. If you omit `project`, Swarmyard checks model requests and reminders against the session where the user last spoke in that CLI. For several agents, call `plan` once with all steps or start a swarm.
 
@@ -41,14 +41,14 @@ Both `agent_pick` and `agent_run` take these optional fields:
 
 | Field | Meaning |
 |---|---|
-| `model` | `auto` (default) picks by task and quota; `best` means the same. `cheapest` picks from the light level. `claude`, `codex`, `gemini`, `grok` or `opencode` limit the pick to that provider. Add Grok or a local model before using either. A model name or CLI ID picks that model. A model marked `on_request` needs the user's word. |
+| `model` | `auto` (default) picks by task and quota; `best` means the same. `cheapest` picks from the lightest level that has a model you can use. `claude`, `codex`, `gemini`, `grok` or `opencode` limit the pick to that provider. Add Grok or a local model before using either. A model name or CLI ID picks that model. A model marked `on_request` needs the user's word. |
 | `kind` | Optional task kind from the config. Without it, `low` tasks count as `triage` and others as `research`; with `edits`, as `mechanical` and `implementation`. A kind the config lacks becomes `research`. For `image`, a provider pick or `cheapest` can only select a model listed for images. |
 | `difficulty` | `low`, `medium` (default) or `ultrahard`. Defaults to `low` with `cheapest`. |
 | `effort` | Only when `model` names one model. |
 
 `agent_run` needs `project` (absolute path of an existing folder), `name` (a short label) and a self-contained `prompt`. By default the agent reads a copy of the project's tracked files as they are now. Outside a git repository it starts in an empty folder. Set `include_untracked: true` only when the user asks to include new files.
 
-With `edits: true`, the agent needs a git repository with a commit and returns changes on a local `branch`. It starts from the last commit. Tracked files must be clean unless `ignore_uncommitted: true`. `include_untracked` cannot be used with edits. Antigravity and OpenCode cannot run editing jobs. Merge the branch only when the user says so.
+With `edits: true`, the agent needs a git repository with a commit and returns changes on a local `branch`. It starts from the last commit. Tracked files must be clean unless `ignore_uncommitted: true`. `include_untracked` cannot be used with edits. OpenCode cannot run editing jobs. Merge the branch only when the user says so.
 
 Example `agent_run` input:
 
@@ -93,6 +93,7 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard swarm stop <id>`, `pause <id>`, `resume <id>` | Stop it at once, let its running workers finish first, or let it go on |
 | `swarmyard swarm message <id> <all\|coord\|step> <text>` | Write to its workers, or to the session that started it |
 | `swarmyard swarm save <id> <name>`, `saved`, `run <name>` | Keep its plan, list the kept ones, start one in this folder or `--project DIR` |
+| `swarmyard provider add <claude\|codex\|antigravity\|grok>` | Switch on a provider in your settings, or add Grok and its models. It prints which company gets the prompts and project files |
 | `swarmyard runs` | List hub runs as JSON |
 | `swarmyard show <run>` | Inspect a hub run and its advisor jobs as JSON |
 | `swarmyard serve` | Run the MCP server over stdio |
@@ -101,7 +102,7 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard hook <claude\|codex\|agy\|deny>` | Deliver unread messages at a `PostToolUse` boundary, and note the end of a Claude Code agent (`Stop`, `SubagentStop`) |
 | `swarmyard prompt <claude\|codex\|agy>` | Prompt hook that notices when you ask for a swarm |
 | `swarmyard guard [claude\|codex\|agy]` | `PreToolUse` hook blocking subagent spawns before `plan` |
-| `swarmyard exec [--no-mcp] -- <claude\|codex\|agy> [options]` | Run a worker with mailbox env and stdin token + prompt. It gets [your MCP servers](#mcp-servers-of-a-worker) unless you add `--no-mcp`. `swarmyard exec --help` lists the options each CLI takes |
+| `swarmyard exec [--no-mcp] -- <claude\|codex\|agy> [options]` | Run a worker with mailbox env and stdin token + prompt. It gets [your MCP servers](#mcp-servers-of-a-worker) unless you add `--no-mcp`. `swarmyard exec --help` lists the options each CLI takes. A provider that is missing or switched off is refused |
 | `swarmyard exec -- grok [--effort <effort>] [--edits]` | Run an assigned Grok step after adding Grok. Read the token and prompt from stdin and print the answer as text. No other worker options are accepted. |
 | `swarmyard exec -- opencode` | Run an assigned light, read-only step. Read the token and prompt from stdin and print the answer as text. The token selects the model. Pass no worker options. |
 | `swarmyard install [--home DIR] [--db PATH] [--dry-run]` | Install dispatch instructions, skills, hooks, and Codex trust |
@@ -117,7 +118,7 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard update [--check]` | Install the latest release, or only look for it |
 | `swarmyard version` | Print the version (also `--version`) |
 
-The `status` tool and `swarmyard status --json` show the starred provider in `prioritized`. Its `priority_state` is `active`, `spent` when all its task models have reached a limit or reserve, or `unavailable` when the provider is disabled, missing or a backup with no readable quota. Both fields are absent when priority is off.
+The `status` tool and `swarmyard status --json` show the starred provider in `prioritized`. Its `priority_state` is `active`, `spent` when all its task models have reached a limit or reserve, or `unavailable` when the provider is disabled, missing or, while a main provider is in use, a backup with no readable quota. Both fields are absent when priority is off.
 
 ### Found tools
 
@@ -126,20 +127,24 @@ The `status` tool and `swarmyard status --json` show the starred provider in `pr
 | State | In `--json` | What it means |
 |---|---|---|
 | ready | `ready` | Swarmyard can run the tool and has no indication that you signed out |
-| works by name only | `name_only` | Swarmyard can’t read the backup’s quota. Ask for it by name to use it |
+| quota cannot be read | `name_only` | Swarmyard can’t read the backup’s quota. It gets work by name, and on its own only while no main provider is in use |
 | not signed in | `not_signed_in` | Sign in through the tool and refresh usage |
 | update needed | `update_needed` | Install version `min_version` or later |
 | found, not supported yet | `not_supported` | Swarmyard found the command but won’t start it |
 
 Grok requires a signed-in reading before setup offers it. Codex reports when you sign out. Claude Code and Antigravity can still show as ready after you sign out.
 
-Grok CLI 1.0.116 or later can back up Claude, Codex and Gemini after you add it in setup, in the popup or with [`config_change`](configuration.md#providers). xAI receives prompts and project files for its tasks. Use `model: "grok"` for a provider request in `plan`, `agent_pick`, `agent_run` or `swarm_start`. Automatic work requires a readable quota. A team account can work by name only. API-key accounts cannot take tasks. Grok cannot make images.
+Grok CLI 1.0.116 or later can back up Claude, Codex and Gemini after you add it in setup, in the popup or with [`config_change`](configuration.md#providers). xAI receives prompts and project files for its tasks. Use `model: "grok"` for a provider request in `plan`, `agent_pick`, `agent_run` or `swarm_start`. While a main provider is in use, automatic work requires a readable quota, so a team account works by name only. With none in use, Grok gets work on its own. API-key accounts cannot take tasks. Grok cannot make images.
 
 OpenCode CLI 1.19.3 or later in the 1.x series can run a [local model you add](configuration.md#local-models). Ollama or LM Studio must serve it on this computer. The CLI can show as ready even when the server is offline. For an enabled local model, the provider state `no_quota` means the model is available. If the server stops answering, the state changes to `unavailable` after the next check.
 
 For `plan` and `agent_pick`, the user must ask for OpenCode or the model by name. Pass `model: "opencode"` for OpenCode. In `agent_run` and `swarm_start`, automatic picks can include the local model for light, read-only work.
 
 Swarmyard detects Cursor, Copilot and Kimi but does not support them yet. The `tools` array in `swarmyard status --json` lists each tool’s `provider`, `product`, `company`, `rank` (`main`, `backup` or `local`), `path` and `state`. MCP `status` omits this array.
+
+## Second opinions
+
+`advise` takes your own model ID as `caller_model`, starting with `claude-`, `gpt-`, `gemini-` or `grok-`, or a worker token. When a model of the same company answers ([when that happens](configuration.md#routing-table)), the receipt and the result carry a `note` that says so, and so does the mailbox message. Grok is never the advisor.
 
 ## Planning your own subagents
 
@@ -160,7 +165,7 @@ An agent that starts its own subagents does not need a swarm. It asks `plan` whi
    |---|---|
    | Claude Code | Your permission mode and your rules for MCP tools. In `auto` mode Claude decides by itself. Servers from plugins and claude.ai connectors are included. |
    | Codex | Your `config.toml`: its sandbox, approvals, servers and hooks. |
-   | Antigravity | Your `permissions` rules. A call that would have to ask ends the run, and `exec` reports a failure if there is no answer. |
+   | Antigravity | Your `permissions` rules. Shell commands run in agy’s sandbox. A call that is refused can end the run, and `exec` reports a failure if there is no answer. |
    | Grok | Grok workers use only the private mailbox, with or without `--no-mcp`. If `grok inspect` still finds other servers, the worker stops before opening a session. The sandbox is `read-only` by default and `workspace` with `--edits`. See [sandbox limits](../SECURITY.md). |
    | OpenCode | The worker gets only the private mailbox and tools to read, list and search files in its folder. OpenCode enforces these limits through its own permissions. See [local worker restrictions](../SECURITY.md). |
 

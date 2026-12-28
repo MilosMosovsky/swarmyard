@@ -143,7 +143,8 @@ function usageBar(plan, showTarget = false) {
     bar.style.width = point(value);
     track.append(bar);
   };
-  fill('projected', estimate?.projected_pct_at_reset);
+  // A full bar would say that it runs out.
+  if (estimate?.hits_limit_at || estimate?.projected_pct_at_reset < 100) fill('projected', estimate.projected_pct_at_reset);
   fill('actual', used);
   if (showTarget && finite(account?.line_pct)) {
     const mark = el('span', 'usage-target');
@@ -454,16 +455,25 @@ function usageDialog(title, type, fill) {
   dialog.style.top = Math.max(12, Math.min(top, innerHeight - height - 12)) + 'px';
 }
 
+// Words for one plan or for several: the providers that are switched on.
+function severalPlans() {
+  return (snapshot.config?.providers || []).filter(p => p.enabled).length > 1;
+}
+
 function usageInfo(together) {
   usageDialog('Usage forecast', 'info', dialog => {
     dialog.append(el('p', '', 'The solid part shows usage so far. The lighter part estimates additional use at your current pace. If you may reach 100% before reset, the time appears below the bar. The countdown is always to the reset.'));
-    dialog.append(el('p', '', (snapshot.config?.theme === 'blue' ? 'Blue' : 'Lilac') + ' means well below pace, yellow near pace, orange above pace and red at the limit.'));
+    dialog.append(el('p', '', (snapshot.config?.theme === 'blue' ? 'Blue' : 'Lilac') + ' means well below pace, teal on pace, yellow and orange above pace and red at the limit. A menu bar icon only takes a color when that provider may run out before its reset or is at a limit.'));
     if (!together) return;
     const reset = Date.parse(together.next_reset);
-    dialog.append(el('h3', '', 'AI access'),
-      el('p', '', 'Each plan uses its own recent pace and reset time. We warn you if all plans may be out of quota at the same time.'),
-      el('p', '', 'If you switch providers, the forecast adjusts as new usage comes in.'));
-    if (together.provisional) dialog.append(el('p', '', 'Some plans have little history. It’s too early to predict a gap in access.'));
+    const several = severalPlans();
+    dialog.append(el('h3', '', 'AI access'), el('p', '', several
+      ? 'Each plan uses its own recent pace and reset time. We warn you if all plans may be out of quota at the same time.'
+      : 'The forecast uses your recent pace and reset time. We warn you if your plan may run out before reset.'));
+    if (several) dialog.append(el('p', '', 'If you switch providers, the forecast adjusts as new usage comes in.'));
+    if (together.provisional) {
+      dialog.append(el('p', '', (several ? 'Some plans have' : 'Your plan has') + ' little history. It’s too early to predict a gap in access.'));
+    }
     if (reset > now) dialog.append(el('p', '', 'Next reset ' + calendarTime(reset)));
   });
 }
@@ -555,7 +565,7 @@ function resetAdvice(provider) {
 }
 
 function burnPicker() {
-  usageDialog('Burn for all providers', 'burn', (dialog, close) => {
+  usageDialog(severalPlans() ? 'Burn for all providers' : 'Burn', 'burn', (dialog, close) => {
     const times = [['1 hour', 60], ['4 hours', 240], ['24 hours', 1440]];
     const reset = Date.parse(snapshot.together?.next_reset);
     if (reset - now > 60000 && reset - now <= 48 * 3600000) times.push(['Until reset ' + usageTime(reset), null]);
@@ -585,11 +595,12 @@ function modePicker({ all, home, active }) {
     option.prepend(burn ? flame() : strength(tiers[index]));
     return option;
   }));
+  const title = severalPlans() ? 'Mode for all providers' : 'Mode';
   bar.setAttribute('role', 'group');
-  bar.setAttribute('aria-label', 'Mode for all providers');
+  bar.setAttribute('aria-label', title);
   const node = group('usage-modes');
   if (usageDetail || left) {
-    const line = group('usage-mode-head', el('strong', '', 'Mode for all providers'));
+    const line = group('usage-mode-head', el('strong', '', title));
     if (left) line.append(el('span', '', 'Ends ' + usageTime(Date.parse(active.until))),
       button('burn-more', 'usage-link', '+1 hour', () => action('extend_burn')),
       button('burn-off', 'usage-link', 'Turn off', () => action('end_mode')));
@@ -634,8 +645,11 @@ function held(plan) {
   const free = Date.parse(quota?.free_at);
   if (paused) return el('p', 'usage-note', 'Paused until ' + usageTime(paused));
   if (snapshot.status.prioritized === provider.provider || !quota?.depleted || free <= now) return '';
-  const note = el('p', 'usage-note', finite(free) ? 'Other plans preferred until ' + usageTime(free) : 'Other plans preferred for now');
-  note.title = 'This plan is ahead of pace. Swarmyard favors other plans for new tasks when possible.';
+  const several = severalPlans();
+  const state = several ? 'Other plans preferred' : 'Ahead of pace';
+  const note = el('p', 'usage-note', state + (finite(free) ? ' until ' + usageTime(free) : ' for now'));
+  note.title = several ? 'This plan is ahead of pace. Swarmyard favors other plans for new tasks when possible.'
+    : 'Your usage is faster than the plan allows.';
   return note;
 }
 
@@ -1048,7 +1062,12 @@ function order(config, picks, joiner = ', then ') {
   picks = [...picks].sort((a, b) => !!b.prioritize - !!a.prioritize);
   const names = picks.slice(0, 2).map(p => entryName(config, p));
   if (picks.length > 2) names.push(picks.length - 2 + ' more');
-  return names.join(joiner);
+  return names.reduce((text, name, i) => text + (sharesWork(picks[i - 1], picks[i]) ? ' or ' : joiner) + name);
+}
+
+// Two models of a list that pace decides between. A new draft has no weights yet.
+function sharesWork(a, b) {
+  return !!a.weight && a.weight === b.weight && !a.prioritize === !b.prioritize;
 }
 
 // What the prioritized models of a list do, or ''.
@@ -1081,15 +1100,43 @@ function levelRule(config, tier) {
   return next ? label(next) + ' takes over when these models are over pace.' : 'Models with quota to spare go first.';
 }
 
-function listRule(config, picks) {
+// The level that takes a job while every provider of its list is off, as the
+// router picks it: the job's own or a stronger one, else the strongest below.
+function standIn(config, task, rating, picks) {
+  const off = p => {
+    const model = findModel(config, p.model);
+    return model && isOff(config, model.provider);
+  };
+  if (task.kind === 'image' || !picks.length || !picks.every(off)) return undefined;
+  const at = tiers.indexOf(rating === 'ultrahard' ? 'frontier' : task.min_tier || 'frontier');
+  return [...tiers.slice(at), ...tiers.slice(0, at).reverse()]
+    .find(t => levelEntries(config, t).some(p => canWork(config, p)));
+}
+
+function listRule(config, picks, task, rating) {
   const active = picks.filter(p => canWork(config, p));
-  if (!active.length) return 'No model in this list can work now. Turn on a provider or add another model.';
+  if (!active.length) {
+    const tier = standIn(config, task, rating, picks);
+    return tier ? label(tier) + ' models stand in until one of these is enabled.'
+      : 'No model in this list can work now. Turn on a provider or add another model.';
+  }
   if (active.length === 1 && isLocal(findModel(config, active[0].model).provider)) {
     return 'Only small, read-only jobs can use this model.';
   }
   if (active.length === 1) return 'Only ' + entryName(config, active[0]) + ' does this, even when it’s used too fast.';
   const first = prioritized(config, active);
   if (first) return first + ' Then the others are tried in order.';
+  const groups = [];
+  active.forEach((p, i) => {
+    if (i && sharesWork(active[i - 1], p)) groups.at(-1).push(p);
+    else groups.push([p]);
+  });
+  const names = picks => list(picks.map(p => findModel(config, p.model).name || p.model));
+  if (groups.length === 1) return names(active) + ' share the work by pace.';
+  if (groups.length === 2 && groups[1].length > 1) {
+    return names(groups[0]) + (groups[0].length > 1 ? ' go' : ' goes') + ' first. When used too fast, '
+      + names(groups[1]) + ' take over and share the work by pace.';
+  }
   return 'Models are tried in order. If all are used too fast, the one closest to on track does it.';
 }
 
@@ -1239,11 +1286,17 @@ function renderHome(config) {
     configRow('providers', 'Providers', found ? found + ' found' : 'None installed'));
   if (chooser) {
     const current = chooser.options.find(option => isChosen(chooser, option));
-    const active = chooser.enabled && (chooser.found || isHere(config, chooser.provider));
+    // Automatic needs a provider that is on and can run the picker.
+    const canPick = chooser.options.some(o => o.provider !== 'auto' && !isOff(config, o.provider));
+    const active = chooser.enabled && (chooser.found ||
+      (chooser.provider === 'auto' ? canPick : !isOff(config, chooser.provider)));
     settings.append(configRow('chooser', 'Pacer AI', !active ? 'Off'
-      : chooser.provider === 'auto' ? 'Automatic' : current?.label || chooser.cli_model_id));
+      : chooser.provider === 'auto' ? 'Automatic' : chooser.found?.label || current?.label || chooser.cli_model_id));
   }
-  if (advisor) settings.append(configRow('advisor', 'Advisor', advisor.enabled ? 'On' : 'Off'));
+  if (advisor) {
+    const advises = advisor.enabled && catalog(config, true).some(m => !isOff(config, m.provider));
+    settings.append(configRow('advisor', 'Advisor', advises ? 'On' : 'Off'));
+  }
   settings.append(configRow('limits', 'Agent limits', limitSummary(snapshot.swarm)));
   settings.append(configRow('settings', 'App settings', '', 'Theme, agent activity and updates'));
   content.append(group('cfg-home',
@@ -1265,7 +1318,8 @@ function renderAppSettings(config) {
     settings.append(cardPicker(config, card => save([{ op: 'set_card_style', card }])));
   }
   for (const [choice, name, title] of [
-    ['auto', 'Switch modes automatically', 'Switches to a lighter mode when all plans may run out. Never starts Burn.'],
+    ['auto', 'Switch modes automatically', 'Switches to a lighter mode when ' +
+      (severalPlans() ? 'all plans' : 'your plan') + ' may run out. Never starts Burn.'],
     ['warn', 'Tell me when the pace changes', 'Shows a card when a provider is likely to run out and when it recovers.'],
   ]) {
     const on = snapshot.modes?.[choice];
@@ -1361,10 +1415,12 @@ function taskRouting(config, tier) {
   content.append(box);
 }
 
-function renderCustomOrder(config, slot, picks, empty) {
+function renderCustomOrder(config, task, slot, picks, empty) {
   listEditor(config, slot, 'Custom order');
   if (!picks.length) content.append(hint(empty));
-  else if (!picks.some(p => canWork(config, p)) || picks.length === 1) content.append(hint(listRule(config, picks)));
+  else if (!picks.some(p => canWork(config, p)) || picks.length === 1) {
+    content.append(hint(listRule(config, picks, task, slot)));
+  }
 }
 
 // The same model choices apply when adding and editing a task.
@@ -1397,7 +1453,7 @@ function renderQuestion(config, task) {
     if (!overridden) taskRouting(config, task.min_tier);
     return;
   }
-  renderCustomOrder(config, 'default', ownList(task) || [], creating || saved === 'own'
+  renderCustomOrder(config, task, 'default', ownList(task) || [], creating || saved === 'own'
     ? 'Add models in the order they should be tried.' : label(saved) + ' stays in use until you add a model.');
 }
 
@@ -1437,9 +1493,9 @@ function renderRating(config, task, rating) {
   });
   content.append(el('p', 'cfg-intro', 'For ' + taskName(task.kind) + ' jobs rated ' + rating + ' by your agent.'),
     choiceGroup('Models for ' + rating + ' jobs', [same, custom]));
-  if (own) renderCustomOrder(config, rating, picks, 'Nothing changes until you add a model.');
+  if (own) renderCustomOrder(config, task, rating, picks, 'Nothing changes until you add a model.');
   else if (tier) taskRouting(config, tier);
-  else content.append(el('p', 'cfg-note', listRule(config, base || [])));
+  else content.append(el('p', 'cfg-note', listRule(config, base || [], task, rating)));
 }
 
 // --- Name, description, create, remove
@@ -1608,7 +1664,9 @@ function renderChooser(chooser) {
   content.append(group('cfg-settings', switchRow('enable-chooser', 'Let AI choose a model', enabled,
     { op: 'set_chooser_enabled', enabled: !enabled }),
     hint('When several models have quota to spare, Pacer AI picks one. If it’s off or unavailable, they take turns.')));
-  const options = chooser.options.filter(o => isHere(snapshot.config, o.provider));
+  // The current choice stays in the list, also while its provider is switched off.
+  const options = chooser.options.filter(o => isHere(snapshot.config, o.provider) &&
+    (isChosen(chooser, o) || !isOff(snapshot.config, o.provider)));
   choices('Who decides?', ...options.map(option => {
     const { provider, cli_model_id, label: name } = option;
     const auto = provider === 'auto';

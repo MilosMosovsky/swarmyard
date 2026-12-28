@@ -6,7 +6,7 @@
 use crate::installed;
 use crate::providers::{self, Provider};
 use crate::runner::acp;
-use crate::runner::agy::{configure_agy, mailbox_rules};
+use crate::runner::agy::{AgySetup, configure_agy, mailbox_rules, resolve_add_dir};
 use crate::runner::agystream::{AGY_STREAM_ARGS, agy_input, agy_result};
 use crate::runner::args::is_agy_model;
 use crate::runner::codex::{TRUST_FILE, codex_mailbox};
@@ -120,7 +120,7 @@ pub struct WorkerSpec {
     /// The worker's own copy of the project, which it may read.
     pub top: PathBuf,
     /// Where in it the worker starts, and the part it may write to. For agy,
-    /// files are written to `.agents` in it.
+    /// files are written to `.agents` in it, and taken out when it ends.
     pub dir: PathBuf,
     /// Only the plan can authorize a command. Empty outside a swarm.
     pub checks: Vec<String>,
@@ -260,13 +260,18 @@ impl CliWorkers {
         if let Some(instructions) = &spec.instructions {
             instructions.add_to(&mut input);
         }
+        let mut agy_setup = None;
         let (args, mut reader) = match spec.cli {
             Cli::Claude => self.claude(&spec, scratch.path())?,
             Cli::Codex => {
                 program = program.canonicalize()?;
                 self.codex(&spec, scratch.path())?
             }
-            Cli::Agy => self.agy(&spec)?,
+            Cli::Agy => {
+                let (args, reader, setup) = self.agy(&spec)?;
+                agy_setup = Some(setup);
+                (args, reader)
+            }
             Cli::Grok => {
                 let session = acp::Session::grok(self, &spec, &input)?;
                 (
@@ -344,6 +349,7 @@ impl CliWorkers {
             token: spec.token,
             until: Instant::now() + spec.deadline,
             shared: Arc::clone(&shared),
+            agy_setup,
             _scratch: scratch,
         };
         thread::spawn(move || watch.run());
@@ -445,13 +451,15 @@ impl CliWorkers {
 
     /// Antigravity as the user has set it up. Only our server and hooks are
     /// added, and agents and the coordinator's tools are taken away.
-    fn agy(&self, spec: &WorkerSpec) -> Result<(Vec<String>, Reader), RunnerError> {
-        configure_agy(&self.binary, &spec.dir, AGY_AGENT_TOOLS)?;
+    fn agy(&self, spec: &WorkerSpec) -> Result<(Vec<String>, Reader, AgySetup), RunnerError> {
         let user = AgyRules::of_user(&home_dir()?)?;
         let mut allow = mailbox_rules(&MAILBOX.map(String::from));
         allow.extend(user.allow);
         let mut deny = mailbox_rules(&other_tools());
         deny.extend(user.deny);
+        let top = (spec.top != spec.dir).then(|| resolve_add_dir(&spec.top.to_string_lossy()));
+        // Without the rule, agy may not read a folder it was given.
+        allow.extend(top.iter().map(|top| format!("read_file({top})")));
         let mut args = vec!["--model".to_string(), spec.cli_model_id.clone()];
         args.extend(AGY_LOCK.iter().map(|s| (*s).to_string()));
         args.extend(AGY_STREAM_ARGS.iter().map(|s| (*s).to_string()));
@@ -462,8 +470,8 @@ impl CliWorkers {
             "--settings".into(),
             agy_settings(&allow, &deny).to_string(),
         ]);
-        if spec.top != spec.dir {
-            args.extend(["--add-dir".into(), spec.top.to_string_lossy().into()]);
+        if let Some(top) = top {
+            args.extend(["--add-dir".into(), top]);
         }
         if let Some(schema) = &spec.schema {
             args.extend(["--json-schema".into(), schema.to_string()]);
@@ -472,7 +480,9 @@ impl CliWorkers {
             checked: false,
             result: None,
         };
-        Ok((args, reader))
+        let edit_top = (spec.access == Access::Edit).then_some(spec.top.as_path());
+        let setup = configure_agy(&self.binary, &spec.dir, AGY_AGENT_TOOLS, edit_top)?;
+        Ok((args, reader, setup))
     }
 }
 
@@ -491,7 +501,7 @@ fn other_tools() -> Vec<String> {
         .collect()
 }
 
-fn check(spec: &WorkerSpec) -> Result<(), RunnerError> {
+pub(crate) fn check(spec: &WorkerSpec) -> Result<(), RunnerError> {
     let refuse = |why: &str| Err(RunnerError::Invalid(why.into()));
     let model = &spec.cli_model_id;
     if model.is_empty() || model.starts_with('-') {
@@ -512,7 +522,7 @@ fn check(spec: &WorkerSpec) -> Result<(), RunnerError> {
     {
         return refuse("unsupported worker effort");
     }
-    if spec.access == Access::Edit && !spec.cli.provider().can_edit {
+    if spec.access == Access::Edit && !crate::eligibility::can_edit(spec.cli.provider().name) {
         return refuse(&format!(
             "{} takes no step that edits files",
             spec.cli.product()
@@ -596,6 +606,8 @@ struct Watch {
     token: String,
     until: Instant,
     shared: Arc<Shared>,
+    /// Our files in the worker's folder.
+    agy_setup: Option<AgySetup>,
     /// Holds files the CLI reads. Deleted at the end.
     _scratch: TempDir,
 }
@@ -664,7 +676,7 @@ impl Watch {
             cut = Some(WorkerEnd::Failed { reason });
         }
 
-        let end = cut.unwrap_or_else(|| {
+        let mut end = cut.unwrap_or_else(|| {
             let exit = match status {
                 Some(Ok(status)) if status.success() => None,
                 Some(Ok(status)) => Some(format!("ended with {status}")),
@@ -674,6 +686,17 @@ impl Watch {
             let said = String::from_utf8_lossy(&stderr).replace(&self.token, HIDDEN);
             self.reader.end(exit, &said, self.schema)
         });
+        // Before anybody hears of the end: whoever collects the worker's changes
+        // must not find our files among them.
+        if let Some(setup) = self.agy_setup.take()
+            && let Err(e) = setup.restore()
+            && matches!(end, WorkerEnd::Done { .. })
+        {
+            let product = self.reader.cli().product();
+            end = WorkerEnd::Failed {
+                reason: format!("{product}: could not take Swarmyard's files out again: {e}"),
+            };
+        }
         let end = without_token(end, &self.token);
         *self.shared.end() = Some(end);
     }
@@ -962,6 +985,7 @@ fn without_token(end: WorkerEnd, token: &str) -> WorkerEnd {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::agy::AGY_HOOKS;
     use crate::runner::opencode::LocalApp;
     use crate::runner::opencode::tests::ModelServer;
     use crate::runner::test_support::ProcessGuard;
@@ -1055,8 +1079,6 @@ receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"
         }
 
         fn run(&self, spec: WorkerSpec) -> WorkerEnd {
-            // A swarm gives each worker a new copy, without the setup agy got before.
-            let _ = fs::remove_dir_all(spec.dir.join(".agents"));
             let mut worker = self.workers.start(spec).unwrap();
             let end = worker.wait(SOON).expect("ends soon");
             assert_eq!(worker.wait(Duration::ZERO).as_ref(), Some(&end));
@@ -2096,7 +2118,8 @@ echo '{"type":"turn.completed"}'"#,
 
         s.fake(
             Cli::Agy,
-            r#"echo '{"event":"init","init":{"permission_mode":"always-proceed"}}'
+            r#"cp .agents/hooks.json "$D/hooks.json"
+echo '{"event":"init","init":{"permission_mode":"always-proceed"}}'
 printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","structured_output":{"n":1}}}\n' "$SWARMYARD_TOKEN""#,
         );
         let end = s.run(WorkerSpec {
@@ -2113,24 +2136,39 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","structur
         );
         let args = s.args();
         assert!(!s.read("args").contains(TOKEN));
-        assert!(!args.iter().any(|a| a == "--sandbox") && args.iter().any(|a| a == "--no-server"));
+        assert!(args.iter().any(|a| a == "--no-server"));
+        for flag in ["--sandbox", "--mode"] {
+            let given = |a: &String| a.split('=').next() == Some(flag);
+            assert!(!args.iter().any(given), "{flag}");
+        }
         assert_eq!(values(&args, "--print-timeout"), ["90s"]);
         let settings: Value = serde_json::from_str(values(&args, "--settings")[0]).unwrap();
-        for mine in ["allowNonWorkspaceAccess", "toolPermission", "agentMode"] {
-            assert!(settings.get(mine).is_none(), "{mine}");
-        }
+        assert_eq!(settings["allowNonWorkspaceAccess"], false);
+        assert_eq!(settings["enableTerminalSandbox"], true);
+        assert_eq!(settings["toolPermission"], "proceed-in-sandbox");
+        // In agy's own `auto` mode the lines above keep nothing inside.
+        assert_eq!(settings["agentMode"], "accept-edits");
         let list = |name: &str| settings["permissions"][name].as_array().unwrap().clone();
         let (allow, deny) = (list("allow"), list("deny"));
-        for rule in ["command(ls)", "mcp(mail/*)", "mcp(swarmyard/join)"] {
+        for rule in ["mcp(mail/*)", "mcp(swarmyard/join)"] {
             assert!(allow.contains(&json!(rule)), "{rule}");
         }
+        assert!(
+            !allow.contains(&json!("command(ls)")),
+            "it would leave the sandbox"
+        );
+        // Started in a part of the project, it may still read all of it.
+        let top = s.path("work").display().to_string();
+        assert_eq!(values(&args, "--add-dir"), [top.as_str()]);
+        assert!(allow.contains(&json!(format!("read_file({top})"))));
         for rule in ["command(rm)", "mcp(swarmyard/run_close)"] {
             assert!(deny.contains(&json!(rule)), "{rule}");
         }
         for tool in AGENT_TOOL_NAMES {
             assert!(deny.contains(&json!(format!("mcp(swarmyard/{tool})"))));
         }
-        let hooks: Value = serde_json::from_str(&s.read("work/app/.agents/hooks.json")).unwrap();
+        let hooks: Value = serde_json::from_str(&s.read("hooks.json")).unwrap();
+        assert!(!s.path("work/app/.agents").exists() && !s.path("work/.agents").exists());
         let refused = hooks["swarmyard-no-agents"]["PreToolUse"][0]["matcher"].clone();
         let refused = regex::Regex::new(refused.as_str().unwrap()).unwrap();
         for (tool, want) in [
@@ -2167,6 +2205,56 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"","denied_actio
         let done = r#"{"event":"result","result":{"status":"SUCCESS","response":"x"}}"#;
         s.fake(Cli::Agy, &format!("echo '{done}'"));
         assert!(failed(s.run(s.spec(Cli::Agy))).contains("did not say"));
+    }
+
+    #[test]
+    fn our_files_are_gone_when_an_agy_worker_ends_or_it_has_failed() {
+        const DONE: &str = r#"echo '{"event":"init","init":{}}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":"x"}}'"#;
+        let mut guard = ProcessGuard::acquire();
+        let s = Scene::new();
+        guard.set_env("HOME", s.path("home"));
+        let own = "{ \"mine\":\n1 }";
+        let hooks = s.path("work").join(AGY_HOOKS);
+        fs::create_dir(s.path("work/.agents")).unwrap();
+        fs::write(&hooks, own).unwrap();
+        let left = || {
+            let files = fs::read_dir(s.path("work/.agents")).unwrap();
+            (files.count(), fs::read_to_string(&hooks).unwrap())
+        };
+
+        s.fake(Cli::Agy, DONE);
+        let end = s.run(s.spec(Cli::Agy));
+        assert!(matches!(end, WorkerEnd::Done { .. }), "{end:?}");
+        assert_eq!(left(), (1, own.into()));
+        // A formatter that went over our files costs no work.
+        let touched = format!("echo x >> .agents/plugins/swarmyard/plugin.json\n{DONE}");
+        s.fake(Cli::Agy, &touched);
+        let end = s.run(s.spec(Cli::Agy));
+        assert!(matches!(end, WorkerEnd::Done { .. }), "{end:?}");
+        assert_eq!(left(), (1, own.into()));
+        // A worker that failed keeps its own reason.
+        s.fake(Cli::Agy, "echo boom >&2; exit 3");
+        assert!(failed(s.run(s.spec(Cli::Agy))).contains("boom"));
+        assert_eq!(left(), (1, own.into()));
+        s.fake(
+            Cli::Agy,
+            "echo broken > .agents/hooks.json; echo boom >&2; exit 3",
+        );
+        assert!(failed(s.run(s.spec(Cli::Agy))).contains("boom"));
+
+        for (change, why) in [
+            ("echo broken > .agents/hooks.json", "parse"),
+            ("ln -sf ../README.md .agents/hooks.json", "is a link"),
+        ] {
+            fs::remove_dir_all(s.path("work/.agents")).unwrap();
+            s.fake(Cli::Agy, &format!("{change}\n{DONE}"));
+            let reason = failed(s.run(s.spec(Cli::Agy)));
+            assert!(
+                reason.starts_with("Antigravity: could not take") && reason.contains(why),
+                "{reason}"
+            );
+        }
     }
 
     /// People read these, so they name products and not programs.
@@ -2343,7 +2431,6 @@ echo "fatal: no $SWARMYARD_TOKEN" >&2; exit 7"#,
         s.fake(Cli::Agy, "echo started > \"$D/started\"");
         s.fake(Cli::Grok, "echo started > \"$D/started\"");
         let claude = || s.spec(Cli::Claude);
-        let agy = || s.spec(Cli::Agy);
         for spec in [
             WorkerSpec {
                 cli_model_id: "--x".into(),
@@ -2367,11 +2454,7 @@ echo "fatal: no $SWARMYARD_TOKEN" >&2; exit 7"#,
             },
             WorkerSpec {
                 cli_model_id: "opus".into(),
-                ..agy()
-            },
-            WorkerSpec {
-                access: Access::Edit,
-                ..agy()
+                ..s.spec(Cli::Agy)
             },
             WorkerSpec {
                 effort: "max".into(),

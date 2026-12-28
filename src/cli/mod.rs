@@ -8,6 +8,7 @@ pub mod guard;
 pub mod hook;
 pub mod install;
 pub mod prompt;
+pub mod provider;
 pub mod redeem;
 pub mod serve;
 pub mod status;
@@ -534,6 +535,11 @@ const COMMANDS: &[CommandDef] = &[
         name: "redeem",
         summary: "redeem a free quota reset: redeem codex [--credit ID]",
         run: redeem::run,
+    },
+    CommandDef {
+        name: "provider",
+        summary: "add a provider to the settings: provider add <name>",
+        run: provider::run,
     },
     CommandDef {
         name: "config",

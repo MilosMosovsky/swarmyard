@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime};
 use swarmyard::cli::status;
 use swarmyard::forecast::Forecast;
 use swarmyard::modes::Active;
-use swarmyard::outlook::{Together, together};
+use swarmyard::outlook::{Together, all_of};
 use swarmyard::server::StatusResult;
 use swarmyard::swarm::{SwarmState, SwarmView};
 use swarmyard::trigger::KeywordsView;
@@ -65,7 +65,7 @@ pub struct Snapshot {
     pub forecasts: Vec<Forecast>,
     /// How each quota stands: the colours and words of the popup.
     pub verdicts: Vec<summary::Verdict>,
-    /// Whether all providers together last; `None` when that cannot be told.
+    /// Whether the plans last, also a single one; `None` when that cannot be told.
     pub together: Option<Together>,
     pub config: ConfigView,
     pub tools: Vec<crate::provider_offer::Found>,
@@ -225,9 +225,7 @@ impl Tray {
             Ok(list) => (list.clone(), None),
             Err(err) => (Vec::new(), Some(err.clone())),
         };
-        let together = status
-            .as_ref()
-            .and_then(|s| together(s, &self.reading.forecasts));
+        let together = together_of(status.as_ref(), &self.reading.forecasts);
         let verdicts = (status.as_ref())
             .map(|s| summary::verdicts(s, &self.reading.forecasts, self.reading.config.theme))
             .unwrap_or_default();
@@ -333,6 +331,11 @@ impl Tray {
         self.send_card(app);
         Ok(())
     }
+}
+
+/// A single plan counts too: Burn offers to last until its reset.
+fn together_of(status: Option<&StatusResult>, forecasts: &[Forecast]) -> Option<Together> {
+    all_of(status?, forecasts)
 }
 
 /// Puts the icons and the words of `view` on the tray item.
@@ -705,7 +708,65 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileStamp, ReadOrder};
+    use super::{FileStamp, ReadOrder, together_of};
+    use swarmyard::forecast::{Basis, Forecast};
+    use swarmyard::provider::QUOTA_WEEKLY;
+    use swarmyard::server::{AccountStatus, ProviderStatus, QuotaStatus, StatusResult};
+
+    #[test]
+    fn a_single_plan_has_its_next_reset() {
+        let now: jiff::Timestamp = "2026-12-19T10:00:00Z".parse().unwrap();
+        let resets_at = now + jiff::SignedDuration::from_hours(30);
+        let status = StatusResult {
+            now,
+            prioritized: None,
+            priority_state: None,
+            providers: vec![ProviderStatus {
+                monitor_only: false,
+                provider: "claude".into(),
+                state: "fresh".into(),
+                reason: String::new(),
+                reading_taken_at: Some(now),
+                quotas: vec![QuotaStatus {
+                    monthly: false,
+                    quota: QUOTA_WEEKLY.into(),
+                    target_pct: 100.0,
+                    ahead: Some(0.0),
+                    speed: None,
+                    pending_pct: 0.0,
+                    depleted: false,
+                    free_at: None,
+                    stopped_until: None,
+                    accounts: vec![AccountStatus {
+                        account: String::new(),
+                        used_pct: 40.0,
+                        line_pct: 50.0,
+                        ahead: -10.0,
+                        resets_at,
+                        stale: false,
+                        inactive: false,
+                    }],
+                }],
+                credits: vec![],
+                available_credits: 0,
+            }],
+            reset_advice: vec![],
+        };
+        let forecast = Forecast {
+            provider: "claude".into(),
+            quota: QUOTA_WEEKLY.into(),
+            account: String::new(),
+            basis: Basis::Last24h,
+            pct_per_day: 8.0,
+            hits_limit_at: None,
+            projected_pct_at_reset: 50.0,
+            recent: vec![],
+        };
+        let together = together_of(Some(&status), &[forecast]).unwrap();
+        assert_eq!(together.next_reset, resets_at);
+        assert_eq!(together.providers.len(), 1);
+        assert_eq!(together_of(None, &[]), None);
+    }
 
     #[test]
     fn late_refresh_and_star_reads_cannot_replace_the_latest_choice() {
