@@ -3426,9 +3426,10 @@ fn plan_added_pins(cfg: &Config, more: &Config, provider: &str) -> Vec<Plan> {
                 continue;
             };
             // A main provider that the list leaves out stands in when the others are
-            // not in use. A backup in the list would get the work before it.
+            // not in use. A backup in the list would get the work before it, also when
+            // that provider is switched on again later.
             let left_out = (cfg.providers.keys())
-                .filter(|p| providers::is_main(p) && cfg.enabled(p))
+                .filter(|p| providers::is_main(p))
                 .any(|p| !current.iter().any(|e| of(e) == p));
             if left_out {
                 continue;

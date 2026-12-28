@@ -13,6 +13,7 @@ use crate::store::{StoreError, Tx};
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -75,7 +76,8 @@ pub struct Prepared {
 #[derive(Debug, Clone)]
 pub struct AdvisorPlan {
     job: Prepared,
-    fallback_cell: Option<Cell>,
+    /// Models of the caller's own company, the best level first.
+    fallbacks: VecDeque<Cell>,
     same_company: bool,
 }
 
@@ -89,7 +91,7 @@ impl std::ops::Deref for AdvisorPlan {
 
 impl AdvisorPlan {
     pub(crate) fn use_fallback(&mut self) -> bool {
-        let Some(cell) = self.fallback_cell.take() else {
+        let Some(cell) = self.fallbacks.pop_front() else {
             return false;
         };
         self.job.cell = cell;
@@ -240,7 +242,7 @@ pub(crate) async fn prepare_with(
         ));
     }
 
-    let (mut cell, mut fallback_cell) = candidates(cfg, &model, &origin, &req.difficulty, ops)?;
+    let (mut cell, mut fallbacks) = candidates(cfg, &model, &origin, &req.difficulty, ops)?;
     hub.can_advise(agent.as_ref())?;
     let evidence = evidence::snapshot(&root, &identity, &cwd, &req.paths)?;
 
@@ -251,16 +253,16 @@ pub(crate) async fn prepare_with(
     };
     if let Some(check) = codex_available
         && std::iter::once(&cell)
-            .chain(&fallback_cell)
+            .chain(&fallbacks)
             .flat_map(|c| &c.entries)
             .any(is_codex)
         && !check().await
     {
         cell.entries.retain(|e| !is_codex(e));
-        if let Some(fallback) = &mut fallback_cell {
+        for fallback in &mut fallbacks {
             fallback.entries.retain(|e| !is_codex(e));
         }
-        fallback_cell = fallback_cell.filter(|c| !c.entries.is_empty());
+        fallbacks.retain(|c| !c.entries.is_empty());
     }
 
     let job = Prepared {
@@ -277,7 +279,7 @@ pub(crate) async fn prepare_with(
     };
     let mut plan = AdvisorPlan {
         job,
-        fallback_cell,
+        fallbacks,
         same_company: false,
     };
     if plan.cell.entries.is_empty() && !plan.use_fallback() {
@@ -292,7 +294,7 @@ fn candidates(
     origin: &str,
     difficulty: &str,
     ops: &dyn AdvisorConfigOps,
-) -> Result<(Cell, Option<Cell>), AdvisorError> {
+) -> Result<(Cell, VecDeque<Cell>), AdvisorError> {
     if !DIFFICULTIES.contains(&difficulty) {
         return Err(AdvisorError::InvalidRequest(format!(
             "unknown difficulty {difficulty:?}"
@@ -366,12 +368,14 @@ fn candidates(
             fallback.push(e);
         }
     }
-    if allow_fallback && fallback.is_empty() && cfg.advisor.automatic {
-        fallback = lower_level_advisors(cfg, difficulty, ops, |id, m| {
-            eligible(id, m) && same_company(m)
+    // The last resort may be at its limit, so a lower level comes after it.
+    let mut lower = Vec::new();
+    if allow_fallback && cfg.advisor.automatic {
+        lower = lower_level_advisors(cfg, difficulty, ops, |id, m| {
+            eligible(id, m) && same_company(m) && !fallback.iter().any(|e| e.model == *id)
         });
     }
-    if cell.entries.is_empty() && fallback.is_empty() {
+    if cell.entries.is_empty() && fallback.is_empty() && lower.is_empty() {
         let another_enabled_model_exists = cfg.models.iter().any(|(id, m)| {
             eligible(id, m)
                 && (cfg.advisor.who == AdvisorWho::AnyOtherModel
@@ -386,13 +390,16 @@ fn candidates(
             },
         );
     }
-    let fallback_cell = (!fallback.is_empty()).then(|| Cell {
-        key: format!("advise/same-company/{caller_id}/{difficulty}"),
-        source: Default::default(),
-        stand_in: false,
-        entries: fallback,
-    });
-    Ok((cell, fallback_cell))
+    let fallbacks = [fallback, lower]
+        .into_iter()
+        .filter(|entries| !entries.is_empty())
+        .map(|entries| Cell {
+            key: format!("advise/same-company/{caller_id}/{difficulty}"),
+            source: Default::default(),
+            stand_in: false,
+            entries,
+        });
+    Ok((cell, fallbacks.collect()))
 }
 
 fn lower_level_advisors(
@@ -432,9 +439,9 @@ pub(crate) fn candidate_cell_with(
     difficulty: &str,
     ops: &dyn AdvisorConfigOps,
 ) -> Result<Cell, AdvisorError> {
-    let (primary, fallback) = candidates(cfg, model, origin, difficulty, ops)?;
+    let (primary, mut fallbacks) = candidates(cfg, model, origin, difficulty, ops)?;
     if primary.entries.is_empty() {
-        fallback.ok_or(AdvisorError::NoAdvisor)
+        fallbacks.pop_front().ok_or(AdvisorError::NoAdvisor)
     } else {
         Ok(primary)
     }
@@ -606,6 +613,17 @@ kinds:
         let mut cfg = only("codex", "");
         cfg.levels.remove("standard");
         assert_eq!(cell_of(&cfg, "astra", "low").unwrap(), ["luna"]);
+    }
+
+    #[test]
+    fn a_lower_level_stands_behind_the_last_resort() {
+        let cfg = only("claude", "");
+        let (none, routes) = candidates(&cfg, "opus", "", "ultrahard", &RealConfigOps).unwrap();
+        assert!(none.entries.is_empty());
+        let models: Vec<Vec<&str>> = (routes.iter())
+            .map(|c| c.entries.iter().map(|e| e.model.as_str()).collect())
+            .collect();
+        assert_eq!(models, [["fable"], ["sonnet"]]);
     }
 
     #[test]

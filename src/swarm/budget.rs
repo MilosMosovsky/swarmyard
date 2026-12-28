@@ -168,6 +168,44 @@ impl Budget<'_> {
         }
     }
 
+    /// The providers that can do a step, now or later.
+    fn able(&self, step: &PlanStepSpec) -> BTreeSet<String> {
+        let cfg = self.input.config;
+        let Ok(cell) = step.cell(cfg) else {
+            return BTreeSet::new();
+        };
+        (cell.entries.iter())
+            .map(|e| &cfg.models[&e.model].provider)
+            .filter(|p| {
+                let standing = self.standing_in(step, p, &cell);
+                matches!(standing, Standing::Free | Standing::Later(..))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Why the steps together need more than the swarm's share of the one provider
+    /// that can do them. Lists, rounds and second tries only add to it.
+    pub fn too_much(&self, steps: &[PlanStepSpec]) -> Option<String> {
+        let mut needed: BTreeMap<String, f64> = BTreeMap::new();
+        for step in steps {
+            let mut able = self.able(step).into_iter();
+            if let (Some(only), None) = (able.next(), able.next())
+                && !crate::providers::is_local(&only)
+            {
+                *needed.entry(only).or_default() +=
+                    step.fixed_size() as f64 * estimate(self.input.config, step);
+            }
+        }
+        let share = self.limits.weekly_share;
+        let (provider, needed) = needed.into_iter().find(|(_, n)| *n > share + 1e-9)?;
+        Some(format!(
+            "only {} can do these steps. They need about {needed:.1}% of its week, and a swarm may \
+             use {share}%. Use fewer or easier steps",
+            product_name(&provider)
+        ))
+    }
+
     pub fn standing(&self, step: &PlanStepSpec, provider: &str) -> Standing {
         match step.cell(self.input.config) {
             Ok(cell) => self.standing_in(step, provider, &cell),
@@ -192,6 +230,9 @@ impl Budget<'_> {
             && !crate::providers::is_main(provider)
             && let Some(r) = self.input.readings.get(provider)
         {
+            if let Some(why) = crate::provider::grok::cannot_run(r) {
+                return Standing::Unread(why.into());
+            }
             if r.status == ReadingStatus::Unavailable {
                 return Standing::Unread(r.err.clone());
             }

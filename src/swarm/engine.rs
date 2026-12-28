@@ -154,6 +154,37 @@ fn keep_awake() {
         .spawn();
 }
 
+/// Asks the providers that `wanted` names, unless the shared reading will do.
+pub(super) fn ask_usage(
+    deps: &SwarmDeps,
+    cfg: &Config,
+    need: Need,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<(), SwarmError> {
+    let names: Vec<String> = (cfg.providers.keys())
+        .filter(|p| !is_local(p) && cfg.enabled(p) && deps.readers.contains_key(*p) && wanted(p))
+        .cloned()
+        .collect();
+    let mine = usage_turn::take(&deps.store, &names, need, (deps.now)())?;
+    if mine.is_empty() {
+        return Ok(());
+    }
+    for name in &mine {
+        deps.readers[name].configure(cfg);
+    }
+    // On a thread of its own, because the caller may already be inside a runtime.
+    let read = std::thread::scope(|s| {
+        s.spawn(|| read_all_concurrent(&mine, &deps.readers, &mut Vec::new()))
+            .join()
+    });
+    for reading in read.ok().and_then(Result::ok).unwrap_or_default() {
+        deps.store.save_reading(&reading)?;
+        let limited = deps.readers[&reading.provider].limited();
+        usage_turn::finish(&deps.store, &reading, limited, (deps.now)())?;
+    }
+    Ok(())
+}
+
 impl<'a> Engine<'a> {
     fn new(held: &'a Held<'a>) -> Result<Self, SwarmError> {
         let deps = held.deps;
@@ -360,26 +391,7 @@ impl<'a> Engine<'a> {
 
     /// Asks the providers that `wanted` names, unless the shared reading will do.
     fn read_usage(&mut self, need: Need, wanted: impl Fn(&str) -> bool) -> Result<(), SwarmError> {
-        let names: Vec<String> = (self.cfg.providers.keys())
-            .filter(|p| {
-                !is_local(p)
-                    && self.cfg.enabled(p)
-                    && self.deps.readers.contains_key(*p)
-                    && wanted(p)
-            })
-            .cloned()
-            .collect();
-        let store = &self.deps.store;
-        let mine = usage_turn::take(store, &names, need, (self.deps.now)())?;
-        for name in &mine {
-            self.deps.readers[name].configure(&self.cfg);
-        }
-        let read = read_all_concurrent(&mine, &self.deps.readers, &mut Vec::new());
-        for reading in read.unwrap_or_default() {
-            store.save_reading(&reading)?;
-            let limited = self.deps.readers[&reading.provider].limited();
-            usage_turn::finish(store, &reading, limited, (self.deps.now)())?;
-        }
+        ask_usage(self.deps, &self.cfg, need, wanted)?;
         let readings = self.deps.store.view(|tx| tx.latest_readings())?;
         if note_first_use(&mut self.usage, &readings) {
             let usage = &self.usage;

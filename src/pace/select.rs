@@ -499,6 +499,15 @@ fn pick(
     for e in &cell.entries {
         let st = eval_model(as_state, cfg, &e.model);
         let provider = &cfg.models[&e.model].provider;
+        if provider == crate::provider::GROK
+            && let Some(why) = readings.get(provider).and_then(grok::cannot_run)
+        {
+            let why = format!("{why}. Then run `{} collect`", crate::APP_NAME);
+            if noted.insert(why.clone()) {
+                notes.push(why);
+            }
+            continue;
+        }
         let unread = (cell.source != CellSource::Named || cfg.local_model(&e.model))
             .then(|| unread_backup_in(as_state, provider, &st))
             .flatten();
@@ -2180,6 +2189,38 @@ kinds: {review: frontier}
     }
 
     #[test]
+    fn a_name_does_not_help_an_account_that_cannot_run() {
+        let cfg = with_grok();
+        let named = |err: &str| {
+            let mut input = use_of(&cfg, 10.0, None);
+            let reading = Reading {
+                status: ReadingStatus::Failed,
+                err: err.into(),
+                ..ok_reading("grok", vec![])
+            };
+            input.readings.insert("grok".into(), reading);
+            let step = steps("implementation", "medium", 1);
+            let cell = cfg
+                .provider_cell("implementation", "medium", "grok")
+                .unwrap();
+            plan_cells(&input, &step, &[cell])
+        };
+        let out =
+            named("Grok is not signed in. Sign in to a personal plan in the Grok CLI to see usage");
+        let said = out.unwrap_err().to_string();
+        assert!(
+            said.contains("not signed in") && said.contains("collect"),
+            "{said}"
+        );
+        for only_failed in [
+            "grok did not answer in time",
+            "Grok is managed by your team. Its quota cannot be read",
+        ] {
+            assert_eq!(named(only_failed).unwrap().assignments[0].model, GROK);
+        }
+    }
+
+    #[test]
     fn a_backup_alone_runs_unread_only_while_it_may_be_signed_in() {
         let cfg = with_grok();
         let main = ["claude", "codex", "antigravity"].map(String::from);
@@ -2219,7 +2260,7 @@ kinds: {review: frontier}
         for reading in [signed_out, old] {
             let err = run(Some(reading)).unwrap_err();
             assert!(matches!(err, PaceError::NoneLeft { .. }), "{err}");
-            assert!(err.to_string().contains("by name"), "{err}");
+            assert!(err.to_string().contains("not signed in"), "{err}");
         }
         let api_key = Reading {
             status: ReadingStatus::Unavailable,

@@ -37,6 +37,7 @@ use crate::pace;
 use crate::provider::ProviderReader;
 use crate::runner::worker::{ProcessId, Workers};
 use crate::store::{Store, StoreError};
+use crate::usage_turn;
 use hold::{Held, UNATTENDED};
 use jiff::{SignedDuration, Timestamp};
 use plan::Plan;
@@ -144,6 +145,61 @@ impl SwarmDeps {
     }
 }
 
+/// What the stored readings say about a plan before it starts.
+struct FirstLook {
+    readings: std::collections::BTreeMap<String, crate::provider::Reading>,
+    refused: Option<String>,
+    waiting: bool,
+    any_fresh: bool,
+}
+
+fn first_look(
+    deps: &SwarmDeps,
+    cfg: &Config,
+    plan: &Plan,
+    limits: SwarmLimits,
+    now: Timestamp,
+) -> Result<FirstLook, SwarmError> {
+    let input = pace::Input {
+        config: cfg,
+        now,
+        readings: deps.store.view(|tx| tx.latest_readings())?,
+        pending: Vec::new(),
+        cursors: HashMap::new(),
+        prefer: Vec::new(),
+        exclude: Default::default(),
+    };
+    let state = pace::assess(&input);
+    let budget = budget::Budget {
+        input: &input,
+        state: &state,
+        limits,
+        usage: &budget::Usage::new(),
+        spent: &Default::default(),
+        others: &Default::default(),
+    };
+    let mut waiting = false;
+    let mut refused = None;
+    for step in plan.steps() {
+        match budget.options(step) {
+            budget::Options::Never(why) => {
+                refused = Some(format!("step {:?} cannot run: {why}", step.id));
+                break;
+            }
+            budget::Options::Wait(_) => waiting = true,
+            budget::Options::Start(_) => {}
+        }
+    }
+    let refused = refused.or_else(|| budget.too_much(plan.steps()));
+    let any_fresh = (state.providers.values()).any(|s| *s == pace::ProviderState::Fresh);
+    Ok(FirstLook {
+        refused,
+        waiting,
+        any_fresh,
+        readings: input.readings,
+    })
+}
+
 /// Checks the plan and, unless it is a dry run, starts it.
 pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Started, SwarmError> {
     let cfg = (deps.config)()?;
@@ -176,43 +232,24 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
     if plan.steps().iter().any(|step| step.may_use_local(&cfg)) {
         crate::provider::local::refresh(&deps.store, &cfg, now)?;
     }
-    let input = pace::Input {
-        config: &cfg,
-        now,
-        readings: deps.store.view(|tx| tx.latest_readings())?,
-        pending: Vec::new(),
-        cursors: HashMap::new(),
-        prefer: Vec::new(),
-        exclude: Default::default(),
-    };
-    let state = pace::assess(&input);
-    let budget = budget::Budget {
-        input: &input,
-        state: &state,
-        limits,
-        usage: &budget::Usage::new(),
-        spent: &Default::default(),
-        others: &Default::default(),
-    };
-    let mut waiting = false;
-    for step in plan.steps() {
-        match budget.options(step) {
-            budget::Options::Never(why) => {
-                return Err(SwarmError::Invalid(format!(
-                    "step {:?} cannot run: {why}",
-                    step.id
-                )));
-            }
-            budget::Options::Wait(_) => waiting = true,
-            budget::Options::Start(_) => {}
-        }
+    let mut first = first_look(deps, &cfg, &plan, limits, now)?;
+    if first.refused.is_some() {
+        // A backup's old failure may be over, and nobody else reads its usage again.
+        let readings = &first.readings;
+        engine::ask_usage(deps, &cfg, usage_turn::Need::Collect, |p| {
+            !crate::providers::is_main(p)
+                && readings
+                    .get(p)
+                    .is_some_and(|r| !crate::provider::grok::signed_in(r))
+        })?;
+        first = first_look(deps, &cfg, &plan, limits, now)?;
     }
-    if waiting
+    if let Some(why) = first.refused {
+        return Err(SwarmError::Invalid(why));
+    }
+    if first.waiting
         && !request.one_shot
-        && !state
-            .providers
-            .values()
-            .any(|s| *s == pace::ProviderState::Fresh)
+        && !first.any_fresh
         && !plan.steps().iter().any(|step| step.may_use_local(&cfg))
     {
         let warning = "no provider has a fresh usage reading; the swarm waits until one has";
@@ -235,7 +272,7 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
 
     revive(deps);
     let mut usage = budget::Usage::new();
-    budget::note_first_use(&mut usage, &input.readings);
+    budget::note_first_use(&mut usage, &first.readings);
     let Some((held, token)) = deps.store.write_tx(|tx| {
         // Two callers may have checked at the same time.
         if let Some(same) = running(tx)? {

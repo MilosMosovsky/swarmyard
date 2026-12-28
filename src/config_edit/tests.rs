@@ -2136,6 +2136,12 @@ fn an_added_backup_does_not_take_the_place_of_a_main_provider() {
     assert!(cell.stand_in && ["neon", "helium"].contains(&&*best.model));
     let cell = gone(&["claude", "codex", "antigravity"]);
     assert!(cell.stand_in && cell.entries.iter().all(|e| e.model == "grok-4-7"));
+
+    // One that is switched off when Grok is added may come back.
+    let mut off = Config::from_yaml(saved, "saved").unwrap();
+    off.providers.get_mut("antigravity").unwrap().enabled = Some(false);
+    let more = crate::providers::test_support::added(saved, "grok");
+    assert!(super::plan_added_pins(&off, &more, "grok").is_empty());
 }
 
 #[test]

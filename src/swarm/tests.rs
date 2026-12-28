@@ -1243,6 +1243,61 @@ fn a_saved_swarm_starts_again_in_another_project_without_what_was_for_one_start(
 }
 
 #[test]
+fn an_old_failure_of_the_only_backup_is_checked_again_before_a_refusal() {
+    let mut env = TestEnv::new(|_, _| panic!("should not start"));
+    let mut cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+    for (name, provider) in &mut cfg.providers {
+        provider.enabled = Some(name == "grok");
+    }
+    *env.config.lock().unwrap() = cfg;
+    let failed = Reading {
+        err: "grok did not answer in time".into(),
+        ..no_reading("grok", t0(), ReadingStatus::Failed)
+    };
+    env.store.save_reading(&failed).unwrap();
+    let now = env.later(SignedDuration::from_hours(48));
+    let grok = Arc::new(Mutex::new(failed));
+    env.readings.insert("grok".into(), Arc::clone(&grok));
+    let try_it = || {
+        let mut request = env.request(vec![step("look")]);
+        request.dry_run = true;
+        start(&env.deps(), request, Starter::default())
+    };
+    // Still failing: refused, and not asked again at once.
+    let err = try_it().unwrap_err().to_string();
+    assert!(err.contains("signed in"), "{err}");
+    *grok.lock().unwrap() = single_provider::usage("grok");
+    grok.lock().unwrap().taken_at = now;
+    assert!(try_it().is_err());
+    env.later(SignedDuration::from_mins(1));
+    try_it().unwrap();
+}
+
+#[test]
+fn a_plan_too_big_for_its_only_provider_is_refused_before_it_starts() {
+    let env = TestEnv::new(|_, _| panic!("should not start"));
+    let try_it = |count: usize| {
+        let steps = (0..count).map(|i| PlanStepSpec {
+            difficulty: "ultrahard".into(),
+            ..step(&format!("s{i}"))
+        });
+        let mut request = env.request(steps.collect());
+        request.dry_run = true;
+        start(&env.deps(), request, Starter::default())
+    };
+    // Two providers may share the work.
+    try_it(7).unwrap();
+    let mut cfg = env.config.lock().unwrap();
+    for (name, provider) in &mut cfg.providers {
+        provider.enabled = Some(name == "codex");
+    }
+    drop(cfg);
+    try_it(6).unwrap();
+    let err = try_it(7).unwrap_err().to_string();
+    assert!(err.contains("only Codex can do these steps"), "{err}");
+}
+
+#[test]
 fn an_impossible_step_leaves_no_run_or_copy_of_the_project() {
     let env = TestEnv::new(|_, _| panic!("should not start"));
     let deps = env.deps();
