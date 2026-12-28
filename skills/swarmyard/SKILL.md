@@ -1,6 +1,6 @@
 ---
 name: swarmyard
-description: Hand one simple question or job to another model (agent_run), join a Swarmyard run, exchange mailbox messages, request a second opinion, or change Swarmyard's routing settings, advisor settings and usage records when the user asks (for example use a model for a task, keep part of a quota, stop using a provider, switch the advisor off, show what was used).
+description: Hand one simple question or job to another model (agent_run), start the steps of a plan yourself (plan, swarmyard exec), join a Swarmyard run, exchange mailbox messages, request a second opinion, or change Swarmyard's routing settings, advisor settings and usage records when the user asks (for example use a model for a task, keep part of a quota, stop using a provider, switch the advisor off, show what was used).
 ---
 
 # Swarmyard
@@ -9,7 +9,7 @@ description: Hand one simple question or job to another model (agent_run), join 
 
 When a prompt starts with `[swarmyard run=... step=... token=...]`, call the Swarmyard
 `join` tool first with the header's `token`. Use that token for your mailbox
-calls. Keep it private.
+calls. Keep it private. Do your own step and start no other agents.
 
 ## Exchange messages
 
@@ -107,7 +107,7 @@ model's view.
 
 ## Many steps at once
 
-For a large job that several models should work on in parallel, or when the user says "swarm", "ultracode", "parallelize" or "run subagents", use the `swarm` skill and the `swarm_start` tool instead of dispatching by hand. The steps below are for a few steps you run yourself.
+When the user asks for a swarm ("swarm", "zerg it", "ultracode", "megacook", "run subagents"), use the `swarm` skill and the `swarm_start` tool instead of dispatching by hand. For a large job that several models should work on in parallel, offer a swarm in one sentence. The steps below are for a few steps you run yourself.
 
 ## Coordinate a run
 
@@ -126,6 +126,10 @@ For a large job that several models should work on in parallel, or when the user
    ```text
    [swarmyard run=... step=... token=...] First call the swarmyard join tool with this token.
    ```
+
+   Write the rest so that it needs no other context: only the evidence the step needs,
+   and which files it may change. Leave out credentials and private data. Start a
+   review read-only, and give each editing step its own worktree.
 
 3. Run each step with its assigned model, effort, and wrapper. Do not start any
    step with a sandbox-bypass flag.
@@ -151,5 +155,7 @@ For a large job that several models should work on in parallel, or when the user
    outside the terminal sandbox through the normal approval prompt.
 6. Pass a `session_note` in the answer of `plan` on to the user: their session runs
    an older version of a model, and native subagents get that version too.
-7. Call `run_close(coordinator_token)` at the end and report the unread
+7. When a step fails, read why and start it again only when that can change it. Never
+   replace a missing answer by calling a provider directly: say that it is missing.
+8. Call `run_close(coordinator_token)` at the end and report the unread
    counts it returns. A worker can finish before its next tool boundary.

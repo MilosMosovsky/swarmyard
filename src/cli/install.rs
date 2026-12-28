@@ -846,8 +846,11 @@ mod tests {
         let instructions =
             std::fs::read_to_string(home.path().join(".agents/INSTRUCTIONS.md")).unwrap();
         assert!(instructions.starts_with("Existing worker instructions.\n"));
-        assert!(instructions.contains("[swarmyard run=... step=... token=...] First call"));
-        assert!(instructions.contains("swarmyard exec -- codex exec"));
+        assert!(instructions.contains(skills::dispatch_summary()));
+        assert!(
+            !instructions.contains("swarmyard exec"),
+            "the steps are in the skill, not in every session"
+        );
         let trust = std::fs::read_to_string(state.path().join("codex-hook-trust.json")).unwrap();
         assert!(trust.contains("fixture-hash"));
     }
@@ -963,6 +966,11 @@ mod tests {
                     read(&name.replace("/swarmyard/", "/swarm/")),
                     skills::swarm_skill(),
                     "wrong swarm skill beside {name}"
+                );
+                assert!(
+                    read(&name.replace("/swarmyard/", "/review-loops/"))
+                        .starts_with("---\nname: review-loops\n"),
+                    "no review-loops skill beside {name}"
                 );
             }
             let group = |matcher: &str, cli: &str| -> String {

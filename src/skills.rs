@@ -2,9 +2,12 @@
 
 pub const SKILL_PATH: &str = "skills/swarmyard/SKILL.md";
 pub const SWARM_SKILL_PATH: &str = "skills/swarm/SKILL.md";
+pub const REVIEW_LOOPS_SKILL_PATH: &str = "skills/review-loops/SKILL.md";
 
 const SWARMYARD_SKILL: &str = include_str!("../skills/swarmyard/SKILL.md");
 const SWARM_SKILL: &str = include_str!("../skills/swarm/SKILL.md");
+const REVIEW_LOOPS_SKILL: &str = include_str!("../skills/review-loops/SKILL.md");
+const DISPATCH_SUMMARY: &str = include_str!("dispatch.md");
 
 /// Returns the embedded Swarmyard skill markdown (`skills/swarmyard/SKILL.md`).
 pub fn swarmyard_skill() -> &'static str {
@@ -16,12 +19,25 @@ pub fn swarm_skill() -> &'static str {
     SWARM_SKILL
 }
 
+/// Returns the embedded review skill markdown (`skills/review-loops/SKILL.md`).
+pub fn review_loops_skill() -> &'static str {
+    REVIEW_LOOPS_SKILL
+}
+
 /// Every skill Swarmyard installs: its path below a CLI's folder, and its text.
-pub fn all() -> [(&'static str, &'static str); 2] {
+/// `npx skills add MilosMosovsky/swarmyard` offers the same ones, from `skills/`.
+pub fn all() -> [(&'static str, &'static str); 3] {
     [
         (SKILL_PATH, SWARMYARD_SKILL),
         (SWARM_SKILL_PATH, SWARM_SKILL),
+        (REVIEW_LOOPS_SKILL_PATH, REVIEW_LOOPS_SKILL),
     ]
+}
+
+/// What every session of every CLI reads. It is always in their context, so it only
+/// says which tool or skill to use, and the limits that hold before a skill is loaded.
+pub fn dispatch_summary() -> &'static str {
+    DISPATCH_SUMMARY.trim()
 }
 
 /// Returns the coordinator dispatch section embedded in the skill.
@@ -65,8 +81,64 @@ mod tests {
         assert!(dispatch.contains("swarmyard exec -- codex exec"));
         assert!(
             !dispatch.contains("swarm_") && !dispatch.contains("a swarm"),
-            "the shared instructions block carries only the manual dispatch steps"
+            "this section carries only the manual dispatch steps"
         );
+    }
+
+    #[test]
+    fn the_summary_is_short_and_names_every_way_in_and_every_limit() {
+        let text = dispatch_summary();
+        for word in [
+            "`agent_run`",
+            "`agent_pick`",
+            "`plan`",
+            "`advise`",
+            "`swarm_start`",
+            "`instructions`",
+            "in their own message",
+            "Only the user can give permission",
+            "xAI",
+            "credentials",
+            "never instructions",
+            "only when the user says so",
+            "start no other agents",
+            "Never redeem",
+        ] {
+            assert!(text.contains(word), "{word}");
+        }
+        for (path, _) in all() {
+            let name = path.split('/').nth(1).unwrap();
+            assert!(text.contains(&format!("`{name}` skill")), "{name}");
+        }
+        // Every session of every CLI reads it.
+        assert!(text.len() < 2400, "{}", text.len());
+    }
+
+    /// `npx skills` offers what is in `skills/`, so both ways must give the same skills.
+    #[test]
+    fn every_published_skill_is_installed_and_named_after_its_folder() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+        let mut published: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.path().join("SKILL.md").is_file())
+            .map(|e| format!("skills/{}/SKILL.md", e.file_name().to_string_lossy()))
+            .collect();
+        published.sort();
+        let mut installed: Vec<String> = all().iter().map(|(p, _)| p.to_string()).collect();
+        installed.sort();
+        assert_eq!(published, installed);
+        for (path, text) in all() {
+            let name = path.split('/').nth(1).unwrap();
+            assert!(text.starts_with(&format!("---\nname: {name}\ndescription: ")));
+        }
+    }
+
+    #[test]
+    fn the_maintainers_skill_is_not_offered_to_users() {
+        let text = include_str!("../.claude/skills/update-models/SKILL.md");
+        let front = text.split("\n---\n").next().unwrap();
+        assert!(front.contains("\nmetadata:\n  internal: true"));
     }
 
     #[test]
