@@ -19,6 +19,7 @@ use crate::hub::Agent;
 use crate::pace::Assignment;
 use crate::provider::codex::CodexError;
 use regex::Regex;
+use std::collections::BTreeSet;
 use std::fs;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -308,12 +309,14 @@ impl Runner {
     }
 
     /// The arguments the worker's CLI gets, or why it may not start like this.
-    /// Starts and changes nothing.
+    /// `missing` are the providers whose CLI is not on this Mac. Starts and
+    /// changes nothing.
     pub fn check(
         &self,
         agent: &Agent,
         cli: &str,
         args: &[String],
+        missing: &BTreeSet<String>,
     ) -> Result<Vec<String>, RunnerError> {
         let provider = if cli == "agy" { "antigravity" } else { cli };
         let expected_origin = lookup_provider_origin(provider);
@@ -326,17 +329,14 @@ impl Runner {
             ));
         }
 
-        if provider == crate::provider::GROK {
-            let cfg = Config::load_or_builtin(&self.config_path)?;
-            if let Some(why) = cfg.provider_problem(provider) {
-                return Err(RunnerError::Invalid(why));
-            }
+        let cfg = Config::load_or_builtin(&self.config_path)?.with_missing(missing.clone());
+        if let Some(why) = cfg.provider_problem(provider) {
+            return Err(RunnerError::Invalid(why));
         }
         let model = if !agent.cli_model_id().is_empty() {
             agent.cli_model_id().to_string()
         } else {
             // Assignments created before the CLI ID was recorded.
-            let cfg = Config::load(&self.config_path)?;
             let Some(m) = cfg.models.get(agent.model()) else {
                 return Err(RunnerError::Invalid(
                     "worker has no matching model assignment".into(),
@@ -360,7 +360,8 @@ impl Runner {
         cli: &str,
         args: &[String],
     ) -> Result<(), RunnerError> {
-        let mut worker = self.check(agent, cli, args)?;
+        // A CLI that is not here fails at its start.
+        let mut worker = self.check(agent, cli, args, &BTreeSet::new())?;
         match cli {
             "claude" => {
                 worker.push("--allowedTools".into());
@@ -758,6 +759,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let out = SharedBuf::new();
         let diag = SharedBuf::new();
+        // A path that is not the default one has to exist.
+        fs::write(tmp.path().join("routing.yaml"), crate::config::DEFAULT_YAML).expect("settings");
         let r = Runner {
             supervised: false,
             user_mcp: false,
@@ -941,7 +944,9 @@ mod tests {
                 });
                 let agent = worker_agent(1, "1", origin, "m", "m-1");
                 r.run("token", &agent, cli, args).unwrap();
-                let left = fs::read_dir(r.state_dir()).unwrap().count();
+                let left = (fs::read_dir(r.state_dir()).unwrap())
+                    .filter(|e| e.as_ref().unwrap().path() != r.config_path)
+                    .count();
                 assert_eq!(left, 0, "left a file behind");
                 seen.lock().unwrap().clone()
             };
