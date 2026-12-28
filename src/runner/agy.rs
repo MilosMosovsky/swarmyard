@@ -12,7 +12,7 @@ use crate::runner::{CommandSpec, Runner, RunnerError, TempDir, hook_command};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, DirBuilder, MetadataExt, OpenOptions};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Cursor, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -138,13 +138,13 @@ impl Runner {
         let mut keep = false;
         let result = (|| -> Result<(), RunnerError> {
             let home = home_dir()?;
-            let deny = if self.user_mcp {
-                let user = AgyRules::of_user(&home)?;
+            let user = AgyRules::of_user(&home)?;
+            let mut deny = user.deny;
+            if self.user_mcp {
                 allow.extend(user.allow);
-                user.deny
             } else {
-                agy_other_servers(&home, &dir)?
-            };
+                deny.extend(agy_other_servers(&home, &dir)?);
+            }
             let setup = configure_agy(&self.binary, &dir, AGY_AGENT_TOOLS, Some(&dir))
                 .map_err(|e| RunnerError::Invalid(format!("configure agy worktree: {e}")))?;
             let base = tree.text(&["rev-parse", "HEAD"])?;
@@ -277,11 +277,26 @@ impl Checkout {
         })
     }
 
-    fn remove_copies(&self, written: &BTreeMap<String, Vec<u8>>) -> Result<(), RunnerError> {
+    fn remove_copies(
+        &self,
+        written: &BTreeMap<String, Vec<u8>>,
+        original_hooks: Option<&[u8]>,
+    ) -> Result<(), RunnerError> {
         check_dir(&self.top, &self.root)?;
+        // The project may ship one of our files itself, such as the skill. A copy of
+        // that one is the project's.
+        let shipped: BTreeSet<&str> = self.before.values().flatten().map(|s| &**s).collect();
         visit(&self.root, written, |path, source| {
+            if !self.before.contains_key(&path)
+                && (source == Some(AGY_HOOKS)
+                    || path.file_name() == Path::new(AGY_HOOKS).file_name())
+                && self.root.symlink_metadata(&path)?.is_file()
+            {
+                return self.clean_moved_hooks(&path, &written[AGY_HOOKS], original_hooks);
+            }
             let Some(name) = source else { return Ok(()) };
             match self.before.get(&path) {
+                None if shipped.contains(name) => {}
                 None => self.root.remove_file(path)?,
                 // This project may itself ship the same skill.
                 Some(old) if old.as_deref() == Some(name) => {}
@@ -295,6 +310,68 @@ impl Checkout {
             Ok(())
         })
     }
+}
+
+impl Checkout {
+    /// The project's hooks under a new name, with ours still in them. Another file
+    /// that only has the same name is left alone.
+    fn clean_moved_hooks(
+        &self,
+        path: &Path,
+        ours: &[u8],
+        original: Option<&[u8]>,
+    ) -> Result<(), RunnerError> {
+        let current = self.root.read(path)?;
+        let Ok(hooks) = parse_hooks(Some(&current)) else {
+            return Ok(());
+        };
+        let added = parse_hooks(Some(ours))?;
+        let is_added = |name: &str| hooks.get(name).is_some_and(|h| added.get(name) == Some(h));
+        if ![MAILBOX_HOOK, NO_AGENTS_HOOK].into_iter().any(is_added) {
+            return Ok(());
+        }
+        match without_ours(&current, ours, original)? {
+            Hooks::Theirs => {}
+            Hooks::Nothing => self.root.remove_file(path)?,
+            Hooks::Left(data) => {
+                let name = path.to_str().ok_or_else(|| {
+                    RunnerError::Invalid(format!("cannot write {}", path.display()))
+                })?;
+                replace_file(&self.root, name, &data)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What stays of a hooks file when ours are taken out.
+enum Hooks {
+    /// Ours are not in it.
+    Theirs,
+    Nothing,
+    Left(Vec<u8>),
+}
+
+fn without_ours(
+    current: &[u8],
+    ours: &[u8],
+    original: Option<&[u8]>,
+) -> Result<Hooks, RunnerError> {
+    let mut left = original.map(<[u8]>::to_vec);
+    if current != ours {
+        let mut hooks = parse_hooks(Some(current))?;
+        let found = [MAILBOX_HOOK, NO_AGENTS_HOOK].map(|name| hooks.remove(name).is_some());
+        if !found.contains(&true) {
+            return Ok(Hooks::Theirs);
+        }
+        // The same hooks in another form are not a change of the worker.
+        if hooks != parse_hooks(original)? {
+            let mut data = pretty(AGY_HOOKS, &Value::Object(hooks))?;
+            data.push(b'\n');
+            left = Some(data);
+        }
+    }
+    Ok(left.map_or(Hooks::Nothing, Hooks::Left))
 }
 
 /// Never follow links or open special files. Only read files of a matching size.
@@ -443,15 +520,12 @@ impl AgySetup {
             if !is_there(&self.root, name, Kind::File)? {
                 continue;
             }
-            let current = self.root.read(name)?;
             if name == AGY_HOOKS {
-                self.restore_hooks(&current, ours)?;
-            } else if current == *ours {
-                self.root.remove_file(name)?;
+                self.restore_hooks(&self.root.read(name)?, ours)?;
             } else {
-                return Err(RunnerError::Invalid(format!(
-                    "the worker changed {name}, which belongs to Swarmyard"
-                )));
+                // The folder of the plugin was not there before. A formatter may have
+                // touched the file, which is no reason to lose the work.
+                self.root.remove_file(name)?;
             }
         }
         for folder in &self.created_dirs {
@@ -476,29 +550,16 @@ impl AgySetup {
             }
         }
         if let Some(edits) = self.edits {
-            edits.remove_copies(&self.written)?;
+            edits.remove_copies(&self.written, self.original_hooks.as_deref())?;
         }
         Ok(())
     }
 
     fn restore_hooks(&self, current: &[u8], ours: &[u8]) -> Result<(), RunnerError> {
-        let mut restored = self.original_hooks.clone();
-        if current != ours {
-            let mut hooks = parse_hooks(Some(current))?;
-            let found = [MAILBOX_HOOK, NO_AGENTS_HOOK].map(|name| hooks.remove(name).is_some());
-            if !found.contains(&true) {
-                return Ok(());
-            }
-            // The same hooks in another form are not a change of the worker.
-            if hooks != parse_hooks(self.original_hooks.as_deref())? {
-                let mut data = pretty(AGY_HOOKS, &Value::Object(hooks))?;
-                data.push(b'\n');
-                restored = Some(data);
-            }
-        }
-        match restored {
-            Some(data) => replace_file(&self.root, AGY_HOOKS, &data)?,
-            None => self.root.remove_file(AGY_HOOKS)?,
+        match without_ours(current, ours, self.original_hooks.as_deref())? {
+            Hooks::Theirs => {}
+            Hooks::Nothing => self.root.remove_file(AGY_HOOKS)?,
+            Hooks::Left(data) => replace_file(&self.root, AGY_HOOKS, &data)?,
         }
         Ok(())
     }
@@ -785,10 +846,9 @@ mod tests {
     #[test]
     fn what_cannot_be_taken_out_is_an_error() {
         type Change = fn(&Path);
-        let changes: [(Change, &str); 9] = [
+        let changes: [(Change, &str); 8] = [
             (|d| put(d, AGY_HOOKS, "{ \"swarmyard\": "), "parse"),
             (|d| put(d, AGY_HOOKS, "[]"), "expected an object"),
-            (|d| put(d, &skill_path(), "mine now"), "the worker changed"),
             (
                 |d| {
                     fs::remove_file(d.join(AGY_HOOKS)).unwrap();
@@ -858,6 +918,73 @@ mod tests {
         setup.restore().unwrap();
         let left: Vec<String> = all(top.path()).into_keys().collect();
         assert_eq!(left, ["web", "web/README.md"]);
+    }
+
+    /// A worker that edits may move or copy the folder our files are in.
+    #[test]
+    fn a_moved_folder_keeps_what_is_the_projects_and_loses_what_is_ours() {
+        let editing = |dir: &Path| {
+            let binary = Path::new("/opt/bin/swarmyard");
+            configure_agy(binary, dir, AGY_AGENT_TOOLS, Some(dir)).unwrap()
+        };
+        let moved = |dir: &Path| fs::rename(dir.join(".agents"), dir.join("agents")).unwrap();
+        let read = |dir: &Path, name: &str| fs::read_to_string(dir.join(name)).ok();
+        let files = |dir: &Path| -> Vec<String> {
+            let found = all(dir).into_iter().filter(|(_, what)| what != "folder");
+            found.map(|(name, _)| name).collect()
+        };
+
+        // Moved as it is: the project's own bytes come back under the new name.
+        let dir = project(&[(AGY_HOOKS, HOOKS)]);
+        let setup = editing(dir.path());
+        moved(dir.path());
+        setup.restore().unwrap();
+        assert_eq!(files(dir.path()), ["agents/hooks.json"]);
+        assert_eq!(
+            read(dir.path(), "agents/hooks.json").as_deref(),
+            Some(HOOKS)
+        );
+
+        // Moved to another file name, and moved and then edited or reformatted.
+        for (to, extra) in [("agents/other.json", false), ("agents/hooks.json", true)] {
+            let dir = project(&[(AGY_HOOKS, HOOKS)]);
+            let setup = editing(dir.path());
+            if extra {
+                edit_hooks(dir.path(), |h| {
+                    h.insert("new".into(), json!(1));
+                });
+            }
+            moved(dir.path());
+            fs::rename(dir.path().join("agents/hooks.json"), dir.path().join("x")).unwrap();
+            fs::rename(dir.path().join("x"), dir.path().join(to)).unwrap();
+            setup.restore().unwrap();
+            assert_eq!(files(dir.path()), [to]);
+            let left = read(dir.path(), to).unwrap();
+            assert!(!left.contains("swarmyard"), "{left}");
+            assert_eq!(left.contains("\"new\""), extra);
+        }
+
+        // Without hooks of the project nothing is left, also of a copy.
+        let dir = project(&[("README.md", "x")]);
+        let setup = editing(dir.path());
+        moved(dir.path());
+        put(dir.path(), "web/hooks.json", "[\"mine\"]");
+        setup.restore().unwrap();
+        assert_eq!(files(dir.path()), ["README.md", "web/hooks.json"]);
+
+        // The project ships the same skill, and the worker moves it.
+        let dir = project(&[("skills/SKILL.md", skill_content())]);
+        let setup = editing(dir.path());
+        fs::rename(dir.path().join("skills"), dir.path().join("kit")).unwrap();
+        setup.restore().unwrap();
+        assert_eq!(files(dir.path()), ["kit/SKILL.md"]);
+
+        // A formatter went over our files.
+        let dir = project(&[("README.md", "x")]);
+        let setup = editing(dir.path());
+        put(dir.path(), &format!("{AGY_PLUGIN}/plugin.json"), "{}\n");
+        setup.restore().unwrap();
+        assert_eq!(files(dir.path()), ["README.md"]);
     }
 
     #[test]

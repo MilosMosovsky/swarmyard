@@ -16,8 +16,10 @@
 - **A provider that does not start costs a step no try.** Another one takes the step.
 - **`swarmyard exec` refuses a provider that is missing or switched off,** not only Grok.
 - **The app speaks of one plan when you have one,** and Burn can last until its reset.
-- Menu bar icons are white, or black on a light bar, until a provider is ahead of pace or at its limit. They stand in the order of the Usage list.
-- A small lead on the first day after a reset is no longer a warning.
+
+### Security
+
+- **Antigravity workers stay inside their folder.** agy's own `auto` mode let them add files elsewhere and edit other repositories without asking, also when they were only meant to read. A command you always allow in agy also ran outside its sandbox. Workers now get neither.
 
 ## 0.7.0
 

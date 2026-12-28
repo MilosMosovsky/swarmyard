@@ -346,7 +346,7 @@ fn number(flags: &HashMap<&str, String>, name: &str) -> Option<Result<f64, Strin
     )
 }
 
-fn var_of_worker(var: &dyn Fn(&str) -> Option<OsString>) -> Option<&'static str> {
+pub(crate) fn var_of_worker(var: &dyn Fn(&str) -> Option<OsString>) -> Option<&'static str> {
     (WORKER_ENV.iter().copied()).find(|name| match var(name) {
         Some(value) if *name == crate::ADVISOR_ENV => value == "1",
         value => value.is_some_and(|v| !v.is_empty()),

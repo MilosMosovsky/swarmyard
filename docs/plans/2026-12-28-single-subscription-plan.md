@@ -96,7 +96,7 @@ Wave 2 (sequential after Wave 1 merges):
 
 - **Tests to write or change:**
   - Update `tests/fixtures/runner/agy.argv` with the 3 new `agy_settings` keys.
-  - Update `src/runner/worker.rs:1636-1638` (which previously asserted `allowNonWorkspaceAccess` and `toolPermission` were absent) to assert `"allowNonWorkspaceAccess": false`, `"enableTerminalSandbox": true`, `"toolPermission": "proceed-in-sandbox"`, and absence of `"agentMode"`, `--mode`, and `--sandbox`.
+  - Update `src/runner/worker.rs:1636-1638` (which previously asserted `allowNonWorkspaceAccess` and `toolPermission` were absent) to assert `"allowNonWorkspaceAccess": false`, `"enableTerminalSandbox": true`, `"toolPermission": "proceed-in-sandbox"`, `"agentMode": "accept-edits"` (see section 7, item 7), and absence of `--mode` and `--sandbox`.
   - Add unit tests in `src/runner/agy.rs` and `src/runner/worker.rs` covering: fresh repo cleanup (zero `.agents/` left), pre-existing `.agents/hooks.json` untouched (byte-identical restore), worker-edited `.agents/hooks.json` (only Swarmyard keys stripped), worker-broken `.agents/hooks.json` (restore error), symlink at `.agents` or `.agents/hooks.json` (refused before write and during restore), pre-existing `.agents/tracked.md` preserved, subfolder `read_file(<top>)` permission present, and `Watch::run` turning `WorkerEnd::Done` into `WorkerEnd::Failed` when restore fails.
 
 - **Must not touch:** `src/providers.rs` (keep `ANTIGRAVITY.can_edit: false` until Part 6), `src/runner/mod.rs`, `src/swarm/*`, `src/config.rs`.
@@ -425,7 +425,7 @@ Wave 2 (sequential after Wave 1 merges):
 
 A reviewer must verify each rule individually before merging:
 
-1. **No writes outside the worker's copy (`agy`):** `agy_settings` in `src/runner/lockdown.rs` unconditionally emits `"allowNonWorkspaceAccess": false`, `"enableTerminalSandbox": true`, and `"toolPermission": "proceed-in-sandbox"` for **both** reading and editing workers (`CliWorkers::agy` and `Runner::agy`), and never passes `--mode` or `--sandbox`.
+1. **No writes outside the worker's copy (`agy`):** `agy_settings` in `src/runner/lockdown.rs` unconditionally emits `"agentMode": "accept-edits"`, `"allowNonWorkspaceAccess": false`, `"enableTerminalSandbox": true`, and `"toolPermission": "proceed-in-sandbox"` for **both** reading and editing workers (`CliWorkers::agy` and `Runner::agy`), and never passes `--mode` or `--sandbox`.
 2. **No symlink traversal on `.agents/`:** `configure_agy` and `AgySetup::restore` open `dir` with `cap_std::fs::Dir` and verify via `symlink_metadata` that `.agents`, `.agents/hooks.json`, `.agents/plugins`, `.agents/plugins/swarmyard`, and every target file are not symlinks before reading, writing, or deleting.
 3. **No worker-tamperable manifest:** `AgySetup` is held strictly in memory on `Watch` (and on the stack in `Runner::agy`), never written as a file inside the worker's checkout.
 4. **No leaked generated files on branches:** `AgySetup::restore` runs in `Watch::run` *before* `*self.shared.end() = Some(end)`. If `restore()` fails on `WorkerEnd::Done`, the ending becomes `WorkerEnd::Failed`, guaranteeing `Engine::end_attempt` never runs `Snapshot::collect` with Swarmyard's `.agents/` files present.
@@ -466,3 +466,4 @@ These win over the text above.
 4. **Part 6 is split in two**: **6a** is editing by Antigravity and the test matrix (items 1 and 3), **6b** is the advisor (item 2, `src/advisor/request.rs` and `src/server/advisor.rs`).
 5. **Line numbers** are from 0.4.3 and may have moved. Find the functions by name.
 6. **Measured with agy 1.6.4:** when a tool call is refused, agy may end without an answer, and the attempt then counts as failed. That is existing behaviour and not part of this work.
+7. **Measured with agy 1.6.4, after the first version of Part 1:** without a mode, agy runs in `auto`. That adds files outside the folder and edits other repositories without asking, whatever `allowNonWorkspaceAccess` says. So `agentMode` is always set. The user's `allow` rules for commands and for writing are not passed on: agy runs an allowed command outside its sandbox.

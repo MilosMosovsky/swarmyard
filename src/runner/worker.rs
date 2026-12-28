@@ -2148,9 +2148,13 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","structur
         assert_eq!(settings["agentMode"], "accept-edits");
         let list = |name: &str| settings["permissions"][name].as_array().unwrap().clone();
         let (allow, deny) = (list("allow"), list("deny"));
-        for rule in ["command(ls)", "mcp(mail/*)", "mcp(swarmyard/join)"] {
+        for rule in ["mcp(mail/*)", "mcp(swarmyard/join)"] {
             assert!(allow.contains(&json!(rule)), "{rule}");
         }
+        assert!(
+            !allow.contains(&json!("command(ls)")),
+            "it would leave the sandbox"
+        );
         // Started in a part of the project, it may still read all of it.
         let top = s.path("work").display().to_string();
         assert_eq!(values(&args, "--add-dir"), [top.as_str()]);
@@ -2221,6 +2225,12 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"x"}}'"#;
         let end = s.run(s.spec(Cli::Agy));
         assert!(matches!(end, WorkerEnd::Done { .. }), "{end:?}");
         assert_eq!(left(), (1, own.into()));
+        // A formatter that went over our files costs no work.
+        let touched = format!("echo x >> .agents/plugins/swarmyard/plugin.json\n{DONE}");
+        s.fake(Cli::Agy, &touched);
+        let end = s.run(s.spec(Cli::Agy));
+        assert!(matches!(end, WorkerEnd::Done { .. }), "{end:?}");
+        assert_eq!(left(), (1, own.into()));
         // A worker that failed keeps its own reason.
         s.fake(Cli::Agy, "echo boom >&2; exit 3");
         assert!(failed(s.run(s.spec(Cli::Agy))).contains("boom"));
@@ -2234,7 +2244,6 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"x"}}'"#;
         for (change, why) in [
             ("echo broken > .agents/hooks.json", "parse"),
             ("ln -sf ../README.md .agents/hooks.json", "is a link"),
-            ("echo x >> .agents/plugins/swarmyard/plugin.json", "changed"),
         ] {
             fs::remove_dir_all(s.path("work/.agents")).unwrap();
             s.fake(Cli::Agy, &format!("{change}\n{DONE}"));

@@ -1,12 +1,26 @@
 //! `swarmyard provider add <name>`: adds a provider to the settings from a terminal.
 
+use crate::cli::swarm::var_of_worker;
 use crate::cli::{CliEnv, parse_common_flags};
 use crate::config::Config;
 use crate::config_edit::{ConfigEdit, apply};
 use crate::providers::{PROVIDERS, get, is_local};
+use std::ffi::OsString;
 use std::io::Write;
 
 pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
+    run_with(env, args, &|name| std::env::var_os(name))
+}
+
+fn run_with(env: &mut CliEnv, args: &[String], var: &dyn Fn(&str) -> Option<OsString>) -> i32 {
+    // Who gets the user's prompts and files is the user's choice.
+    if let Some(name) = var_of_worker(var) {
+        let _ = writeln!(
+            env.stderr,
+            "a worker or an advisor cannot add a provider ({name} is set)"
+        );
+        return 1;
+    }
     if args.first().map(String::as_str) != Some("add") {
         return usage(env);
     }
@@ -69,7 +83,6 @@ fn usage(env: &mut CliEnv) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::cli::run_args;
     use crate::cli::test_support::test_cli_env;
     use crate::config::{Config, DEFAULT_YAML};
     use std::path::Path;
@@ -78,11 +91,8 @@ mod tests {
     fn provider(file: &Path, args: &[&str]) -> (i32, String, String) {
         let (mut env, out, err) = test_cli_env("");
         env.config_path = file.to_path_buf();
-        let args: Vec<String> = std::iter::once("provider")
-            .chain(args.iter().copied())
-            .map(str::to_string)
-            .collect();
-        let code = run_args(&args, &mut env);
+        let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        let code = super::run_with(&mut env, &args, &|_| None);
         (code, out.to_string_lossy(), err.to_string_lossy())
     }
 
@@ -117,6 +127,20 @@ mod tests {
         assert_eq!(code, 0, "{err}");
         assert!(out.starts_with("Switched Codex on in "), "{out}");
         assert!(Config::load(&file).unwrap().enabled("codex"));
+    }
+
+    #[test]
+    fn a_worker_adds_no_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        let (mut env, _, err) = test_cli_env("");
+        env.config_path = file.clone();
+        let var = |name: &str| (name == crate::TOKEN_ENV).then(|| "secret".into());
+        let args = ["add".to_string(), "grok".to_string()];
+        assert_eq!(super::run_with(&mut env, &args, &var), 1);
+        let err = err.to_string_lossy();
+        assert!(err.contains("a worker") && !err.contains("secret"), "{err}");
+        assert!(!file.exists());
     }
 
     #[test]
