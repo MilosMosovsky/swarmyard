@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.1
+
+### Changed
+
+- **Menu bar icons only take a color when a provider needs attention.** They are white, or black on a light menu bar, while you are on or below pace. Yellow and orange mean ahead of pace, and red means at the limit.
+- **Menu bar icons are in the same order as the list in Usage.** Providers with the most room come first.
+- **On pace is now teal in Usage.** It was yellow, which looked like a warning.
+
+### Fixed
+
+- **A small lead right after a reset is no longer a warning.** With 3% used a few hours into the week, a provider could show "May hit 100%". Now it needs to be more than 2 points ahead of even use, or to have a day of readings that point to the limit.
+
 ## 0.7.0
 
 Update both the app and CLI before raising the agent limit above eight. If you go back to 0.6.0, first set the limit to eight or fewer in **Config → Agent limits**.

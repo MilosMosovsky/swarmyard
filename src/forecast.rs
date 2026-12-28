@@ -17,6 +17,8 @@ const MIN_ELAPSED_FRACTION: f64 = 2.0 / 168.0;
 /// Running out this close to the reset is lasting until it: no estimate is that
 /// exact. It is about 3 hours of a week.
 const CLOSE_TO_RESET: i32 = 50;
+/// Points ahead of even use that still count as on track, as routing sees it too.
+pub const ON_TRACK: f64 = 2.0;
 const DAY_SECS: f64 = 86_400.0;
 /// The last day in steps of two hours.
 const STEPS: usize = 12;
@@ -193,8 +195,12 @@ fn forecast_account(
 
     let to_reset_days = a.resets_at.duration_since(t0).as_secs_f64() / DAY_SECS;
     let projected = used + rate * to_reset_days;
+    // An average since the reset makes a big thing of a small lead: 3% on the first day.
+    let small_lead = basis == Basis::WindowAverage && a.used_pct - a.line_pct <= ON_TRACK;
     let hits_limit_at = if used >= 100.0 {
         Some(now)
+    } else if small_lead {
+        None
     } else {
         limit_at(t0, 100.0 - used, rate)
             .filter(|&t| a.resets_at.duration_since(t) > length / CLOSE_TO_RESET)
@@ -516,6 +522,26 @@ mod tests {
             vec![win("", 3.0, "2026-12-18T12:00:00Z", resets)],
         )];
         assert!(forecasts(&status(NOW, &[("", 3.0, resets)]), &h).is_empty());
+    }
+
+    #[test]
+    fn a_small_lead_on_the_first_day_predicts_no_limit() {
+        // 4 h into the week, 2.4% is even use.
+        let resets = "2026-12-25T08:00:00Z";
+        let forecast = |used: f64| {
+            let mut st = status(NOW, &[("", used, resets)]);
+            st.providers[0].quotas[0].accounts[0].line_pct = 2.4;
+            one(&st, &[reading(NOW, vec![win("", used, NOW, resets)])])
+        };
+        let small = forecast(3.2);
+        assert_eq!(small.basis, Basis::WindowAverage);
+        assert_eq!(small.hits_limit_at, None);
+        assert!(
+            small.projected_pct_at_reset > 100.0,
+            "the rate is still told"
+        );
+        assert!(forecast(9.0).hits_limit_at.is_some(), "a burst still warns");
+        assert_eq!(forecast(100.0).hits_limit_at, Some(ts(NOW)));
     }
 
     #[test]

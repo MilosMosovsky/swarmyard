@@ -128,7 +128,7 @@ Open **Usage** to see whether you’ll have AI access over the next seven days. 
 
 **Read the forecast.** The solid part of a bar is usage so far. The lighter part estimates additional use by reset. If you’re likely to hit 100% sooner, the row shows when. Open a provider to compare your current pace with the daily budget that would last until reset. The clock shows the local reset date and time, with a countdown from now.
 
-The menu bar icons and the primary usage bars share a color scale that compares usage with an even pace. Lilac (blue in Classic Blue) and teal are below pace, yellow is near pace, orange is ahead, and red means the quota is at its limit or paused.
+The primary usage bars have a color scale that compares usage with an even pace. Lilac (blue in Classic Blue) is well below pace, teal is on pace, yellow and orange are ahead, and red means the quota is at its limit or paused. The menu bar icons are in the same order as this list. They stay white, or black on a light menu bar, until a provider is ahead of pace or at its limit.
 
 **Choose who goes first.** Set **Priority** to a provider to prefer it until it reaches your reserve. Return to **Automatic** to let Swarmyard choose. Explicit model and provider requests still take precedence.
 
