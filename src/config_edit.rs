@@ -366,6 +366,9 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
             if !cfg.providers.contains_key(provider) {
                 return Err(no_provider(cfg, provider));
             }
+            if providers::is_local(provider) {
+                return Err("Local models have no weekly quota to reserve.".into());
+            }
             if !reserve.is_finite() || !(0.0..=MAX_RESERVE).contains(reserve) {
                 return Err(format!("Reserve must be a number from 0 to {MAX_RESERVE}."));
             }

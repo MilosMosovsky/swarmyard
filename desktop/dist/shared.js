@@ -152,7 +152,7 @@ function toolState(tool) {
 }
 
 function providerLogo(name, tinted = false) {
-  if (!providers.includes(name)) {
+  if (!providers.includes(name) || providerFact(name)?.rank === 'local') {
     const letter = el('span', 'logo initial', label(name).slice(0, 1));
     letter.setAttribute('aria-hidden', 'true');
     return letter;

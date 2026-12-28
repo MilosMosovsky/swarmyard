@@ -114,8 +114,8 @@ async fn survey_of(servers: &[LocalServer], lms: Option<&Path>) -> Survey {
 /// The server for a worker with `model`, asked right before the worker starts.
 /// Blocks for a few seconds at most.
 pub fn server_for(cfg: &Config, model: &str) -> Result<LocalServer, String> {
-    let app = cfg.local_app().ok_or(NO_APP)?;
-    let (server, model) = (LocalServer::usual(app), model.to_string());
+    let server = cfg.local_server().ok_or(NO_APP)?;
+    let model = model.to_string();
     block(async move {
         serves(&server, lms().as_deref(), std::slice::from_ref(&model)).await?;
         Ok(server)
@@ -356,7 +356,7 @@ impl ProviderReader for LocalReader {
 
     fn configure(&self, cfg: &Config) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Choice {
-            server: cfg.local_app().map(LocalServer::usual),
+            server: cfg.local_server(),
             models: (cfg.models.values())
                 .filter(|m| m.provider == NAME)
                 .map(|m| m.cli_model_id.clone())

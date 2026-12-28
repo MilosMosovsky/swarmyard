@@ -216,11 +216,7 @@ pub fn check_choice(
         }
     }
     let asked = match choice {
-        ModelChoice::Provider(name)
-            if crate::providers::rank(name) == crate::providers::Rank::Backup =>
-        {
-            Some(name.as_str())
-        }
+        ModelChoice::Provider(name) if !crate::providers::is_main(name) => Some(name.as_str()),
         _ => choice.named(),
     };
     match left_out(cfg, note, asked.as_slice()) {
@@ -288,7 +284,12 @@ pub fn ensure_named<'a>(
     };
     let mut said: Option<Vec<Stored>> = None;
     // An unknown model gets its own error later, with the names that exist.
-    for id in asked.filter_map(|model| request_id(cfg, model)) {
+    for id in asked.filter_map(|model| request_id(cfg, model.trim())) {
+        if project.is_none() && cfg.local_model(id) {
+            let note = state_dir.and_then(|dir| latest_near(dir, host?, None));
+            require_mention(cfg, id, note.iter().map(|(_, s)| s))?;
+            continue;
+        }
         let said = said.get_or_insert_with(|| {
             let (Some(dir), Some(host)) = (state_dir, host) else {
                 return Vec::new();

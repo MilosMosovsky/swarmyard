@@ -295,6 +295,18 @@ pub(crate) async fn assign<F>(
 where
     F: FnOnce(&Tx<'_>, &Input<'_>, Output, String) -> Result<(), ServerError>,
 {
+    if cells
+        .iter()
+        .flat_map(|c| &c.entries)
+        .any(|e| cfg.local_model(&e.model))
+    {
+        let store = deps.store.clone();
+        let cfg = cfg.clone();
+        let now = (deps.now)();
+        tokio::task::spawn_blocking(move || crate::provider::local::refresh(&store, &cfg, now))
+            .await
+            .map_err(|e| ServerError::Message(format!("check local models: {e}")))??;
+    }
     assign_with_exclude(deps, cfg, steps, cells, &BTreeSet::new(), record).await
 }
 
@@ -530,7 +542,7 @@ fn sort_by_priority(cfg: &Config, providers: &mut [ProviderStatus]) {
             .any(|q| q.stopped_until.is_some() && (q.quota == QUOTA_FIVE_HOUR || counts(&q.quota)));
         let class = match (p.state.as_str(), tightest) {
             ("fresh", Some((q, _))) if !stopped && !q.depleted => 0,
-            ("fresh", Some(_)) if !stopped => 1,
+            ("no_quota", _) | ("fresh", Some(_)) if !stopped => 1,
             ("fresh", _) if stopped => 2,
             ("unavailable", _) => 4,
             _ => 3,
@@ -598,7 +610,7 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
 
         for name in cfg.providers.keys() {
             let monitor_only = monitor && name == crate::provider::GROK;
-            if name == crate::provider::GROK
+            if (name == crate::provider::GROK || crate::providers::is_local(name))
                 && !cfg.enabled(name)
                 && cfg.prioritized.as_ref() != Some(name)
             {
@@ -1162,5 +1174,38 @@ mod tests {
             order(vec![claude(99.0, 0.5), codex(54.0, 3.37)]),
             "codex claude antigravity"
         );
+    }
+    #[tokio::test]
+    async fn local_plan_requires_a_name_and_checks_the_chosen_server_again() {
+        let (cfg, server) = crate::providers::test_support::with_local_server();
+        let now = Timestamp::now();
+        let mut deps = test_deps(cfg, now, vec![], None);
+        let ask = |model: &str| {
+            plan_only(vec![Step {
+                kind: "triage".into(),
+                difficulty: "low".into(),
+                model: model.into(),
+                ..Default::default()
+            }])
+        };
+        let why = plan(&deps, ask("")).await.unwrap_err().to_string();
+        assert!(why.contains("read-only"), "{why}");
+        let result = plan(&deps, ask("toy")).await.unwrap();
+        let a = &result.steps[0].assignment;
+        assert_eq!(a.wrapper, "opencode-wrapper");
+        assert!(
+            a.reason.contains("no quota") && !a.reason.contains("pace"),
+            "{}",
+            a.reason
+        );
+        assert!(result.stale_providers.is_empty());
+        let local = &status(&deps).unwrap().providers[0];
+        assert_eq!(local.state, "no_quota");
+        assert!(local.quotas.is_empty());
+        drop(server);
+        deps.now = Arc::new(move || now + SignedDuration::from_secs(16));
+        let why = plan(&deps, ask("opencode")).await.unwrap_err().to_string();
+        assert!(why.contains("does not answer"), "{why}");
+        assert_eq!(status(&deps).unwrap().providers[0].state, "unavailable");
     }
 }

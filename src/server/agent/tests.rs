@@ -620,3 +620,62 @@ async fn the_tools_are_for_the_users_own_session_and_are_recorded() {
     assert_eq!(week.unknown_kinds.len(), 1);
     assert_eq!(week.unknown_kinds[0].kind, "interpretive-dance");
 }
+
+#[tokio::test]
+async fn local_agent_pick_needs_the_users_word_and_edits_are_refused_up_front() {
+    let (cfg, _server) = crate::providers::test_support::with_local_server();
+    let rig = Rig::new();
+    let mut picker = pick_deps(&rig);
+    picker.config = crate::server::fixed_config(cfg.clone());
+    let ask = |model: &str| AgentPickInput {
+        project: rig.repo.to_string_lossy().into_owned(),
+        choice: AgentChoiceInput {
+            difficulty: "low".into(),
+            ..choice(model)
+        },
+    };
+    for auto in ["auto", "cheapest"] {
+        let why = handle_agent_pick(&picker, CLAUDE, ask(auto))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("read-only"), "{why}");
+    }
+    rig.says(1, "summarize the changes");
+    let why = handle_agent_pick(&picker, CLAUDE, ask("toy"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("did not name"), "{why}");
+    session::spoke(
+        &rig.state_dir,
+        &session::Session {
+            host: Host::Claude,
+            id: "s".into(),
+        },
+        &rig.repo,
+        2,
+        session::Said {
+            named: cfg.requests_named_in("Use OpenCode for this"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let result = handle_agent_pick(&picker, CLAUDE, ask("toy"))
+        .await
+        .unwrap();
+    assert_eq!(result.assignment.provider, "opencode");
+    let mut deps = rig.deps();
+    deps.config = picker.config;
+    let input = AgentRunInput {
+        edits: true,
+        choice: ask("toy").choice,
+        ..job(&rig, "toy")
+    };
+    let why = handle_agent_run(&deps, CLAUDE, input, pending())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("cannot edit"), "{why}");
+    assert!(rig.launched.lock().unwrap().is_empty());
+}

@@ -168,7 +168,11 @@ fn format_tools(tools: &[Tool], stdout: &mut dyn Write) -> std::io::Result<()> {
 pub fn format_status(res: &StatusResult, stdout: &mut dyn Write) -> std::io::Result<()> {
     let tz = TimeZone::system();
     for p in &res.providers {
-        let mut line = format!("{}: {}", p.provider, p.state);
+        let state = match p.state.as_str() {
+            "no_quota" => "available on this computer, no quota",
+            other => other,
+        };
+        let mut line = format!("{}: {state}", p.provider);
         if res.prioritized.as_deref() == Some(&p.provider) {
             line.push_str(match res.priority_state {
                 Some(server::plan::PriorityState::Unavailable) => " (priority paused)",

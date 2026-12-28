@@ -2100,12 +2100,12 @@ fn only_a_supported_provider_can_be_added() {
     assert!(!can_undo(&f.path));
 
     // A file from a newer version has it already, and this one still cannot run it.
-    let newer = OWN_LEVELS.replace("  codex: {}\n", "  codex: {}\n  opencode: {}\n");
+    let newer = OWN_LEVELS.replace("  codex: {}\n", "  codex: {}\n  copilot: {}\n");
     let f = fixture(&newer);
     assert!(
-        f.edit(r#"{"op":"add_provider","provider":"opencode"}"#)
+        f.edit(r#"{"op":"add_provider","provider":"copilot"}"#)
             .unwrap_err()
-            .contains("cannot run OpenCode yet")
+            .contains("cannot run Copilot yet")
     );
     assert_eq!(f.text(), newer);
 

@@ -57,11 +57,9 @@ pub fn all_of(status: &StatusResult, forecasts: &[Forecast]) -> Option<Together>
     let mut providers = Vec::new();
     let mut measured = false;
     let mut provisional = false;
-    for p in status
-        .providers
-        .iter()
-        .filter(|p| !p.monitor_only && p.state == "fresh")
-    {
+    for p in status.providers.iter().filter(|p| {
+        !p.monitor_only && p.state == "fresh" && !crate::providers::is_local(&p.provider)
+    }) {
         let Some((q, a)) = week(p) else { continue };
         if !a.used_pct.is_finite() || !a.line_pct.is_finite() || a.resets_at <= status.now {
             continue;
@@ -264,6 +262,24 @@ mod tests {
         assert_eq!(t.gap, None);
         assert_eq!(t.next_reset, hours(49));
         assert_eq!(t.providers.len(), 3);
+    }
+
+    #[test]
+    fn local_models_never_change_the_weekly_outlook_or_cover_a_gap() {
+        let (mut status, forecasts) =
+            world(&[("codex", 99., 3.4, 162, 95.), ("claude", 96., 46., 81, 92.)]);
+        let expected = together(&status, &forecasts).unwrap();
+        assert!(expected.gap.is_some());
+        let mut local = status.providers[0].clone();
+        local.provider = "opencode".into();
+        local.quotas.clear();
+        for state in ["no_quota", "unknown", "unavailable"] {
+            local.state = state.into();
+            status.providers.push(local.clone());
+            assert_eq!(together(&status, &forecasts).unwrap(), expected);
+            assert_eq!(all_of(&status, &forecasts).unwrap(), expected);
+            status.providers.pop();
+        }
     }
 
     #[test]

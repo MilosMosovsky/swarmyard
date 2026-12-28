@@ -6,7 +6,7 @@ pub const KNOWN_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 pub const AGY_DEFAULT_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 pub const CLAUDE_DEFAULT_RESERVE: f64 = 10.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Rank {
     Main,
@@ -123,7 +123,7 @@ pub(crate) const OPENCODE: Provider = Provider {
     reserve: 0.0,
     efforts: &[],
     wrapper: "opencode-wrapper",
-    supported: false,
+    supported: true,
     can_edit: false,
 };
 
@@ -194,6 +194,10 @@ pub fn is_main(name: &str) -> bool {
     rank(name) == Rank::Main
 }
 
+pub fn is_local(name: &str) -> bool {
+    rank(name) == Rank::Local
+}
+
 pub fn rank(name: &str) -> Rank {
     get(name).map_or(Rank::Main, |p| p.rank)
 }
@@ -202,6 +206,30 @@ pub fn rank(name: &str) -> Rank {
 pub(crate) mod test_support {
     use crate::config::Config;
     use crate::config_edit::{ConfigEdit, apply};
+
+    pub(crate) const LOCAL: &str = r#"
+providers: {opencode: {server: ollama}}
+models:
+  toy: {provider: opencode, cli_model_id: toy:7b}
+levels:
+  light: [{model: toy}]
+kinds: {triage: light, mechanical: light, research: standard, review: frontier, image: light}
+descriptions: {triage: "Summarize edits"}
+"#;
+
+    pub(crate) fn with_local_server() -> (Config, crate::runner::opencode::tests::ModelServer) {
+        use crate::runner::opencode::tests::ModelServer;
+        let server = ModelServer::answering(|_| {
+            let body = r#"{"models":[{"name":"toy:7b","capabilities":["completion"]}]}"#;
+            Some(format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            ))
+        });
+        let mut cfg = Config::from_yaml(LOCAL, "local").unwrap();
+        cfg.test_server = Some(server.local());
+        (cfg, server)
+    }
 
     pub(crate) fn added(yaml: &str, provider: &str) -> Config {
         let dir = tempfile::tempdir().unwrap();
@@ -242,8 +270,14 @@ mod tests {
     #[test]
     fn main_provider_defaults_are_unchanged() {
         let all = ["low", "medium", "high", "xhigh", "max"];
-        assert_eq!(PROVIDER_ORDER, ["claude", "codex", "antigravity", "grok"]);
+        assert_eq!(
+            PROVIDER_ORDER,
+            ["claude", "codex", "antigravity", "grok", "opencode"]
+        );
         assert_eq!(CHOOSER_PROVIDERS, ["claude", "codex", "antigravity"]);
+        assert_eq!(Cli::from_provider("opencode"), Some(Cli::OpenCode));
+        assert_eq!(config::default_wrapper("opencode"), "opencode-wrapper");
+        assert!(config::default_quotas_for_provider("opencode").is_empty());
         assert_eq!(GROK.min_version, Some("1.0.116"));
         assert_eq!(Cli::from_provider("grok"), Some(Cli::Grok));
         assert_eq!(config::default_wrapper("grok"), "grok-wrapper");
@@ -303,7 +337,6 @@ mod tests {
     #[test]
     fn a_tool_can_be_detected_without_a_runner() {
         for (name, program) in [
-            ("opencode", "opencode"),
             ("cursor", "cursor-agent"),
             ("copilot", "copilot"),
             ("kimi", "kimi"),
@@ -318,11 +351,11 @@ mod tests {
     }
 
     const MIXED: &str = r#"
-providers: {claude: {}, cursor: {}, opencode: {}}
+providers: {claude: {}, cursor: {}, copilot: {}}
 models:
   here: {provider: claude, cli_model_id: here-id}
   next: {provider: cursor, cli_model_id: next-id, wrapper: cursor-wrapper}
-  later: {provider: opencode, cli_model_id: later-id, wrapper: future-wrapper}
+  later: {provider: copilot, cli_model_id: later-id, wrapper: future-wrapper}
 levels:
   standard: [{model: next, prioritize: true}, {model: later}, {model: here}]
   frontier: [{model: next}, {model: later}]
@@ -345,7 +378,7 @@ chooser: {provider: cursor, cli_model_id: next-id}
         std::fs::write(&file, MIXED).unwrap();
         let cfg = Config::load(&file).unwrap();
         let note = cfg.unknown_note().unwrap();
-        for word in ["cursor", "opencode", "next", "later"] {
+        for word in ["cursor", "copilot", "next", "later"] {
             assert!(note.contains(word), "{note}");
         }
         assert_eq!(cfg.providers.len(), 1);

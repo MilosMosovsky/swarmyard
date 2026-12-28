@@ -1,4 +1,4 @@
-//! Strict CLI argument allowlists for `swarmyard exec -- <claude|codex|agy|grok>`.
+//! Strict CLI argument allowlists for `swarmyard exec -- <claude|codex|agy|grok|opencode>`.
 
 use crate::runner::RunnerError;
 use crate::runner::agystream::AGY_STREAM_ARGS;
@@ -6,7 +6,7 @@ use crate::runner::lockdown::{AGY_LOCK, CODEX_LOCK};
 use regex::Regex;
 use std::sync::OnceLock;
 
-use crate::providers::{GROK, KNOWN_EFFORTS};
+use crate::providers::{GROK, KNOWN_EFFORTS, OPENCODE};
 /// What the caller may choose. Without a choice, the user's own settings count:
 /// a caller may narrow them, but not open more than they do. So
 /// `danger-full-access` is missing on purpose.
@@ -73,6 +73,11 @@ fn options(cli: &str) -> Option<Options> {
                 "--config",
             ],
         },
+        "opencode" => Options {
+            switches: &[],
+            always_set: &[],
+            values: &[],
+        },
         "grok" => Options {
             switches: &["--edits"],
             always_set: &[],
@@ -89,6 +94,9 @@ fn options(cli: &str) -> Option<Options> {
 
 /// The options a worker of this CLI takes, for a message or the help.
 pub(crate) fn allowed(cli: &str) -> String {
+    if cli == OPENCODE.program {
+        return "no options (read-only)".into();
+    }
     let mut names = if cli == GROK.program {
         vec![]
     } else {
@@ -170,7 +178,7 @@ pub(crate) fn worker_args(
     out.extend(parsed.out);
 
     match cli {
-        "claude" | "grok" => {}
+        "claude" | "grok" | "opencode" => {}
         "codex" => out.extend(CODEX_LOCK.iter().map(|s| (*s).to_string())),
         _ => {
             out.extend(AGY_LOCK.iter().map(|s| (*s).to_string()));
@@ -223,6 +231,7 @@ fn parse(cli: &str, args: &[String]) -> Result<Parsed, RunnerError> {
             continue;
         }
         let is_model = cli != GROK.program
+            && cli != OPENCODE.program
             && (flag == "--model"
                 || (cli != "claude" && flag == "-m")
                 || (cli == "agy" && flag == "-model"));

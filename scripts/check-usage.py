@@ -46,6 +46,34 @@ def check_first_reading(context, snapshot):
     page.close()
 
 
+def check_local(context, snapshot):
+    snapshot["config"] = dict(snapshot["config"], providers=[*snapshot["config"]["providers"],
+        dict(name="opencode", installed=True, enabled=True, reserve=0, default_quotas=[], quota_choices=[])])
+    status = snapshot["status"]
+    local = dict(provider="opencode", state="no_quota", quotas=[])
+    status["providers"].append(local)
+    for state in ["no_quota", "unknown"]:
+        local.update(state=state, reason="no reading yet" if state == "unknown" else "")
+        page = pictures["page_for"](context, "index.html", {"snapshot": snapshot})
+        expect(page.locator(".usage-hero")).to_contain_text("2 plans should last until reset")
+        expect(page.locator('[data-key="provider-opencode"]')).to_have_count(0)
+        page.locator('[data-key="priority-provider"]').click()
+        expect(page.get_by_role("dialog")).to_contain_text("OpenCode")
+        page.keyboard.press("Escape")
+        page.locator("#config").click()
+        page.locator('[data-key="providers"]').click()
+        expect(page.locator('[data-key="enable-opencode"]')).to_be_visible()
+        expect(page.locator('[data-key="reserve-opencode"]')).to_have_count(0)
+        page.close()
+    local.update(state="no_quota", reason="")
+    status["providers"] = [local]
+    page = pictures["page_for"](context, "index.html", {"snapshot": snapshot})
+    hero = page.locator(".usage-hero")
+    expect(hero).to_contain_text("No quota")
+    expect(hero).not_to_contain_text("%")
+    page.close()
+
+
 def check_grok(context, snapshot):
     status = snapshot["status"]
     claude = status["providers"][0]
@@ -212,6 +240,7 @@ if __name__ == "__main__":
             context = browser.new_context(viewport={"width": 408, "height": 900}, color_scheme=theme,
                                           timezone_id="Europe/Bratislava", reduced_motion="reduce")
             check(context, pictures["popup"](config))
+            check_local(context, pictures["popup"](config))
             check_grok(context, pictures["popup"](dict(config, monitor_grok=True)))
             for palette in ("plum", "blue"):
                 check_first_reading(context, pictures["popup"](dict(config, theme=palette)))

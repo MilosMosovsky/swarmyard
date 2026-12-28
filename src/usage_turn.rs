@@ -3,7 +3,7 @@
 
 use crate::modes;
 use crate::provider::{Limited, Reading, ReadingStatus};
-use crate::providers::{self, Rank};
+use crate::providers::is_local;
 use crate::store::{Store, StoreError};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -64,10 +64,6 @@ impl Turn {
             || (self.until.is_none_or(|until| until <= now)
                 && now.duration_since(self.at) >= need.age(self.good || !self.done, provider))
     }
-}
-
-fn is_local(provider: &str) -> bool {
-    providers::rank(provider) == Rank::Local
 }
 
 fn key(provider: &str) -> String {
@@ -194,6 +190,7 @@ pub fn wait_for_others(
 mod tests {
     use super::*;
     use crate::provider::{QUOTA_WEEKLY, Window};
+    use crate::providers;
 
     fn t(mins: i64) -> Timestamp {
         "2026-12-27T12:00:00Z".parse::<Timestamp>().unwrap() + SignedDuration::from_mins(mins)

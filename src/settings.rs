@@ -73,7 +73,11 @@ fn format_model_summary(m: &ModelConfig) -> String {
     } else {
         format!("efforts {}", m.efforts.join("/"))
     };
-    let quotas = format!("quotas {}", m.quotas.join("+"));
+    let quotas = if crate::providers::is_local(&m.provider) {
+        "no quota".into()
+    } else {
+        format!("quotas {}", m.quotas.join("+"))
+    };
     let use_text = match m.model_use {
         ModelUse::Tasks => "for tasks",
         ModelUse::OnRequest => "on request only",
@@ -120,6 +124,12 @@ pub fn describe(cfg: &Config) -> Vec<Setting> {
             format!("{product}: used for work"),
             if cfg.enabled(name) { "yes" } else { "no" },
         ));
+        if crate::providers::is_local(name) {
+            if let Some(app) = cfg.local_app() {
+                out.push(setting(format!("{product}: local server"), app.product()));
+            }
+            continue;
+        }
         out.push(setting(
             format!("{product}: weekly quota kept for you"),
             percent(p.reserve.unwrap_or(0.0)),

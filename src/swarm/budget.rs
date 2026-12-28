@@ -52,7 +52,10 @@ pub(crate) type Usage = BTreeMap<String, Vec<Window>>;
 pub(crate) fn note_first_use(usage: &mut Usage, readings: &BTreeMap<String, Reading>) -> bool {
     let before = usage.len();
     for (provider, reading) in readings {
-        if reading.status == ReadingStatus::Ok && !usage.contains_key(provider) {
+        if !crate::providers::is_local(provider)
+            && reading.status == ReadingStatus::Ok
+            && !usage.contains_key(provider)
+        {
             let windows = long_windows(reading).filter(|w| w.ok).cloned();
             usage.insert(provider.clone(), windows.collect());
         }
@@ -132,13 +135,17 @@ impl Budget<'_> {
         let (mut free, mut later, mut used, mut out) =
             (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new());
         let mut unread = Vec::new();
+        let mut local_offline = false;
         for provider in providers {
             match self.standing(step, provider) {
                 Standing::Free => drop(free.insert(provider.clone())),
                 Standing::Later(at, why) => later.push((at, why)),
                 Standing::Used(why) => used.push(why),
                 Standing::Out(why) => out.push((None, why)),
-                Standing::Unread(why) => unread.push(why),
+                Standing::Unread(why) => {
+                    local_offline |= crate::providers::is_local(provider);
+                    unread.push(why);
+                }
             }
         }
         if !free.is_empty() {
@@ -147,7 +154,7 @@ impl Budget<'_> {
             // Said too, but it does not change how long to wait.
             later.extend(unread.into_iter().map(|why| (at, why)));
             Options::Wait(later)
-        } else if !used.is_empty() || out.is_empty() && !unread.is_empty() {
+        } else if local_offline || !used.is_empty() || out.is_empty() && !unread.is_empty() {
             used.extend(unread);
             Options::Never(used.join("; "))
         } else {
@@ -174,7 +181,9 @@ impl Budget<'_> {
             .filter(|e| cfg.models[&e.model].provider == provider)
             .find_map(|e| pace::select::unread_backup(self.state, cfg, &e.model));
         let named = cell.as_ref().is_ok_and(|c| c.source == CellSource::Named);
-        if !named && let Some(why) = unread {
+        if (!named || crate::providers::is_local(provider))
+            && let Some(why) = unread
+        {
             return Standing::Unread(why);
         }
         if Cli::from_provider(provider).is_none() || step.edits && !can_edit(provider) {
@@ -193,17 +202,12 @@ impl Budget<'_> {
     ) -> Standing {
         let cfg = self.input.config;
         let name = product_name(provider);
-        if crate::providers::rank(provider) == crate::providers::Rank::Local {
-            return match self.state.providers.get(provider) {
-                Some(ProviderState::Fresh) => Standing::Free,
-                _ => Standing::Unread(
-                    self.state
-                        .reasons
-                        .get(provider)
-                        .cloned()
-                        .filter(|why| !why.is_empty())
-                        .unwrap_or_else(|| format!("{name} is not available")),
-                ),
+        if crate::providers::is_local(provider) {
+            return if cell.is_some_and(|c| c.entries.iter().any(|e| cfg.local_model(&e.model))) {
+                // unread_backup already checked that this server has the model.
+                Standing::Free
+            } else {
+                Standing::Out(format!("{name} has no model for this step"))
             };
         }
         let share = self.limits.weekly_share;

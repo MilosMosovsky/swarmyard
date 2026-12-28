@@ -76,12 +76,13 @@ impl AgentChoiceInput {
             given => given,
         };
         let unknown = (choice.named()).is_some_and(|model| cfg.model_called(model).is_none());
-        let step = PlanStepSpec::agent(
+        let mut step = PlanStepSpec::agent(
             kind.to_string(),
             difficulty.to_string(),
             choice,
             self.effort.trim().to_string(),
         );
+        step.edits = edits;
         match step.cell(cfg) {
             Ok(cell) => Ok((step, cell)),
             Err(e) if unknown => Err(ServerError::Message(format!(
@@ -261,13 +262,25 @@ pub(crate) async fn handle_agent_pick(
         project => Some(project_folder(project)?),
     };
     let (step, cell) = input.choice.step(&cfg, false)?;
-    ensure_allowed(
-        deps.state_dir.as_deref(),
-        &cfg,
-        caller,
-        project.as_deref(),
-        &step,
-    )?;
+    let cell = cfg.for_access(cell, None)?;
+    if cell.entries.iter().any(|e| cfg.local_model(&e.model)) {
+        session::check_named(
+            deps.state_dir.as_deref(),
+            &cfg,
+            caller,
+            project.as_deref(),
+            &[&input.choice.model],
+        )
+        .map_err(ServerError::Message)?;
+    } else {
+        ensure_allowed(
+            deps.state_dir.as_deref(),
+            &cfg,
+            caller,
+            project.as_deref(),
+            &step,
+        )?;
+    }
     let mut picked = None;
     assign(
         deps,

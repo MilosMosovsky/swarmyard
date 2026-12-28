@@ -7,7 +7,7 @@ pub use crate::providers::{
     AGY_DEFAULT_EFFORTS, CHOOSER_PROVIDERS, CLAUDE_DEFAULT_RESERVE, KNOWN_EFFORTS, PROVIDER_ORDER,
     WRAPPERS,
 };
-use crate::runner::opencode::{LocalApp, refuse_model};
+use crate::runner::opencode::{LocalApp, LocalServer, refuse_model};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -631,6 +631,10 @@ pub struct Config {
     pub(crate) prioritized: Option<String>,
     #[serde(skip)]
     ignored: IgnoredSettings,
+    /// Tests use an ephemeral loopback port, never the user's running server.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_server: Option<LocalServer>,
 }
 
 /// The editor protects every skipped reference. The note names each model once.
@@ -1375,6 +1379,8 @@ impl Config {
             think_less: false,
             prioritized: None,
             ignored,
+            #[cfg(test)]
+            test_server: None,
         };
 
         cfg.apply_defaults();
@@ -1446,9 +1452,7 @@ impl Config {
     /// Plans normally take model IDs. A backup can also be requested by provider.
     pub(crate) fn backup_called(&self, asked: &str) -> Option<String> {
         match self.model_choice(asked) {
-            ModelChoice::Provider(name) if providers::rank(&name) == providers::Rank::Backup => {
-                Some(name)
-            }
+            ModelChoice::Provider(name) if !providers::is_main(&name) => Some(name),
             _ => None,
         }
     }
@@ -1513,74 +1517,74 @@ impl Config {
                 m.efforts.join(", ")
             ));
         }
-        self.without_unfit_local(
-            Cell {
-                key: format!("asked/{id}"),
-                entries: vec![Entry {
-                    model: id.clone(),
-                    weight: PRIORITY_WEIGHT,
-                    effort: m.resolve_effort(effort, difficulty),
-                    prioritize: true,
-                    level: String::new(),
-                }],
-                source: CellSource::Named,
-                stand_in: false,
-            },
-            kind,
-            false,
-        )
-    }
-
-    /// Light read-only work only. A kind whose description says it edits, and any
-    /// step that edits the project, never gets a local model.
-    pub(crate) fn allows_local(&self, kind: &str, edits: bool) -> bool {
-        if edits
-            || self
-                .descriptions
-                .get(kind)
-                .is_some_and(|text| mentions_edits(text))
-        {
-            return false;
+        if self.local_model(id) && !self.light_work(kind, difficulty) {
+            return Err(local_level_error(kind, difficulty));
         }
-        self.kinds.get(kind).is_some_and(|tier| tier == TIERS[0])
+        Ok(Cell {
+            key: format!("asked/{id}"),
+            entries: vec![Entry {
+                model: id.clone(),
+                weight: PRIORITY_WEIGHT,
+                effort: m.resolve_effort(effort, difficulty),
+                prioritize: true,
+                level: String::new(),
+            }],
+            source: CellSource::Named,
+            stand_in: false,
+        })
     }
 
-    fn local_model(&self, id: &str) -> bool {
+    fn light_work(&self, kind: &str, difficulty: &str) -> bool {
+        kind != IMAGE_KIND && self.minimum_level(kind, difficulty) == 0
+    }
+
+    pub(crate) fn local_model(&self, id: &str) -> bool {
         self.models
             .get(id)
-            .is_some_and(|m| providers::rank(&m.provider) == providers::Rank::Local)
+            .is_some_and(|m| providers::is_local(&m.provider))
     }
 
-    pub(crate) fn without_unfit_local(
+    /// A plan or agent_pick has no edit flag. Only an explicit request can
+    /// opt it into a local worker, whose wrapper always enforces read-only.
+    pub(crate) fn for_access(
         &self,
         mut cell: Cell,
-        kind: &str,
-        edits: bool,
+        edits: Option<bool>,
     ) -> Result<Cell, ConfigError> {
-        for entry in &cell.entries {
-            let Some(model) = self.models.get(&entry.model) else {
-                continue;
-            };
-            if providers::rank(&model.provider) != providers::Rank::Local {
-                continue;
-            }
-            if let Some(why) = refuse_model(&model.cli_model_id) {
-                return Err(ConfigError::Message(why.into()));
-            }
-        }
-        if self.allows_local(kind, edits) {
+        let local = providers::OPENCODE.name;
+        if !self.providers.contains_key(local) {
             return Ok(cell);
         }
-        let had_local = cell.entries.iter().any(|e| self.local_model(&e.model));
-        cell.entries.retain(|e| !self.local_model(&e.model));
-        if cell.entries.is_empty() && had_local {
-            return Err(ConfigError::Message(local_refused(
-                edits
-                    || self
-                        .descriptions
-                        .get(kind)
-                        .is_some_and(|text| mentions_edits(text)),
-            )));
+        let named = cell.source == CellSource::Named;
+        let before = cell.entries.len();
+        cell.entries.retain(|e| {
+            let provider = &self.models[&e.model].provider;
+            !providers::is_local(provider)
+                || match edits {
+                    Some(true) => providers::get(provider).is_some_and(|p| p.can_edit),
+                    Some(false) => true,
+                    None => named,
+                }
+        });
+        let removed = before != cell.entries.len();
+        if (removed || self.enabled(local))
+            && !cell
+                .entries
+                .iter()
+                .any(|e| self.enabled(&self.models[&e.model].provider))
+        {
+            if !removed {
+                return Err(ConfigError::Message(format!(
+                    "no enabled provider can run {}",
+                    cell.key
+                )));
+            }
+            let why = if edits == Some(true) {
+                "OpenCode cannot edit files. Local models only take light, read-only steps"
+            } else {
+                "OpenCode is read-only. Name the local model for a light, read-only step"
+            };
+            return Err(ConfigError::Message(why.into()));
         }
         Ok(cell)
     }
@@ -1595,8 +1599,7 @@ impl Config {
             return Some(&model.name);
         }
         let provider = providers::get(id)?;
-        (provider.rank == providers::Rank::Backup && self.providers.contains_key(id))
-            .then_some(provider.product)
+        (provider.rank != Rank::Main && self.providers.contains_key(id)).then_some(provider.product)
     }
 
     /// The prompt hook records a provider separately from any particular model.
@@ -1604,14 +1607,14 @@ impl Config {
         let mut named = self.models_named_in(message);
         for p in PROVIDERS
             .iter()
-            .filter(|p| p.rank == providers::Rank::Backup && self.providers.contains_key(p.name))
+            .filter(|p| p.rank != Rank::Main && self.providers.contains_key(p.name))
         {
             if !named
                 .iter()
                 .any(|id| self.models.get(id).is_some_and(|m| m.provider == p.name))
                 && words(message)
                     .iter()
-                    .any(|word| word == p.name || word == p.origin)
+                    .any(|word| word == p.name || p.rank == Rank::Backup && word == p.origin)
             {
                 named.push(p.name.into());
             }
@@ -1824,7 +1827,9 @@ impl Config {
             if m.wrapper.is_empty() {
                 m.wrapper = default_wrapper(&m.provider).to_string();
             }
-            if m.quotas.is_empty() {
+            if providers::is_local(&m.provider) {
+                m.quotas.clear();
+            } else if m.quotas.is_empty() {
                 m.quotas = default_quotas_for_provider(&m.provider);
             }
         }
@@ -1868,7 +1873,7 @@ impl Config {
                     "provider {name:?}: reserve {reserve} must be in [0, 100)"
                 ));
             }
-            if providers::rank(name) == Rank::Local
+            if providers::is_local(name)
                 && !p.server.is_empty()
                 && LocalApp::from_token(&p.server).is_none()
             {
@@ -1944,6 +1949,16 @@ impl Config {
                 || m.cli_model_id.starts_with('-')
             {
                 errs.push(format!("model {id:?}: cli_model_id is required"));
+            }
+            if providers::is_local(&m.provider) {
+                if let Some(why) = refuse_model(&m.cli_model_id) {
+                    errs.push(format!("model {id:?}: {why}"));
+                }
+                if m.wrapper != default_wrapper(&m.provider) {
+                    errs.push(format!(
+                        "model {id:?}: local models require the OpenCode wrapper"
+                    ));
+                }
             }
             if m.is_agy() && !is_agy_model_id(&m.cli_model_id) {
                 errs.push(format!(
@@ -2234,14 +2249,17 @@ impl Config {
 
     pub fn model_level(&self, id: &str) -> Option<&'static str> {
         TIERS.iter().rev().copied().find(|&tier| {
-            self.levels
-                .get(tier)
-                .is_some_and(|es| es.iter().any(|e| e.model == id))
+            (tier == TIERS[0] || !self.local_model(id))
+                && self
+                    .levels
+                    .get(tier)
+                    .is_some_and(|es| es.iter().any(|e| e.model == id))
         })
     }
 
     pub fn model_level_for_effort(&self, id: &str, effort: &str) -> Option<&'static str> {
-        if !effort.is_empty()
+        if !self.local_model(id)
+            && !effort.is_empty()
             && effort != EFFORT_AUTO
             && let Some(exact) = TIERS.iter().rev().copied().find(|&tier| {
                 self.levels
@@ -2322,6 +2340,9 @@ impl Config {
     fn installed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let mut cell = self.listed_cell(kind, difficulty)?;
         if cell.entries.is_empty() {
+            if self.enabled(providers::OPENCODE.name) && !self.light_work(kind, difficulty) {
+                return Err(local_level_error(kind, difficulty));
+            }
             return Ok(cell);
         }
         let here =
@@ -2339,7 +2360,7 @@ impl Config {
         let at = self.minimum_level(kind, difficulty);
         for tier in TIERS[..=at].iter().rev() {
             let mut entries = self.tier_entries(tier, difficulty);
-            entries.retain(here);
+            entries.retain(|e| here(e) && (at == 0 || !self.local_model(&e.model)));
             if !entries.is_empty() {
                 cell.entries = entries;
                 cell.source = CellSource::Levels;
@@ -2363,7 +2384,10 @@ impl Config {
     pub(crate) fn light_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let listed = self.listed_cell(kind, difficulty)?;
         let mut entries = self.level_entries(&["light"], difficulty);
-        entries.retain(|e| self.installed(&self.models[&e.model].provider));
+        entries.retain(|e| {
+            self.installed(&self.models[&e.model].provider)
+                && (self.light_work(kind, difficulty) || !self.local_model(&e.model))
+        });
         if kind == IMAGE_KIND {
             // The image list says which models can do the work. Keep the light effort.
             entries.retain(|e| listed.entries.iter().any(|image| image.model == e.model));
@@ -2398,6 +2422,9 @@ impl Config {
         let mut cell = self.listed_cell(kind, difficulty)?;
         if let Some(why) = self.provider_problem(provider) {
             return Err(ConfigError::Message(why));
+        }
+        if providers::is_local(provider) && !self.light_work(kind, difficulty) {
+            return Err(local_level_error(kind, difficulty));
         }
         cell.key = format!("provider/{provider}/{kind}/{difficulty}");
         cell.source = CellSource::Named;
@@ -2437,6 +2464,9 @@ impl Config {
     /// The models for one kind of step as the settings list them.
     fn listed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let mut cell = self.configured_cell(kind, difficulty)?;
+        if !self.light_work(kind, difficulty) {
+            cell.entries.retain(|e| !self.local_model(&e.model));
+        }
         if kind == IMAGE_KIND {
             cell.entries
                 .retain(|e| providers::is_main(&self.models[&e.model].provider));
@@ -2620,9 +2650,9 @@ impl Config {
                 });
             }
         }
-        let backup = |e: &Entry| !providers::is_main(&self.models[&e.model].provider);
+        let rank = |e: &Entry| providers::rank(&self.models[&e.model].provider);
         out.sort_by(|a, b| {
-            (backup(a).cmp(&backup(b)))
+            (rank(a).cmp(&rank(b)))
                 .then_with(|| a.model.cmp(&b.model))
                 .then_with(|| b.weight.cmp(&a.weight))
                 .then_with(|| effort_rank(&a.effort).cmp(&effort_rank(&b.effort)))
@@ -2747,6 +2777,15 @@ impl Config {
         LocalApp::from_token(&ours.server)
     }
 
+    pub(crate) fn local_server(&self) -> Option<LocalServer> {
+        let app = self.local_app()?;
+        #[cfg(test)]
+        if let Some(server) = self.test_server.as_ref().filter(|s| s.app() == app) {
+            return Some(server.clone());
+        }
+        Some(LocalServer::usual(app))
+    }
+
     pub fn stale_minutes(&self, provider: &str) -> u64 {
         self.providers
             .get(provider)
@@ -2761,17 +2800,10 @@ impl Config {
     }
 }
 
-fn mentions_edits(text: &str) -> bool {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| word.eq_ignore_ascii_case("edits"))
-}
-
-fn local_refused(edits: bool) -> String {
-    if edits {
-        "OpenCode takes no step that edits files".into()
-    } else {
-        "OpenCode only does small read-only work on this computer".into()
-    }
+fn local_level_error(kind: &str, difficulty: &str) -> ConfigError {
+    ConfigError::Message(format!(
+        "no local model can do {kind} at {difficulty} difficulty. OpenCode only takes light, read-only steps"
+    ))
 }
 
 /// Pinned models with the preferred one first; equal weights keep file order.
@@ -3613,10 +3645,10 @@ cells:
     #[test]
     fn listed_provider_without_a_runner_does_not_stop_loading() {
         let dir = TempDir::new().unwrap();
-        let yaml = VALID_YAML.replace("providers:", "providers:\n  opencode: {}");
+        let yaml = VALID_YAML.replace("providers:", "providers:\n  copilot: {}");
         let cfg = Config::load(&write_cfg(&dir, &yaml)).unwrap();
-        assert!(!cfg.enabled("opencode"));
-        assert!(cfg.unknown_note().unwrap().contains("opencode"));
+        assert!(!cfg.enabled("copilot"));
+        assert!(cfg.unknown_note().unwrap().contains("copilot"));
     }
 
     fn fmt_entries(cfg: &Config, kind: &str, diff: &str) -> String {
@@ -4663,14 +4695,8 @@ levels:
   frontier: [{model: main}, {model: spare}]
 kinds: {triage: light, docs: standard}
 "#;
-        let weights = |yaml: &str, provider: &str, kind: &str| {
-            let mut facts = PROVIDERS.to_vec();
-            facts
-                .iter_mut()
-                .find(|p| p.name == provider)
-                .unwrap()
-                .supported = true;
-            let cfg = Config::from_yaml_with_providers(yaml, "ranks", &facts).unwrap();
+        let weights = |yaml: &str, kind: &str| {
+            let cfg = Config::from_yaml(yaml, "ranks").unwrap();
             let entries = cfg.cell(kind, "low").unwrap().entries;
             (entries.iter())
                 .map(|e| (e.model.clone(), e.weight))
@@ -4686,30 +4712,17 @@ kinds: {triage: light, docs: standard}
             let spare = s.iter().map(|w| ("spare".to_string(), *w));
             main(m).into_iter().chain(spare).collect::<Vec<_>>()
         };
-        assert_eq!(
-            weights(yaml, "grok", "triage"),
-            all(&[50, 30, 10], &[40, 20, 5])
-        );
-        assert_eq!(weights(yaml, "grok", "docs"), all(&[50, 30], &[40, 20]));
+        assert_eq!(weights(yaml, "triage"), all(&[50, 30, 10], &[40, 20, 5]));
+        assert_eq!(weights(yaml, "docs"), all(&[50, 30], &[40, 20]));
 
-        let local = yaml.replace("grok", "opencode").replace(
-            "cli_model_id: spare",
-            "cli_model_id: spare, wrapper: claude-agent, efforts: []",
-        );
-        assert_eq!(
-            weights(&local, "opencode", "triage"),
-            all(&[50, 30, 10], &[35])
-        );
-        assert_eq!(weights(&local, "opencode", "docs"), all(&[50, 30], &[]));
+        let local = yaml.replace("grok", "opencode");
+        assert_eq!(weights(&local, "triage"), all(&[50, 30, 10], &[35]));
+        assert_eq!(weights(&local, "docs"), all(&[50, 30], &[]));
 
-        let mut facts = PROVIDERS.to_vec();
-        for p in facts.iter_mut().filter(|p| p.rank == Rank::Local) {
-            p.supported = true;
-        }
         let load = |settings: &str| {
             let yaml = local.replace("opencode: {}", &format!("opencode: {settings}"));
             assert!(settings == "{}" || yaml != local);
-            Config::from_yaml_with_providers(&yaml, "server", &facts)
+            Config::from_yaml(&yaml, "server")
         };
         assert_eq!(load("{}").unwrap().local_app(), None);
         for app in LocalApp::ALL {
@@ -4718,5 +4731,61 @@ kinds: {triage: light, docs: standard}
         }
         let err = load("{server: olama}").unwrap_err().to_string();
         assert!(err.contains("use ollama or lmstudio"), "{err}");
+    }
+
+    #[test]
+    fn local_models_cannot_be_promoted_by_a_pin_a_star_or_a_missing_cli() {
+        use crate::providers::test_support::LOCAL;
+        let yaml = LOCAL
+            .replace("providers: {", "providers: {claude: {}, ")
+            .replace(
+                "models:\n",
+                "models:\n  other: {provider: claude, cli_model_id: other}\n",
+            )
+            .replace("levels:\n", "levels:\n  standard: [{model: other}]\n");
+        let cfg = Config::from_yaml(&yaml, "local").unwrap();
+        let cfg = crate::priority::applied(&cfg, "opencode");
+        assert!(
+            cfg.cell("triage", "low")
+                .unwrap()
+                .entries
+                .iter()
+                .any(crate::priority::raised)
+        );
+        let cfg = cfg.with_missing(["claude".into()].into());
+        assert!(cfg.cell("research", "medium").is_err());
+        assert!(cfg.cell("triage", "ultrahard").is_err());
+        assert!(cfg.light_cell("research", "medium").is_err());
+        assert!(cfg.cell("mechanical", "low").is_ok());
+        for name in ["toy", "toy:7b", "opencode"] {
+            for (kind, difficulty) in [
+                ("research", "low"),
+                ("triage", "ultrahard"),
+                ("image", "low"),
+            ] {
+                assert!(
+                    cfg.cell_for(kind, difficulty, name, "").is_err(),
+                    "{kind} {name}"
+                );
+            }
+        }
+        let pinned = format!(
+            "{yaml}\ncells: {{research: {{default: [{{model: toy, effort: auto}}, {{model: other, effort: auto}}]}}}}"
+        );
+        let cfg = Config::from_yaml(&pinned, "pin").unwrap();
+        let cell = cfg.cell("research", "low").unwrap();
+        assert_eq!(cell.entries.len(), 1);
+        assert_eq!(cell.entries[0].model, "other");
+        assert!(cfg.advisor_entries("ultrahard").is_empty());
+        for setting in [
+            "advisor: {normal: [{model: toy}]}",
+            "advisor: {last_resort: [{model: toy}]}",
+            "chooser: {enabled: true, provider: opencode, cli_model_id: toy:7b}",
+        ] {
+            assert!(
+                Config::from_yaml(&format!("{LOCAL}\n{setting}"), "local").is_err(),
+                "{setting}"
+            );
+        }
     }
 }

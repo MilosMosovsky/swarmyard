@@ -304,9 +304,6 @@ mod tests {
     fn a_version_that_is_too_new_is_not_supported_yet() {
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), "opencode", "");
-        let mut providers = PROVIDERS.to_vec();
-        let ours = (providers.iter_mut()).find(|p| p.rank == Rank::Local);
-        ours.unwrap().supported = true;
         for (says, want) in [
             ("1.19.2", State::UpdateNeeded),
             ("1.19.3", State::Ready),
@@ -316,7 +313,7 @@ mod tests {
             ("no number here", State::Ready),
         ] {
             let found = tools_in(
-                &providers,
+                PROVIDERS,
                 &[dir.path().to_path_buf()],
                 &BTreeMap::new(),
                 |_| Some(says.to_string()),

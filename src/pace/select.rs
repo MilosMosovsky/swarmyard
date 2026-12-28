@@ -103,7 +103,7 @@ pub struct Output {
 
 #[derive(Debug, Clone)]
 struct ModelState {
-    state: ProviderState, // Fresh (measurable), Unknown, Unavailable
+    state: ProviderState,
     ahead: f64,
     speed: f64,
     depleted: bool,
@@ -124,10 +124,15 @@ impl ModelState {
         } else {
             self.depleted
         };
-        self.state == ProviderState::Fresh && !ahead && self.limit.is_none()
+        matches!(self.state, ProviderState::Fresh | ProviderState::NoQuota)
+            && !ahead
+            && self.limit.is_none()
     }
 
     fn pace_note(&self) -> String {
+        if self.state == ProviderState::NoQuota {
+            return "available on this computer with no quota".into();
+        }
         if self.depleted {
             return format!("{:.1} points ahead of pace", self.ahead);
         }
@@ -153,43 +158,10 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
         .get(&m.provider)
         .copied()
         .unwrap_or(ProviderState::Unknown);
-    if crate::providers::rank(&m.provider) == crate::providers::Rank::Local {
-        let why = as_state
-            .reasons
-            .get(&m.provider)
-            .cloned()
-            .unwrap_or_default();
-        return if state == ProviderState::Fresh {
-            ModelState {
-                state,
-                ahead: 0.0,
-                speed: 0.0,
-                depleted: false,
-                reserve_until: None,
-                free_at: None,
-                limit: None,
-                why: String::new(),
-                basis: "on this computer, with no quota".into(),
-            }
-        } else {
-            ModelState {
-                state: if state == ProviderState::Stale {
-                    ProviderState::Unavailable
-                } else {
-                    state
-                },
-                ahead: 0.0,
-                speed: 0.0,
-                depleted: false,
-                reserve_until: None,
-                free_at: None,
-                limit: None,
-                why,
-                basis: String::new(),
-            }
-        };
-    }
-    if matches!(state, ProviderState::Unavailable | ProviderState::Unknown) {
+    if matches!(
+        state,
+        ProviderState::Unavailable | ProviderState::Unknown | ProviderState::NoQuota
+    ) {
         return ModelState {
             state,
             ahead: 0.0,
@@ -283,6 +255,7 @@ pub fn cells(cfg: &Config, steps: &[Step]) -> Result<Vec<Cell>, PaceError> {
     for (i, s) in steps.iter().enumerate() {
         let c = cfg
             .cell_for(&s.kind, &s.difficulty, &s.model, &s.effort)
+            .and_then(|cell| cfg.for_access(cell, None))
             .map_err(|source| PaceError::Step {
                 step: i + 1,
                 source,
@@ -306,8 +279,8 @@ pub(crate) fn unread_backup(state: &Assessment, cfg: &Config, id: &str) -> Optio
 }
 
 fn unread_reason(state: &Assessment, provider: &str, st: &ModelState) -> Option<String> {
-    if crate::providers::rank(provider) == crate::providers::Rank::Local {
-        if st.state == ProviderState::Fresh {
+    if crate::providers::is_local(provider) {
+        if st.state == ProviderState::NoQuota {
             return None;
         }
         return Some(if st.why.is_empty() {
@@ -502,7 +475,7 @@ fn pick(
     for e in &cell.entries {
         let st = eval_model(as_state, cfg, &e.model);
         let provider = &cfg.models[&e.model].provider;
-        if cell.source != CellSource::Named
+        if (cell.source != CellSource::Named || cfg.local_model(&e.model))
             && !is_main(provider)
             && let Some(why) = unread_reason(as_state, provider, &st)
         {
@@ -605,7 +578,7 @@ fn pick(
     let mut known: Vec<&Entry> = Vec::new();
     for &e in &avail {
         let st = &states[&e.model];
-        if st.state == ProviderState::Fresh {
+        if matches!(st.state, ProviderState::Fresh | ProviderState::NoQuota) {
             known.push(e);
         } else {
             skip(&mut noted, &mut notes, e, "skipped, usage unknown", st);

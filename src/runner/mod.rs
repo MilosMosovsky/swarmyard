@@ -327,7 +327,7 @@ impl Runner {
             ));
         }
 
-        if provider == crate::provider::GROK {
+        if !crate::providers::is_main(provider) {
             let cfg = Config::load_or_builtin(&self.config_path)?;
             if let Some(why) = cfg.provider_problem(provider) {
                 return Err(RunnerError::Invalid(why));
@@ -389,14 +389,38 @@ impl Runner {
                 self.child(token, None, cli, &worker)
             }
             "agy" => self.agy(token, agent, &worker),
-            "grok" => self.grok(token, agent, &worker),
+            "grok" => self.run_acp(worker::Cli::Grok, token, agent, &worker),
+            "opencode" => self.run_acp(worker::Cli::OpenCode, token, agent, &worker),
             _ => Err(RunnerError::Invalid(format!("unknown worker {cli:?}"))),
         }
     }
 
-    fn grok(&mut self, token: &str, agent: &Agent, args: &[String]) -> Result<(), RunnerError> {
+    fn run_acp(
+        &mut self,
+        cli: worker::Cli,
+        token: &str,
+        agent: &Agent,
+        args: &[String],
+    ) -> Result<(), RunnerError> {
         use worker::{Access, Cli, CliWorkers, WORKER_DEADLINE, WorkerEnd, WorkerSpec, Workers};
+        let model = args::last_value(args, &["--model"]).unwrap_or_default();
+        let server = if cli == Cli::OpenCode {
+            let cfg = Config::load_or_builtin(&self.config_path)?;
+            if !cfg
+                .models
+                .get(agent.model())
+                .is_some_and(|m| m.provider == cli.name() && m.cli_model_id == model)
+            {
+                return Err(RunnerError::Invalid(
+                    "the planned local model is no longer in the settings".into(),
+                ));
+            }
+            Some(crate::provider::local::server_for(&cfg, model).map_err(RunnerError::Invalid)?)
+        } else {
+            None
+        };
         let effort = match args::last_value(args, &["--effort"]) {
+            _ if cli == Cli::OpenCode => String::new(),
             Some(value) => value.to_string(),
             None => crate::store::Store::open_existing(&self.db_path)
                 .and_then(|store| store.view(|tx| crate::live::effort_of(tx, agent.id())))
@@ -414,12 +438,10 @@ impl Runner {
         };
         let mut worker = workers
             .start(WorkerSpec {
-                cli: Cli::Grok,
-                cli_model_id: args::last_value(args, &["--model"])
-                    .unwrap_or_default()
-                    .into(),
+                cli,
+                cli_model_id: model.into(),
                 effort,
-                server: None,
+                server,
                 access: if args.iter().any(|a| a == "--edits") {
                     Access::Edit
                 } else {
@@ -438,8 +460,12 @@ impl Runner {
         match worker.wait(WORKER_DEADLINE) {
             Some(WorkerEnd::Done { text, .. }) => Ok(writeln!(self.stdout, "{text}")?),
             Some(WorkerEnd::Failed { reason }) => Err(RunnerError::Invalid(reason)),
-            Some(WorkerEnd::Stopped) => Err(RunnerError::Invalid("Grok stopped".into())),
-            Some(WorkerEnd::TimedOut) | None => Err(RunnerError::Invalid("Grok timed out".into())),
+            Some(WorkerEnd::Stopped) => {
+                Err(RunnerError::Invalid(format!("{} stopped", cli.product())))
+            }
+            Some(WorkerEnd::TimedOut) | None => {
+                Err(RunnerError::Invalid(format!("{} timed out", cli.product())))
+            }
         }
     }
 
