@@ -69,10 +69,10 @@ pub const CLAUDE_KEYWORD_KEY: &str = "workflowKeywordTriggerEnabled";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Strength {
-    /// swarm, ultracode, "run subagents", "parallel agents", "zerg it": a note,
-    /// and the guard when the request is clear.
+    /// swarm, ultraswarm, ultracode, ultracook, megacook, "run subagents", "parallel agents",
+    /// "zerg it": a note, and the guard when the request is clear.
     Strong,
-    /// "nuke it", parallelize, "in parallel", "autonomous coding", "agentic coding", "agentic way":
+    /// "nuke it", "zerg" alone, parallelize, "in parallel", "autonomous coding", "agentic coding", "agentic way":
     /// a note only, because the words may be about the code and not about agents.
     Weak,
 }
@@ -94,6 +94,18 @@ pub const BUILT_IN_KEYWORDS: &[BuiltInKeyword] = &[
         strength: Strength::Strong,
     },
     BuiltInKeyword {
+        word: "ultraswarm",
+        strength: Strength::Strong,
+    },
+    BuiltInKeyword {
+        word: "ultracook",
+        strength: Strength::Strong,
+    },
+    BuiltInKeyword {
+        word: "megacook",
+        strength: Strength::Strong,
+    },
+    BuiltInKeyword {
         word: "run subagents",
         strength: Strength::Strong,
     },
@@ -104,6 +116,11 @@ pub const BUILT_IN_KEYWORDS: &[BuiltInKeyword] = &[
     BuiltInKeyword {
         word: "zerg it",
         strength: Strength::Strong,
+    },
+    // "Zerg" is also a race in a game, so alone it is only a hint.
+    BuiltInKeyword {
+        word: "zerg",
+        strength: Strength::Weak,
     },
     // "Nuke it" also means "delete it", so it is never a go-ahead by itself.
     BuiltInKeyword {
@@ -771,7 +788,8 @@ fn refuses(word: &str) -> bool {
 /// sentence or between pauses. "The just swarm it trend" is none.
 fn orders(tokens: &[Token], at: usize) -> bool {
     let word = |i: usize| tokens.get(i).map_or("", |t| t.text.as_str());
-    if !matches!(word(at), "swarm" | "zerg") || !THINGS.contains(&word(at + 1)) {
+    const VERBS: [&str; 5] = ["swarm", "zerg", "ultraswarm", "ultracook", "megacook"];
+    if !VERBS.contains(&word(at)) || !THINGS.contains(&word(at + 1)) {
         return false;
     }
     let mut end = at + 1;
@@ -827,7 +845,9 @@ fn plainly_asked(tokens: &[Token], start: usize, at: usize, end: usize) -> bool 
     if tokens[at].text == "zerg" {
         return false;
     }
-    opens || asked || (last && tokens[start..end].iter().any(|t| t.text.contains("ultra")))
+    // "Fix all of it, ultracode": these words mean nothing else.
+    let made_up = |t: &Token| t.text.contains("ultra") || t.text.contains("megacook");
+    opens || asked || (last && tokens[start..end].iter().any(made_up))
 }
 
 /// Asking for agents: one of these shortly before "subagents".
@@ -928,6 +948,16 @@ fn hits_in(tokens: &[Token], options: &Options) -> (Vec<Hit>, bool) {
             "zerg" if !kw.is_off("zerg it") && next == Some("it") => {
                 Some((Strength::Strong, "zerg it".to_string(), 2))
             }
+            "zerg" if !kw.is_off("zerg") => Some((Strength::Weak, "zerg".to_string(), 1)),
+            "ultraswarm" | "ultra-swarm" if !kw.is_off("ultraswarm") => {
+                Some((Strength::Strong, "ultraswarm".to_string(), 1))
+            }
+            "ultracook" | "ultra-cook" if !kw.is_off("ultracook") => {
+                Some((Strength::Strong, "ultracook".to_string(), 1))
+            }
+            "megacook" | "mega-cook" if !kw.is_off("megacook") => {
+                Some((Strength::Strong, "megacook".to_string(), 1))
+            }
             "nuke" if !kw.is_off("nuke it") && next == Some("it") => {
                 Some((Strength::Weak, "nuke it".to_string(), 2))
             }
@@ -1000,6 +1030,13 @@ mod tests {
     fn prompts_that_should_and_should_not_match() {
         let cases: &[(&str, Option<Strength>)] = &[
             ("refactor the parser, nuke it", Some(Weak)),
+            ("megacook this migration", Some(Strong)),
+            ("mega-cook the parser", Some(Strong)),
+            ("fix the login bug, ultracook", Some(Strong)),
+            ("ultraswarm the whole repo", Some(Strong)),
+            ("zerg this repo", Some(Weak)),
+            ("don't megacook it", None),
+            ("don't zerg this", None),
             ("nuke the build folder", None),
             ("don't nuke it", None),
             // Plain requests.
@@ -1319,6 +1356,10 @@ mod tests {
             "swarm everything",
             "port the old tests, then zerg it",
             "zerg it",
+            "megacook it",
+            "fix the login bug, megacook",
+            "ultracook this repo",
+            "ok, ultraswarm it",
         ] {
             assert!(clear(yes), "{yes}");
         }
@@ -1357,6 +1398,10 @@ mod tests {
             "can you research the hype behind \"just swarm it\" and add it as a motto",
             "put the just swarm it motto into the readme",
             "the zerg it clip is funny",
+            "zerg this repo",
+            "add the zerg units to the game",
+            "what does megacook mean?",
+            "do not ultracook it",
             "the build folder is broken, nuke it",
         ] {
             assert!(!clear(no), "{no}");

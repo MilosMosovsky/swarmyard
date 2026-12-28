@@ -6,6 +6,7 @@
 
 - **A skill for reviews that end.** `review-loops` helps your agent decide how much review a change needs, has models of other providers judge important work, and says when to stop. Setting up Swarmyard installs it with the other two.
 - **Install the skills with `npx skills add MilosMosovsky/swarmyard`.** Setting up Swarmyard no longer stops when `npx skills` put its skills there first: it leaves them alone and sets up the rest. The maintainer's own skill is no longer offered.
+- **More words start a swarm:** `ultraswarm`, `ultracook` and `megacook`. `zerg` without "it" gives your agent a hint, because it can also be about the game. Switch any of them off under **Config**.
 
 ### Changed
 
