@@ -10,7 +10,7 @@ use crate::runner::lockdown::{
 use crate::runner::user_mcp::AgyRules;
 use crate::runner::{CommandSpec, Runner, RunnerError, hook_command};
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, DirBuilder, OpenOptions};
+use cap_std::fs::{Dir, DirBuilder, MetadataExt, OpenOptions};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 pub(crate) const AGY_HOOKS: &str = ".agents/hooks.json";
 pub(crate) const AGY_PLUGIN: &str = ".agents/plugins/swarmyard";
+const MAILBOX_HOOK: &str = "swarmyard";
+const NO_AGENTS_HOOK: &str = "swarmyard-no-agents";
 
 pub(crate) fn skill_content() -> &'static str {
     crate::skills::swarmyard_skill()
@@ -57,7 +59,7 @@ fn normalize_path(path: &Path) -> PathBuf {
     }
 }
 
-fn resolve_add_dir(raw: &str) -> String {
+pub(crate) fn resolve_add_dir(raw: &str) -> String {
     let p = Path::new(raw);
     let abs = if p.is_absolute() {
         normalize_path(p)
@@ -143,7 +145,7 @@ impl Runner {
             } else {
                 agy_other_servers(&home, &dir)?
             };
-            let installed = configure_agy(&self.binary, &dir, AGY_AGENT_TOOLS)
+            let setup = configure_agy(&self.binary, &dir, AGY_AGENT_TOOLS)
                 .map_err(|e| RunnerError::Invalid(format!("configure agy worktree: {e}")))?;
             let base = tree.text(&["rev-parse", "HEAD"])?;
 
@@ -153,7 +155,10 @@ impl Runner {
 
             self.add_instructions(&dir)?;
             let child_err = self.agy_child(token, &dir, &child_args);
-            let diff_err = worktree_diff(&tree, &base, &installed, &mut *self.stdout)
+            // First our own files go, or the diff would show them as the worker's.
+            let diff_err = setup
+                .restore()
+                .and_then(|()| worktree_diff(&tree, &base, &mut *self.stdout))
                 .map_err(|e| RunnerError::Invalid(format!("collect the worker's changes: {e}")));
             keep = child_err.is_err() || diff_err.is_err();
 
@@ -232,61 +237,54 @@ impl Runner {
     }
 }
 
+/// What Swarmyard wrote into a worker's folder, to take it out again. Only in
+/// memory: a worker could change a file that says this.
+#[derive(Debug)]
+pub(crate) struct AgySetup {
+    dir: PathBuf,
+    /// `dir` as it was opened before the worker started. By its name, a link the
+    /// worker put in its place would lead us elsewhere.
+    root: Dir,
+    /// The project's own hooks, before ours were added.
+    original_hooks: Option<Vec<u8>>,
+    written: BTreeMap<String, Vec<u8>>,
+    /// Only those that were not there before, the innermost first.
+    created_dirs: Vec<String>,
+}
+
 /// Writes the mailbox's server, hook and skill, and the hook that keeps agy from
-/// using the tools that match `refused`, into the worker's folder. Returns what
-/// it wrote.
+/// using the tools that match `refused`, into the worker's folder. Nothing is
+/// written when the project has something in the way.
 pub(crate) fn configure_agy(
     binary: &Path,
     dir: &Path,
     refused: &str,
-) -> Result<BTreeMap<String, Vec<u8>>, RunnerError> {
-    let mut installed = BTreeMap::new();
-    // All writes stay in the disposable checkout, including in repositories
-    // containing symlinks under .agents.
+) -> Result<AgySetup, RunnerError> {
     let root = Dir::open_ambient_dir(dir, ambient_authority())?;
-
-    let mut db = DirBuilder::new();
-    db.recursive(true);
-    #[cfg(unix)]
-    {
-        use cap_std::fs::DirBuilderExt;
-        db.mode(0o700);
-    }
-    root.create_dir_with(".agents/plugins", &db)?;
-
-    let mut plugin_db = DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use cap_std::fs::DirBuilderExt;
-        plugin_db.mode(0o700);
-    }
-    root.create_dir_with(AGY_PLUGIN, &plugin_db)?;
-
-    let mut hooks: Map<String, Value> = match root.read(AGY_HOOKS) {
-        Ok(raw) => {
-            let parsed: Value = serde_json::from_slice(&raw)
-                .map_err(|e| RunnerError::Invalid(format!("parse {AGY_HOOKS}: {e}")))?;
-            match parsed {
-                Value::Object(map) => map,
-                _ => {
-                    return Err(RunnerError::Invalid(format!(
-                        "expected an object in {AGY_HOOKS}"
-                    )));
-                }
-            }
+    let mut created_dirs = Vec::new();
+    for folder in agy_dirs() {
+        if !is_there(&root, &folder, Kind::Folder)? {
+            created_dirs.push(folder);
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Map::new(),
-        Err(e) => return Err(RunnerError::Io(e)),
+    }
+    if !created_dirs.iter().any(|folder| folder == AGY_PLUGIN) {
+        let why = format!("the project has its own {AGY_PLUGIN}");
+        return Err(io::Error::new(ErrorKind::AlreadyExists, why).into());
+    }
+    let original_hooks = match is_there(&root, AGY_HOOKS, Kind::File)? {
+        true => Some(root.read(AGY_HOOKS)?),
+        false => None,
     };
+    let mut hooks = parse_hooks(original_hooks.as_deref())?;
 
     let binary = binary.to_string_lossy();
     for (name, hook) in [
         (
-            "swarmyard",
+            MAILBOX_HOOK,
             agy_hook("PostToolUse", "*", &hook_command(&binary, "agy")),
         ),
         (
-            "swarmyard-no-agents",
+            NO_AGENTS_HOOK,
             agy_hook("PreToolUse", refused, &hook_command(&binary, "deny")),
         ),
     ] {
@@ -298,7 +296,8 @@ pub(crate) fn configure_agy(
         hooks.insert(name.into(), hook);
     }
 
-    let files: Vec<(String, Value)> = vec![
+    let mut written = BTreeMap::new();
+    for (name, value) in [
         (AGY_HOOKS.into(), Value::Object(hooks)),
         (
             format!("{AGY_PLUGIN}/plugin.json"),
@@ -319,36 +318,186 @@ pub(crate) fn configure_agy(
                 }
             }),
         ),
-    ];
-
-    for (name, value) in files {
-        let data = serde_json::to_vec_pretty(&value)
-            .map_err(|e| RunnerError::Invalid(format!("encode {name}: {e}")))?;
-        write_root_file_0600(&root, &name, &data)?;
-        installed.insert(name, data);
+    ] {
+        let data = pretty(&name, &value)?;
+        written.insert(name, data);
     }
+    written.insert(skill_path(), skill_content().as_bytes().to_vec());
 
-    let skill_path = format!("{AGY_PLUGIN}/{}", crate::skills::SKILL_PATH);
-    if let Some(parent) = Path::new(&skill_path).parent() {
-        root.create_dir_with(parent, &db)?;
+    let mut private = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use cap_std::fs::DirBuilderExt;
+        private.mode(0o700);
     }
-    let skill = skill_content().as_bytes().to_vec();
-    write_root_file_0600(&root, &skill_path, &skill)?;
-    installed.insert(skill_path, skill);
-    Ok(installed)
+    for folder in &created_dirs {
+        root.create_dir_with(folder, &private)?;
+    }
+    for (name, data) in &written {
+        replace_file(&root, name, data)?;
+    }
+    created_dirs.reverse();
+    Ok(AgySetup {
+        dir: dir.into(),
+        root,
+        original_hooks,
+        written,
+        created_dirs,
+    })
 }
 
-fn write_root_file_0600(root: &Dir, path: &str, data: &[u8]) -> io::Result<()> {
+impl AgySetup {
+    /// Takes out what Swarmyard wrote and nothing else. The worker must have
+    /// ended. After an error, some of it may still be there.
+    pub(crate) fn restore(self) -> Result<(), RunnerError> {
+        self.check_dir()?;
+        for folder in agy_dirs() {
+            is_there(&self.root, &folder, Kind::Folder)?;
+        }
+        for (name, ours) in &self.written {
+            if !is_there(&self.root, name, Kind::File)? {
+                continue;
+            }
+            let current = self.root.read(name)?;
+            if name == AGY_HOOKS {
+                self.restore_hooks(&current, ours)?;
+            } else if current == *ours {
+                self.root.remove_file(name)?;
+            } else {
+                return Err(RunnerError::Invalid(format!(
+                    "the worker changed {name}, which belongs to Swarmyard"
+                )));
+            }
+        }
+        for folder in &self.created_dirs {
+            match self.root.remove_dir(folder) {
+                Err(e)
+                    if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) =>
+                {
+                    return Err(e.into());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A folder that was moved or deleted is still `root`. Another one in its
+    /// place may hold a copy of our files, which we would not find.
+    fn check_dir(&self) -> Result<(), RunnerError> {
+        let now = match Dir::open_ambient_dir(&self.dir, ambient_authority()) {
+            Ok(now) => now.dir_metadata()?,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let before = self.root.dir_metadata()?;
+        if (now.dev(), now.ino()) != (before.dev(), before.ino()) {
+            return Err(RunnerError::Invalid(
+                "the worker put another folder in place of its own".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn restore_hooks(&self, current: &[u8], ours: &[u8]) -> Result<(), RunnerError> {
+        let mut restored = self.original_hooks.clone();
+        if current != ours {
+            let mut hooks = parse_hooks(Some(current))?;
+            let found = [MAILBOX_HOOK, NO_AGENTS_HOOK].map(|name| hooks.remove(name).is_some());
+            if !found.contains(&true) {
+                return Ok(());
+            }
+            // The same hooks in another form are not a change of the worker.
+            if hooks != parse_hooks(self.original_hooks.as_deref())? {
+                let mut data = pretty(AGY_HOOKS, &Value::Object(hooks))?;
+                data.push(b'\n');
+                restored = Some(data);
+            }
+        }
+        match restored {
+            Some(data) => replace_file(&self.root, AGY_HOOKS, &data)?,
+            None => self.root.remove_file(AGY_HOOKS)?,
+        }
+        Ok(())
+    }
+}
+
+fn skill_path() -> String {
+    format!("{AGY_PLUGIN}/{}", crate::skills::SKILL_PATH)
+}
+
+/// Every folder our files are in, the outermost first.
+fn agy_dirs() -> Vec<String> {
+    let skill = skill_path();
+    (skill.match_indices('/'))
+        .map(|(at, _)| skill[..at].to_string())
+        .collect()
+}
+
+fn parse_hooks(raw: Option<&[u8]>) -> Result<Map<String, Value>, RunnerError> {
+    let Some(raw) = raw else {
+        return Ok(Map::new());
+    };
+    match serde_json::from_slice(raw) {
+        Ok(Value::Object(hooks)) => Ok(hooks),
+        Ok(_) => Err(RunnerError::Invalid(format!(
+            "expected an object in {AGY_HOOKS}"
+        ))),
+        Err(e) => Err(RunnerError::Invalid(format!("parse {AGY_HOOKS}: {e}"))),
+    }
+}
+
+fn pretty(name: &str, value: &Value) -> Result<Vec<u8>, RunnerError> {
+    serde_json::to_vec_pretty(value)
+        .map_err(|e| RunnerError::Invalid(format!("encode {name}: {e}")))
+}
+
+enum Kind {
+    Folder,
+    File,
+}
+
+/// Refuses a link, which leads to other files of the project, and everything
+/// else that is not of the `kind`: reading a named pipe would never end.
+fn is_there(root: &Dir, path: &str, kind: Kind) -> Result<bool, RunnerError> {
+    let meta = match root.symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let why = match kind {
+        _ if meta.is_symlink() => "is a link",
+        Kind::Folder if !meta.is_dir() => "is not a folder",
+        Kind::File if !meta.is_file() => "is not a file",
+        _ => return Ok(true),
+    };
+    Err(RunnerError::Invalid(format!("{path} {why}")))
+}
+
+/// Puts a new file in place of the old one and keeps its mode. Writing into the
+/// old one could change a file elsewhere: a worker can make it a hard link.
+fn replace_file(root: &Dir, path: &str, data: &[u8]) -> io::Result<()> {
+    let permissions = match root.symlink_metadata(path) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = root.open_with(path, &opts)?;
-    f.write_all(data)?;
-    Ok(())
+    let new = format!("{path}.{}", Uuid::new_v4().simple());
+    let mut file = root.open_with(&new, &opts)?;
+    let replaced = (file.write_all(data))
+        .and_then(|()| permissions.map_or(Ok(()), |p| file.set_permissions(p)))
+        .and_then(|()| root.rename(&new, root, path));
+    if replaced.is_err() {
+        let _ = root.remove_file(&new);
+    }
+    replaced
 }
 
 fn reserve_worktree_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
@@ -364,39 +513,396 @@ fn reserve_worktree_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
 }
 
 /// Includes staged, committed, and new source files before removing the checkout.
-/// Omits only unchanged runner-generated files, so edits under `.agents` survive.
-pub(crate) fn worktree_diff(
-    tree: &Git,
-    base: &str,
-    installed: &BTreeMap<String, Vec<u8>>,
-    out: &mut dyn Write,
-) -> Result<(), RunnerError> {
-    let root = Dir::open_ambient_dir(tree.work_tree(), ambient_authority())?;
-    let mut unchanged: Vec<String> = Vec::new();
-
-    for (name, initial) in installed {
-        let meta = match root.symlink_metadata(name) {
-            Ok(m) => m,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(RunnerError::Io(e)),
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let data = root.read(name)?;
-        if data == *initial {
-            unchanged.push(format!(":(exclude){name}"));
-        }
-    }
-
+/// Our own files must be gone by now.
+fn worktree_diff(tree: &Git, base: &str, out: &mut dyn Write) -> Result<(), RunnerError> {
     // An index of its own, because the worker may have staged things.
     let all = tree.with_index(&tree.git_dir().join("swarmyard-diff-index"));
     all.run(&["read-tree", base])?;
-    // Only the diff leaves files out: `git add` fails when it is given a path in
-    // an ignored folder, even one to leave out.
     all.run(&["add", "-A", "--", "."])?;
-    let mut diff = vec!["diff", "--cached", "--binary", base, "--", "."];
-    diff.extend(unchanged.iter().map(String::as_str));
-    out.write_all(&all.run(&diff)?)?;
+    out.write_all(&all.run(&["diff", "--cached", "--binary", base, "--", "."])?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::lockdown::AGY_AGENT_TOOLS;
+    use crate::runner::test_support::{ProcessGuard, SharedBuf, ok_status};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt, symlink};
+    use std::sync::Arc;
+
+    /// Not how we would write it: other indentation, order and no line end.
+    const HOOKS: &str = "{\n    \"z\": {\"Stop\": []},\n\t\"a\" : 1.0 }";
+
+    fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            put(dir.path(), name, text);
+        }
+        dir
+    }
+
+    fn put(dir: &Path, name: &str, text: &str) {
+        let file = dir.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+
+    fn configure(dir: &Path) -> Result<AgySetup, RunnerError> {
+        configure_agy(Path::new("/opt/bin/swarmyard"), dir, AGY_AGENT_TOOLS)
+    }
+
+    /// Every file, folder and link in `dir`, with what is in it.
+    fn all(dir: &Path) -> BTreeMap<String, String> {
+        let mut found = BTreeMap::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(folder) = todo.pop() {
+            for path in fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+                let meta = fs::symlink_metadata(&path).unwrap();
+                let what = if meta.is_symlink() {
+                    format!("-> {}", fs::read_link(&path).unwrap().display())
+                } else if meta.is_dir() {
+                    todo.push(path.clone());
+                    "folder".into()
+                } else {
+                    let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+                    format!("{:o} {text}", meta.mode() & 0o777)
+                };
+                let name = path.strip_prefix(dir).unwrap();
+                found.insert(name.to_string_lossy().into_owned(), what);
+            }
+        }
+        found
+    }
+
+    fn hooks(dir: &Path) -> Value {
+        serde_json::from_slice(&fs::read(dir.join(AGY_HOOKS)).unwrap()).unwrap()
+    }
+
+    /// Changes the hooks as a worker would, with ours still in there.
+    fn edit_hooks(dir: &Path, edit: impl Fn(&mut Map<String, Value>)) {
+        let mut now = hooks(dir);
+        edit(now.as_object_mut().unwrap());
+        fs::write(dir.join(AGY_HOOKS), now.to_string()).unwrap();
+    }
+
+    #[test]
+    fn an_untouched_folder_is_as_before() {
+        for files in [
+            &[("README.md", "x")][..],
+            &[(".agents/tracked.md", "mine")],
+            &[(".agents/plugins/other/plugin.json", "{}")],
+            &[(AGY_HOOKS, HOOKS)],
+            &[(AGY_HOOKS, "{}\n")],
+        ] {
+            let dir = project(files);
+            let file = dir.path().join(files[0].0);
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+            let before = all(dir.path());
+            let setup = configure(dir.path()).unwrap();
+            assert_eq!(setup.written.len(), 4);
+            for name in setup.written.keys() {
+                assert!(dir.path().join(name).is_file(), "{name}");
+            }
+            setup.restore().unwrap();
+            assert_eq!(all(dir.path()), before);
+        }
+    }
+
+    #[test]
+    fn what_the_worker_did_in_the_agents_folder_stays() {
+        // Files beside ours, also in our own folder.
+        let dir = project(&[(".agents/tracked.md", "old")]);
+        let setup = configure(dir.path()).unwrap();
+        put(dir.path(), ".agents/tracked.md", "new");
+        put(dir.path(), ".agents/plugins/swarmyard/notes.md", "notes");
+        setup.restore().unwrap();
+        let files: Vec<String> = all(dir.path())
+            .into_iter()
+            .filter(|(_, what)| what != "folder")
+            .map(|(name, what)| format!("{name} {}", what.split_once(' ').unwrap().1))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ".agents/plugins/swarmyard/notes.md notes",
+                ".agents/tracked.md new"
+            ]
+        );
+
+        // A deleted file stays deleted.
+        let dir = project(&[(AGY_HOOKS, HOOKS), ("README.md", "x")]);
+        let setup = configure(dir.path()).unwrap();
+        fs::remove_dir_all(dir.path().join(".agents")).unwrap();
+        setup.restore().unwrap();
+        assert_eq!(all(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn only_our_hooks_leave_a_file_the_worker_changed() {
+        let dir = project(&[(AGY_HOOKS, HOOKS)]);
+        let setup = configure(dir.path()).unwrap();
+        edit_hooks(dir.path(), |h| {
+            h.insert("new".into(), json!({"swarmyard": 1}));
+        });
+        setup.restore().unwrap();
+        assert_eq!(
+            hooks(dir.path()),
+            json!({"z": {"Stop": []}, "a": 1.0, "new": {"swarmyard": 1}})
+        );
+
+        // It deleted the project's hooks: the file was there and stays.
+        let dir = project(&[(AGY_HOOKS, HOOKS)]);
+        let setup = configure(dir.path()).unwrap();
+        edit_hooks(dir.path(), |h| {
+            h.retain(|name, _| name.starts_with("swarm"))
+        });
+        setup.restore().unwrap();
+        assert_eq!(hooks(dir.path()), json!({}));
+
+        // It only wrote the same in another form, or changed ours.
+        for (files, want) in [(&[(AGY_HOOKS, HOOKS)][..], Some(HOOKS)), (&[], None)] {
+            let dir = project(files);
+            let setup = configure(dir.path()).unwrap();
+            edit_hooks(dir.path(), |h| {
+                h.remove(NO_AGENTS_HOOK);
+                h.insert(MAILBOX_HOOK.into(), json!("off"));
+            });
+            setup.restore().unwrap();
+            let left = fs::read_to_string(dir.path().join(AGY_HOOKS)).ok();
+            assert_eq!(left.as_deref(), want);
+            assert_eq!(dir.path().join(".agents").exists(), want.is_some());
+        }
+
+        // Without ours in it, the whole file is the worker's.
+        let dir = project(&[]);
+        let setup = configure(dir.path()).unwrap();
+        put(dir.path(), AGY_HOOKS, " {\"b\":1,\"a\":2}");
+        setup.restore().unwrap();
+        let left = fs::read_to_string(dir.path().join(AGY_HOOKS)).unwrap();
+        assert_eq!(left, " {\"b\":1,\"a\":2}");
+    }
+
+    #[test]
+    fn what_cannot_be_taken_out_is_an_error() {
+        type Change = fn(&Path);
+        let changes: [(Change, &str); 9] = [
+            (|d| put(d, AGY_HOOKS, "{ \"swarmyard\": "), "parse"),
+            (|d| put(d, AGY_HOOKS, "[]"), "expected an object"),
+            (|d| put(d, &skill_path(), "mine now"), "the worker changed"),
+            (
+                |d| {
+                    fs::remove_file(d.join(AGY_HOOKS)).unwrap();
+                    symlink("../README.md", d.join(AGY_HOOKS)).unwrap();
+                },
+                "hooks.json is a link",
+            ),
+            (
+                |d| {
+                    fs::rename(d.join(".agents"), d.join("moved")).unwrap();
+                    symlink("moved", d.join(".agents")).unwrap();
+                },
+                ".agents is a link",
+            ),
+            (
+                |d| {
+                    let skills = d.join(AGY_PLUGIN).join("skills");
+                    fs::rename(&skills, d.join("moved")).unwrap();
+                    symlink(d.join("moved"), skills).unwrap();
+                },
+                "skills is a link",
+            ),
+            (
+                |d| {
+                    fs::remove_dir_all(d.join(".agents")).unwrap();
+                    fs::write(d.join(".agents"), "").unwrap();
+                },
+                "is not a folder",
+            ),
+            (
+                // Reading it would never end.
+                |d| {
+                    fs::remove_file(d.join(AGY_HOOKS)).unwrap();
+                    let made = std::process::Command::new("/usr/bin/mkfifo")
+                        .arg(d.join(AGY_HOOKS))
+                        .status();
+                    assert!(made.unwrap().success());
+                },
+                "is not a file",
+            ),
+            (
+                |d| {
+                    fs::rename(d, d.with_file_name("old")).unwrap();
+                    symlink("other", d).unwrap();
+                },
+                "another folder in place",
+            ),
+        ];
+        for (change, why) in changes {
+            let top = project(&[("app/README.md", "x"), ("other/README.md", "y")]);
+            put(top.path(), "other/.agents/hooks.json", "{\"swarmyard\":1}");
+            let other = all(&top.path().join("other"));
+            let dir = top.path().join("app");
+            let setup = configure(&dir).unwrap();
+            change(&dir);
+            let err = setup.restore().unwrap_err().to_string();
+            assert!(err.contains(why), "{why}: {err}");
+            assert_eq!(all(&top.path().join("other")), other, "{why}");
+        }
+    }
+
+    #[test]
+    fn our_files_are_found_in_a_folder_that_was_moved() {
+        let top = project(&[("app/README.md", "x")]);
+        let setup = configure(&top.path().join("app")).unwrap();
+        fs::rename(top.path().join("app"), top.path().join("web")).unwrap();
+        setup.restore().unwrap();
+        let left: Vec<String> = all(top.path()).into_keys().collect();
+        assert_eq!(left, ["web", "web/README.md"]);
+    }
+
+    #[test]
+    fn a_hard_link_does_not_lead_out_of_the_folder() {
+        let outside = project(&[("hooks.json", "{\"swarmyard\":1,\"mine\":2}")]);
+        let dir = project(&[(AGY_HOOKS, HOOKS)]);
+        let setup = configure(dir.path()).unwrap();
+        fs::remove_file(dir.path().join(AGY_HOOKS)).unwrap();
+        let target = outside.path().join("hooks.json");
+        fs::hard_link(&target, dir.path().join(AGY_HOOKS)).unwrap();
+        setup.restore().unwrap();
+        assert_eq!(hooks(dir.path()), json!({"mine": 2}));
+        assert_eq!(
+            fs::read_to_string(target).unwrap(),
+            "{\"swarmyard\":1,\"mine\":2}"
+        );
+    }
+
+    #[test]
+    fn a_project_with_something_in_the_way_is_refused_unchanged() {
+        type Prepare = fn(&Path);
+        fn linked(dir: &Path, to: &str, at: &str) {
+            let at = dir.join(at);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            symlink(to, at).unwrap();
+        }
+        let cases: [(Prepare, &str); 8] = [
+            (|d| linked(d, "docs", ".agents"), ".agents is a link"),
+            (|d| linked(d, "gone", ".agents"), ".agents is a link"),
+            (|d| linked(d, "../README.md", AGY_HOOKS), "is a link"),
+            (|d| linked(d, "../docs", ".agents/plugins"), "is a link"),
+            (|d| linked(d, "../../docs", AGY_PLUGIN), "is a link"),
+            (
+                |d| put(d, ".agents/plugins/swarmyard/plugin.json", "{}"),
+                "has its own",
+            ),
+            (|d| put(d, AGY_HOOKS, "// no"), "parse"),
+            (
+                |d| put(d, AGY_HOOKS, "{\"swarmyard-no-agents\":1}"),
+                "already exists",
+            ),
+        ];
+        for (prepare, why) in cases {
+            let dir = project(&[("README.md", "{}"), ("docs/a.md", "x")]);
+            prepare(dir.path());
+            let before = all(dir.path());
+            let err = configure(dir.path()).unwrap_err();
+            assert!(err.to_string().contains(why), "{why}: {err}");
+            assert_eq!(all(dir.path()), before, "{why}");
+        }
+    }
+
+    /// `swarmyard exec` in a project with hooks of its own: what it prints is
+    /// the worker's change and nothing of ours.
+    #[test]
+    fn exec_prints_no_change_of_ours() {
+        let mut guard = ProcessGuard::acquire();
+        guard.clear_git_env();
+        guard.set_env("GIT_CONFIG_NOSYSTEM", "1");
+        guard.set_env("GIT_CONFIG_GLOBAL", "/dev/null");
+        let repo = project(&[(AGY_HOOKS, HOOKS), ("README.md", "old\n")]);
+        let state = tempfile::tempdir().unwrap();
+        guard.set_env("HOME", state.path().join("home"));
+        guard.chdir(repo.path());
+        for args in [
+            &["init", "-q", "--template="][..],
+            &["add", "-A"],
+            &[
+                "-c",
+                "user.name=x",
+                "-c",
+                "user.email=x@localhost",
+                "commit",
+                "-qm",
+                "x",
+            ],
+        ] {
+            let git = std::process::Command::new("git").args(args).status();
+            assert!(git.unwrap().success(), "{args:?}");
+        }
+        type Work = fn(&Path);
+        let works: [(Work, &[&str], bool); 4] = [
+            (|_| {}, &[], true),
+            (|d| put(d, "README.md", "new\n"), &["+new"], true),
+            (
+                |d| {
+                    edit_hooks(d, |h| {
+                        h.insert("theirs".into(), json!(1));
+                    });
+                },
+                &["\"theirs\": 1"],
+                true,
+            ),
+            (|d| put(d, AGY_HOOKS, "broken"), &[], false),
+        ];
+        for (work, printed, works) in works {
+            let (out, diag) = (SharedBuf::new(), SharedBuf::new());
+            let mut runner = Runner {
+                supervised: false,
+                user_mcp: false,
+                binary: "/opt/bin/swarmyard".into(),
+                db_path: state.path().join("swarmyard.db"),
+                config_path: state.path().join("routing.yaml"),
+                hub_tools: vec!["join".into()],
+                stdin: Box::new(Cursor::new(b"input".to_vec())),
+                stdout: Box::new(out.clone()),
+                stderr: Box::new(diag.clone()),
+                exec: Arc::new(move |spec, _, stdout, _| {
+                    work(spec.dir.as_deref().unwrap());
+                    let done = r#"{"event":"result","result":{"status":"SUCCESS","response":"x"}}"#;
+                    writeln!(stdout, "{done}")?;
+                    Ok(ok_status())
+                }),
+            };
+            let agent = Agent {
+                id: 1,
+                run_id: 1,
+                step: "1".into(),
+                role: "worker".into(),
+                participant: crate::hub::Participant {
+                    cli_model_id: "gemini-x".into(),
+                    model: "x".into(),
+                    origin: "google".into(),
+                },
+                workspace: String::new(),
+                workspace_identity: String::new(),
+            };
+            let result = runner.agy("token", &agent, &[]);
+            let out = out.to_string_lossy();
+            let (_, patch) = out.split_once('\n').unwrap();
+            for want in printed {
+                assert!(patch.contains(want), "{patch}");
+            }
+            assert_eq!(patch.is_empty(), printed.is_empty(), "{patch}");
+            assert!(!patch.contains("\n+  \"swarmyard"), "{patch}");
+            assert!(!patch.contains(AGY_PLUGIN), "{patch}");
+            assert_eq!(diag.to_string_lossy().contains("kept at"), !works);
+            match result {
+                Ok(()) => assert!(works),
+                Err(e) => assert!(
+                    !works && e.to_string().contains("only in the worktree"),
+                    "{e}"
+                ),
+            }
+        }
+    }
 }
