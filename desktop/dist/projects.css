@@ -90,9 +90,9 @@
 }
 .live .project-branch .agent .task { font-size: 13px; font-weight: 540; line-height: 18px; }
 .live .project-branch .agent .logo { width: 16px; height: 16px; }
-.live .project-branch .agent .model { line-height: 17px; }
-.live .project-branch .agent .model strong { font-weight: 450; color: var(--secondary); }
-.live .project-branch .agent[aria-expanded=false] :is(.tier, .effort) { display: none; }
+.live .project-branch .agent .model { line-height: 17px; gap: 1px 8px; }
+.live .project-branch .agent .model .tier { order: -1; }
+.live .project-branch .agent .model strong { font-weight: 510; font-size: 11.5px; }
 .live .project-branch .agent[aria-expanded=true] .task { white-space: normal; }
 .live .project-branch .agent .state { font-size: 11.5px; font-weight: 500; line-height: 17px; }
 .live .project-branch .agent .state .timed { margin-top: 1px; }

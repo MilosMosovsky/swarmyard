@@ -183,7 +183,13 @@ fn load_at(db: &Path, config: &ConfigView) -> Option<Live> {
 /// Puts the name the user gave a model in the place of its ID.
 fn show_name(config: &ConfigView, model: &mut String) {
     if let Some(known) = config.models.iter().find(|m| m.id == *model) {
-        model.clone_from(&known.name);
+        *model = swarmyard::config::live_model_name(
+            &known.id,
+            &known.provider,
+            &known.cli_model_id,
+            &known.name,
+        )
+        .to_owned();
     }
 }
 

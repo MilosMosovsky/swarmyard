@@ -709,7 +709,7 @@ function agentRow(item, agent, open) {
     tier.append(strength(level), roles[level]);
     using.append(tier);
   }
-  if (hard) using.append(el('span', 'effort', hard));
+  if (hard) using.append(el('span', 'effort', dock ? label(effort) : hard));
   const start = Date.parse(agent.started_at);
   const end = Date.parse(agent.finished_at || item.finished_at);
   if (finite(start) && (finite(end) || state === 'running')) {
