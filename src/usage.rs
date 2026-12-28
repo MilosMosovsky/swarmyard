@@ -532,7 +532,7 @@ pub struct Summary {
     pub failed: i64,
     /// Most used first.
     pub tools: Vec<ToolCount>,
-    /// The choices of `plan`, most frequent first, at most 50.
+    /// The choices of `plan`, most frequent first. The CLI shows up to 50.
     pub picks: Vec<PickCount>,
     /// Calls whose texts are kept.
     #[serde(default)]
@@ -574,6 +574,15 @@ fn since(now: Timestamp, days: u32) -> i64 {
 }
 
 pub fn summary(store: &Store, settings: &UsageConfig, days: u32, now: Timestamp) -> Summary {
+    counts(store, settings, days, now, MAX_PICKS as i64)
+}
+
+/// Activity needs every group to calculate model and task shares.
+pub fn activity(store: &Store, settings: &UsageConfig, days: u32, now: Timestamp) -> Summary {
+    counts(store, settings, days, now, -1) // SQLite treats a negative LIMIT as unlimited.
+}
+
+fn counts(store: &Store, settings: &UsageConfig, days: u32, now: Timestamp, limit: i64) -> Summary {
     let from = since(now, days);
     let read = store.view(|tx: &Tx<'_>| -> Result<_, StoreError> {
         let conn = tx.conn();
@@ -602,7 +611,7 @@ pub fn summary(store: &Store, settings: &UsageConfig, days: u32, now: Timestamp)
              ORDER BY COUNT(*) DESC, p.kind, p.model LIMIT ?2",
         )?;
         let picks = picks
-            .query_map(params![from, MAX_PICKS as i64], |r| {
+            .query_map(params![from, limit], |r| {
                 Ok(PickCount {
                     kind: r.get(0)?,
                     model: r.get(1)?,
@@ -626,7 +635,7 @@ pub fn summary(store: &Store, settings: &UsageConfig, days: u32, now: Timestamp)
              WHERE c.at >= ?1 GROUP BY k.kind ORDER BY COUNT(*) DESC, k.kind LIMIT ?2",
         )?;
         let kinds = kinds
-            .query_map(params![from, MAX_PICKS as i64], |r| {
+            .query_map(params![from, limit], |r| {
                 Ok(KindCount {
                     kind: r.get(0)?,
                     calls: r.get(1)?,
@@ -675,6 +684,7 @@ pub fn clear(store: &Store) -> Result<(), StoreError> {
         for table in CALL_PARTS {
             delete(tx, &format!("DELETE FROM {table}"), [])?;
         }
+        delete(tx, "DELETE FROM swarm_pressure", [])?;
         delete(tx, "DELETE FROM tool_calls", [])
     })
 }
@@ -691,6 +701,11 @@ pub fn prune(store: &Store, now: Timestamp, keep_days: u32) -> Result<(), StoreE
             delete(tx, &sql, params![cutoff])?;
         }
         delete(tx, "DELETE FROM tool_calls WHERE at < ?1", params![cutoff])?;
+        delete(
+            tx,
+            "DELETE FROM swarm_pressure WHERE minute < ?1",
+            params![crate::swarm::pressure::oldest(now, keep_days)],
+        )?;
         delete(
             tx,
             "DELETE FROM advise_jobs WHERE state IN ('done', 'failed') AND created_at < ?1",

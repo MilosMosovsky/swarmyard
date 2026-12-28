@@ -386,7 +386,7 @@ pub struct SwarmKeywordsConfig {
     pub off: Vec<String>,
 }
 
-/// Limits the user sets for newly started swarms.
+/// The shared concurrency limit applies immediately. Per-swarm budgets apply at start.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SwarmLimitConfig {
@@ -2238,8 +2238,8 @@ impl Config {
             }
         }
         let limits = self.swarm.limits;
-        if !(1..=8).contains(&limits.at_once) {
-            errs.push("swarm.limits.at_once must be from 1 to 8".to_string());
+        if limits.at_once == 0 {
+            errs.push("swarm.limits.at_once must be a positive whole number".to_string());
         }
         if !(1..=40).contains(&limits.agents) {
             errs.push("swarm.limits.agents must be from 1 to 40".to_string());
@@ -4150,18 +4150,19 @@ chooser:
             parse("{}").unwrap().swarm.limits,
             SwarmLimitConfig::default()
         );
-        let custom = parse("{at_once: 8, hours: 0.5}").unwrap().swarm.limits;
+        let custom = parse("{at_once: 16, hours: 0.5}").unwrap().swarm.limits;
         assert_eq!(
             custom,
             SwarmLimitConfig {
-                at_once: 8,
+                at_once: 16,
                 agents: 20,
                 hours: 0.5
             }
         );
         for invalid in [
             "{at_once: 0}",
-            "{at_once: 9}",
+            "{at_once: 1.5}",
+            "{at_once: -1}",
             "{agents: 0}",
             "{agents: 41}",
             "{hours: 0.49}",

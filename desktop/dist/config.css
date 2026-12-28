@@ -89,7 +89,7 @@ main:has(.config-head) { scroll-padding-top: 66px; }
 .cfg-note { padding-top: 7px; margin-bottom: 24px; }
 .cfg-section:last-child { padding-bottom: 16px; }
 .cfg-section > .description, .cfg-settings > .description { margin: 0; padding-bottom: 9px; }
-.cfg-row, .cfg-choice, .cfg-activity-row, .cfg-member, .cfg-provider, .cfg-file {
+.cfg-row, .cfg-choice, .cfg-member, .cfg-provider, .cfg-file {
   display: flex;
   align-items: center;
   justify-content: flex-start;
@@ -109,7 +109,7 @@ main:has(.config-head) { scroll-padding-top: 66px; }
   text-align: left;
   white-space: normal;
 }
-.cfg-row:has(.cfg-detail), .cfg-choice:has(.cfg-detail), .cfg-activity-row:has(.cfg-detail) { min-height: 56px; }
+.cfg-row:has(.cfg-detail), .cfg-choice:has(.cfg-detail) { min-height: 56px; }
 .cfg-row > .glyph, .cfg-task > .glyph { flex: none; width: 12px; height: 12px; color: var(--secondary); }
 .cfg-row > .glyph { margin-left: 16px; }
 .cfg-label { flex: 1; min-width: 0; }
@@ -192,7 +192,7 @@ main:has(.config-head) { scroll-padding-top: 66px; }
   border: 1px solid var(--switch);
 }
 .cfg-choice[aria-pressed="true"] > .radio { border: 5px solid var(--accent); background: var(--surface); }
-.cfg-choice .logo, .cfg-activity-row .logo { width: 18px; height: 18px; }
+.cfg-choice .logo { width: 18px; height: 18px; }
 .cfg-choice .model-label { display: block; overflow: visible; }
 .cfg-choice .cfg-value { margin-right: 12px; }
 .cfg-field { margin: 0 0 14px; }
@@ -261,11 +261,6 @@ main:has(.config-head) { scroll-padding-top: 66px; }
 .cfg-reserve input:focus { outline: none; }
 
 /* Activity */
-.subhead.cfg-activity-head { border-bottom-color: transparent; margin-bottom: 0; }
-.cfg-activity-list { margin: 0; padding: 0; list-style: none; }
-.cfg-activity-row:has(.cfg-detail) { min-height: 60px; }
-.cfg-activity-row.cfg-failed .cfg-detail, .cfg-heading .cfg-failed { color: var(--danger); }
-.cfg-heading .cfg-failed { margin-left: 12px; }
 .cfg-history .level { width: auto; min-height: 32px; }
 .cfg-history .level-value { padding: 0 8px; gap: 16px; color: var(--secondary); font-size: 13px; }
 .cfg-history .description { padding-top: 6px; }

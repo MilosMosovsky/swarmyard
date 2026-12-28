@@ -42,6 +42,7 @@ type Size = (f64, f64);
 pub struct Snapshot {
     #[serde(flatten)]
     live: Live,
+    at_once: Option<usize>,
     theme: swarmyard::config::AppTheme,
     card: CardPreferences,
 }
@@ -49,8 +50,10 @@ pub struct Snapshot {
 pub struct LiveState {
     pub theme: swarmyard::config::AppTheme,
     card: CardPreferences,
+    at_once: Option<usize>,
     /// Screen point at the centre of the dock. Never overwrites the free bubble position.
     dock: Option<(f64, f64)>,
+    handle_offset: f64,
     pub now: Live,
     /// A coding agent that is not set up. Told even when the live card is off.
     pub setup: Option<SetupCard>,
@@ -71,6 +74,7 @@ impl LiveState {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             live: self.now.clone(),
+            at_once: self.at_once,
             theme: self.theme,
             card: self.card,
         }
@@ -80,7 +84,9 @@ impl LiveState {
         Self {
             theme: Default::default(),
             card: swarmyard::config::AppConfig::default().card(),
+            at_once: None,
             dock: read_corner(&dock_file()),
+            handle_offset: 0.,
             now: nothing(),
             setup: None,
             offer: None,
@@ -160,15 +166,25 @@ fn load_at(db: &Path, config: &ConfigView) -> Option<Live> {
     let store = Store::open_read_only_or_empty(db).ok()?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut live = swarmyard::live::load(&store, home.as_deref(), Timestamp::now()).ok()?;
-    for agent in live.groups.iter_mut().flat_map(|g| &mut g.agents) {
-        agent.level = config
-            .level_of(&agent.model, agent.effort.as_deref())
-            .map(str::to_string);
-        if let Some(model) = config.models.iter().find(|m| m.id == agent.model) {
-            agent.model.clone_from(&model.name);
+    for group in &mut live.groups {
+        for agent in &mut group.agents {
+            agent.level = config
+                .level_of(&agent.model, agent.effort.as_deref())
+                .map(str::to_string);
+            show_name(config, &mut agent.model);
+        }
+        for advice in &mut group.advising {
+            show_name(config, &mut advice.model);
         }
     }
     Some(live)
+}
+
+/// Puts the name the user gave a model in the place of its ID.
+fn show_name(config: &ConfigView, model: &mut String) {
+    if let Some(known) = config.models.iter().find(|m| m.id == *model) {
+        model.clone_from(&known.name);
+    }
 }
 
 fn is_open(group: &Group) -> bool {
@@ -188,12 +204,14 @@ fn starts(before: &[Group], after: &[Group]) -> bool {
 pub fn update(app: &AppHandle, live: Live, prefs: Option<CardPreferences>) {
     let (show, hide, changed, snapshot) = {
         let mut tray = tray::lock(app);
+        let at_once = tray.swarm_capacity();
         let state = &mut tray.live;
         let card = prefs.unwrap_or(CardPreferences {
             live_card: false,
             ..state.card
         });
-        let changed = state.card != card;
+        let changed = state.card != card || state.at_once != at_once;
+        state.at_once = at_once;
         state.card = card;
         let live = if card.live_card { live } else { nothing() };
         if !changed && state.now.groups == live.groups {
@@ -359,7 +377,7 @@ pub fn settle(app: &AppHandle) {
     if !window.is_visible().unwrap_or(false) {
         return;
     }
-    let (Some(card), Ok(size), Ok(scale)) =
+    let (Some((card, _)), Ok(size), Ok(scale)) =
         (area_for(app), window.inner_size(), window.scale_factor())
     else {
         return;
@@ -371,24 +389,40 @@ pub fn settle(app: &AppHandle) {
 }
 
 /// The dock uses its own screen and height. The bubble remembers a free corner.
-fn area_for(app: &AppHandle) -> Option<Area> {
+fn area_for(app: &AppHandle) -> Option<(Area, f64)> {
     let (screens, primary) = popup::screens(app);
     let live = &tray::lock(app).live;
     match live.card.card_style {
-        CardStyle::Bubble => placement::card(&screens, primary, live.corner, live.size),
-        side => placement::dock(
-            &screens,
-            primary,
-            live.dock,
-            live.size,
-            side == CardStyle::DockLeft,
-        ),
+        CardStyle::Bubble => Some((
+            placement::card(&screens, primary, live.corner, live.size)?,
+            0.,
+        )),
+        side => {
+            let at = |size| {
+                placement::dock(
+                    &screens,
+                    primary,
+                    live.dock,
+                    size,
+                    side == CardStyle::DockLeft,
+                )
+            };
+            let card = at(live.size)?;
+            // Anchor the handle independently when the display edge pushes a tall sheet aside.
+            let handle = at((48., 78.))?;
+            let shift = handle.y + handle.h / 2. - (card.y + card.h / 2.);
+            Some((card, shift))
+        }
     }
 }
 
 /// Does nothing while there is no screen; `settle` makes up for it.
 fn place(app: &AppHandle, window: &WebviewWindow) {
-    let Some(card) = area_for(app) else { return };
+    let Some((card, offset)) = area_for(app) else {
+        return;
+    };
+    tray::lock(app).live.handle_offset = offset;
+    let _ = window.emit("dock-offset", offset);
     let size = tauri::LogicalSize::new(card.w, card.h);
     let at = tauri::LogicalPosition::new(card.x, card.y);
     if let Err(err) = window.set_size(size).and_then(|()| window.set_position(at)) {
@@ -451,7 +485,10 @@ pub fn drag(app: &AppHandle) {
         tray::lock(app).live.corner = corner;
         save_corner(&corner_file(), corner);
     } else {
-        let centre = Some((x + from.w / 2.0, y + from.h / 2.0));
+        let centre = Some((
+            x + from.w / 2.0,
+            y + from.h / 2.0 + tray::lock(app).live.handle_offset,
+        ));
         tray::lock(app).live.dock = centre;
         save_corner(&dock_file(), centre);
     }
@@ -484,14 +521,14 @@ fn save_corner(file: &Path, corner: Option<(f64, f64)>) {
     }
 }
 
-/// Whether the pointer is over the card. Not knowing counts as no, so the card
-/// never stays open because of it.
-pub fn pointed(app: &AppHandle) -> bool {
-    let over = || {
-        let (card, at) = (area(&window(app)?)?, pointer(app)?);
-        Some(card.contains(at.x, at.y))
-    };
-    over().unwrap_or(false)
+/// Where the pointer is over the card, as `[x, y, width, height]`: the place from
+/// the card's top left corner, then the card's size. An inactive window on macOS
+/// gets no hover, so the page finds what is under the pointer itself. Not knowing
+/// counts as not over it, so the card never stays open because of it.
+pub fn pointed(app: &AppHandle) -> Option<[f64; 4]> {
+    let (card, at) = (area(&window(app)?)?, pointer(app)?);
+    card.contains(at.x, at.y)
+        .then_some([at.x - card.x, at.y - card.y, card.w, card.h])
 }
 
 pub fn release_offer_focus(app: &AppHandle) {
@@ -545,6 +582,20 @@ pub fn open(app: &AppHandle, id: i64, kind: GroupKind) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+    use swarmyard::live::{Advice, AgentState, Chat, LiveAgent};
+
+    /// The fields that a page reads from what it calls `object`.
+    fn read_from(page: &str, object: &str) -> BTreeSet<String> {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        page.match_indices(&format!("{object}."))
+            .filter(|(at, _)| !page[..*at].ends_with(|c: char| word(c) || c == '.'))
+            .map(|(at, found)| {
+                let rest = &page[at + found.len()..];
+                rest[..rest.find(|c| !word(c)).unwrap_or(rest.len())].to_string()
+            })
+            .collect()
+    }
 
     fn group(id: i64, state: SwarmState) -> Group {
         Group {
@@ -557,8 +608,11 @@ mod tests {
             started_at: Timestamp::UNIX_EPOCH,
             finished_at: None,
             planned: 1,
+            queued: Some(0),
             checking: None,
             agents: Vec::new(),
+            chat: None,
+            advising: Vec::new(),
         }
     }
 
@@ -576,6 +630,105 @@ mod tests {
         assert!(!starts(&[], &[group(1, Done)]));
         assert!(starts(&[group(1, Done)], &one), "it goes on again");
         assert!(starts(&one, &[group(2, Running), group(1, Running)]));
+    }
+
+    #[test]
+    fn the_page_reads_the_names_that_are_sent() {
+        let now = Timestamp::UNIX_EPOCH;
+        let mut group = group(1, SwarmState::Running);
+        group.agents = vec![LiveAgent {
+            id: 7,
+            title: String::new(),
+            provider: "claude".into(),
+            model: "one".into(),
+            effort: None,
+            level: None,
+            state: AgentState::Done,
+            confirmed: true,
+            started_at: Some(now),
+            finished_at: Some(now),
+        }];
+        group.chat = Some(Chat {
+            id: 19,
+            run_id: 55,
+            from: 7,
+            replier: None,
+            messages: 1,
+            started_at: now,
+            last_at: now,
+        });
+        group.advising = vec![Advice {
+            id: 69,
+            agent_id: 7,
+            provider: "codex".into(),
+            model: "two".into(),
+            started_at: now,
+        }];
+        let sent = serde_json::to_value(Snapshot {
+            live: Live {
+                now,
+                groups: vec![group],
+            },
+            at_once: Some(6),
+            theme: Default::default(),
+            card: swarmyard::config::AppConfig::default().card(),
+        })
+        .unwrap();
+        for name in ["now", "groups", "theme", "card"] {
+            assert!(sent.get(name).is_some(), "{name} is not sent");
+        }
+
+        let group = &sent["groups"][0];
+        let (agent, chat, job) = (&group["agents"][0], &group["chat"], &group["advising"][0]);
+        assert_eq!(agent["confirmed"], true);
+        assert_eq!(agent["state"], "done");
+        assert_eq!(
+            *chat,
+            serde_json::json!({
+                "id": 19, "run_id": 55, "from": 7, "replier": null, "messages": 1,
+                "started_at": now, "last_at": now,
+            })
+        );
+        assert_eq!(
+            *job,
+            serde_json::json!({
+                "id": 69, "agent_id": 7, "provider": "codex", "model": "two", "started_at": now,
+            })
+        );
+
+        // What the pages read has to be there, and the events have to read this much.
+        let dock = include_str!("../dist/dock.js");
+        let card = include_str!("../dist/live.js");
+        for (page, object, sent, expected) in [
+            (dock, "item", group, &["id", "kind", "advising"][..]),
+            (
+                dock,
+                "agent",
+                agent,
+                &["id", "state", "confirmed", "provider", "model"],
+            ),
+            (
+                dock,
+                "chat",
+                chat,
+                &["run_id", "from", "replier", "messages", "last_at"],
+            ),
+            (dock, "job", job, &["id", "agent_id", "started_at"]),
+            (card, "item", group, &["id", "kind", "state"]),
+            (card, "agent", agent, &["id", "state", "model"]),
+        ] {
+            let read = read_from(page, object);
+            for name in expected {
+                assert!(read.contains(*name), "{object}.{name} is not read");
+            }
+            for name in read {
+                // The card counts these itself.
+                if (object, name.as_str()) == ("item", "waiting") {
+                    continue;
+                }
+                assert!(sent.get(&name).is_some(), "{object}.{name} is not sent");
+            }
+        }
     }
 
     #[test]

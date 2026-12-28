@@ -182,9 +182,12 @@ impl<'a> Engine<'a> {
     }
 
     fn run(&mut self) -> Result<(), SwarmError> {
+        let mut sampler = super::pressure::Sampler::default();
         loop {
             // A configuration that is broken for a moment does not end a swarm.
-            if let Ok(cfg) = (self.deps.config)() {
+            let cfg = (self.deps.config)();
+            let can_log = cfg.is_ok();
+            if let Ok(cfg) = cfg {
                 self.cfg = cfg;
             }
             self.count_awake_time()?;
@@ -253,6 +256,15 @@ impl<'a> Engine<'a> {
                     }
                     return self.held.pause(&why, resume_at);
                 }
+            }
+            // Even when the menu bar app is closed. A missed sample must never stop work.
+            if can_log {
+                sampler.observe(
+                    &self.deps.store,
+                    (self.deps.now)(),
+                    &self.cfg.usage,
+                    self.cfg.swarm.limits.at_once,
+                );
             }
         }
     }

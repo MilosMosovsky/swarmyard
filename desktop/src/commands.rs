@@ -42,8 +42,10 @@ pub fn set_autostart(app: AppHandle, enabled: bool) {
 
 /// The height the page needs, in CSS px. The popup keeps it on the screen.
 #[tauri::command]
-pub fn resize(app: AppHandle, height: f64) {
-    tray::on_main(&app, move |app| popup::resize(app, height));
+pub fn resize(app: AppHandle, height: f64, wide: Option<bool>) {
+    tray::on_main(&app, move |app| {
+        popup::resize(app, height, wide.unwrap_or_default())
+    });
 }
 
 #[tauri::command]
@@ -139,6 +141,13 @@ pub fn control_swarm(app: AppHandle, id: i64, action: String) -> Result<(), Stri
     let res = swarm_view::control_swarm(id, &action);
     tray::refresh_swarms(&app);
     res
+}
+
+#[tauri::command(async)]
+pub fn read_result(app: AppHandle, id: i64) -> Result<String, String> {
+    let report = swarm_view::read_result(id)?;
+    tray::refresh_swarms(&app);
+    Ok(report)
 }
 
 /// Opens only that swarm's result file recorded in the database, then marks it opened.
@@ -300,9 +309,9 @@ pub fn live_resize(app: AppHandle, width: f64, height: f64) {
     tray::on_main(&app, move |app| live::resize(app, width, height));
 }
 
-/// Whether the pointer is over the live card.
+/// Where the pointer is over the live card, if it is.
 #[tauri::command]
-pub fn live_pointed(app: AppHandle) -> bool {
+pub fn live_pointed(app: AppHandle) -> Option<[f64; 4]> {
     live::pointed(&app)
 }
 

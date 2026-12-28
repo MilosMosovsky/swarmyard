@@ -3,7 +3,7 @@
 // The Swarm tab. popup.js draws it through renderSwarm() and lends it the
 // shared parts. This file loads before popup.js.
 
-const shares = [5, 10, 20, 30];
+const trayRuns = runDisclosures();
 // icon, colour and words. The icon and the words each tell the state alone.
 const setupStates = {
   ready: ['check', 'good', 'Ready'],
@@ -110,7 +110,7 @@ function leaveSwarm() {
 function openSwarm(id) {
   if (place.parent) place = { page: 'overview' };
   visitSwarm({ page: 'run', id });
-  place.parent.focus = 'swarm-' + id;
+  if (place.parent.focus !== 'detail-' + id) place.parent.focus = 'swarm-' + id;
 }
 
 function openSwarmSettings() {
@@ -252,7 +252,7 @@ function installHint() {
 
 // --- Runs
 
-function runStatus(swarm) {
+function runStatus(swarm, compact = false) {
   const started = Date.parse(swarm.started_at);
   const [, tone, text] = swarmStates[swarm.state] || ['you', 'quiet', swarm.state];
   const badge = group('run-badge ' + tone + ' run-' + swarm.state);
@@ -260,7 +260,10 @@ function runStatus(swarm) {
   if (stopping.has(swarm.id)) badge.append('Stopping…');
   else if (swarm.why === 'pausing') badge.append('Pausing…');
   else if (swarm.state === 'running' && finite(started)) {
-    badge.append(timed(() => 'Running for ' + span(Math.max(0, now - started)).replace(/(\d)m$/, '$1 min')));
+    badge.append(timed(() => {
+      const elapsed = span(Math.max(0, now - started));
+      return compact ? 'Running ' + elapsed : 'Running for ' + elapsed.replace(/(\d)m$/, '$1 min');
+    }));
   } else badge.append(text);
   return badge;
 }
@@ -300,9 +303,8 @@ function swarmReason(swarm, detail) {
   return box;
 }
 
-function swarmCount(swarm, detail = false) {
-  const suffix = detail ? ' complete' : (swarm.total === 1 ? ' step done' : ' steps done');
-  return el('span', 'run-count', swarm.done + ' of ' + swarm.total + suffix);
+function swarmCount(swarm) {
+  return el('span', 'run-count', swarm.done + ' of ' + swarm.total + ' done');
 }
 
 function confirmStop(swarm) {
@@ -322,20 +324,30 @@ function swarmActions(swarm, detail = false) {
   const row = group(detail ? 'run-actions' : 'run-controls');
   row.setAttribute('role', 'group');
   row.setAttribute('aria-label', swarm.goal);
-  if (!detail) row.append(swarmCount(swarm));
   const doing = busy.get(id) || (stopping.has(id) && 'Stopping…');
   const primary = detail ? 'primary run-button' : 'run-button';
+  function append(action, symbol) {
+    if (!detail) {
+      action.setAttribute('aria-label', action.textContent);
+      action.title ||= action.textContent;
+      action.replaceChildren(icon(symbol));
+    }
+    row.append(action);
+  }
   if (isOpen(swarm) && doing !== 'Resuming…') {
-    row.append(commandButton('stop-' + id, 'run-button', 'Stop', doing && (doing === 'Stopping…' ? doing : 'Stop'), () => confirmStop(swarm)));
+    append(commandButton('stop-' + id, 'run-button', 'Stop', doing && (doing === 'Stopping…' ? doing : 'Stop'),
+      () => confirmStop(swarm)), 'stop');
     if (swarm.state === 'running' && doing !== 'Stopping…') {
       const pausing = doing === 'Pausing…' || swarm.why === 'pausing';
       const pause = commandButton('pause-' + id, primary, 'Pause', pausing && 'Pausing…', () => control(swarm, 'pause'));
-      pause.title = 'Running steps finish and no new steps start';
-      row.append(pause);
+      pause.title = 'Pause after running steps finish';
+      append(pause, 'pause');
     }
   }
-  if (canResume(swarm) && doing !== 'Stopping…') row.append(resumeButton(swarm, primary));
-  if (hasResult(swarm)) row.append(resultButton(swarm, canResume(swarm) ? 'run-button' : primary));
+  if (canResume(swarm) && doing !== 'Stopping…') append(resumeButton(swarm, primary), 'run');
+  if (hasResult(swarm)) row.append(button('result-' + id, canResume(swarm) ? 'run-button' : primary,
+    'Open result', () => openRunReport(swarm)));
+  if (!detail) row.append(button('swarm-' + id, 'link', 'View run', () => openSwarm(id)));
   return row;
 }
 
@@ -343,12 +355,6 @@ function resumeButton(swarm, classes) {
   const doing = busy.get(swarm.id);
   return commandButton('resume-' + swarm.id, classes, 'Resume', doing && (doing === 'Resuming…' ? doing : 'Resume'),
     () => control(swarm, 'resume'));
-}
-
-function resultButton(swarm, classes) {
-  const doing = busy.get(swarm.id);
-  return commandButton('result-' + swarm.id, classes, 'Open result', doing && (doing === 'Opening…' ? doing : 'Open result'),
-    () => send(swarm.id, 'Opening…', 'open_result', { id: swarm.id }));
 }
 
 // The engine puts interrupted steps back in the waiting queue for Resume.
@@ -375,20 +381,12 @@ function stepEntry(task, stopped) {
   return row;
 }
 
-function runSteps(swarm, preview = false) {
+function runSteps(swarm) {
   const tasks = swarm.tasks || [];
   const box = group('run-steps');
   if (!tasks.length) return box;
   box.setAttribute('role', 'list');
   box.setAttribute('aria-label', 'Steps');
-  if (preview) {
-    // Keep Recent and Settings reachable even in swarms with hundreds of items.
-    const running = tasks.findIndex(t => t.state === 'running');
-    const active = running < 0 ? tasks.findIndex(t => t.state === 'waiting') : running;
-    const start = Math.max(0, Math.min(active < 0 ? tasks.length : active - 1, tasks.length - 3));
-    box.append(...tasks.slice(start, start + 3).map(task => stepEntry(task, false)));
-    return box;
-  }
   const steps = new Map();
   for (const task of tasks) {
     if (!steps.has(task.step)) steps.set(task.step, []);
@@ -406,36 +404,93 @@ function runSteps(swarm, preview = false) {
   return box;
 }
 
+function runDisclosure(key, classes, expanded, change) {
+  const toggle = button(key, classes, '', () => {
+    change();
+    render(key);
+    document.activeElement.scrollIntoView({ block: 'nearest' });
+  });
+  toggle.setAttribute('aria-expanded', String(expanded));
+  return toggle;
+}
+
+function activeSteps(id, tasks) {
+  const box = group('run-tasks');
+  const done = tasks.filter(task => task.state === 'done');
+  const priority = { running: 0, failed: 1, conflict: 1, waiting: 2 };
+  const pending = tasks.filter(task => task.state !== 'done');
+  pending.sort((a, b) => (priority[a.state] ?? 3) - (priority[b.state] ?? 3));
+  function rows(steps) {
+    const list = group('run-steps', ...steps.map(task => stepEntry(task, false)));
+    list.setAttribute('role', 'list');
+    return list;
+  }
+  if (pending.length) box.append(rows(pending));
+  if (done.length) {
+    const shown = trayRuns.doneOpen(id);
+    const fold = runDisclosure('done-' + id, 'run-fold', shown, () => trayRuns.showDone(id, !shown));
+    fold.append(agentPile(done), 'Done (' + done.length + ')', icon(shown ? 'down' : 'next'));
+    box.append(fold);
+    if (shown) box.append(rows(done));
+  }
+  return box;
+}
+
+function runProgress(swarm, tasks) {
+  const progress = group('run-progress');
+  // Keep the plan order even when the working rows move to the front.
+  if (tasks.length) {
+    const track = group(tasks.length > 24 ? 'run-track dense' : 'run-track');
+    track.setAttribute('aria-hidden', 'true');
+    track.append(...tasks.map(task => el('span', task.state)));
+    progress.append(track);
+  }
+  progress.append(swarmCount(swarm));
+  return progress;
+}
+
 function activeSwarm(swarm) {
-  const open = button('swarm-' + swarm.id, 'run-open', '', () => openSwarm(swarm.id));
+  const { id, tasks = [] } = swarm;
+  const expanded = trayRuns.open(id);
+  const open = runDisclosure('toggle-' + id, 'run-open', expanded, () => trayRuns.toggle(id));
+  open.title = swarm.goal;
   const project = group('run-project', folder(swarm.project));
-  const glyph = svg('svg', { class: 'glyph', viewBox: '0 0 16 16', 'aria-hidden': true });
-  glyph.append(svg('path', { d: 'M1 4Q1 2.5 2.5 2.5H6l2 2h5.5Q15 4.5 15 6v6q0 1.5-1.5 1.5h-11Q1 13.5 1 12Z' }));
-  project.prepend(glyph);
-  const link = el('span', '', 'View run');
-  link.append(icon('next'));
-  project.append(link);
-  open.append(runStatus(swarm), el('span', 'run-goal', swarm.goal), project);
-  return group('run-active', open, swarmActions(swarm), swarmReason(swarm, false), runSteps(swarm, true));
+  const failed = tasks.filter(task => task.state === 'failed').length;
+  if (failed && !expanded) project.append(el('strong', 'run-failed-count', failed + ' failed'));
+  project.append(runStatus(swarm, true));
+  open.append(group('run-title', el('span', 'run-goal', swarm.goal), icon(expanded ? 'down' : 'next')),
+    project, runProgress(swarm, tasks));
+  const row = group('run-active', group('run-top', open, swarmActions(swarm)));
+  if (expanded) row.append(swarmReason(swarm, false), activeSteps(id, tasks));
+  return row;
 }
 
 function pastSwarm(swarm) {
-  const [, tone, text] = swarmStates[swarm.state] || ['you', 'quiet', swarm.state];
-  const detail = group('run-meta', el('strong', isNew(swarm) ? 'run-new' : tone, isNew(swarm) ? 'New' : text));
+  const { id, goal } = swarm;
+  const [symbol, tone, text] = swarmStates[swarm.state] || ['you', 'quiet', swarm.state];
+  const result = hasResult(swarm);
+  const open = button('swarm-' + id, 'run-recent-open ' + tone, '', () => result ? openRunReport(swarm) : openSwarm(id));
+  open.title = (result ? 'Open result' : 'View run') + ' — ' + goal;
+  const detail = group('run-meta', el('strong', tone, text));
+  if (isNew(swarm)) detail.append(el('strong', 'run-new', 'Unread'));
   if (swarm.state === 'failed' && swarm.why) detail.append(el('span', 'run-excerpt', sentence(swarm.why)));
-  else {
-    detail.append(folder(swarm.project));
-    const ended = Date.parse(swarm.finished_at || swarm.started_at);
-    if (finite(ended)) detail.append(timed(() => ago(ended)));
-  }
-  const open = button('swarm-' + swarm.id, 'run-recent-open', '', () => openSwarm(swarm.id));
-  open.append(el('span', 'run-excerpt', swarm.goal), detail);
+  else detail.append(folder(swarm.project));
+  open.setAttribute('aria-label', [result ? 'Open result' : 'View run', goal, ...Array.from(detail.children, node => node.textContent)].join(', '));
+  open.append(stepMark(swarm.state, symbol), group('run-recent-text', el('span', 'run-excerpt', goal), detail));
+  const ended = Date.parse(swarm.finished_at || swarm.started_at);
+  if (finite(ended)) open.append(timed(() => ago(ended)));
+  open.append(icon('next'));
   const row = group('run-recent', open);
   row.setAttribute('role', 'group');
-  row.setAttribute('aria-label', swarm.goal);
+  row.setAttribute('aria-label', goal);
+  if (result) {
+    const inspect = button('detail-' + id, 'run-inspect', '', () => openSwarm(id));
+    inspect.title = 'View run';
+    inspect.setAttribute('aria-label', 'View run, ' + goal);
+    inspect.append(icon('list'));
+    row.append(inspect);
+  }
   if (canResume(swarm)) row.append(resumeButton(swarm, 'run-button'));
-  else if (hasResult(swarm)) row.append(resultButton(swarm, 'primary run-button'));
-  else open.append(icon('next'));
   return row;
 }
 
@@ -447,9 +502,9 @@ function renderOne(swarm) {
   }
   const project = group('run-project', folder(swarm.project));
   const started = Date.parse(swarm.started_at);
-  if (finite(started)) project.append('·', timed(() => 'Started ' + when(started)));
-  content.append(group('run-cover', group('landscape flight'), header, el('h3', 'run-goal', swarm.goal), project));
-  const info = group('run-info', group('run-summary', runStatus(swarm), swarmCount(swarm, true)), swarmReason(swarm, true));
+  if (finite(started)) project.append(timed(() => 'Started ' + when(started)));
+  content.append(group('run-cover', header, el('h3', 'run-goal', swarm.goal), project));
+  const info = group('run-info', group('run-summary', runStatus(swarm), swarmCount(swarm)), swarmReason(swarm, true));
   const finished = Date.parse(swarm.finished_at);
   if (finite(finished)) {
     const duration = finite(started) && finished >= started ? ' after ' + span(finished - started) : '';
@@ -608,18 +663,12 @@ function appSummary(data, ready) {
 }
 
 function renderSwarmSettings(data, ready) {
-  const share = data.weekly_share;
   const word = { swarmyard: 'Swarmyard', claude: 'Claude’s own' };
-  const part = select('share', 'Most of a week one swarm may use',
-    [...new Set([...shares, share])].filter(finite).sort((a, b) => a - b).map(n => [n, n + '%']), share, value =>
-      save([{ op: 'set_swarm_weekly_share', weekly_share: Number(value) }],
-        { text: 'One swarm may now use up to ' + value + '% of a week' }));
   const chosen = busy.get('ultracode') || data.ultracode;
   const ultracode = select('ultracode', '“Ultracode” in Claude Code starts', Object.entries(word), chosen, choice =>
     send('ultracode', choice, 'set_ultracode', { choice }));
   ultracode.disabled = working(data);
-  const settings = group('run-settings',
-    swarmSetting('Limit per swarm', 'Part of each provider’s week', finite(share) ? 'Up to ' + share + '%' : 'Not set', part));
+  const settings = group('run-settings', agentLimitsLink(data));
   if (data.keywords) {
     const enabled = data.keywords.built_in.filter(k => k.on).length + data.keywords.added.length;
     settings.append(swarmLink('keywords', 'Keywords', enabled + ' on', () => visitSwarm({ page: 'keywords' })));
@@ -656,23 +705,34 @@ function renderWelcome() {
   if (data.clis.length && isFresh(data)) renderSetup(data, true);
 }
 
-function renderOverview(data, ready) {
-  content.dataset.scene = 'flight';
-  const active = data.swarms.filter(isOpen);
-  const past = data.swarms.filter(s => !isOpen(s)).slice(0, 5);
-  if (active.length) content.append(...active.map(activeSwarm));
-  else {
-    const title = data.error && !past.length ? 'Swarms' : past.length ? 'Recent swarms' : 'No swarms yet';
+function renderOverview(data, ready, active) {
+  const past = data.swarms.filter(s => !isOpen(s));
+  if (active.length) {
+    const heading = group('run-section', el('h2', '', 'Active (' + active.length + ')'));
+    if (!trayRuns.compact && active.length > 1) {
+      const all = active.every(s => trayRuns.open(s.id));
+      heading.append(button('toggle-all', 'link', all ? 'Collapse all' : 'Expand all', () => {
+        for (const swarm of active) trayRuns.set(swarm.id, !all);
+        render('toggle-all');
+      }));
+    }
+    content.append(heading, ...active.map(activeSwarm));
+  } else if (!past.length && !data.error) {
     const note = ready.length ? 'Start one in your coding app.' : 'Connect a coding app to get started.';
-    content.append(group('run-intro', el('h2', 'run-goal', title), el('p', '', note)));
+    content.append(group('run-intro', el('h2', 'run-goal', 'No swarms yet'), el('p', 'run-note', note)));
   }
   if (data.error) content.append(el('p', 'alert', data.error));
   renderRestart(data);
   if (past.length) {
-    const recent = group('run-history');
-    if (active.length) recent.append(el('h3', '', 'Recent'));
-    recent.append(...past.map(pastSwarm));
-    content.append(recent);
+    const heading = group('run-section', el('h2', '', 'Recent'));
+    if (past.length > 4) {
+      heading.append(button('history', 'link', place.all ? 'Show fewer' : 'View all', () => {
+        place.all = !place.all;
+        render('history');
+      }));
+    }
+    const shown = place.all ? past : past.slice(0, 4);
+    content.append(group('run-history', heading, ...shown.map(pastSwarm)));
   }
   const fresh = isFresh(data);
   if (!data.clis.length) content.append(installHint());
@@ -683,7 +743,7 @@ function renderOverview(data, ready) {
   }
   const summary = ready.length === data.clis.length ? appSummary(data, ready) : '';
   const settings = swarmLink('swarm-settings', 'Swarm settings', summary, openSwarmSettings);
-  content.append(group('run-footer', settings));
+  content.append(group('run-footer', settings), agentLimitsLink(data));
 }
 
 function renderSwarm() {
@@ -698,7 +758,11 @@ function renderSwarm() {
     if (!data.swarms.some(s => s.id === id && isOpen(s))) stopping.delete(id);
   }
   const ready = data.clis.filter(c => c.state === 'ready');
-  if (place.page === 'overview') return renderOverview(data, ready);
+  const active = data.swarms.filter(isOpen);
+  trayRuns.sync(active.map(s => s.id));
+  if (place.page === 'overview') return renderOverview(data, ready, active);
+  if (place.page === 'report') return renderRunReport();
+  if (place.page === 'limits') return renderAgentLimits();
   if (place.page === 'run') {
     renderOne(data.swarms.find(s => s.id === place.id));
     if (data.error) content.append(el('p', 'alert', data.error));
@@ -715,7 +779,7 @@ function renderSwarm() {
 // If a snapshot removed the focused action, focus its replacement.
 function heirs(key) {
   const [, what, name] = /^([^-]*)-?(.*)$/.exec(key);
-  if (['stop', 'pause', 'resume', 'result', 'swarm'].includes(what)) {
+  if (['stop', 'pause', 'resume', 'result', 'swarm', 'toggle', 'done', 'detail'].includes(what)) {
     return ['resume-', 'pause-', 'stop-', 'result-', 'swarm-'].map(start => start + name).concat('back', 'swarm-settings');
   }
   if (place.page === 'keywords') return ['keyword', 'back'];

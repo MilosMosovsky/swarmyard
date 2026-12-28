@@ -242,7 +242,7 @@ mod tests {
             for mode in all() {
                 let after = applied(&own(&profile.id), &mode.id);
                 let l = after.swarm.limits;
-                assert!((1..=8).contains(&l.at_once) && (1..=40).contains(&l.agents));
+                assert!(l.at_once > 0 && (1..=40).contains(&l.agents));
                 assert!((0.5..=6.0).contains(&l.hours));
                 for kind in after.kind_names() {
                     for difficulty in ["low", "medium", "ultrahard"] {
