@@ -1045,6 +1045,17 @@ fn builtin_model(provider: &str, cli_model_id: &str) -> Option<&'static RawModel
         .find(|m| m.provider == provider && m.cli_model_id == cli_model_id)
 }
 
+/// Keep custom labels, but use the catalog's versioned name when a live
+/// agent would otherwise show only the title-cased key of an older config.
+pub fn live_model_name<'a>(id: &str, provider: &str, cli_model_id: &str, name: &'a str) -> &'a str {
+    if name == default_model_name(id)
+        && let Some(shipped) = builtin_model(provider, cli_model_id).and_then(|m| m.name.as_deref())
+    {
+        return shipped;
+    }
+    name
+}
+
 /// The usual effort the shipped config gives a CLI model, empty when it gives none,
 /// and the kinds of task it raises it for.
 fn builtin_usual_effort(provider: &str, cli_model_id: &str) -> (String, Vec<String>) {
@@ -3237,6 +3248,19 @@ cells:
                 .any(|(_, yaml)| yaml == DEFAULT_YAML),
             "copy config/default.yaml to tests/fixtures/configs/v<next version>.yaml"
         );
+    }
+
+    #[test]
+    fn live_names_use_the_matching_catalog_entry_without_overwriting_custom_names() {
+        let cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        for id in ["astra", "opus"] {
+            let model = &cfg.models[id];
+            let display = |name| live_model_name(id, &model.provider, &model.cli_model_id, name);
+            let fallback = default_model_name(id);
+            assert_eq!(display(&fallback), model.name);
+            assert_eq!(display("My model"), "My model");
+        }
+        assert_eq!(live_model_name("test", "codex", "other", "Test"), "Test");
     }
 
     #[test]

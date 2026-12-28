@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.1
+
+### Added
+
+- **Banked resets in Usage.** See how many free Codex resets you have and when the first one expires. Click the strip for dates and advice. The Usage tab keeps the count visible while you’re in Config or Swarm.
+- **Reset timelines.** A dot below each five-hour or weekly bar shows where you are between the estimated start and the next reset. The countdown in the middle shows how much time is left.
+
+### Changed
+
+- **Usage bars** now shift from gray toward red as a plan approaches its limit or risks running out early. Hover over the provider for its forecast.
+
+### Fixed
+
+- **The floating dock** shows each agent’s tier, model version and effort when available. Hover over the dock to see them without opening the run.
+
 ## 0.8.0
 
 ### Added

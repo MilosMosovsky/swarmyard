@@ -60,8 +60,11 @@ def swarm(view, count, state):
         ("Write the report", "claude", "opus"),
     ][:count]
     ended = NOW if state == "done" else None
+    levels = {(entry["model"], entry["effort"]): tier["level"]
+              for tier in view["levels"] for entry in tier["entries"]}
     agents = [
-        dict(id=i, title=t, provider=p, model=names[m], effort="high", level="frontier", state=state,
+        dict(id=i, title=t, provider=p, model=names[m], effort="high",
+             level=levels.get((m, "high")) or levels.get((m, "auto")), state=state,
              started_at=timestamp(-6 + i), finished_at=ended)
         for i, (t, p, m) in enumerate(rows)
     ]
@@ -94,7 +97,9 @@ def popup(view):
                               recent=[rate*f/100 for f in [8, 3, 0, 0, 0, 2, 8, 14, 17, 15, 23, 10]]))
     providers[-1]["credits"] = [dict(id="reset", status="available", expires_at=timestamp(460))]
     run = swarm(view, 3, "running")
-    tasks = [dict(step=a["title"], round=1, state=state, provider=a["provider"], model=a["model"])
+    ids = {(m["provider"], m["name"]): m["id"] for m in view["models"]}
+    tasks = [dict(step=a["title"], round=1, state=state, provider=a["provider"],
+                  model=ids[a["provider"], a["model"]])
              for a, state in zip(run["agents"], ["done", "running", "waiting"])]
     current = dict(id=18, project=run["project"], goal=run["name"], started_at=run["started_at"],
                    state="running", done=1, total=3, tasks=tasks, change=5, opened=True)
@@ -135,7 +140,14 @@ def page_for(context, file, answers):
 
 def capture(context, view):
     images = {}
-    page = page_for(context, "index.html", {"snapshot": popup(view), "live_output": {
+    overview = popup(view)
+    # Show both reset cadences in one Usage capture.
+    short = overview["status"]["providers"][0]["quotas"][0]
+    short["quota"] = "five_hour"
+    short["accounts"][0].update(resets_at=timestamp(172), line_pct=100 * 128 / 300)
+    for readings in (overview["forecasts"], overview["verdicts"]):
+        readings[0]["quota"] = short["quota"]
+    page = page_for(context, "index.html", {"snapshot": overview, "live_output": {
         "codex": 146000, "claude": 54000, "minutes": [3300] * 59 + [5300], "per_hour": 318000,
         "targets": {"codex": 180000, "claude": 220000},
     }})
@@ -149,9 +161,12 @@ def capture(context, view):
         images[key] = panel.screenshot(omit_background=True)
 
     page.get_by_text("Claude", exact=True).first.wait_for()
+    page.locator(".bank-toggle").wait_for()
+    assert page.locator(".window-rail").count() == 3
     shoot("pace")
     page.locator("#config").click()
     page.locator('[data-key="models"]').wait_for()
+    page.locator("#pace[data-banked]").wait_for()
     shoot("levels")
     page.locator("#swarm").click()
     page.locator('[data-key="swarm-18"]').wait_for()
@@ -159,7 +174,7 @@ def capture(context, view):
     page.locator('[data-key="swarm-18"]').click()
     shoot("run")
     page.close()
-    prefs = dict(live_card=True, card_style="dock_right", dock_hover=False)
+    prefs = dict(live_card=True, card_style="dock_right", dock_hover=True)
     sample = popup({**view, **prefs})
     sample["modes"].update(auto=True, warn=True)
     page = page_for(context, "index.html", {"snapshot": sample})
@@ -177,18 +192,30 @@ def capture(context, view):
     panel = ".frame:not(.leaving) .panel"
     images["pill"] = page.locator(panel).screenshot(omit_background=True)
     page.close()
-    page = page_for(context, "live.html", {"live_snapshot": dict(data, card=prefs)})
+    activity.update(planned=4, queued=1)
+    page = page_for(context, "live.html", {"live_snapshot": dict(data, card=prefs, at_once=2),
+                                           "live_pointed": True})
     page.locator(".dock-handle").wait_for()
-    images["handle"] = page.locator(".dock-handle").screenshot(omit_background=True)
-    page.locator(".dock-handle").click()
-    page.mouse.move(900, 0)
+    assert page.locator(".dock-handle .working").inner_text() == "2"
+    page.locator(".dock-handle .queue-clock").wait_for()
+    images["handle"] = page.locator(".dock-frame").screenshot(omit_background=True)
+    page.locator(".dock-handle").hover()
     page.locator(".sheet").wait_for()
+    page.locator(".agent .effort").first.wait_for()
+    page.locator(".queue-total").wait_for()
     images["open"] = page.locator(".dock-frame").screenshot(omit_background=True, animations="disabled")
+    page.close()
+    # Match the run detail: one working, one done and one waiting for a dependency.
+    activity.update(planned=3, queued=0)
+    activity["agents"][-1].update(state="waiting", started_at=None)
+    page = page_for(context, "live.html", {"live_snapshot": dict(data, card=prefs, at_once=2)})
+    assert page.locator(".dock-handle .working").inner_text() == "1"
+    images["run_handle"] = page.locator(".dock-frame").screenshot(omit_background=True)
     page.close()
     return images
 
 
-def example(view):
+def example(view, bubble):
     names = {m["id"]: m["name"] for m in view["models"]}
     lines = [
         ("codex", "astra", "Build", "The export is ready. Could you check how the names look in a spreadsheet?"),
@@ -201,7 +228,7 @@ def example(view):
         f'<div><b>{names[model]}</b><span>{role}</span><p>{message}</p></div></article>'
         for provider, model, role, message in lines)
     return f"""<aside>
-      <header><i></i>Example swarm</header>
+      <header>Example swarm{bubble}</header>
       <blockquote>Add a CSV export to Orders. Have two other models review it and fix any bugs.</blockquote>
       <small>Swarmyard picked these models automatically</small>
       {messages}
@@ -233,6 +260,8 @@ def write(context, theme, shots, name, keys, view):
         src = base64.b64encode(shots[key]).decode("ascii")
         width = Image.open(io.BytesIO(shots[key])).width // 2
         images.append(f'<img class="{key}" width="{width}" src="data:image/png;base64,{src}">')
+    if name == "hero":
+        images[0] = example(view, images[0])
     sky = (SITE / f"flight-{theme}.svg").as_uri()
     mark = (SITE / "mark.svg").as_uri()
     light = theme == "light"
@@ -253,6 +282,9 @@ def write(context, theme, shots, name, keys, view):
       img, aside {{ display: block; filter: drop-shadow(0 10px 14px #20112f30) drop-shadow(0 2px 3px #20112f18) }}
       .hero {{ background-image: url('{sky}'); background-position: center; background-size: cover; padding: 32px 38px 0; gap: 30px }}
       .hero section {{ align-items: stretch }}
+      .hero .pill {{ margin-left: auto }}
+      .hero .handle {{ align-self: center; margin-left: -19px; margin-right: -21px }}
+      .swarm .run_handle {{ align-self: center; margin-left: -20px }}
       aside {{ width: 438px; padding: 24px 26px; display: flex; flex-direction: column;
                justify-content: space-between; gap: 12px; border-radius: 22px;
                background: var(--surface); border: 1px solid var(--edge); font-size: 16px; letter-spacing: -.22px }}
@@ -266,7 +298,7 @@ def write(context, theme, shots, name, keys, view):
       article i {{ background: var(--ink) }}
       span {{ color: var(--secondary); font-size: 14px; margin-left: 9px }}
       p {{ margin-top: 3px; color: var(--usage-text); text-wrap: pretty }}
-      footer {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 23px; width: 952px;
+      footer {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 23px; contain: inline-size;
                 background: var(--surface); margin-inline: -38px; padding: 25px 38px 30px;
                 font-size: 15px; letter-spacing: -.15px; line-height: 1.38 }}
       footer svg {{ width: 25px; height: 25px; fill: none; stroke: var(--accent); stroke-width: 1.8;
@@ -274,7 +306,7 @@ def write(context, theme, shots, name, keys, view):
       footer b {{ font-size: 17px; letter-spacing: -.35px }}
       footer p {{ margin-top: 5px }}
     </style><main class="{name}">
-      <section>{example(view) if name == 'hero' else ''}{''.join(images)}</section>
+      <section>{''.join(images)}</section>
       {features() if name == 'hero' else ''}
     </main>"""
     with tempfile.TemporaryDirectory() as tmp:
@@ -283,6 +315,7 @@ def write(context, theme, shots, name, keys, view):
         page.goto(layout.as_uri())
         assert page.evaluate("Array.from(document.images).every(i => i.naturalWidth > 0)")
         if name == "hero":
+            assert page.locator(".handle").evaluate("i => i.getBoundingClientRect().right >= i.closest('main').getBoundingClientRect().right - 40")
             assert page.locator(".pace").evaluate("i => Math.abs(i.height - i.naturalHeight / 2) <= 1")
         raw = page.locator("main").screenshot(omit_background=True)
     image = Image.open(io.BytesIO(raw))
@@ -300,7 +333,7 @@ def main():
                                           viewport={"width": 1500, "height": 1250},
                                           device_scale_factor=2, reduced_motion="reduce")
             shots = capture(context, view)
-            for name, keys in {"hero": ["pace"], "swarm": ["swarm", "run"],
+            for name, keys in {"hero": ["pill", "pace", "handle"], "swarm": ["swarm", "run", "run_handle"],
                                "levels": ["levels"], "pace": ["pace"], "card": ["settings", "pill", "handle", "open"]}.items():
                 write(context, theme, shots, name, keys, view)
             context.close()

@@ -8,7 +8,7 @@ Ask once in Claude Code, Codex or Antigravity. Agents share findings, review cod
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.webp">
-  <img alt="Swarmyard picks models automatically. Astra builds a CSV export, Opus flags a problem, Gemini independently verifies it, and Astra fixes it. Advisor offers a second opinion. Usage tracks plan resets and expiring free Codex credits." src="assets/readme/hero-light.webp" width="900">
+  <img alt="A floating bubble and dock badge track two agents reviewing a CSV export. Usage shows a banked Codex reset and five-hour and weekly reset timelines." src="assets/readme/hero-light.webp" width="900">
 </picture>
 
 [![CI](https://github.com/MilosMosovsky/swarmyard/actions/workflows/ci.yml/badge.svg)](https://github.com/MilosMosovsky/swarmyard/actions/workflows/ci.yml)
@@ -35,7 +35,7 @@ You can close the session. Open **Swarm** in the menu bar to see what’s runnin
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/swarm-dark.webp">
-  <img alt="Swarm overview and run details showing which step is active, which model is working and what comes next" src="assets/readme/swarm-light.webp" width="760">
+  <img alt="Swarm overview, run details and the edge dock showing one working agent" src="assets/readme/swarm-light.webp" width="760">
 </picture>
 
 Claude Code, Codex, Antigravity and Grok (if you add it) can edit files in separate copies of your project. You get the combined changes on a local branch to inspect before you merge or push. The files Swarmyard sets up for an Antigravity worker stay off that branch.
@@ -100,35 +100,40 @@ Cursor, Copilot and Kimi appear as **Found, not supported yet** in **Config → 
 
 The app opens in **Plum** after installation or upgrade. Switch to **Classic Blue** in **Config → App settings → Theme**. Both follow macOS light and dark mode.
 
-Choose how to follow agents during setup or in **Config → App settings**. The **Floating bubble** opens as agents join or finish and folds back after a few seconds. Drag it anywhere.
+Choose how to follow agents during setup or in **Config → App settings**.
 
-**Swarm Dock** keeps the agent count on the left or right edge of your screen. Drag it up or down to leave room for other apps. Click to open it, or enable **Open on hover** for a temporary look. Click an agent to see its step.
+- Drag the **Floating bubble** anywhere. It shows how many agents are working and briefly opens when one joins or finishes.
+- Put **Swarm Dock** on either edge. The number counts working agents. An amber clock means more steps are queued. Drag the dock up or down to reposition it.
 
-**Minimize all** keeps the bubble or dock compact as agents join and finish. Click to reopen it. Each project has an initials tile with the provider icon at the lower left. Moving dots beside **Working** and a check beside **Done** show the status. Each agent shows its model, configured tier and effort when available.
+Click the dock or turn on **Open on hover**. The panel shows occupied slots, queued steps and the projects they belong to. It closes when the pointer leaves unless you choose **Pin open**.
+
+Up to three swarms open in full. With four or more, click a project to expand it in place. Each agent shows its model, configured tier and effort when available. Open **Done** to see completed work or **View run** for the full details.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/card-dark.webp">
-  <img alt="Agent activity settings, the floating bubble, and Swarm Dock before and after opening it" src="assets/readme/card-light.webp" width="900">
+  <img alt="Floating bubble and Swarm Dock with two agents working, one queued step and completed work folded below" src="assets/readme/card-light.webp" width="900">
 </picture>
 
 ## Know if you will run out
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/pace-dark.webp">
-  <img align="right" alt="Weekly outlook, current and projected usage by provider, exact reset days and times, and mode controls" src="assets/readme/pace-light.webp" width="330">
+  <img align="right" alt="Usage with a banked Codex reset, quota bars and a countdown to each provider’s next reset" src="assets/readme/pace-light.webp" width="330">
 </picture>
 
 Open **Usage** to see whether you’ll have AI access over the next seven days. Swarmyard projects each plan at its own pace and checks its reset time. You’ll see an access warning only if all plans could be out of quota at the same time. When you switch providers, new readings update the forecast.
 
-**Track free resets.** If Codex reports a free reset, its row shows how many you have and when the next one expires. Click the count for the full list and any reset advice. Swarmyard never redeems a reset automatically.
+**Track banked resets.** The gold strip at the top of Usage shows how many free Codex resets you have and which expires first. Click it for exact expiry times and any advice. In Config and Swarm, a badge on the Usage tab keeps the count visible. Swarmyard never redeems a reset automatically.
 
 **See live output.** The number over the sky on **Usage** shows average output tokens per hour across the last three hours of local Codex and Claude Code activity. It updates every second and includes work outside Swarmyard. When enough readings match, **Target** estimates how many output tokens per hour would stretch your remaining quota to reset. Click the sky for actual totals and each provider’s target. [How it’s counted →](docs/configuration.md#live-output)
 
 **Track Grok usage.** With a personal plan, **Usage** shows the percentage used, forecast and local reset time. You can keep Grok on **Monitor only** or turn monitoring off. Once you enable Grok for work, its quota counts toward your combined access forecast. [Grok setup and limits →](docs/install.md#grok-usage)
 
-**Read the forecast.** The solid part of a bar is usage so far. The lighter part estimates additional use by reset. If you’re likely to hit 100% sooner, the row shows when. Open a provider to compare your current pace with the daily budget that would last until reset. The clock shows the local reset date and time, with a countdown from now.
+**Read the bars.** The solid fill shows how much quota you’ve used. The lighter fill estimates how much more you’ll use before reset. Bars turn from gray toward red as you approach the limit or risk running out early. Hover over a provider for its forecast.
 
-The primary usage bars have a color scale that compares usage with an even pace. Lilac (blue in Classic Blue) is well below pace, teal is on pace, yellow and orange are ahead, and red means the quota is at its limit or paused. The menu bar icons are in the same order as this list. They stay white, or black on a light menu bar, unless a provider may run out before its reset or is at a limit, also the 5-hour one.
+**Check the reset time.** On five-hour and seven-day plans, the dot marks where you are in the current window. The timeline shows the estimated start on the left, time remaining in the middle and the scheduled reset on the right. All times are local.
+
+The menu bar follows the same provider order as Usage. An icon changes color when a provider hits a limit or may run out before its next reset, including a five-hour reset.
 
 **Choose who goes first.** Set **Priority** to a provider to prefer it until it reaches your reserve. Return to **Automatic** to let Swarmyard choose. Explicit model and provider requests still take precedence.
 
