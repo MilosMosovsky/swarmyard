@@ -124,6 +124,8 @@ impl CliEnv {
         readers.insert(agy.name().to_string(), agy);
         let grok = Arc::new(crate::provider::grok::GrokReader::new());
         readers.insert(grok.name().to_string(), grok);
+        let local = Arc::new(crate::provider::local::LocalReader::default());
+        readers.insert(local.name().to_string(), local);
 
         Self {
             config_path: PathBuf::new(),

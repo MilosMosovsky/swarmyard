@@ -6,6 +6,8 @@ use crate::cli::collect::read_all_concurrent;
 use crate::config::Config;
 use crate::foreign;
 use crate::pace::{self, Assignment};
+use crate::provider::local;
+use crate::providers::{Rank, rank};
 use crate::runner::worker::{Access, Cli, RunningWorker, WorkerEnd, WorkerSpec};
 use crate::server::{self, ServerError, ToolMode, plan::assign_with_exclude, plan::plan_input};
 use crate::swarm::budget::{
@@ -166,7 +168,8 @@ impl<'a> Engine<'a> {
         };
         let state = pace::assess(&engine.input()?).providers;
         engine.read_usage(Need::Collect, |p| {
-            state.get(p) != Some(&pace::ProviderState::Fresh)
+            // A local server can stop at any time, and asking it costs nothing.
+            state.get(p) != Some(&pace::ProviderState::Fresh) || rank(p) == Rank::Local
         })?;
         let names: Vec<String> = engine.cfg.providers.keys().cloned().collect();
         usage_turn::wait_for_others(&deps.store, &names, (deps.now)(), WAIT_FOR_OTHERS)?;
@@ -672,7 +675,10 @@ impl<'a> Engine<'a> {
                 cli,
                 cli_model_id: model.cli_model_id.clone(),
                 effort: model.effort.clone(),
-                server: None,
+                server: match cli {
+                    Cli::OpenCode => Some(local::server_for(&self.cfg, &model.cli_model_id)?),
+                    _ => None,
+                },
                 access: if step.edits {
                     Access::Edit
                 } else {

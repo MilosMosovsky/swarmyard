@@ -103,21 +103,14 @@ fn state_of(
         return State::NotSupported;
     }
     let found = version(path).and_then(|text| parse_version(&text));
-    let old = provider.min_version.is_some_and(|min| {
-        found
-            .zip(parse_version(min))
-            .is_some_and(|(found, min)| older(&found, &min))
-    });
-    if old {
-        return State::UpdateNeeded;
-    }
     // A version that cannot be read is neither too old nor too new.
-    let too_new = provider.unsupported_from().is_some_and(|from| {
-        found
-            .zip(parse_version(from))
-            .is_some_and(|(found, from)| !older(&found, &from))
-    });
-    if too_new {
+    let before = |limit: Option<&str>| {
+        let limit = parse_version(limit?)?;
+        Some(older(found.as_ref()?, &limit))
+    };
+    if before(provider.min_version) == Some(true) {
+        State::UpdateNeeded
+    } else if before(provider.unsupported_from) == Some(false) {
         State::NotSupported
     } else {
         account(provider.name, provider.rank, reading)
@@ -304,6 +297,31 @@ mod tests {
             ("no number here", State::Ready),
         ] {
             assert_eq!(state(&providers, good.clone(), says), want, "{says}");
+        }
+    }
+
+    #[test]
+    fn a_version_that_is_too_new_is_not_supported_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "opencode", "");
+        let mut providers = PROVIDERS.to_vec();
+        let ours = (providers.iter_mut()).find(|p| p.rank == Rank::Local);
+        ours.unwrap().supported = true;
+        for (says, want) in [
+            ("1.19.2", State::UpdateNeeded),
+            ("1.19.3", State::Ready),
+            ("1.40.0", State::Ready),
+            ("2.0.0-beta.1", State::NotSupported),
+            ("3.1.0", State::NotSupported),
+            ("no number here", State::Ready),
+        ] {
+            let found = tools_in(
+                &providers,
+                &[dir.path().to_path_buf()],
+                &BTreeMap::new(),
+                |_| Some(says.to_string()),
+            );
+            assert_eq!(found[0].state, want, "{says}");
         }
     }
 

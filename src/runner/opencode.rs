@@ -6,6 +6,7 @@ use super::RunnerError;
 use super::acp::SERVER;
 use super::worker::{MAILBOX, WorkerSpec};
 use reqwest::redirect::Policy;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::ffi::OsStr;
 use std::fmt;
@@ -43,14 +44,38 @@ const LIMIT: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 3000 
 /// A busy server can miss a look. One that misses this many in a row is gone.
 const MISSES: u32 = 4;
 
-/// The program that serves the model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The program that serves the model. Everything that differs between the two by
+/// name is here; what their answers mean is in `provider::local`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum LocalApp {
     Ollama,
     LmStudio,
 }
 
 impl LocalApp {
+    pub const ALL: [Self; 2] = [Self::Ollama, Self::LmStudio];
+
+    /// The word for it in the settings.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama",
+            Self::LmStudio => "lmstudio",
+        }
+    }
+
+    pub fn from_token(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|app| app.token() == token)
+    }
+
+    /// Where it listens unless the user changed it.
+    fn port(self) -> u16 {
+        match self {
+            Self::Ollama => 11434,
+            Self::LmStudio => 1234,
+        }
+    }
+
     pub fn product(self) -> &'static str {
         match self {
             Self::Ollama => "Ollama",
@@ -99,8 +124,34 @@ impl LocalServer {
         }
     }
 
+    /// The usual address of `app`.
+    pub fn usual(app: LocalApp) -> Self {
+        Self {
+            app,
+            host: "127.0.0.1".into(),
+            port: app.port(),
+        }
+    }
+
     pub fn app(&self) -> LocalApp {
         self.app
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// One question, answered within `limit` or not at all.
+    pub(crate) async fn get(&self, path: &str, limit: Duration) -> Result<String, Miss> {
+        let client = client(limit).map_err(|_| Miss::Silent)?;
+        let answer = (client.get(format!("{}{path}", self.url())).send().await).map_err(miss)?;
+        if answer.status().is_redirection() {
+            return Err(Miss::Redirect);
+        }
+        if !answer.status().is_success() {
+            return Err(Miss::Refused);
+        }
+        answer.text().await.map_err(miss)
     }
 
     /// Built from the checked parts, never the text that was given.
@@ -122,28 +173,64 @@ impl LocalServer {
             Ok(answer) if answer.status().is_redirection() => Err(Miss::Redirect),
             // Also an error is an answer. OpenCode reports those itself.
             Ok(_) => Ok(()),
-            Err(e) if e.is_connect() => Err(Miss::Stopped),
-            Err(_) => Err(Miss::Silent),
+            Err(e) => Err(miss(e)),
+        }
+    }
+
+    /// What to tell the user about it.
+    pub(crate) fn says(&self, miss: Miss) -> String {
+        match miss {
+            Miss::Stopped | Miss::Silent => {
+                format!("{self} does not answer. Start it and try again")
+            }
+            Miss::Redirect => format!("{self} sends requests to another address"),
+            Miss::Refused => format!("{self} does not list its models"),
         }
     }
 }
 
+fn miss(e: reqwest::Error) -> Miss {
+    if e.is_connect() {
+        Miss::Stopped
+    } else {
+        Miss::Silent
+    }
+}
+
+/// Why no worker can run a model with this name.
+pub(crate) fn refuse_model(name: &str) -> Option<&'static str> {
+    // Ollama's names for models that run on its own servers.
+    let cloud = |mark: &str| name.to_ascii_lowercase().ends_with(mark);
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        Some("a local model needs a name without spaces")
+    } else if name.contains(['{', '}']) || name.contains(char::is_control) {
+        // OpenCode replaces `{env:...}` and `{file:...}` in its settings.
+        Some("a model name cannot contain braces or control characters")
+    } else if cloud(":cloud") || cloud("-cloud") {
+        Some("this model runs in the cloud, not on this computer")
+    } else {
+        None
+    }
+}
+
 /// For our own requests: they cannot leave this computer through a redirect or a proxy.
-fn client() -> reqwest::Result<reqwest::Client> {
+fn client(limit: Duration) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(Policy::none())
         .no_proxy()
         // Each look needs a connection of its own to prove anything.
         .pool_max_idle_per_host(0)
-        .timeout(LIMIT)
+        .timeout(limit)
         .build()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Miss {
+pub(crate) enum Miss {
     Stopped,
     Silent,
     Redirect,
+    /// It answered with an error.
+    Refused,
 }
 
 /// Looks at the model server until it is dropped. On a thread of its own, so that
@@ -166,7 +253,7 @@ impl Pulse {
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())
-                .and_then(|rt| Ok((rt, client().map_err(|e| e.to_string())?)));
+                .and_then(|rt| Ok((rt, client(LIMIT).map_err(|e| e.to_string())?)));
             let (rt, client) = match tools {
                 Ok(tools) => tools,
                 Err(e) => {
@@ -182,12 +269,7 @@ impl Pulse {
                 }
                 answer = look();
             }
-            let answer = answer.map_err(|miss| match miss {
-                Miss::Stopped | Miss::Silent => {
-                    format!("{at} does not answer. Start it and try again")
-                }
-                Miss::Redirect => format!("{at} sends requests to another address"),
-            });
+            let answer = answer.map_err(|miss| at.says(miss));
             let up = answer.is_ok();
             if first.send(answer).is_err() || !up {
                 return;
@@ -226,9 +308,8 @@ impl Pulse {
 /// The server of a worker that may start.
 pub(super) fn server(spec: &WorkerSpec) -> Result<&LocalServer, RunnerError> {
     let refuse = |why: &str| Err(RunnerError::Invalid(format!("OpenCode: {why}")));
-    // OpenCode replaces `{env:...}` and `{file:...}` in its settings.
-    if spec.cli_model_id.contains(['{', '}']) || spec.cli_model_id.contains(char::is_control) {
-        return refuse("a model name cannot contain braces or control characters");
+    if let Some(why) = refuse_model(&spec.cli_model_id) {
+        return refuse(why);
     }
     match &spec.server {
         Some(server) => Ok(server),
@@ -315,7 +396,7 @@ pub(super) fn check_model(session: &Value, model: &str) -> Result<(), &'static s
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::runner::test_support::ProcessGuard;
     use std::io::{Read, Write};
@@ -327,7 +408,7 @@ pub(super) mod tests {
     const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
 
     /// Stands in for Ollama or LM Studio. Dropping it closes its port.
-    pub(in crate::runner) struct ModelServer {
+    pub(crate) struct ModelServer {
         pub address: String,
         asked: Arc<AtomicUsize>,
         stop: Arc<AtomicBool>,
@@ -340,7 +421,7 @@ pub(super) mod tests {
         }
 
         /// `answer` gets the number of the request. `None` keeps the client waiting.
-        fn answering(answer: impl Fn(usize) -> Option<String> + Send + 'static) -> Self {
+        pub fn answering(answer: impl Fn(usize) -> Option<String> + Send + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let address = format!("http://{}", listener.local_addr().unwrap());
@@ -506,6 +587,37 @@ pub(super) mod tests {
         ] {
             assert!(!check(bad.clone()), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_name_that_leaves_this_computer_or_changes_the_settings_is_refused() {
+        for (name, why) in [
+            ("toy:cloud", "cloud"),
+            ("maker/toy:7b-Cloud", "cloud"),
+            ("{env:HOME}", "braces"),
+            ("to\u{7}y", "control"),
+            ("", "needs a name"),
+            ("toy 7b", "without spaces"),
+        ] {
+            let said = refuse_model(name).unwrap();
+            assert!(said.contains(why), "{name}: {said}");
+        }
+        for name in ["toy", "maker/toy:7b", "cloudy:latest", "cloud"] {
+            assert_eq!(refuse_model(name), None);
+        }
+    }
+
+    #[test]
+    fn each_app_has_one_word_and_its_usual_address() {
+        for (app, token, url) in [
+            (LocalApp::Ollama, "ollama", "http://127.0.0.1:11434"),
+            (LocalApp::LmStudio, "lmstudio", "http://127.0.0.1:1234"),
+        ] {
+            assert_eq!(LocalApp::from_token(token), Some(app));
+            assert_eq!(serde_json::to_value(app).unwrap(), token);
+            assert_eq!(LocalServer::usual(app), LocalServer::new(app, url).unwrap());
+        }
+        assert_eq!(LocalApp::from_token("Ollama"), None);
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub use crate::providers::{
     AGY_DEFAULT_EFFORTS, CHOOSER_PROVIDERS, CLAUDE_DEFAULT_RESERVE, KNOWN_EFFORTS, PROVIDER_ORDER,
     WRAPPERS,
 };
+use crate::runner::opencode::{LocalApp, refuse_model};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,8 +96,9 @@ pub struct ProviderConfig {
     /// Configured Claude Code accounts (CLAUDE_CONFIG_DIR style); empty means default `~/.claude`.
     #[serde(default)]
     pub accounts: Vec<ClaudeAccount>,
-    /// `ollama` or `lmstudio` when this provider is OpenCode. Empty for every other one.
-    #[serde(default)]
+    /// The app that serves a local model, as `LocalApp::token` has it. The other
+    /// providers have none. Read it with `Config::local_app`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub server: String,
 }
 
@@ -1532,16 +1534,21 @@ impl Config {
     /// Light read-only work only. A kind whose description says it edits, and any
     /// step that edits the project, never gets a local model.
     pub(crate) fn allows_local(&self, kind: &str, edits: bool) -> bool {
-        if edits || self.descriptions.get(kind).is_some_and(|text| mentions_edits(text)) {
+        if edits
+            || self
+                .descriptions
+                .get(kind)
+                .is_some_and(|text| mentions_edits(text))
+        {
             return false;
         }
         self.kinds.get(kind).is_some_and(|tier| tier == TIERS[0])
     }
 
     fn local_model(&self, id: &str) -> bool {
-        self.models.get(id).is_some_and(|m| {
-            providers::rank(&m.provider) == providers::Rank::Local
-        })
+        self.models
+            .get(id)
+            .is_some_and(|m| providers::rank(&m.provider) == providers::Rank::Local)
     }
 
     pub(crate) fn without_unfit_local(
@@ -1557,8 +1564,8 @@ impl Config {
             if providers::rank(&model.provider) != providers::Rank::Local {
                 continue;
             }
-            if let Some(why) = crate::provider::local::refuse_id(&model.cli_model_id) {
-                return Err(ConfigError::Message(why));
+            if let Some(why) = refuse_model(&model.cli_model_id) {
+                return Err(ConfigError::Message(why.into()));
             }
         }
         if self.allows_local(kind, edits) {
@@ -1568,25 +1575,15 @@ impl Config {
         cell.entries.retain(|e| !self.local_model(&e.model));
         if cell.entries.is_empty() && had_local {
             return Err(ConfigError::Message(local_refused(
-                edits || self.descriptions.get(kind).is_some_and(|text| mentions_edits(text)),
+                edits
+                    || self
+                        .descriptions
+                        .get(kind)
+                        .is_some_and(|text| mentions_edits(text)),
             )));
         }
         Ok(cell)
     }
-}
-
-fn mentions_edits(text: &str) -> bool {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| word.eq_ignore_ascii_case("edits"))
-}
-
-fn local_refused(edits: bool) -> String {
-    if edits {
-        "OpenCode takes no step that edits files".into()
-    } else {
-        "OpenCode only does small read-only work on this computer".into()
-    }
-}
 
     // A backup may have a single model whose family name is the provider's name.
     fn names_provider(&self, id: &str, word: &str) -> bool {
@@ -1871,9 +1868,14 @@ fn local_refused(edits: bool) -> String {
                     "provider {name:?}: reserve {reserve} must be in [0, 100)"
                 ));
             }
-            if !p.server.is_empty() && p.server != "ollama" && p.server != "lmstudio" {
+            if providers::rank(name) == Rank::Local
+                && !p.server.is_empty()
+                && LocalApp::from_token(&p.server).is_none()
+            {
                 errs.push(format!(
-                    "provider {name}: server must be ollama or lmstudio"
+                    "provider {name:?}: unknown server {:?}; use {}",
+                    p.server,
+                    LocalApp::ALL.map(LocalApp::token).join(" or ")
                 ));
             }
             if !p.accounts.is_empty() {
@@ -2739,6 +2741,12 @@ fn local_refused(edits: bool) -> String {
                 .is_some_and(|p| p.allow_paid_usage)
     }
 
+    /// The app that serves the user's local model.
+    pub fn local_app(&self) -> Option<LocalApp> {
+        let ours = self.providers.get(providers::OPENCODE.name)?;
+        LocalApp::from_token(&ours.server)
+    }
+
     pub fn stale_minutes(&self, provider: &str) -> u64 {
         self.providers
             .get(provider)
@@ -2750,6 +2758,19 @@ fn local_refused(edits: bool) -> String {
             .get("claude")
             .map(|p| p.accounts.clone())
             .unwrap_or_default()
+    }
+}
+
+fn mentions_edits(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("edits"))
+}
+
+fn local_refused(edits: bool) -> String {
+    if edits {
+        "OpenCode takes no step that edits files".into()
+    } else {
+        "OpenCode only does small read-only work on this computer".into()
     }
 }
 
@@ -4680,5 +4701,22 @@ kinds: {triage: light, docs: standard}
             all(&[50, 30, 10], &[35])
         );
         assert_eq!(weights(&local, "opencode", "docs"), all(&[50, 30], &[]));
+
+        let mut facts = PROVIDERS.to_vec();
+        for p in facts.iter_mut().filter(|p| p.rank == Rank::Local) {
+            p.supported = true;
+        }
+        let load = |settings: &str| {
+            let yaml = local.replace("opencode: {}", &format!("opencode: {settings}"));
+            assert!(settings == "{}" || yaml != local);
+            Config::from_yaml_with_providers(&yaml, "server", &facts)
+        };
+        assert_eq!(load("{}").unwrap().local_app(), None);
+        for app in LocalApp::ALL {
+            let cfg = load(&format!("{{server: {}}}", app.token())).unwrap();
+            assert_eq!(cfg.local_app(), Some(app));
+        }
+        let err = load("{server: olama}").unwrap_err().to_string();
+        assert!(err.contains("use ollama or lmstudio"), "{err}");
     }
 }

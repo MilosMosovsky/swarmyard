@@ -24,6 +24,8 @@ pub struct Provider {
     pub program: &'static str,
     /// The oldest version that works with Swarmyard, when there is a known one.
     pub min_version: Option<&'static str>,
+    /// The first version that does not work with it yet.
+    pub unsupported_from: Option<&'static str>,
     pub rank: Rank,
     pub default_quota: Option<&'static str>,
     pub extra_quotas: &'static [&'static str],
@@ -41,6 +43,7 @@ pub(crate) const CLAUDE: Provider = Provider {
     origin: "anthropic",
     program: "claude",
     min_version: None,
+    unsupported_from: None,
     rank: Rank::Main,
     default_quota: Some(QUOTA_WEEKLY),
     extra_quotas: &[QUOTA_FIVE_HOUR],
@@ -58,6 +61,7 @@ pub(crate) const CODEX: Provider = Provider {
     origin: "openai",
     program: "codex",
     min_version: None,
+    unsupported_from: None,
     rank: Rank::Main,
     default_quota: Some(QUOTA_WEEKLY),
     extra_quotas: &[],
@@ -75,6 +79,7 @@ pub(crate) const ANTIGRAVITY: Provider = Provider {
     origin: "google",
     program: "agy",
     min_version: None,
+    unsupported_from: None,
     rank: Rank::Main,
     default_quota: Some(QUOTA_GEMINI),
     extra_quotas: &[],
@@ -93,6 +98,7 @@ pub(crate) const GROK: Provider = Provider {
     origin: "xai",
     program: "grok",
     min_version: Some("1.0.116"),
+    unsupported_from: None,
     rank: Rank::Backup,
     default_quota: Some(QUOTA_WEEKLY),
     extra_quotas: &[],
@@ -110,13 +116,14 @@ pub(crate) const OPENCODE: Provider = Provider {
     origin: "local",
     program: "opencode",
     min_version: Some("1.19.3"),
+    unsupported_from: Some("2.0"),
     rank: Rank::Local,
     default_quota: None,
     extra_quotas: &[],
     reserve: 0.0,
     efforts: &[],
     wrapper: "opencode-wrapper",
-    supported: true,
+    supported: false,
     can_edit: false,
 };
 
@@ -133,6 +140,7 @@ pub const PROVIDERS: &[Provider] = &[
         origin: "anysphere",
         program: "cursor-agent",
         min_version: None,
+        unsupported_from: None,
         rank: Rank::Backup,
         default_quota: None,
         extra_quotas: &[],
@@ -149,6 +157,7 @@ pub const PROVIDERS: &[Provider] = &[
         origin: "github",
         program: "copilot",
         min_version: None,
+        unsupported_from: None,
         rank: Rank::Backup,
         default_quota: None,
         extra_quotas: &[],
@@ -165,6 +174,7 @@ pub const PROVIDERS: &[Provider] = &[
         origin: "moonshot",
         program: "kimi",
         min_version: None,
+        unsupported_from: None,
         rank: Rank::Backup,
         default_quota: None,
         extra_quotas: &[],
@@ -186,17 +196,6 @@ pub fn is_main(name: &str) -> bool {
 
 pub fn rank(name: &str) -> Rank {
     get(name).map_or(Rank::Main, |p| p.rank)
-}
-
-impl Provider {
-    /// The first version that this release does not run. OpenCode 2 is out of scope.
-    pub fn unsupported_from(self) -> Option<&'static str> {
-        if self.name == "opencode" {
-            Some("2.0")
-        } else {
-            None
-        }
-    }
 }
 
 #[cfg(test)]
