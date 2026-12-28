@@ -127,7 +127,8 @@ CREATE TABLE IF NOT EXISTS advise_jobs (
   created_at   INTEGER NOT NULL, -- unix ms
   started_at   INTEGER,          -- unix ms
   finished_at  INTEGER,          -- unix ms
-  worker_pid   INTEGER
+  worker_pid   INTEGER,
+  note         TEXT    NOT NULL DEFAULT '' -- said with the answer
 );
 CREATE INDEX IF NOT EXISTS advise_jobs_limit ON advise_jobs(run_id, created_at);
 CREATE INDEX IF NOT EXISTS advise_jobs_standalone ON advise_jobs(created_at) WHERE run_id IS NULL;
