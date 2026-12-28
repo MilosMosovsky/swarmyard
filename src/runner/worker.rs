@@ -994,6 +994,8 @@ mod tests {
 
     const TOKEN: &str = "tok-3n_secret";
     const SOON: Duration = Duration::from_secs(10);
+    // NUL is valid UTF-8. Stream a line with no newline without translating 32 MiB byte by byte.
+    const ENDLESS_LINE: &str = "exec /bin/cat /dev/zero";
 
     /// A folder for a worker, and fake CLIs that report what they were given.
     struct Scene {
@@ -1404,7 +1406,7 @@ receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"
                 update(json!({"sessionUpdate":"agent_message_chunk"})),
                 "ACP message",
             ),
-            ("exec /usr/bin/tr '\\0' x < /dev/zero".into(), "too long"),
+            (ENDLESS_LINE.into(), "too long"),
         ] {
             s.grok(GROK_READ, Some(&turn));
             let message = failed(s.run(s.spec(Cli::Grok)));
@@ -2295,7 +2297,7 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"x"}}'"#;
             let file = s.path("bin").join(cli.name());
             fs::write(&file, [0xca, 0xfe, 0, 0]).unwrap();
             starts(cli, name);
-            s.fake(cli, "exec /usr/bin/tr '\\0' x < /dev/zero");
+            s.fake(cli, ENDLESS_LINE);
             starts(cli, name);
             fs::remove_file(file).unwrap();
         }
@@ -2415,7 +2417,7 @@ echo "fatal: no $SWARMYARD_TOKEN" >&2; exit 7"#,
     #[test]
     fn endless_output_ends_the_worker() {
         let s = Scene::new();
-        s.fake(Cli::Codex, "exec /usr/bin/tr '\\0' x < /dev/zero");
+        s.fake(Cli::Codex, ENDLESS_LINE);
         let reason = failed(s.run(s.spec(Cli::Codex)));
         assert!(reason.contains("too long"), "{reason}");
     }
