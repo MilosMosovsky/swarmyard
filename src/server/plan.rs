@@ -684,7 +684,10 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                     .models
                     .iter()
                     .filter(|(_, m)| m.provider == name && m.model_use == config::ModelUse::Tasks)
-                    .filter(|(id, _)| pace::select::unread_backup(&as_p, &cfg, id).is_none())
+                    .filter(|(id, _)| {
+                        pace::select::unread_backup(&as_p, &cfg, id).is_none()
+                            || pace::select::may_run_unread(&cfg, &in_p.readings, name)
+                    })
                     .map(|(id, _)| pace::select::priority_hold(&as_p, &cfg, id))
                     .min();
                 match hold {
@@ -1056,6 +1059,31 @@ mod tests {
         assert_eq!(snapshot.priority_state, Some(PriorityState::Unavailable));
         assert!(snapshot.providers[0].monitor_only);
         assert_eq!(show(vec![good, failed]), Some(PriorityState::Unavailable));
+    }
+
+    #[test]
+    fn priority_stays_on_an_unread_backup_that_is_alone() {
+        let cfg = crate::providers::test_support::added(config::DEFAULT_YAML, "grok");
+        let main = ["claude", "codex", "antigravity"].map(String::from);
+        let cfg = crate::priority::applied(&cfg.with_missing(main.into()), "grok");
+        let now = Timestamp::now();
+        let show = |readings| {
+            status(&test_deps(cfg.clone(), now, readings, None))
+                .unwrap()
+                .priority_state
+        };
+        assert_eq!(show(vec![]), Some(PriorityState::Active));
+        let mut failed = week_reading("grok", QUOTA_WEEKLY, 20.0, 3.0, now);
+        failed.status = ReadingStatus::Failed;
+        failed.windows.clear();
+        failed.err = "Grok is managed by your team. Its quota cannot be read".into();
+        assert_eq!(show(vec![failed.clone()]), Some(PriorityState::Active));
+        failed.err =
+            "Grok is not signed in. Sign in to a personal plan in the Grok CLI to see usage".into();
+        assert_eq!(show(vec![failed.clone()]), Some(PriorityState::Unavailable));
+        failed.status = ReadingStatus::Unavailable;
+        failed.err = "Swarmyard cannot run Grok with an API key".into();
+        assert_eq!(show(vec![failed]), Some(PriorityState::Unavailable));
     }
 
     #[test]
