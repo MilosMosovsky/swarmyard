@@ -1,6 +1,8 @@
 ---
 name: update-models
 description: For the maintainer of Swarmyard. Looks for new OpenAI, Google and Anthropic models, re-evaluates every default (models, efforts, levels, task groups and settings) with data from Artificial Analysis, suggests task groups to add, merge or remove, updates the default config and the list of model updates the app offers to users, and opens a pull request. Use when asked to update the models, check for new models, review the defaults or task groups, or refresh the routing table.
+metadata:
+  internal: true
 ---
 
 # Update the default models

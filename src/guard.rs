@@ -71,7 +71,7 @@ fn deny_reason(tool: &str) -> String {
     format!(
         "Ask swarmyard first: no plan call has been answered since the user's last message. \
          Call the swarmyard plan tool ({tool}) \
-         with every step's kind and difficulty, then start the subagents on the models, efforts and wrappers it returns. \
+         with every step's kind and difficulty, then start the subagents on the models, efforts and wrappers it returns. The `swarmyard` skill says how. \
          This applies to every subagent. If the user named a model, pass it to plan. Grok works only after the user adds it. Use grok-wrapper only when assigned. \
          Use opencode-wrapper only when assigned for light, read-only work on a local model the user added."
     )

@@ -59,7 +59,19 @@ swarmyard sync --dry-run    # the exact differences
 swarmyard sync              # connect Claude Code, Codex and Antigravity
 ```
 
-`swarmyard sync` sets up each CLI it finds: the MCP server, two skills (`swarmyard` and `swarm`), the hooks, and a block of run instructions in `~/.agents/INSTRUCTIONS.md`. `--only claude`, `--only codex` or `--only agy` limits it to one. Restart a session that was already open.
+`swarmyard sync` sets up each CLI it finds: the MCP server, three skills (`swarmyard`, `swarm` and `review-loops`), the hooks, and a short block of run instructions in `~/.agents/INSTRUCTIONS.md`. `--only claude`, `--only codex` or `--only agy` limits it to one. Restart a session that was already open.
+
+### Only the skills
+
+The same skills are available without the rest, for any agent that reads skills:
+
+```sh
+npx skills add MilosMosovsky/swarmyard
+```
+
+`review-loops` is useful alone. `swarm` and `swarmyard` need Swarmyard itself, so run `swarmyard sync` for those. If you installed the skills globally with `npx skills` first, `sync` leaves its links alone and sets up everything else; `npx skills update -g` then keeps those skills up to date. Otherwise `sync` installs the skills that belong to your version, and you do not need `npx skills`.
+
+### Claude Code's tools
 
 For Claude Code, also register the MCP server:
 

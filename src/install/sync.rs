@@ -329,6 +329,28 @@ fn instruction_notes(root: Option<&Dir>) -> Vec<String> {
     notes
 }
 
+/// Skills that `npx skills` installed for this CLI and that are not those of this version.
+fn npx_notes(root: &Dir, home: &Path, host: Host) -> Vec<String> {
+    let dir = match host {
+        Host::Claude => ".claude",
+        Host::Codex => ".codex",
+        Host::Agy => ".gemini",
+    };
+    crate::skills::all()
+        .into_iter()
+        .filter_map(|(rel, text)| {
+            let path = format!("{dir}/{rel}");
+            let found = crate::install::npx_skill(root, home, &path)?;
+            (found != text.as_bytes()).then(|| {
+                format!(
+                    "The {} skill came from `npx skills` and is not the one of this version. `npx skills update -g` gets the newest",
+                    crate::install::skill_name(&path)
+                )
+            })
+        })
+        .collect()
+}
+
 /// Judges every CLI with the real command builders and the cached Codex hashes.
 pub fn check(env: &SyncEnv) -> Vec<CliSync> {
     let state_dir = env
@@ -425,7 +447,15 @@ pub(crate) fn check_with(
 
     hosts
         .into_iter()
-        .map(|host| judge(host, &mut planned, &home, env, trust_stale, missed, &notes))
+        .map(|host| {
+            let mut found = judge(host, &mut planned, &home, env, trust_stale, missed, &notes);
+            if let Some(root) = root.as_deref()
+                && found.state != SyncState::NotInstalled
+            {
+                found.notes.extend(npx_notes(root, &home, host));
+            }
+            found
+        })
         .collect()
 }
 

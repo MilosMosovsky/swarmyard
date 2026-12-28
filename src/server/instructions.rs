@@ -37,6 +37,8 @@ pub struct InstructionsResult {
     pub advisor: String,
     /// How to write, start and follow a swarm.
     pub swarm: String,
+    /// How much review a change needs, who judges it and when to stop.
+    pub review_loops: String,
     /// What is missing or broken in the setup; empty when all is in place.
     pub setup_problems: Vec<SetupProblem>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -49,6 +51,7 @@ pub(crate) fn instructions(setup_problems: Vec<SetupProblem>) -> InstructionsRes
         one_agent: skills::one_agent_section().to_string(),
         advisor: skills::advisor_section().to_string(),
         swarm: skills::swarm_skill().to_string(),
+        review_loops: skills::review_loops_skill().to_string(),
         tell_the_user: if setup_problems.is_empty() {
             String::new()
         } else {
@@ -95,6 +98,7 @@ mod tests {
         let text = instructions(vec![]);
         assert_eq!(text.dispatch.matches("grok-wrapper").count(), 1);
         assert!(text.dispatch.contains("swarmyard exec -- grok"));
+        assert_eq!(text.review_loops, skills::review_loops_skill());
         for section in [text.one_agent, text.swarm] {
             assert!(section.contains("Grok") && section.contains("xAI"));
         }

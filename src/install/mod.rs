@@ -969,6 +969,35 @@ fn skill_name(path: &str) -> &str {
         .unwrap_or("swarmyard")
 }
 
+/// The text of the skill at `path` when `npx skills` put it there: the skill's
+/// folder is then a link to the same skill in `~/.agents/skills`. Such a skill is
+/// in place, and `npx skills` keeps it up to date, so sync neither writes through
+/// the link nor replaces it. Any other link is still refused.
+pub(crate) fn npx_skill(root: &Dir, home: &Path, path: &str) -> Option<Vec<u8>> {
+    skill_text(path)?;
+    let name = skill_name(path);
+    let dir = Path::new(path).parent()?;
+    check_parent_dirs(root, &dir.to_string_lossy()).ok()?;
+    if !root.symlink_metadata(dir).ok()?.is_symlink() {
+        return None;
+    }
+    // Only the two ways to write this very folder: a path through other names could
+    // lead somewhere else on disk than it reads.
+    let target = root.read_link_contents(dir).ok()?;
+    let shared = Path::new(".agents/skills").join(name);
+    if target != Path::new("../..").join(&shared) && target != home.join(&shared) {
+        return None;
+    }
+    let file = shared.join("SKILL.md");
+    check_parent_dirs(root, &file.to_string_lossy()).ok()?;
+    if !root.symlink_metadata(&file).ok()?.is_file() {
+        return None;
+    }
+    let text = root.read(&file).ok()?;
+    text.starts_with(format!("---\nname: {name}\n").as_bytes())
+        .then_some(text)
+}
+
 pub(crate) fn install_paths(root: Option<&Dir>) -> Result<Vec<String>, InstallError> {
     let mut paths = skill_paths(".claude");
     paths.push(CLAUDE_SETTINGS.to_string());
@@ -1077,6 +1106,9 @@ pub(crate) fn plan(
 
     for path in paths {
         if owner(&path).is_some_and(|host| !adapters.sets_up(opts, host)) {
+            continue;
+        }
+        if root.is_some_and(|r| npx_skill(r, home, &path).is_some()) {
             continue;
         }
         let mut c = Change {
@@ -1736,10 +1768,8 @@ pub(crate) fn write_new(
 fn merge_dispatch(before: Option<&[u8]>) -> Vec<u8> {
     // A delimited section lets upgrades preserve the surrounding routing rules.
     let section = format!(
-        "{DISPATCH_START}\n{DISPATCH_HEADING}\n\n{}\n\n### One agent for one job\n\n{}\n\n### Second opinion from the advisor\n\n{}\n{DISPATCH_END}",
-        skills::dispatch_section(),
-        skills::one_agent_section(),
-        skills::advisor_section()
+        "{DISPATCH_START}\n{DISPATCH_HEADING}\n\n{}\n{DISPATCH_END}",
+        skills::dispatch_summary()
     );
     let mut text = before
         .map(|b| String::from_utf8_lossy(b).into_owned())
