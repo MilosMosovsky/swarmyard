@@ -177,7 +177,15 @@ pub(super) fn ask_usage(
         s.spawn(|| read_all_concurrent(&mine, &deps.readers, &mut Vec::new()))
             .join()
     });
-    for reading in read.ok().and_then(Result::ok).unwrap_or_default() {
+    let read = read.ok().and_then(Result::ok).unwrap_or_default();
+    // Nobody else asks a provider while its turn is open.
+    for name in mine
+        .iter()
+        .filter(|m| !read.iter().any(|r| r.provider == **m))
+    {
+        usage_turn::give_back(&deps.store, name)?;
+    }
+    for reading in read {
         deps.store.save_reading(&reading)?;
         let limited = deps.readers[&reading.provider].limited();
         usage_turn::finish(&deps.store, &reading, limited, (deps.now)())?;

@@ -552,6 +552,15 @@ pub fn build_server(deps: Deps, version: &str) -> SwarmyardServer {
     }
 }
 
+/// Starting a swarm copies the project and may ask a provider for its usage, so it
+/// must not hold up other calls.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ServerError> + Send + 'static,
+) -> Result<T, ServerError> {
+    (tokio::task::spawn_blocking(work).await)
+        .unwrap_or_else(|e| Err(ServerError::Message(format!("the call failed: {e}"))))
+}
+
 fn fallback_swarm_deps(deps: &Deps) -> Result<crate::swarm::SwarmDeps, ServerError> {
     let mut cli_env = crate::cli::CliEnv::new_default();
     cli_env.db_path = deps.store.path().to_path_buf();
@@ -935,7 +944,10 @@ impl SwarmyardServer {
         match name {
             "swarm_start" => {
                 let input: SwarmStartInput = decode_args(arguments)?;
-                tool_outcome(swarm::handle_swarm_start(swarm_deps, caller, input))
+                let deps = swarm_deps.clone();
+                tool_outcome(
+                    blocking(move || swarm::handle_swarm_start(&deps, caller, input)).await,
+                )
             }
             "swarm_wait" => {
                 let input: SwarmWaitInput = decode_args(arguments)?;
@@ -955,8 +967,9 @@ impl SwarmyardServer {
             }
             "swarm_saved" => {
                 let input: SwarmSavedInput = decode_args(arguments)?;
-                let file = self.config_file.as_deref();
-                tool_outcome(swarm::handle_swarm_saved(swarm_deps, caller, file, input))
+                let (deps, file) = (swarm_deps.clone(), self.config_file.clone());
+                let work = move || swarm::handle_swarm_saved(&deps, caller, file.as_deref(), input);
+                tool_outcome(blocking(work).await)
             }
             _ => unreachable!("a swarm tool"),
         }

@@ -237,7 +237,12 @@ impl Budget<'_> {
                 return Standing::Unread(r.err.clone());
             }
             if !crate::provider::grok::signed_in(r) {
-                return Standing::Unread(format!("could not confirm that {name} is signed in"));
+                let why = format!("could not confirm that {name} is signed in");
+                // It was, so this check may only have failed.
+                return match r.status {
+                    ReadingStatus::Ok => Standing::Later(None, why),
+                    _ => Standing::Unread(why),
+                };
             }
         }
         let unread = (cell.entries.iter())

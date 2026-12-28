@@ -8,7 +8,7 @@ use crate::server::plan::{PlanStep, advice_for, assign, session_note};
 use crate::server::swarm::{
     SWARM_RESULT_NOTICE, default_wait_seconds, starter, wait_for_change, wrap_result,
 };
-use crate::server::{Deps, ServerError};
+use crate::server::{Deps, ServerError, blocking};
 use crate::session;
 use crate::swarm::{
     self, AgentRequest, AgentResult, PlanStepSpec, SwarmDeps, SwarmError, SwarmState, name_of,
@@ -353,7 +353,8 @@ pub(crate) async fn handle_agent_run<C: Future<Output = ()>>(
         ignore_uncommitted: input.ignore_uncommitted,
         include_untracked: input.include_untracked,
     };
-    let started = swarm::start_agent(deps, request, by)?;
+    let starting = deps.clone();
+    let started = blocking(move || Ok(swarm::start_agent(&starting, request, by)?)).await?;
     let id = (started.swarm_id)
         .ok_or_else(|| ServerError::Message("the agent was not started".to_string()))?;
     let result = (wait_for_answer(deps, caller, id, input.wait_seconds, cancelled).await).map_err(|e| {

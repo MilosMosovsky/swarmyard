@@ -106,6 +106,16 @@ pub fn take(
     })
 }
 
+/// The provider was not asked after all.
+pub fn give_back(store: &Store, name: &str) -> Result<(), StoreError> {
+    store.write_tx(|tx| {
+        let Some(turn) = modes::read::<Turn>(tx, &key(name))? else {
+            return Ok(());
+        };
+        modes::write(tx, &key(name), &Turn { done: true, ..turn })
+    })
+}
+
 pub fn finish(
     store: &Store,
     reading: &Reading,

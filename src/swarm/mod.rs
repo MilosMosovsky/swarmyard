@@ -145,6 +145,9 @@ impl SwarmDeps {
     }
 }
 
+/// A little longer than a backup takes to answer.
+const WAIT_FOR_USAGE: Duration = Duration::from_secs(16);
+
 /// What the stored readings say about a plan before it starts.
 struct FirstLook {
     readings: std::collections::BTreeMap<String, crate::provider::Reading>,
@@ -236,12 +239,16 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
     if first.refused.is_some() {
         // A backup's old failure may be over, and nobody else reads its usage again.
         let readings = &first.readings;
-        engine::ask_usage(deps, &cfg, usage_turn::Need::Collect, |p| {
+        let failed = |p: &str| {
             !crate::providers::is_main(p)
                 && readings
                     .get(p)
                     .is_some_and(|r| !crate::provider::grok::signed_in(r))
-        })?;
+        };
+        engine::ask_usage(deps, &cfg, usage_turn::Need::Collect, failed)?;
+        // Somebody else may be asking right now.
+        let names: Vec<String> = readings.keys().filter(|p| failed(p)).cloned().collect();
+        usage_turn::wait_for_others(&deps.store, &names, now, WAIT_FOR_USAGE)?;
         first = first_look(deps, &cfg, &plan, limits, now)?;
     }
     if let Some(why) = first.refused {

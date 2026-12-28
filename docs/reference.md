@@ -93,7 +93,7 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard swarm stop <id>`, `pause <id>`, `resume <id>` | Stop it at once, let its running workers finish first, or let it go on |
 | `swarmyard swarm message <id> <all\|coord\|step> <text>` | Write to its workers, or to the session that started it |
 | `swarmyard swarm save <id> <name>`, `saved`, `run <name>` | Keep its plan, list the kept ones, start one in this folder or `--project DIR` |
-| `swarmyard provider add <claude\|codex\|antigravity\|grok>` | Add a provider and its models to your settings, or switch it on. It prints which company gets the prompts and project files |
+| `swarmyard provider add <claude\|codex\|antigravity\|grok>` | Switch on a provider in your settings, or add Grok and its models. It prints which company gets the prompts and project files |
 | `swarmyard runs` | List hub runs as JSON |
 | `swarmyard show <run>` | Inspect a hub run and its advisor jobs as JSON |
 | `swarmyard serve` | Run the MCP server over stdio |

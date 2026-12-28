@@ -12,7 +12,7 @@ use crate::runner::{CommandSpec, Runner, RunnerError, TempDir, hook_command};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, DirBuilder, MetadataExt, OpenOptions};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Cursor, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -260,13 +260,23 @@ struct Checkout {
     top: PathBuf,
     root: Dir,
     before: HashMap<PathBuf, Option<String>>,
+    /// Files of the project that already had hooks like ours in them.
+    had_hooks: HashSet<PathBuf>,
 }
+
+/// Ours are far smaller, also with the project's hooks around them.
+const MAX_JSON: u64 = 256 * 1024;
 
 impl Checkout {
     fn new(top: &Path, written: &BTreeMap<String, Vec<u8>>) -> Result<Self, RunnerError> {
         let root = Dir::open_ambient_dir(top, ambient_authority())?;
+        let added = parse_hooks(Some(&written[AGY_HOOKS]))?;
         let mut before = HashMap::new();
+        let mut had_hooks = HashSet::new();
         visit(&root, written, |path, source| {
+            if small_json(&root, &path)?.is_some_and(|value| has_ours(&value, &added)) {
+                had_hooks.insert(path.clone());
+            }
             before.insert(path, source.map(str::to_owned));
             Ok(())
         })?;
@@ -274,6 +284,7 @@ impl Checkout {
             top: top.into(),
             root,
             before,
+            had_hooks,
         })
     }
 
@@ -283,23 +294,30 @@ impl Checkout {
         original_hooks: Option<&[u8]>,
     ) -> Result<(), RunnerError> {
         check_dir(&self.top, &self.root)?;
+        let added = parse_hooks(Some(&written[AGY_HOOKS]))?;
         // The project may ship one of our files itself, such as the skill. A copy of
         // that one is the project's.
         let shipped: BTreeSet<&str> = self.before.values().flatten().map(|s| &**s).collect();
-        visit(&self.root, written, |path, source| {
-            if !self.before.contains_key(&path)
+        visit(&self.root, written, |path, mut source| {
+            let is_new = !self.before.contains_key(&path);
+            let json = small_json(&self.root, &path)?;
+            if !self.had_hooks.contains(&path)
                 && (source == Some(AGY_HOOKS)
-                    || path.file_name() == Path::new(AGY_HOOKS).file_name())
-                && self.root.symlink_metadata(&path)?.is_file()
+                    || json.as_ref().is_some_and(|value| has_ours(value, &added)))
             {
-                return self.clean_moved_hooks(&path, &written[AGY_HOOKS], original_hooks);
+                return self.clean_hooks(&path, &written[AGY_HOOKS], original_hooks, is_new);
+            }
+            // A formatter may have gone over the copy.
+            if let (true, None, Some(json)) = (is_new, source, json) {
+                source = (written.iter())
+                    .find(|(_, data)| serde_json::from_slice(data).is_ok_and(|v: Value| v == json))
+                    .map(|(name, _)| name.as_str());
             }
             let Some(name) = source else { return Ok(()) };
             match self.before.get(&path) {
-                None if shipped.contains(name) => {}
-                None => self.root.remove_file(path)?,
                 // This project may itself ship the same skill.
-                Some(old) if old.as_deref() == Some(name) => {}
+                _ if shipped.contains(name) => {}
+                None => self.root.remove_file(path)?,
                 Some(_) => {
                     return Err(RunnerError::Invalid(format!(
                         "the worker replaced {} with a copy of {name}",
@@ -310,37 +328,67 @@ impl Checkout {
             Ok(())
         })
     }
-}
 
-impl Checkout {
-    /// The project's hooks under a new name, with ours still in them. Another file
-    /// that only has the same name is left alone.
-    fn clean_moved_hooks(
+    /// The project's hooks under another name, or another file of hooks, with ours
+    /// in it.
+    fn clean_hooks(
         &self,
         path: &Path,
         ours: &[u8],
         original: Option<&[u8]>,
+        is_new: bool,
     ) -> Result<(), RunnerError> {
-        let current = self.root.read(path)?;
-        let Ok(hooks) = parse_hooks(Some(&current)) else {
-            return Ok(());
+        let data = match without_ours(&self.root.read(path)?, ours, original)? {
+            Hooks::Theirs => return Ok(()),
+            Hooks::Nothing if is_new => return Ok(self.root.remove_file(path)?),
+            // The file was there before, so it stays.
+            Hooks::Nothing => b"{}\n".to_vec(),
+            Hooks::Left(data) => data,
         };
-        let added = parse_hooks(Some(ours))?;
-        let is_added = |name: &str| hooks.get(name).is_some_and(|h| added.get(name) == Some(h));
-        if ![MAILBOX_HOOK, NO_AGENTS_HOOK].into_iter().any(is_added) {
-            return Ok(());
-        }
-        match without_ours(&current, ours, original)? {
-            Hooks::Theirs => {}
-            Hooks::Nothing => self.root.remove_file(path)?,
-            Hooks::Left(data) => {
-                let name = path.to_str().ok_or_else(|| {
-                    RunnerError::Invalid(format!("cannot write {}", path.display()))
-                })?;
-                replace_file(&self.root, name, &data)?;
+        let name = path
+            .to_str()
+            .ok_or_else(|| RunnerError::Invalid(format!("cannot write {}", path.display())))?;
+        Ok(replace_file(&self.root, name, &data)?)
+    }
+}
+
+fn small_json(root: &Dir, path: &Path) -> Result<Option<Value>, RunnerError> {
+    if !(path.extension()).is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+        return Ok(None);
+    }
+    let meta = root.symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > MAX_JSON {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&root.read(path)?).ok())
+}
+
+/// Our hooks, also after somebody changed something in them: they still start this
+/// program.
+fn has_ours(value: &Value, added: &Map<String, Value>) -> bool {
+    [MAILBOX_HOOK, NO_AGENTS_HOOK].into_iter().any(|name| {
+        let (Some(found), Some(ours)) = (value.get(name), added.get(name)) else {
+            return false;
+        };
+        let (mut theirs, mut commands) = (Vec::new(), Vec::new());
+        commands_in(found, &mut theirs);
+        commands_in(ours, &mut commands);
+        found == ours || theirs.iter().any(|c| commands.contains(c))
+    })
+}
+
+fn commands_in<'v>(value: &'v Value, found: &mut Vec<&'v str>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                match value.as_str() {
+                    Some(text) if key == "command" => found.push(text),
+                    _ => commands_in(value, found),
+                }
             }
         }
-        Ok(())
+        Value::Array(list) => list.iter().for_each(|value| commands_in(value, found)),
+        _ => {}
     }
 }
 
@@ -375,10 +423,10 @@ fn without_ours(
 }
 
 /// Never follow links or open special files. Only read files of a matching size.
-fn visit(
+fn visit<'w>(
     root: &Dir,
-    written: &BTreeMap<String, Vec<u8>>,
-    mut found: impl FnMut(PathBuf, Option<&str>) -> Result<(), RunnerError>,
+    written: &'w BTreeMap<String, Vec<u8>>,
+    mut found: impl FnMut(PathBuf, Option<&'w str>) -> Result<(), RunnerError>,
 ) -> Result<(), RunnerError> {
     let mut folders = vec![PathBuf::from(".")];
     while let Some(folder) = folders.pop() {
@@ -978,6 +1026,41 @@ mod tests {
         fs::rename(dir.path().join("skills"), dir.path().join("kit")).unwrap();
         setup.restore().unwrap();
         assert_eq!(files(dir.path()), ["kit/SKILL.md"]);
+
+        // Copied to other names and then changed: what starts this program goes, and
+        // a file that was there before stays.
+        let dir = project(&[
+            (AGY_HOOKS, HOOKS),
+            ("_agents/hooks.json", "{\"b\":1}"),
+            ("c.json", "{}"),
+        ]);
+        let setup = editing(dir.path());
+        edit_hooks(dir.path(), |h| h[MAILBOX_HOOK]["extra"] = json!(1));
+        let merged = fs::read_to_string(dir.path().join(AGY_HOOKS)).unwrap();
+        for name in ["_agents/hooks.json", "agents/Other.JSON", "c.json"] {
+            put(dir.path(), name, &merged);
+        }
+        let plugin = read(dir.path(), &format!("{AGY_PLUGIN}/mcp_config.json")).unwrap();
+        put(dir.path(), "copy/mcp.json", &format!("{plugin}\n\n"));
+        setup.restore().unwrap();
+        for name in ["_agents/hooks.json", "agents/Other.JSON", "c.json"] {
+            assert_eq!(read(dir.path(), name).as_deref(), Some(HOOKS), "{name}");
+        }
+        assert!(!dir.path().join("copy/mcp.json").exists());
+
+        // Without hooks of the project, a file that was there is only emptied.
+        let dir = project(&[("c.json", "{\"b\":1}")]);
+        let setup = editing(dir.path());
+        fs::copy(dir.path().join(AGY_HOOKS), dir.path().join("c.json")).unwrap();
+        setup.restore().unwrap();
+        assert_eq!(read(dir.path(), "c.json").as_deref(), Some("{}\n"));
+
+        // A file that comes to match one the project ships is the worker's work.
+        let dir = project(&[("skills/SKILL.md", skill_content()), ("old.md", "old")]);
+        let setup = editing(dir.path());
+        put(dir.path(), "old.md", skill_content());
+        setup.restore().unwrap();
+        assert_eq!(read(dir.path(), "old.md").as_deref(), Some(skill_content()));
 
         // A formatter went over our files.
         let dir = project(&[("README.md", "x")]);
