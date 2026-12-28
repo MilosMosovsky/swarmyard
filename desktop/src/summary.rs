@@ -13,7 +13,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use swarmyard::config::AppTheme;
-use swarmyard::forecast::{Basis, Forecast};
+use swarmyard::forecast::{Basis, Forecast, ON_TRACK};
 use swarmyard::provider::antigravity::QUOTA_GEMINI;
 use swarmyard::provider::claude::QUOTA_FIVE_HOUR;
 use swarmyard::provider::{QUOTA_WEEKLY, product_name};
@@ -25,9 +25,6 @@ const PROVIDER_WIDE: [&str; 3] = [QUOTA_GEMINI, QUOTA_WEEKLY, QUOTA_FIVE_HOUR];
 
 /// A run-out this close, and before the reset, is the worst kind of warning.
 const SOON: SignedDuration = SignedDuration::from_hours(24);
-
-/// Points off even use that still count as on track.
-const ON_TRACK: f64 = 2.0;
 
 /// The providers with a place in the menu bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,9 +257,6 @@ fn judge(
         return Outlook::AtLimit { until: a.resets_at };
     }
     match forecast_of(provider, q, a, forecasts) {
-        // An average since the reset makes a big thing of a small lead: 3% on the
-        // first day. Routing does not mind that lead either.
-        Some(f) if f.basis == Basis::WindowAverage && on_pace(a) => Outlook::Fine,
         Some(f) => match f.hits_limit_at.filter(|at| *at < a.resets_at) {
             Some(at) => Outlook::RunsOut {
                 at,
@@ -1031,34 +1025,18 @@ mod tests {
     }
 
     #[test]
-    fn a_small_lead_on_the_first_day_is_no_warning() {
-        // Four hours after its reset: 3.2% used where 2.4% is even use.
-        let hits = Some("2026-12-24T02:00:00Z");
-        let first_day = |provider, used, ahead| {
-            let mut f = forecast(provider, "weekly", "", hits);
-            f.basis = Basis::WindowAverage;
-            (weekly(used, ahead), [f])
+    fn on_pace_is_teal_and_calm_and_a_warning_starts_yellow() {
+        let paint = |used, ahead| {
+            let res = status(vec![weekly(used, ahead)]);
+            let color = verdicts(&res, &[], AppTheme::Plum)[0].color.unwrap();
+            let tone = view(&Ok(res), &[], &TimeZone::UTC, AppTheme::Plum).marks[0].tone;
+            (color, tone)
         };
-        let (p, f) = first_day("codex", 3.2, 0.8);
-        assert_eq!(heat_of(&p, &f), Heat::Fine);
-        let res = status(vec![p]);
-        let row = &verdicts(&res, &f, AppTheme::Plum)[0];
-        assert_eq!(
-            (row.color, row.trend),
-            (Some(PaceColor::TEAL), Trend::OnTrack)
-        );
-        let mark = view(&Ok(res), &f, &TimeZone::UTC, AppTheme::Plum).marks[0];
-        assert_eq!(mark.tone, Tone::Calm);
-        // Just past that it is yellow at once, not a shade of green.
-        let ahead = verdicts(&status(vec![weekly(50.0, 2.1)]), &[], AppTheme::Plum);
-        let [r, g, _] = ahead[0].color.unwrap().dark;
-        assert!(r >= g, "{:?}", ahead[0].color);
-        // A real burst still warns, and so does a full day at that speed.
-        let (p, f) = first_day("codex", 9.0, 6.6);
-        assert_eq!(heat_of(&p, &f), Heat::Warm);
-        let (p, mut f) = first_day("codex", 16.0, 0.8);
-        f[0].basis = Basis::Last24h;
-        assert_eq!(heat_of(&p, &f), Heat::Warm);
+        assert_eq!(paint(3.2, 0.8), (PaceColor::TEAL, Tone::Calm));
+        let (color, tone) = paint(50.0, 2.1);
+        assert_eq!(tone, Tone::Alert(color));
+        let [r, g, _] = color.dark;
+        assert!(r >= g, "not a shade of green: {color:?}");
     }
 
     #[test]

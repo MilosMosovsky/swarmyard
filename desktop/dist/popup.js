@@ -84,8 +84,7 @@ function quotaReading(provider, quota, account) {
   const reset = Date.parse(account?.resets_at);
   const used = account?.used_pct;
   const estimate = !stale && reset > now ? estimateOf(provider, quota, account) : null;
-  // The app calls a small lead fine on the first day, whatever the average says.
-  const limit = judged.heat === 'fine' ? NaN : Date.parse(estimate?.hits_limit_at);
+  const limit = Date.parse(estimate?.hits_limit_at);
   const stopped = Date.parse(quota?.stopped_until);
   const paused = stopped > now ? stopped : !stale && used >= 100 && reset > now ? reset : null;
   const risk = !stale && (!!paused || limit < reset || (reset > now && ['warm', 'hot'].includes(judged.heat)));
@@ -122,7 +121,6 @@ function forecastText(plan) {
     return finite(pct) && pct < 100 ? 'Est. ' + percent.format(pct) + '% used at reset' : 'Should last until reset';
   }
   if (risk && judged.trend === 'too_fast') return 'Ahead of pace';
-  if (estimate && judged.heat === 'fine') return 'On pace so far';
   return 'No estimate yet';
 }
 

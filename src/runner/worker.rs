@@ -2144,7 +2144,8 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","structur
         assert_eq!(settings["allowNonWorkspaceAccess"], false);
         assert_eq!(settings["enableTerminalSandbox"], true);
         assert_eq!(settings["toolPermission"], "proceed-in-sandbox");
-        assert!(settings.get("agentMode").is_none());
+        // In agy's own `auto` mode the lines above keep nothing inside.
+        assert_eq!(settings["agentMode"], "accept-edits");
         let list = |name: &str| settings["permissions"][name].as_array().unwrap().clone();
         let (allow, deny) = (list("allow"), list("deny"));
         for rule in ["command(ls)", "mcp(mail/*)", "mcp(swarmyard/join)"] {
