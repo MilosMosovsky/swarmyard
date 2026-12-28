@@ -87,10 +87,13 @@ pub(crate) const AGY_AGENT_TOOLS: &str = "^(invoke_subagent|define_subagent|mana
 
 /// agy's settings for one worker: it stays in its folders, its commands run in
 /// agy's sandbox without a question nobody would answer, and rules for our
-/// server's tools come on top of the user's own. The flags `--sandbox` and
-/// `--mode` would refuse normal commands.
+/// server's tools come on top of the user's own. Its usual mode, `auto`, decides by
+/// itself to add files outside the folder, to edit other repositories and to run
+/// commands without the sandbox, whatever the other settings say. The flags
+/// `--sandbox` and `--mode` would refuse normal commands.
 pub(crate) fn agy_settings(allow: &[String], deny: &[String]) -> Value {
     json!({
+        "agentMode": "accept-edits",
         "allowNonWorkspaceAccess": false,
         "enableTerminalSandbox": true,
         "toolPermission": "proceed-in-sandbox",

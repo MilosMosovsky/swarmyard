@@ -8,4 +8,4 @@ stream-json
 stream-json
 -p=
 --settings
-{"allowNonWorkspaceAccess":false,"enableTerminalSandbox":true,"permissions":{"allow":["mcp(swarmyard_swarmyard/join)","mcp(swarmyard_swarmyard/post)","mcp(swarmyard_swarmyard/inbox)","mcp(swarmyard_swarmyard/run_close)","mcp(swarmyard/join)","mcp(swarmyard/post)","mcp(swarmyard/inbox)","mcp(swarmyard/run_close)"],"deny":[]},"toolPermission":"proceed-in-sandbox"}
+{"agentMode":"accept-edits","allowNonWorkspaceAccess":false,"enableTerminalSandbox":true,"permissions":{"allow":["mcp(swarmyard_swarmyard/join)","mcp(swarmyard_swarmyard/post)","mcp(swarmyard_swarmyard/inbox)","mcp(swarmyard_swarmyard/run_close)","mcp(swarmyard/join)","mcp(swarmyard/post)","mcp(swarmyard/inbox)","mcp(swarmyard/run_close)"],"deny":[]},"toolPermission":"proceed-in-sandbox"}
