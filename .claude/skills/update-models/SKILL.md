@@ -49,7 +49,7 @@ These stay as they are, whatever the scores say, unless the maintainer asks:
 - Fable stays `use: on_request` and in no list.
 - Antigravity runs Gemini models only.
 - Astra has the star (`prioritize: true`) for `ui`, `animation` and `critique`, with Opus behind it. A newer Astra takes over its place and its star.
-- Opus has `usual_effort: medium`.
+- Opus and Astra have `usual_effort: medium`. Astra raises it for `ui`, `animation` and `critique`: the index does not measure visual work.
 - `image` never goes to Claude.
 
 ## 3. Is the rest still right

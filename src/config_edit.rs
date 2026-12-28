@@ -1093,6 +1093,7 @@ fn plan_add_model(
         wrapper: crate::config::default_wrapper(provider).to_string(),
         efforts: efforts.clone(),
         usual_effort: String::new(),
+        raise_for: Vec::new(),
         quotas: quotas.clone(),
         model_use,
     };
@@ -1372,6 +1373,7 @@ fn plan_edit_model(
             wrapper: current.wrapper.clone(),
             efforts: effective_efforts.to_vec(),
             usual_effort: current.usual_effort.clone(),
+            raise_for: current.raise_for.clone(),
             quotas: current.quotas.clone(),
             model_use: next_use.unwrap_or(current.model_use),
         };

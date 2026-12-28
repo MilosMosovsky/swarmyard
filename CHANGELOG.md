@@ -6,6 +6,10 @@
 
 - **Local models through OpenCode.** Choose a chat model that Ollama or LM Studio serves on this computer. Once you add it, Swarmyard can use it for small, read-only jobs such as summarizing a diff. It skips cloud and embedding models, uses no API key and downloads nothing for local work. [Setup and limits](docs/install.md#local-models)
 
+### Changed
+
+- **Astra uses less of your Codex limit.** Ordinary steps now run at medium effort instead of high, and the hardest (`ultrahard`) ones at high instead of x-high. In public tests medium costs half as much as high and does nearly as well at coding. Ordinary design steps (`ui`, `animation`, `critique`) stay at high. Efforts you fixed yourself stay, and `usual_effort: ''` on the model brings the old ones back.
+
 ## 0.4.2
 
 ### Fixed
