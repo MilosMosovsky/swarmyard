@@ -85,10 +85,17 @@ pub(super) const GROK_OFF: &[&str] = &[
 /// agy has no list of allowed tools. A hook refuses these.
 pub(crate) const AGY_AGENT_TOOLS: &str = "^(invoke_subagent|define_subagent|manage_subagents|browser_subagent|run_workflow|schedule|swarm)$";
 
-/// agy's settings for one worker: rules for our server's tools, on top of the
-/// user's own.
+/// agy's settings for one worker: it stays in its folders, its commands run in
+/// agy's sandbox without a question nobody would answer, and rules for our
+/// server's tools come on top of the user's own. The flags `--sandbox` and
+/// `--mode` would refuse normal commands.
 pub(crate) fn agy_settings(allow: &[String], deny: &[String]) -> Value {
-    json!({ "permissions": { "allow": allow, "deny": deny } })
+    json!({
+        "allowNonWorkspaceAccess": false,
+        "enableTerminalSandbox": true,
+        "toolPermission": "proceed-in-sandbox",
+        "permissions": { "allow": allow, "deny": deny },
+    })
 }
 
 /// The folders of a project from which agy takes hooks, plugins and servers.
