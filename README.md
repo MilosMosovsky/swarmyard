@@ -8,7 +8,7 @@ Ask once in Claude Code, Codex or Antigravity. Agents share findings, review cod
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.webp">
-  <img alt="Swarmyard picks models automatically. Astra builds a CSV export, Opus flags a problem, Gemini independently verifies it, and Astra fixes it. Advisor offers a second opinion. Usage tracks plan resets and expiring free Codex credits." src="assets/readme/hero-light.webp" width="900">
+  <img alt="A floating bubble tracks two working agents above a CSV export review. Usage shows plan limits and when a free Codex reset expires." src="assets/readme/hero-light.webp" width="900">
 </picture>
 
 [![CI](https://github.com/MilosMosovsky/swarmyard/actions/workflows/ci.yml/badge.svg)](https://github.com/MilosMosovsky/swarmyard/actions/workflows/ci.yml)
@@ -35,7 +35,7 @@ You can close the session. Open **Swarm** in the menu bar to see what’s runnin
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/swarm-dark.webp">
-  <img alt="Swarm overview and run details showing which step is active, which model is working and what comes next" src="assets/readme/swarm-light.webp" width="760">
+  <img alt="Swarm overview, run details and the edge dock showing one working agent" src="assets/readme/swarm-light.webp" width="760">
 </picture>
 
 Claude Code, Codex, Antigravity and Grok (if you add it) can edit files in separate copies of your project. You get the combined changes on a local branch to inspect before you merge or push. The files Swarmyard sets up for an Antigravity worker stay off that branch.
@@ -100,15 +100,18 @@ Cursor, Copilot and Kimi appear as **Found, not supported yet** in **Config → 
 
 The app opens in **Plum** after installation or upgrade. Switch to **Classic Blue** in **Config → App settings → Theme**. Both follow macOS light and dark mode.
 
-Choose how to follow agents during setup or in **Config → App settings**. The **Floating bubble** opens as agents join or finish and folds back after a few seconds. Drag it anywhere.
+Choose how to follow agents during setup or in **Config → App settings**.
 
-**Swarm Dock** keeps the agent count on the left or right edge of your screen. Drag it up or down to leave room for other apps. Click to open it, or enable **Open on hover** for a temporary look. Click an agent to see its step.
+- Drag the **Floating bubble** anywhere. It shows how many agents are working and briefly opens when one joins or finishes.
+- Put **Swarm Dock** on either edge. The number counts working agents. An amber clock means more steps are queued. Drag the dock up or down to reposition it.
 
-**Minimize all** keeps the bubble or dock compact as agents join and finish. Click to reopen it. Each project has an initials tile with the provider icon at the lower left. Moving dots beside **Working** and a check beside **Done** show the status. Each agent shows its model, configured tier and effort when available.
+Click the dock or turn on **Open on hover**. The panel shows occupied slots, queued steps and the projects they belong to. It closes when the pointer leaves unless you choose **Pin open**.
+
+Up to three swarms open in full. With four or more, click a project to expand it in place. Each agent shows its model, configured tier and effort when available. Open **Done** to see completed work or **View run** for the full details.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/card-dark.webp">
-  <img alt="Agent activity settings, the floating bubble, and Swarm Dock before and after opening it" src="assets/readme/card-light.webp" width="900">
+  <img alt="Floating bubble and Swarm Dock with two agents working, one queued step and completed work folded below" src="assets/readme/card-light.webp" width="900">
 </picture>
 
 ## Know if you will run out
