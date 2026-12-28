@@ -603,12 +603,19 @@ fn a_swarm_waits_for_a_provider_and_gives_up_waiting_after_twelve_hours() {
     let view = run(&offline, id).unwrap().unwrap();
     assert_eq!(view.state, SwarmState::Paused);
     assert_eq!(view.resume_at, Some(now + SignedDuration::from_mins(30)));
+    let before = view.why;
+    assert!(!before.is_empty());
     let now = env.later(SignedDuration::from_hours(13));
     assert_eq!(env.revive_until_quiet(&offline), 0);
     let view = env.stored(id);
     assert_eq!((view.state, view.resume_at), (SwarmState::Paused, None));
+    assert_eq!(
+        view.why,
+        format!("nothing happened for 12 hours ({before})")
+    );
     let note = env.notes.0.lock().unwrap().last().unwrap().1.clone();
     assert!(note.contains("12 hours"), "{note}");
+    assert!(note.contains(&before), "{note}");
 
     env.read(fresh("claude", now, 5.0, 10.0));
     let view = control(&env.deps(), id, Action::Resume).unwrap();
@@ -1136,6 +1143,93 @@ fn a_saved_swarm_starts_again_in_another_project_without_what_was_for_one_start(
     assert!(saved::load(&folder, "weekly audit", &env.repo).is_err());
 }
 
+#[test]
+fn an_impossible_step_leaves_no_run_or_copy_of_the_project() {
+    let env = TestEnv::new(|_, _| panic!("should not start"));
+    let deps = env.deps();
+    let refused = |steps, reason: &str| {
+        let mut request = env.request(steps);
+        for dry_run in [true, false] {
+            request.dry_run = dry_run;
+            let err = start(&deps, request.clone(), Starter::default()).unwrap_err();
+            assert!(matches!(err, SwarmError::Invalid(_)), "{err}");
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+    };
+    for provider in env.config.lock().unwrap().providers.values_mut() {
+        provider.enabled = Some(false);
+    }
+    refused(vec![step("look")], "missing or switched off");
+
+    env.config
+        .lock()
+        .unwrap()
+        .providers
+        .get_mut("claude")
+        .unwrap()
+        .enabled = Some(true);
+    let mut draw = after("draw", &["look"]);
+    draw.kind = "image".into();
+    refused(
+        vec![step("look"), draw],
+        "step \"draw\": no enabled model here can make images",
+    );
+    env.config.lock().unwrap().swarm.weekly_share = 0.01;
+    refused(vec![step("look")], "this step alone would exceed");
+
+    // Both steps have models, but the second provider is not set up.
+    *env.config.lock().unwrap() = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+    env.read(no_reading("codex", t0(), ReadingStatus::Unavailable));
+    let mut edit = after("edit", &["look"]);
+    edit.edits = true;
+    edit.model = "sol".into();
+    refused(
+        vec![step("look"), edit],
+        "step \"edit\" cannot run: Codex is not set up",
+    );
+
+    let mut cfg = crate::providers::test_support::added(DEFAULT_YAML, "grok");
+    for (name, provider) in &mut cfg.providers {
+        provider.enabled = Some(name == "grok");
+    }
+    *env.config.lock().unwrap() = cfg;
+    let api_key = Reading {
+        err: "Swarmyard cannot run Grok with an API key".into(),
+        ..no_reading("grok", t0(), ReadingStatus::Unavailable)
+    };
+    env.store.save_reading(&api_key).unwrap();
+    refused(vec![step("look")], "Grok with an API key");
+    let err = start_agent(&deps, env.agent("best"), Starter::default()).unwrap_err();
+    assert!(matches!(err, SwarmError::Invalid(why) if why.contains("Grok with an API key")));
+
+    assert!(env.started().is_empty());
+    assert!(env.launched.lock().unwrap().is_empty());
+    assert!(!env.state_dir.join("swarms").exists());
+    assert!(views(&env.store, 1).unwrap().is_empty());
+    assert!(
+        Hub::new(env.store.clone(), deps.now)
+            .runs()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_missing_reading_can_be_collected_and_a_full_week_can_reset() {
+    let mut env = TestEnv::new(|_, _| end("ok"));
+    env.store = Store::open(env.state_dir.join("empty.db")).unwrap();
+    let mut task = step("look");
+    task.model = "sol".into();
+    let id = env.begin(vec![task.clone()]);
+    assert_eq!(finish(&env, id).state, SwarmState::Done);
+    env.read(fresh("codex", t0(), 10.0, 100.0));
+    let id = env.begin(vec![task]);
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Paused);
+    assert_eq!(view.resume_at, Some(t0() + SignedDuration::from_hours(72)));
+    assert_eq!(env.started().len(), 1);
+}
+
 /// Reasons are for people: product names, and nothing only a programmer knows.
 #[test]
 fn reasons_are_in_plain_words() {
@@ -1160,15 +1254,31 @@ fn reasons_are_in_plain_words() {
     ] {
         let env = TestEnv::new(|_, _| end("ok"));
         env.read(fresh("claude", t0(), 90.0, 10.0));
+        let unavailable = reading.status == ReadingStatus::Unavailable;
         env.read(reading);
-        if expected.contains("set up") {
-            let mut cfg = env.config.lock().unwrap();
-            cfg.providers.get_mut("claude").unwrap().enabled = Some(false);
-        }
-        let id = env.begin(vec![step("a")]);
-        let view = finish(&env, id);
-        assert_eq!(view.state, SwarmState::Paused, "{expected}");
-        assert!(view.why.contains(expected), "{expected}: {}", view.why);
+        let why = if unavailable {
+            env.config
+                .lock()
+                .unwrap()
+                .providers
+                .get_mut("claude")
+                .unwrap()
+                .enabled = Some(false);
+            let err = start(
+                &env.deps(),
+                env.request(vec![step("a")]),
+                Starter::default(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, SwarmError::Invalid(_)), "{err}");
+            err.to_string()
+        } else {
+            let id = env.begin(vec![step("a")]);
+            let view = finish(&env, id);
+            assert_eq!(view.state, SwarmState::Paused, "{expected}");
+            view.why
+        };
+        assert!(why.contains(expected), "{expected}: {why}");
         for raw in [
             "codex",
             "claude",
@@ -1178,7 +1288,7 @@ fn reasons_are_in_plain_words() {
             "EOF",
             "quota",
         ] {
-            assert!(!view.why.contains(raw), "{raw}: {}", view.why);
+            assert!(!why.contains(raw), "{raw}: {why}");
         }
     }
 }

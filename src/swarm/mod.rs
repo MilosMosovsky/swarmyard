@@ -170,17 +170,39 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
         started.swarm_id = Some(id);
         return Ok(started);
     }
-    let readings = deps.store.view(|tx| tx.latest_readings())?;
-    let state = pace::assess(&pace::Input {
+    let input = pace::Input {
         config: &cfg,
         now,
-        readings: readings.clone(),
+        readings: deps.store.view(|tx| tx.latest_readings())?,
         pending: Vec::new(),
         cursors: HashMap::new(),
         prefer: Vec::new(),
         exclude: Default::default(),
-    });
-    if !request.one_shot
+    };
+    let state = pace::assess(&input);
+    let budget = budget::Budget {
+        input: &input,
+        state: &state,
+        limits,
+        usage: &budget::Usage::new(),
+        spent: &Default::default(),
+        others: &Default::default(),
+    };
+    let mut waiting = false;
+    for step in plan.steps() {
+        match budget.options(step) {
+            budget::Options::Never(why) => {
+                return Err(SwarmError::Invalid(format!(
+                    "step {:?} cannot run: {why}",
+                    step.id
+                )));
+            }
+            budget::Options::Wait(_) => waiting = true,
+            budget::Options::Start(_) => {}
+        }
+    }
+    if waiting
+        && !request.one_shot
         && !state
             .providers
             .values()
@@ -206,7 +228,7 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
 
     revive(deps);
     let mut usage = budget::Usage::new();
-    budget::note_first_use(&mut usage, &readings);
+    budget::note_first_use(&mut usage, &input.readings);
     let Some((held, token)) = deps.store.write_tx(|tx| {
         // Two callers may have checked at the same time.
         if let Some(same) = running(tx)? {
@@ -496,7 +518,11 @@ fn revive_one(deps: &SwarmDeps, id: i64, now: Timestamp) -> Result<bool, SwarmEr
     };
     if due && !swarm.stop_requested {
         if now.duration_since(swarm.progress_at) > UNATTENDED {
-            held.pause("nothing happened for 12 hours", None)?;
+            let mut why = "nothing happened for 12 hours".to_string();
+            if !swarm.why.is_empty() {
+                why.push_str(&format!(" ({})", swarm.why));
+            }
+            held.pause(&why, None)?;
             return Ok(false);
         }
         if swarm.state == SwarmState::Paused {
