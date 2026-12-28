@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 ### Added
 
@@ -22,6 +22,18 @@
 ### Security
 
 - **Antigravity workers stay inside their folder.** agy's own `auto` mode let them add files elsewhere and edit other repositories without asking, also when they were only meant to read. A command you always allow in agy also ran outside its sandbox. Workers now get neither.
+
+## 0.7.1
+
+### Changed
+
+- **Menu bar icons only take a color when a provider needs attention.** They are white, or black on a light menu bar, while your quota should last until its reset. Yellow and orange mean it may run out before, and red means a limit is reached, also the 5-hour one.
+- **Menu bar icons are in the same order as the list in Usage.** The provider you prioritize comes first, then those that should last.
+- **On pace is now teal in Usage.** It was yellow, which looked like a warning.
+
+### Fixed
+
+- **A small lead right after a reset is no longer a warning.** With 3% used a few hours into the week, a provider could show "May hit 100%". With less than a day of readings, it now has to be more than 2 points ahead of even use.
 
 ## 0.7.0
 

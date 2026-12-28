@@ -177,17 +177,22 @@ fn forecast_account(
     let recent_from = t0.checked_sub(RECENT).unwrap_or(t0);
     let first = points.iter().find(|p| p.read_at >= recent_from)?;
     let span = t0.duration_since(first.read_at);
-    let (basis, rate) = if span >= MIN_RECENT_SPAN {
+    let (basis, rate, small_lead) = if span >= MIN_RECENT_SPAN {
         // Clamped: a drop inside one window is rounding, never negative usage.
         let gained = (used - first.used).max(0.0);
-        (Basis::Last24h, gained / (span.as_secs_f64() / DAY_SECS))
+        let rate = gained / (span.as_secs_f64() / DAY_SECS);
+        (Basis::Last24h, rate, false)
     } else {
         let fraction = elapsed_fraction(a.resets_at, length, t0);
         if fraction < MIN_ELAPSED_FRACTION {
             return None;
         }
         let elapsed = fraction * length.as_secs_f64();
-        (Basis::WindowAverage, used.max(0.0) / (elapsed / DAY_SECS))
+        // An average since the reset makes a big thing of a small lead: 3% on the first
+        // day. Compared when it was measured, or a warning would fade as time passes.
+        let small_lead = used - 100.0 * fraction <= ON_TRACK;
+        let rate = used.max(0.0) / (elapsed / DAY_SECS);
+        (Basis::WindowAverage, rate, small_lead)
     };
     if !rate.is_finite() {
         return None;
@@ -195,8 +200,6 @@ fn forecast_account(
 
     let to_reset_days = a.resets_at.duration_since(t0).as_secs_f64() / DAY_SECS;
     let projected = used + rate * to_reset_days;
-    // An average since the reset makes a big thing of a small lead: 3% on the first day.
-    let small_lead = basis == Basis::WindowAverage && a.used_pct - a.line_pct <= ON_TRACK;
     let hits_limit_at = if used >= 100.0 {
         Some(now)
     } else if small_lead {
@@ -529,8 +532,7 @@ mod tests {
         // 4 h into the week, 2.4% is even use.
         let resets = "2026-12-25T08:00:00Z";
         let forecast = |used: f64| {
-            let mut st = status(NOW, &[("", used, resets)]);
-            st.providers[0].quotas[0].accounts[0].line_pct = 2.4;
+            let st = status(NOW, &[("", used, resets)]);
             one(&st, &[reading(NOW, vec![win("", used, NOW, resets)])])
         };
         let small = forecast(3.2);
@@ -542,6 +544,14 @@ mod tests {
         );
         assert!(forecast(9.0).hits_limit_at.is_some(), "a burst still warns");
         assert_eq!(forecast(100.0).hits_limit_at, Some(ts(NOW)));
+
+        // The same reading an hour later, when even use has caught up with it.
+        let mut w = win("", 40.0, "2026-12-18T11:00:00Z", "2026-12-18T15:00:00Z");
+        w.length = SignedDuration::from_hours(5);
+        let st = status(NOW, &[("", 40.0, "2026-12-18T15:00:00Z")]);
+        let old = one(&st, &[reading("2026-12-18T11:00:00Z", vec![w])]);
+        assert_eq!(old.basis, Basis::WindowAverage);
+        assert!(old.hits_limit_at.is_some(), "time alone ends no warning");
     }
 
     #[test]
