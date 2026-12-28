@@ -1702,7 +1702,10 @@ fn removal_takes_only_our_lines_out_of_the_users_own_files() {
     rig.put(".codex/AGENTS.md", &old);
     assert_eq!(rig.state_of(Host::Codex).0, SyncState::OutOfDate);
     rig.install(SyncOptions::default());
-    assert!(rig.read(".codex/AGENTS.md").contains("Call `plan` once"));
+    assert!(
+        rig.read(".codex/AGENTS.md")
+            .contains(skills::dispatch_summary())
+    );
 
     rig.put(
         ".claude/CLAUDE.md",
@@ -1716,4 +1719,64 @@ fn removal_takes_only_our_lines_out_of_the_users_own_files() {
         "# Gemini\n@~/.agents/INSTRUCTIONS.md\n",
         "the user wrote that line"
     );
+}
+
+/// `npx skills add -g` keeps skills in `~/.agents/skills` and links to them.
+#[cfg(unix)]
+#[test]
+fn skills_from_npx_are_left_alone_and_the_rest_is_set_up() {
+    let rig = Rig::empty();
+    for (rel, text) in skills::all() {
+        rig.put(&format!(".agents/{rel}"), text);
+        let dir = Path::new(rel).parent().unwrap();
+        std::fs::create_dir_all(rig.home.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink(
+            Path::new("../../.agents").join(dir),
+            rig.home.join(".claude").join(dir),
+        )
+        .unwrap();
+    }
+    rig.install(SyncOptions::default());
+    let claude = rig.check(Some(Host::Claude)).remove(0);
+    assert_eq!(claude.state, SyncState::Ready, "{}", claude.reason);
+    assert!(claude.notes.is_empty(), "{:?}", claude.notes);
+    assert!(
+        rig.home.join(".claude/skills/swarm").is_symlink(),
+        "the link stays"
+    );
+
+    // An older copy still works; the check says how to get the new one.
+    let old = "---\nname: swarm\ndescription: old\n---\n";
+    rig.put(".agents/skills/swarm/SKILL.md", old);
+    rig.install(SyncOptions::default());
+    let claude = rig.check(Some(Host::Claude)).remove(0);
+    assert_eq!(claude.state, SyncState::Ready, "{}", claude.reason);
+    assert!(claude.notes[0].contains("npx skills update -g"));
+    assert_eq!(rig.read(".agents/skills/swarm/SKILL.md"), old);
+
+    rig.uninstall(false);
+    assert_eq!(rig.read(".agents/skills/swarm/SKILL.md"), old);
+    assert!(rig.home.join(".claude/skills/swarm").is_symlink());
+}
+
+/// A link to anything else could send our text into someone else's file.
+#[cfg(unix)]
+#[test]
+fn a_skill_link_that_npx_did_not_make_is_refused() {
+    for (target, text) in [
+        ("../../.agents/skills/other", "---\nname: swarm\n---\n"),
+        ("../../.agents/skills/swarm", "someone else's skill"),
+    ] {
+        let rig = Rig::empty();
+        let name = target.rsplit('/').next().unwrap();
+        rig.put(&format!(".agents/skills/{name}/SKILL.md"), text);
+        std::fs::create_dir_all(rig.home.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink(target, rig.home.join(".claude/skills/swarm")).unwrap();
+        assert_eq!(
+            rig.state_of(Host::Claude).0,
+            SyncState::NeedsYou,
+            "{target}"
+        );
+        assert_eq!(rig.read(&format!(".agents/skills/{name}/SKILL.md")), text);
+    }
 }

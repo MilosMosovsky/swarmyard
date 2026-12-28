@@ -7,13 +7,13 @@
 
 use crate::install::manifest::{Area, FileRecord, Manifest, sha256_hex};
 use crate::install::originals;
-use crate::install::skill_name;
 use crate::install::{
     AGY_HOOKS, AGY_PROMPT_KEY, AGY_SERVER, AGY_SETTINGS, CLAUDE_SETTINGS, CODEX_CONFIG, Change,
     ChangeKind, DISPATCH, DISPATCH_END, DISPATCH_START, InstallError, InstallReport, USER_CONFIG,
     UninstallOptions, agy, codex, format_utc_stamp, hooks, manifest, publish_all, random_token,
     read_manifest, skills, state_change, write_new,
 };
+use crate::install::{skill_name, skill_paths};
 use crate::runner::codex::TRUST_FILE;
 use cap_std::fs::Dir;
 use jiff::Timestamp;
@@ -561,8 +561,8 @@ pub(crate) fn uninstall_with(
         .map(|m| m.dirs.iter().map(PathBuf::from).collect())
         .unwrap_or_default();
     for dir in [".claude", ".codex", ".gemini"] {
-        for name in ["swarmyard", "swarm"] {
-            dirs.push(home.join(dir).join("skills").join(name));
+        for path in skill_paths(dir) {
+            dirs.extend(home.join(path).parent().map(Path::to_path_buf));
         }
     }
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));

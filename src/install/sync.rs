@@ -329,6 +329,23 @@ fn instruction_notes(root: Option<&Dir>) -> Vec<String> {
     notes
 }
 
+/// Skills that `npx skills` installed for Claude Code and that are not those of this version.
+fn npx_notes(root: &Dir, home: &Path) -> Vec<String> {
+    crate::skills::all()
+        .into_iter()
+        .filter_map(|(rel, text)| {
+            let path = format!(".claude/{rel}");
+            let found = crate::install::npx_skill(root, home, &path)?;
+            (found != text.as_bytes()).then(|| {
+                format!(
+                    "The {} skill came from `npx skills` and is not the one of this version. `npx skills update -g` gets the newest",
+                    crate::install::skill_name(&path)
+                )
+            })
+        })
+        .collect()
+}
+
 /// Judges every CLI with the real command builders and the cached Codex hashes.
 pub fn check(env: &SyncEnv) -> Vec<CliSync> {
     let state_dir = env
@@ -420,7 +437,10 @@ pub(crate) fn check_with(
     };
     // Swarmyard's own Codex trust record is part of Codex being ready.
     let trust_stale = codex_trust_stale(&home, root.as_deref(), env, adapters);
-    let notes = instruction_notes(root.as_deref());
+    let mut notes = instruction_notes(root.as_deref());
+    if let Some(root) = root.as_deref() {
+        notes.extend(npx_notes(root, &home));
+    }
     let missed = cache.missed.get();
 
     hosts

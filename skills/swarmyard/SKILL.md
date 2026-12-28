@@ -1,6 +1,6 @@
 ---
 name: swarmyard
-description: Hand one simple question or job to another model (agent_run), join a Swarmyard run, exchange mailbox messages, request a second opinion, or change Swarmyard's routing settings, advisor settings and usage records when the user asks (for example use a model for a task, keep part of a quota, stop using a provider, switch the advisor off, show what was used).
+description: Hand one simple question or job to another model (agent_run), start the steps of a plan yourself (plan, swarmyard exec), join a Swarmyard run, exchange mailbox messages, request a second opinion, or change Swarmyard's routing settings, advisor settings and usage records when the user asks (for example use a model for a task, keep part of a quota, stop using a provider, switch the advisor off, show what was used).
 ---
 
 # Swarmyard
@@ -9,7 +9,7 @@ description: Hand one simple question or job to another model (agent_run), join 
 
 When a prompt starts with `[swarmyard run=... step=... token=...]`, call the Swarmyard
 `join` tool first with the header's `token`. Use that token for your mailbox
-calls. Keep it private.
+calls. Keep it private. Do your own step and start no other agents.
 
 ## Exchange messages
 
@@ -107,7 +107,7 @@ model's view.
 
 ## Many steps at once
 
-For a large job that several models should work on in parallel, or when the user says "swarm", "ultracode", "parallelize" or "run subagents", use the `swarm` skill and the `swarm_start` tool instead of dispatching by hand. The steps below are for a few steps you run yourself.
+When the user says "swarm", "ultracode", "parallelize" or "run subagents", use the `swarm` skill and the `swarm_start` tool instead of dispatching by hand. For a large job that several models should work on in parallel, offer a swarm in one sentence. The steps below are for a few steps you run yourself.
 
 ## Coordinate a run
 
