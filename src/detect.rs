@@ -22,7 +22,8 @@ const VERSION_LIMIT: Duration = Duration::from_secs(5);
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Ready,
-    /// Signed in, but its quota cannot be read, so it gets no automatic work.
+    /// Signed in, but its quota cannot be read, so it gets work on its own only
+    /// while no main provider is in use.
     NameOnly,
     NotSignedIn,
     UpdateNeeded,
@@ -33,7 +34,7 @@ impl State {
     pub fn label(self) -> &'static str {
         match self {
             Self::Ready => "ready",
-            Self::NameOnly => "works by name only",
+            Self::NameOnly => "quota cannot be read",
             Self::NotSignedIn => "not signed in",
             Self::UpdateNeeded => "update needed",
             Self::NotSupported => "found, not supported yet",

@@ -307,7 +307,7 @@ function providerQuestion(body, done) {
   }
   const models = offer.models.join(', ');
   const use = offer.state === 'name_only'
-    ? 'You can request ' + models + ' by name. Swarmyard can’t read the quota, so it won’t assign work automatically.'
+    ? 'You can request ' + models + ' by name. Swarmyard can’t read the quota, so it assigns work on its own only while no main provider is in use.'
     : 'Swarmyard will use ' + models + ' when no main provider at that level can stay on pace.';
   body.append(el('p', '', use),
     el('p', '', company + ' will receive prompts and project files for that work.'),

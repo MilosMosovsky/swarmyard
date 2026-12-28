@@ -155,15 +155,11 @@ fn format_tools(tools: &[Tool], stdout: &mut dyn Write) -> std::io::Result<()> {
     writeln!(stdout, "found tools:")?;
     for t in tools {
         write!(stdout, "  {}: {}", t.product, t.state.label())?;
-        match (t.state, t.min_version) {
-            (State::NameOnly, _) => write!(stdout, " (its quota cannot be read)")?,
-            (State::UpdateNeeded, Some(min)) => {
-                match crate::providers::get(t.provider).and_then(|p| p.unsupported_from) {
-                    Some(end) => write!(stdout, " (to {min} or newer, below {end})")?,
-                    None => write!(stdout, " (to {min} or newer)")?,
-                }
+        if let (State::UpdateNeeded, Some(min)) = (t.state, t.min_version) {
+            match crate::providers::get(t.provider).and_then(|p| p.unsupported_from) {
+                Some(end) => write!(stdout, " (to {min} or newer, below {end})")?,
+                None => write!(stdout, " (to {min} or newer)")?,
             }
-            _ => {}
         }
         writeln!(stdout)?;
     }
@@ -409,7 +405,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "found tools:\n  One: found, not supported yet\n  \
-             Two: works by name only (its quota cannot be read)\n  \
+             Two: quota cannot be read\n  \
              Three: update needed (to 2.0 or newer)\n  \
              Four: update needed (to 1.19.3 or newer, below 2.0)\n"
         );

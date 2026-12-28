@@ -31,7 +31,9 @@ calls. Keep it private. Do your own step and start no other agents.
 
 `advise` is the advisor for every session and every worker, in Claude Code, Codex
 and Antigravity alike. A strong model of another company reads your question and
-answers. Swarmyard picks it by quota.
+answers. Swarmyard picks it by quota. When no other company's model can, another
+model of yours answers and `note` says so: tell the user. A user who set
+`advisor.who: other_company` gets no such answer.
 
 - Ask when you are not confident and a wrong answer would cost real work; before
   a step that is hard to undo, or a design others will build on; when evidence
@@ -42,7 +44,7 @@ answers. Swarmyard picks it by quota.
 - Call `advise` with your `question`, what you think so far and what makes you
   unsure as `rationale`, the workspace files it needs as `paths`, a `difficulty`
   (`ultrahard` only for the hardest questions), `wait_seconds: 50`, and your own
-  model ID as `caller_model`. A worker passes its token instead. The advisor has
+  model ID as `caller_model` (`claude-`, `gpt-`, `gemini-` or `grok-`). A worker passes its token instead. The advisor has
   no tools and sees nothing else.
 - If you get a receipt, keep the private `job_id`, go on with other work, and
   call `advice(job_id, wait_seconds)` for the answer.
@@ -96,7 +98,8 @@ model's view.
   one that fits the task and your quota. No `plan` or `agent_pick` comes first.
 - `model` also takes `cheapest`, a provider (`claude`, `codex`, `gemini`, `grok` or `opencode`) or
   one model. Pass the model the user names. An `on_request` model needs their word.
-  Grok works only after the user adds it. Its prompts and project files go to xAI.
+  Grok works only after the user adds it, in the app or with
+  `swarmyard provider add grok`. Its prompts and project files go to xAI.
 - After the user adds a local chat model, OpenCode can take small, read-only jobs.
   Ollama or LM Studio must serve it on this computer. Use `difficulty: "low"` for
   simple jobs such as summarizing a diff. The worker can read and search files.

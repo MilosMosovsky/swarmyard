@@ -179,7 +179,9 @@ function toolState(tool) {
     const limit = providerFact(tool.name)?.unsupported_from;
     return title + '. Install ' + tool.min_version + (limit ? ' or later, below ' + limit + '.' : ' or later.');
   }
-  if (tool.state === 'name_only') return title + '. Swarmyard can’t read the quota.';
+  if (tool.state === 'name_only') {
+    return 'Swarmyard can’t read the quota. Works by name, or when no main provider is in use.';
+  }
   if (tool.state === 'ready' && tool.checked == null) return title + ', missing from your settings';
   return title;
 }

@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **One subscription is enough.** With only Claude Code, Codex, Antigravity or Grok, design work and other lists no longer stop at models you don’t have: one of yours stands in. Your settings file is not rewritten. Images still need Codex or Antigravity.
+- **Antigravity edits files.** It takes editing steps in swarms and `agent_run`. Its shell commands run in agy’s sandbox, and the files Swarmyard sets up for it stay off your branch.
+- **Second opinions with one provider.** When no other company’s model can answer, another model of the same company does, and the answer says so. `advisor.who: other_company` in your file keeps it to other companies.
+- **`swarmyard provider add grok`** adds Grok from a terminal and says that xAI receives the prompts and project files of its tasks.
+
+### Changed
+
+- **Grok alone gets work on its own,** also while its quota cannot be read, unless it is signed out or uses an API key. `allow_paid_usage` now counts for Grok too.
+- **Impossible work is refused at the start** of a swarm or `agent_run`, with the reason, instead of pausing for hours.
+- **A provider that does not start costs a step no try.** Another one takes the step.
+- **`swarmyard exec` refuses a provider that is missing or switched off,** not only Grok.
+- **The app speaks of one plan when you have one,** and Burn can last until its reset.
+- Menu bar icons are white, or black on a light bar, until a provider is ahead of pace or at its limit. They stand in the order of the Usage list.
+- A small lead on the first day after a reset is no longer a warning.
+
 ## 0.7.0
 
 Update both the app and CLI before raising the agent limit above eight. If you go back to 0.6.0, first set the limit to eight or fewer in **Config → Agent limits**.

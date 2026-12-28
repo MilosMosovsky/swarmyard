@@ -28,7 +28,7 @@ It works like a group chat. Swarmyard passes work between agents so you never ha
 
 - **Automatic model selection.** Your agent breaks the request into steps. Swarmyard chooses the provider, model and effort for each step based on the job and the quota left on each plan. You can name a model if you have a preference.
 - **Independent judges.** A separate agent tries to disprove each finding in a verification step. To reduce bias, Swarmyard picks a judge from another provider whenever possible. Only confirmed findings move on.
-- **Second opinions.** Ask your agent to consult the Advisor before making a decision. By default, a model from another company reviews the evidence and answers without running tools or editing files.
+- **Second opinions.** Ask your agent to consult the Advisor before making a decision. By default, a model from another company reviews the evidence and answers without running tools or editing files. When none can, another model of the same company answers, and the answer says so.
 - **Reset monitoring.** Open [Usage](#know-if-you-will-run-out) to see when each plan resets, whether it will last and when free Codex resets expire. You decide when to redeem one.
 
 You can close the session. Open **Swarm** in the menu bar to see what’s running. Select a run to see its steps, pause or stop it, or open a finished result. If the engine exits, it continues from the last finished step when it restarts.
@@ -38,7 +38,7 @@ You can close the session. Open **Swarm** in the menu bar to see what’s runnin
   <img alt="Swarm overview and run details showing which step is active, which model is working and what comes next" src="assets/readme/swarm-light.webp" width="760">
 </picture>
 
-Claude Code, Codex and Grok (if you add it) can edit files in separate copies of your project. Antigravity handles read-only steps such as review. You get the combined changes on a local branch to inspect before you merge or push.
+Claude Code, Codex, Antigravity and Grok (if you add it) can edit files in separate copies of your project. You get the combined changes on a local branch to inspect before you merge or push. The files Swarmyard sets up for an Antigravity worker stay off that branch.
 
 [How swarms work, with example plans →](docs/swarms.md)
 
@@ -57,13 +57,13 @@ flowchart LR
 
 | The task | Starts at | Picks from, by default |
 |---|---|---|
-| Rename, format, search code, read logs | Worker | Haiku, GPT-6 Luna, Gemini Neon |
+| Rename, format, search code, read logs | Worker | Haiku, GPT-6 Luna, Gemini Helium |
 | Build a feature, fix a bug, write docs, research | Mid | Sonnet, GPT-6.2 Sol, Gemini Neon and Helium |
 | Review code, design a system, check facts, anything very hard | Frontier | Opus, GPT-6.3 Astra, Gemini Neon and Helium |
 
 It adapts as you work. The provider with the most to spare gets the next step, and one that is used too fast gets a rest. Each pick counts at once, so a batch of steps spreads out instead of landing on one provider. When a level has no room, a stronger one can step in.
 
-The router works without a swarm too. Whenever your agent starts subagents of its own, it asks the router first, and those agents get a shared mailbox. For a hard question, an agent can ask a top model of another company for a [second opinion](docs/configuration.md#routing-table).
+The router works without a swarm too. Whenever your agent starts subagents of its own, it asks the router first, and those agents get a shared mailbox. For a hard question, an agent can ask a strong model, of another company when it can, for a [second opinion](docs/configuration.md#routing-table).
 
 For one question or a small job, such as classifying or summarizing, your agent makes a single call: it says how hard the task is, Swarmyard picks the model, and the answer comes back. You can also ask for the cheapest model, a provider or one model. See [Ask one agent](docs/reference.md#ask-one-agent).
 
@@ -84,9 +84,9 @@ Use **Task assignments** to give a kind of work its own list. You can also ask i
 
 Every change can be undone, and it all lives in one commented YAML file.
 
-One provider is enough. In setup, check the apps you want under **Main** and choose **Finish setup**. Work sent to Claude Code goes to Anthropic, Codex to OpenAI and Antigravity to Google.
+One provider is enough. When a list of models names only providers you don’t use, a model of yours from a level stands in. Images need Codex or Antigravity. In setup, check the apps you want under **Main** and choose **Finish setup**. Work sent to Claude Code goes to Anthropic, Codex to OpenAI and Antigravity to Google.
 
-**Grok is an optional backup.** Check Grok under **Also found** in setup, choose **Add** in the popup or ask your agent to add Grok with `config_change`. When Claude, Codex and Gemini are unavailable or ahead of pace at the level you need, Grok can take the task. **xAI receives the prompts and project files for Grok tasks.**
+**Grok is an optional backup.** Check Grok under **Also found** in setup, choose **Add** in the popup, ask your agent to add Grok with `config_change` or run `swarmyard provider add grok`. When Claude, Codex and Gemini are unavailable or ahead of pace at the level you need, Grok can take the task. With none of those three in use, Grok gets work on its own. **xAI receives the prompts and project files for Grok tasks.**
 
 **Run small, read-only jobs locally.** Add a chat model that Ollama or LM Studio serves on this computer. OpenCode can then summarize a diff or search your files. These jobs use no cloud model and no API key. [Set up a local model →](docs/install.md#local-models)
 

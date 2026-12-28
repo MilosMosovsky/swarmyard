@@ -33,9 +33,9 @@ Turn it off in the app under **Settings**, **Automatic updates**, or with `app: 
 
 Install Grok CLI **1.0.116 or later** on your `PATH` or in `~/.grok/bin` and sign in. Click **Refresh** in **Usage** or run `swarmyard collect` and `swarmyard status`. With a personal plan you can see your usage and next reset without adding Grok for work.
 
-To use Grok as a backup for Claude, Codex and Gemini, check it under **Also found** and finish setup, click **Add** in the popup or ask your agent to add Grok with [`config_change`](configuration.md#providers). **xAI receives prompts and project files for tasks Grok takes.** Run `swarmyard sync` to update the dispatch instructions in your coding apps.
+To use Grok as a backup for Claude, Codex and Gemini, check it under **Also found** and finish setup, click **Add** in the popup or ask your agent to add Grok with [`config_change`](configuration.md#providers) or run `swarmyard provider add grok`. **xAI receives prompts and project files for tasks Grok takes.** Run `swarmyard sync` to update the dispatch instructions in your coding apps.
 
-Grok needs a readable quota for automatic work. You can ask for it by name with a team account. Swarmyard refuses API-key accounts even by name.
+While Claude, Codex or Antigravity is in use, Grok needs a readable quota for automatic work, and you can ask for it by name with a team account. With none of them in use, Grok gets work on its own. Swarmyard refuses API-key accounts even by name.
 
 While Grok is absent from your settings or switched off, **Config → App settings → Monitor Grok usage** controls usage checks and visibility. Setup can still check sign-in. When Grok is enabled for work, its fresh readings count toward the combined access forecast.
 

@@ -45,13 +45,8 @@ struct Plan {
 /// Use this much faster than today must still last for there to be room.
 const ROOM: f64 = 1.25;
 
-/// `None` with fewer than two providers to count, or without any rate yet.
+/// `None` without a provider to count, or without any rate yet.
 /// Providers whose last reading failed are left out: they cannot be relied on.
-pub fn together(status: &StatusResult, forecasts: &[Forecast]) -> Option<Together> {
-    all_of(status, forecasts).filter(|t| t.providers.len() > 1)
-}
-
-/// As [`together`], also for someone with a single provider.
 pub fn all_of(status: &StatusResult, forecasts: &[Forecast]) -> Option<Together> {
     let mut plans = Vec::new();
     let mut providers = Vec::new();
@@ -242,10 +237,7 @@ mod tests {
     fn gap(cases: &[Case]) -> Option<(i64, i64)> {
         let (s, f) = world(cases);
         let h = |t: Timestamp| (t.duration_since(now()).as_secs_f64() / 3600.0).round() as i64;
-        together(&s, &f)
-            .unwrap()
-            .gap
-            .map(|g| (h(g.from), h(g.until)))
+        all_of(&s, &f).unwrap().gap.map(|g| (h(g.from), h(g.until)))
     }
 
     #[test]
@@ -257,7 +249,7 @@ mod tests {
         ]);
         f[2].basis = Basis::WindowAverage;
         f[2].recent = vec![Some(53.0 / 12.0); 12];
-        let t = together(&s, &f).unwrap();
+        let t = all_of(&s, &f).unwrap();
         assert!(!t.provisional);
         assert_eq!(t.gap, None);
         assert_eq!(t.next_reset, hours(49));
@@ -268,7 +260,7 @@ mod tests {
     fn local_models_never_change_the_weekly_outlook_or_cover_a_gap() {
         let (mut status, forecasts) =
             world(&[("codex", 99., 3.4, 162, 95.), ("claude", 96., 46., 81, 92.)]);
-        let expected = together(&status, &forecasts).unwrap();
+        let expected = all_of(&status, &forecasts).unwrap();
         assert!(expected.gap.is_some());
         let mut local = status.providers[0].clone();
         local.provider = "opencode".into();
@@ -276,7 +268,6 @@ mod tests {
         for state in ["no_quota", "unknown", "unavailable"] {
             local.state = state.into();
             status.providers.push(local.clone());
-            assert_eq!(together(&status, &forecasts).unwrap(), expected);
             assert_eq!(all_of(&status, &forecasts).unwrap(), expected);
             status.providers.pop();
         }
@@ -293,7 +284,6 @@ mod tests {
         assert_eq!(t.providers, ["Codex"]);
         assert_eq!(t.next_reset, hours(162));
         assert!(t.gap.is_some());
-        assert!(together(&s, &f).is_none());
     }
 
     #[test]
@@ -317,12 +307,12 @@ mod tests {
         f[2].basis = Basis::WindowAverage;
         f[2].recent = vec![None; 12];
         f[2].recent[11] = Some(7.0);
-        let early = together(&s, &f).unwrap();
+        let early = all_of(&s, &f).unwrap();
         assert!(early.provisional);
         assert!(!early.room);
 
         f[2].recent[..11].fill(Some(0.5));
-        let full = together(&s, &f).unwrap();
+        let full = all_of(&s, &f).unwrap();
         assert!(!full.provisional);
         assert_eq!(full.gap, None);
         assert_eq!(f[2].pct_per_day, 77.0);
@@ -339,8 +329,6 @@ mod tests {
         assert_eq!(room(&[("codex", 50.0, 30.0, 120, 8.0)]), (true, true));
         assert_eq!(room(&[("codex", 50.0, 30.0, 120, 9.5)]), (true, false));
         assert_eq!(room(&[("codex", 50.0, 30.0, 120, 12.0)]), (false, false));
-        let (s, f) = world(&[("codex", 50.0, 30.0, 120, 8.0)]);
-        assert!(together(&s, &f).is_none());
     }
 
     #[test]
@@ -377,7 +365,7 @@ mod tests {
         let limit = hours(72) - SignedDuration::from_mins(30);
         f[0].hits_limit_at = Some(limit);
         assert_eq!(
-            together(&s, &f).unwrap().gap,
+            all_of(&s, &f).unwrap().gap,
             Some(Gap {
                 from: limit,
                 until: hours(96)
@@ -448,22 +436,17 @@ mod tests {
         s.providers[0]
             .quotas
             .push(quota_of(QUOTA_FIVE_HOUR, 100.0, 50.0, 4));
-        let gap = together(&s, &f).unwrap().gap.unwrap();
+        let gap = all_of(&s, &f).unwrap().gap.unwrap();
         assert_eq!((gap.from, gap.until), (now(), hours(4)));
     }
 
     #[test]
-    fn nothing_is_said_without_two_readings_or_a_rate() {
-        let two = [
-            ("claude", 10.0, 40.0, 96, 5.0),
-            ("codex", 60.0, 50.0, 72, 5.0),
-        ];
-        let (s, f) = world(&two[..1]);
-        assert_eq!(together(&s, &f), None);
-        let (mut s, f) = world(&two);
-        assert_eq!(together(&s, &[]), None);
-        s.providers[1].state = "stale".into();
-        assert_eq!(together(&s, &f), None);
+    fn nothing_is_said_without_a_fresh_reading_or_a_rate() {
+        let (mut s, f) = world(&[("claude", 10.0, 40.0, 96, 5.0)]);
+        assert_eq!(all_of(&s, &f).unwrap().providers, ["Claude"]);
+        assert_eq!(all_of(&s, &[]), None);
+        s.providers[0].state = "stale".into();
+        assert_eq!(all_of(&s, &f), None);
     }
 
     #[test]
@@ -476,10 +459,10 @@ mod tests {
         let cases = [main[0], main[1], ("grok", 10.0, 50.0, 84, 5.0)];
         assert_eq!(gap(&cases), None);
         let (mut s, f) = world(&cases);
-        assert_eq!(together(&s, &f).unwrap().providers[2], "Grok");
+        assert_eq!(all_of(&s, &f).unwrap().providers[2], "Grok");
         // One that cannot be read promises nothing.
         s.providers[2].state = "unknown".into();
-        let t = together(&s, &f).unwrap();
+        let t = all_of(&s, &f).unwrap();
         assert!(t.gap.is_some() && t.providers.len() == 2);
     }
 }

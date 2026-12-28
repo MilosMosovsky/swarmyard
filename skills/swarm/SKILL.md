@@ -56,7 +56,7 @@ Result types are fixed. A `list` is items of `{key, title, detail, location}`; a
 
 ### When the user names a model
 
-Grok works only after the user adds it. It backs up Claude, Codex and Gemini.
+Grok works only after the user adds it, in the app or with `swarmyard provider add grok`. It backs up Claude, Codex and Gemini, and takes work on its own when none of them is in use.
 When the user asks for Grok, pass `"model": "grok"` on the steps they named. xAI receives those prompts and project files. Grok can edit files
 on steps with `edits: true` and cannot make images.
 
