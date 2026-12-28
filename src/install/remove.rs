@@ -13,7 +13,7 @@ use crate::install::{
     UninstallOptions, agy, codex, format_utc_stamp, hooks, manifest, publish_all, random_token,
     read_manifest, skills, state_change, write_new,
 };
-use crate::install::{check_parent_dirs, skill_name, skill_paths};
+use crate::install::{check_parent_dirs, npx_skill, skill_name, skill_paths};
 use crate::runner::codex::TRUST_FILE;
 use cap_std::fs::Dir;
 use jiff::Timestamp;
@@ -250,6 +250,9 @@ pub(crate) fn uninstall_with(
     for dir in [".claude", ".codex", ".gemini"] {
         for (rel, text) in skills::all() {
             let path = format!("{dir}/{rel}");
+            if npx_skill(&ctx.root, &home, &path).is_some() {
+                continue;
+            }
             let text = text.to_string();
             // Copies from before there was a record are known by their name. Newer skills
             // always have a record, and someone else may use a plain name like theirs.
@@ -568,12 +571,15 @@ pub(crate) fn uninstall_with(
     }
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for dir in dirs {
-        // Not through a link: that folder is someone else's.
-        let plain = dir.strip_prefix(&home).map_or(true, |rel| {
-            check_parent_dirs(&ctx.root, &rel.join("x").to_string_lossy()).is_ok()
+        // Only inside the home folder and not through a link: that would be someone else's.
+        let Ok(rel) = dir.strip_prefix(&home) else {
+            continue;
+        };
+        let plain = rel.to_str().is_some_and(|r| {
+            !r.is_empty() && check_parent_dirs(&ctx.root, &format!("{r}/x")).is_ok()
         });
         if plain {
-            let _ = std::fs::remove_dir(dir);
+            let _ = ctx.root.remove_dir(rel);
         }
     }
 

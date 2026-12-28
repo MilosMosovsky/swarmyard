@@ -9,7 +9,7 @@ A swarm is a plan you write once and Swarmyard carries out: it picks a model for
 
 ## When to use it
 
-Use a swarm when the user asks for one ("swarm", "just swarm it", "zerg it", "ultracode", "ultraswarm", "ultracook", "megacook", "run subagents", "autonomous coding"), when "nuke it" is about the effort and not about deleting something (ask if that is not clear), when "parallelize" or "in parallel" is about the work and not about code that should run in parallel.
+Use a swarm when the user asks for one ("swarm", "just swarm it", "zerg it", "ultracode", "ultraswarm", "ultracook", "megacook", "run subagents"), when "nuke it", "zerg" or "autonomous coding" is about how to do the work and not about deleting something, a game or the subject (ask if that is not clear), when "parallelize" or "in parallel" is about the work and not about code that should run in parallel.
 
 When they did not ask but the work is clearly many independent pieces and several models would help, offer a swarm in one sentence and start it only after a yes: a review or audit from several angles, research over many items, a bug hunt with checking, a design comparison, or a change that splits into parts that do not touch the same files.
 

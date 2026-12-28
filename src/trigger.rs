@@ -788,7 +788,17 @@ fn refuses(word: &str) -> bool {
 /// sentence or between pauses. "The just swarm it trend" is none.
 fn orders(tokens: &[Token], at: usize) -> bool {
     let word = |i: usize| tokens.get(i).map_or("", |t| t.text.as_str());
-    const VERBS: [&str; 5] = ["swarm", "zerg", "ultraswarm", "ultracook", "megacook"];
+    const VERBS: [&str; 9] = [
+        "swarm",
+        "zerg",
+        "cook",
+        "ultraswarm",
+        "ultra-swarm",
+        "ultracook",
+        "ultra-cook",
+        "megacook",
+        "mega-cook",
+    ];
     if !VERBS.contains(&word(at)) || !THINGS.contains(&word(at + 1)) {
         return false;
     }
@@ -846,7 +856,7 @@ fn plainly_asked(tokens: &[Token], start: usize, at: usize, end: usize) -> bool 
         return false;
     }
     // "Fix all of it, ultracode": these words mean nothing else.
-    let made_up = |t: &Token| t.text.contains("ultra") || t.text.contains("megacook");
+    let made_up = |t: &Token| t.text.contains("ultra") || t.text.starts_with("mega");
     opens || asked || (last && tokens[start..end].iter().any(made_up))
 }
 
@@ -945,18 +955,28 @@ fn hits_in(tokens: &[Token], options: &Options) -> (Vec<Hit>, bool) {
                 },
                 1,
             )),
-            "zerg" if !kw.is_off("zerg it") && next == Some("it") => {
-                Some((Strength::Strong, "zerg it".to_string(), 2))
+            // Switched off, "zerg it" is not a hint either.
+            "zerg" if !tokens[i].pause && next == Some("it") => {
+                (!kw.is_off("zerg it")).then(|| (Strength::Strong, "zerg it".to_string(), 2))
             }
             "zerg" if !kw.is_off("zerg") => Some((Strength::Weak, "zerg".to_string(), 1)),
             "ultraswarm" | "ultra-swarm" if !kw.is_off("ultraswarm") => {
                 Some((Strength::Strong, "ultraswarm".to_string(), 1))
             }
+            "ultra" if !kw.is_off("ultraswarm") && next == Some("swarm") => {
+                Some((Strength::Strong, "ultraswarm".to_string(), 2))
+            }
             "ultracook" | "ultra-cook" if !kw.is_off("ultracook") => {
                 Some((Strength::Strong, "ultracook".to_string(), 1))
             }
+            "ultra" if !kw.is_off("ultracook") && next == Some("cook") => {
+                Some((Strength::Strong, "ultracook".to_string(), 2))
+            }
             "megacook" | "mega-cook" if !kw.is_off("megacook") => {
                 Some((Strength::Strong, "megacook".to_string(), 1))
+            }
+            "mega" if !kw.is_off("megacook") && next == Some("cook") => {
+                Some((Strength::Strong, "megacook".to_string(), 2))
             }
             "nuke" if !kw.is_off("nuke it") && next == Some("it") => {
                 Some((Strength::Weak, "nuke it".to_string(), 2))
@@ -1330,6 +1350,29 @@ mod tests {
     }
 
     #[test]
+    fn a_new_word_that_is_off_says_nothing() {
+        let off = |word: &str| Options {
+            keywords: Keywords::from_config(&SwarmKeywordsConfig {
+                off: vec![word.to_string()],
+                ..SwarmKeywordsConfig::default()
+            }),
+            ..Options::default()
+        };
+        for (word, prompt) in [
+            ("zerg it", "port the old tests, then zerg it"),
+            ("zerg", "zerg this repo"),
+            ("megacook", "mega cook this repo"),
+            ("ultracook", "ultra-cook this repo"),
+            ("ultraswarm", "ultraswarm this repo"),
+        ] {
+            assert!(find(prompt).is_some(), "{prompt}");
+            assert_eq!(find_with(prompt, &off(word)), None, "{prompt}");
+        }
+        assert_eq!(find("the zerg, it broke"), Some(Weak));
+        assert_eq!(find("cook this repo"), None);
+    }
+
+    #[test]
     fn only_a_plain_request_is_a_go_ahead() {
         let clear = |p: &str| find_with(p, &Options::default()).is_some_and(|h| h.clear);
         for yes in [
@@ -1360,6 +1403,12 @@ mod tests {
             "fix the login bug, megacook",
             "ultracook this repo",
             "ok, ultraswarm it",
+            "fix the login bug, mega-cook",
+            "fix the login bug, mega cook",
+            "fix the login bug, ultra-cook it",
+            "ultra cook this repo",
+            "ultra swarm this",
+            "mega cook it",
         ] {
             assert!(clear(yes), "{yes}");
         }

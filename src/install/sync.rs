@@ -329,17 +329,18 @@ fn instruction_notes(root: Option<&Dir>) -> Vec<String> {
     notes
 }
 
-/// Skills that `npx skills` installed and that are not those of this version. All
-/// CLIs link to the same copy, so each is named once.
-fn npx_notes(root: &Dir, home: &Path) -> Vec<String> {
+/// Skills that `npx skills` installed for this CLI and that are not those of this version.
+fn npx_notes(root: &Dir, home: &Path, host: Host) -> Vec<String> {
+    let dir = match host {
+        Host::Claude => ".claude",
+        Host::Codex => ".codex",
+        Host::Agy => ".gemini",
+    };
     crate::skills::all()
         .into_iter()
         .filter_map(|(rel, text)| {
-            let (path, found) = [".claude", ".codex", ".gemini"].iter().find_map(|dir| {
-                let path = format!("{dir}/{rel}");
-                let found = crate::install::npx_skill(root, home, &path)?;
-                Some((path, found))
-            })?;
+            let path = format!("{dir}/{rel}");
+            let found = crate::install::npx_skill(root, home, &path)?;
             (found != text.as_bytes()).then(|| {
                 format!(
                     "The {} skill came from `npx skills` and is not the one of this version. `npx skills update -g` gets the newest",
@@ -441,15 +442,20 @@ pub(crate) fn check_with(
     };
     // Swarmyard's own Codex trust record is part of Codex being ready.
     let trust_stale = codex_trust_stale(&home, root.as_deref(), env, adapters);
-    let mut notes = instruction_notes(root.as_deref());
-    if let Some(root) = root.as_deref() {
-        notes.extend(npx_notes(root, &home));
-    }
+    let notes = instruction_notes(root.as_deref());
     let missed = cache.missed.get();
 
     hosts
         .into_iter()
-        .map(|host| judge(host, &mut planned, &home, env, trust_stale, missed, &notes))
+        .map(|host| {
+            let mut found = judge(host, &mut planned, &home, env, trust_stale, missed, &notes);
+            if let Some(root) = root.as_deref()
+                && found.state != SyncState::NotInstalled
+            {
+                found.notes.extend(npx_notes(root, &home, host));
+            }
+            found
+        })
         .collect()
 }
 

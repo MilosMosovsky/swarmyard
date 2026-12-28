@@ -107,7 +107,7 @@ model's view.
 
 ## Many steps at once
 
-When the user asks for a swarm ("swarm", "ultracode", "parallelize", "run subagents"), use the `swarm` skill and the `swarm_start` tool instead of dispatching by hand. For a large job that several models should work on in parallel, offer a swarm in one sentence. The steps below are for a few steps you run yourself.
+When the user asks for a swarm ("swarm", "zerg it", "ultracode", "megacook", "run subagents"), use the `swarm` skill and the `swarm_start` tool instead of dispatching by hand. For a large job that several models should work on in parallel, offer a swarm in one sentence. The steps below are for a few steps you run yourself.
 
 ## Coordinate a run
 

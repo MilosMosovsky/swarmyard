@@ -1,17 +1,22 @@
 # Changelog
 
-## 0.4.3
+## Unreleased
 
 ### Added
 
 - **A skill for reviews that end.** `review-loops` helps your agent decide how much review a change needs, has models of other providers judge important work, and says when to stop. Setting up Swarmyard installs it with the other two.
 - **Install the skills with `npx skills add MilosMosovsky/swarmyard`.** Setting up Swarmyard no longer stops when `npx skills` put its skills there first: it leaves them alone and sets up the rest. The maintainer's own skill is no longer offered.
-- **More words start a swarm:** `ultraswarm`, `ultracook` and `megacook`. `zerg` without "it" gives your agent a hint, because it can also be about the game. Switch any of them off under **Config**.
+- **More words start a swarm:** `ultraswarm`, `ultracook` and `megacook`. `zerg` without "it" gives your agent a hint, because it can also be about the game. Switch any of them off under **Swarm → Swarm settings → Keywords**.
 
 ### Changed
 
 - **Much shorter instructions in every session.** The block in `~/.agents/INSTRUCTIONS.md` now only says which tool or skill to use and which limits always hold. The steps are in the skills, which load when needed. `swarmyard sync` replaces the old block and keeps what you wrote around it.
 - **Your agent offers a swarm instead of starting one you did not ask for.** The skills said both.
+
+## 0.4.3
+
+### Changed
+
 - **Astra uses less of your Codex limit.** Ordinary steps now run at medium effort instead of high, and the hardest (`ultrahard`) ones at high instead of x-high. In public tests medium costs half as much as high and does nearly as well at coding. Ordinary design steps (`ui`, `animation`, `critique`) stay at high. Efforts you fixed yourself stay, and `usual_effort: ''` on the model brings the old ones back.
 
 ## 0.4.2

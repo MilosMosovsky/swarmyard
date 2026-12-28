@@ -1754,7 +1754,12 @@ fn skills_from_npx_are_left_alone_and_the_rest_is_set_up() {
     assert!(claude.notes[0].contains("npx skills update -g"));
     assert_eq!(rig.read(".agents/skills/swarm/SKILL.md"), old);
 
-    rig.uninstall(false);
+    let report = rig.uninstall(false);
+    assert!(
+        !report.notices.iter().any(|n| n.contains("plain directory")),
+        "{:?}",
+        report.notices
+    );
     assert_eq!(rig.read(".agents/skills/swarm/SKILL.md"), old);
     assert!(rig.home.join(".claude/skills/swarm").is_symlink());
 }
