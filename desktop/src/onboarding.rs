@@ -414,7 +414,8 @@ fn snapshot_of(
             .entry(tier)
             .or_default()
             .extend(models.into_iter().filter(|model| {
-                !cfg.providers.contains_key(&model.provider)
+                !swarmyard::providers::is_local(&model.provider)
+                    && !cfg.providers.contains_key(&model.provider)
                     && tools.iter().any(|t| t.offers(&model.provider))
             }));
     }
@@ -469,7 +470,7 @@ const ASK_AGAIN: Duration = Duration::from_secs(60);
 /// Only Claude and Codex consistently report a plan name.
 fn plans_missing(cfg: &Config, readings: &BTreeMap<String, Reading>) -> bool {
     (PROVIDER_ORDER.iter())
-        .filter(|p| cfg.enabled(p))
+        .filter(|p| cfg.enabled(p) && !swarmyard::providers::is_local(p))
         .any(|p| match readings.get(*p) {
             None => true,
             Some(r) => matches!(*p, "claude" | "codex") && r.plan.is_empty(),

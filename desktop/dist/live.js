@@ -50,6 +50,7 @@ let setupError = '';
 let offer = null;
 let offerStep = 'asked';
 let offerError = '';
+let pickedLocal;
 let focusQuestion = false;
 // Which mode is on, and what the app has to say about the pace, oldest first.
 let modes = null;
@@ -201,19 +202,24 @@ function setupSection() {
 function acceptOffer(next) {
   // A new question waits behind the answer until the user closes it.
   if (offerStep !== 'asked') return;
-  if (next?.id !== offer?.id) offerError = '';
+  if (next?.id !== offer?.id) {
+    offerError = '';
+    pickedLocal = undefined;
+  }
   offer = next;
   refresh();
 }
 
 async function adopt() {
   if (offerStep !== 'asked') return;
+  const selected = localSelection(offer, pickedLocal);
+  if (isLocal(offer.provider) && !selected) return;
   const keyboard = !!document.activeElement.closest('[data-offer]');
   offerStep = 'running';
   offerError = '';
   refresh();
   try {
-    await bridge.core.invoke('offer_accept', { id: offer.id });
+    await bridge.core.invoke('offer_accept', { id: offer.id, ...(selected && { selected }) });
     offerStep = 'done';
   } catch (error) {
     offerError = String(error);
@@ -232,6 +238,7 @@ async function closeOffer(forGood) {
     if (!done) await bridge.core.invoke('offer_close', { id: offer.id, forGood: forGood || isNews(offer) });
     offerError = '';
     offer = null;
+    pickedLocal = undefined;
     offerStep = 'asked';
     // An event that arrives after this request wins over its snapshot.
     const next = await bridge.core.invoke('offer_snapshot').catch(() => null);
@@ -271,6 +278,21 @@ function providerQuestion(body, done) {
     body.append(el('p', '', 'You can undo this change in Config.'));
     return product + ' added';
   }
+  if (isLocal(offer.provider)) {
+    const selected = localSelection(offer, pickedLocal);
+    if (offer.local_models.length === 1 && selected) {
+      body.append(el('p', '', localModelName(offer.provider, offer.local_models[0])));
+    } else {
+      const menu = localModelMenu(offer.provider, offer.local_models, selected, choice => {
+        pickedLocal = choice;
+        body.querySelector('.primary').disabled = !choice;
+      });
+      menu.disabled = offerStep !== 'asked';
+      body.append(menu);
+    }
+    body.append(el('p', '', localUse));
+    return 'Add ' + product + '?';
+  }
   const models = offer.models.join(', ');
   const use = offer.state === 'name_only'
     ? 'You can request ' + models + ' by name. Swarmyard can’t read the quota, so it won’t assign work automatically.'
@@ -304,6 +326,9 @@ function offerSection() {
     buttons.append(choice('secondary', provider ? 'No' : 'No, keep mine', () => closeOffer(true)));
   }
   for (const button of buttons.children) button.disabled = running;
+  if (!done && provider && isLocal(offer.provider) && !localSelection(offer, pickedLocal)) {
+    buttons.firstChild.disabled = true;
+  }
   body.append(buttons);
   const card = nudge(title, body, !running && closeAction(() => closeOffer(false), done || isNews(offer) ? 'Close' : 'Ask me later'));
   card.dataset.offer = offer.id;
@@ -810,7 +835,7 @@ let pressed = null;
 let moved = false;
 content.addEventListener('pointerdown', event => {
   moved = false;
-  pressed = event.button === 0 ? [event.screenX, event.screenY] : null;
+  pressed = event.button === 0 && !event.target.closest('select') ? [event.screenX, event.screenY] : null;
 });
 content.addEventListener('pointermove', event => {
   if (!pressed || !(event.buttons & 1)) return;
@@ -891,13 +916,13 @@ async function change(face) {
     document.body.append(old);
   }
   const focused = document.activeElement;
-  const position = previous ? [...previous.querySelectorAll('button')].indexOf(focused) : -1;
+  const position = previous ? [...previous.querySelectorAll('button, select')].indexOf(focused) : -1;
   content.replaceChildren(next);
   next.classList.remove('measuring');
   if (previous && !changedMode) face.scrollTop = previous.scrollTop;
   const offerId = node => node?.querySelector('[data-offer]')?.dataset.offer;
   if (position >= 0 && offerId(previous) === offerId(face)) {
-    const buttons = face.querySelectorAll('button');
+    const buttons = face.querySelectorAll('button, select');
     const target = buttons[position] || face.querySelector('.primary');
     if (target && !target.disabled) target.focus();
   }

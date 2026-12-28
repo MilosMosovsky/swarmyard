@@ -2137,3 +2137,105 @@ fn an_added_provider_is_refused_as_advisor_and_chooser() {
     }
     assert_eq!(f.text(), text);
 }
+
+#[test]
+fn local_provider_add_switch_and_remove_each_take_one_undo() {
+    let add = json(
+        r#"{"op":"add_provider","provider":"opencode","server":"ollama","model":"lab/toy:7b"}"#,
+    );
+    let change = json(
+        r#"{"op":"add_provider","provider":"opencode","server":"lmstudio","model":"lab/other"}"#,
+    );
+    let remove = json(r#"{"op":"remove_provider","provider":"opencode"}"#);
+    for text in [DEFAULT_YAML, OWN_LEVELS, BLOCK, FLOW, MINIMAL] {
+        let f = fixture(text);
+        let before = f.cfg();
+        let save = |edit| apply_from_chat(&f.path, edit).unwrap();
+        save(&add);
+        let added = f.text();
+        let cfg = f.cfg();
+        assert_eq!(cfg.local_app(), Some(LocalApp::Ollama));
+        let id = local_entry(&cfg, "opencode").unwrap().unwrap();
+        assert_eq!(cfg.models[id].cli_model_id, "lab/toy:7b");
+        assert_eq!(cfg.models[id].name, "lab/toy:7b");
+        assert!(cfg.models[id].quotas.is_empty());
+        assert_eq!(cfg.levels["light"].last().unwrap().model, id);
+        assert_eq!(cfg.levels["standard"], before.levels["standard"]);
+        assert_eq!(cfg.levels["frontier"], before.levels["frontier"]);
+        assert_eq!(cfg.advisor, before.advisor);
+        assert_eq!(cfg.cells, before.cells);
+        save(&add);
+        assert_eq!(f.text(), added);
+        undo(&f.path).unwrap();
+        assert_eq!(f.text(), text);
+
+        save(&add);
+        save(&change);
+        let changed = f.cfg();
+        assert_eq!(changed.local_app(), Some(LocalApp::LmStudio));
+        assert_eq!(changed.models[id].cli_model_id, "lab/other");
+        assert_eq!(changed.models.len(), cfg.models.len());
+        assert_eq!(changed.levels, cfg.levels);
+        undo(&f.path).unwrap();
+        assert_eq!(f.text(), added);
+        save(&remove);
+        let removed = f.cfg();
+        assert_eq!(removed.providers, before.providers);
+        assert_eq!(removed.models, before.models);
+        assert_eq!(removed.levels, before.levels);
+        undo(&f.path).unwrap();
+        assert_eq!(f.text(), added);
+    }
+}
+
+#[test]
+fn local_provider_needs_a_server_and_a_safe_model_id() {
+    let f = fixture(DEFAULT_YAML);
+    for edit in [
+        r#"{"op":"add_provider","provider":"opencode"}"#,
+        r#"{"op":"add_provider","provider":"opencode","model":"test"}"#,
+        r#"{"op":"add_provider","provider":"opencode","server":"ollama"}"#,
+        r#"{"op":"add_provider","provider":"opencode","server":"https://example.com","model":"test"}"#,
+        r#"{"op":"add_provider","provider":"opencode","server":"lmstudio","model":"{file:bad}"}"#,
+        r#"{"op":"add_provider","provider":"opencode","server":"ollama","model":"test:cloud"}"#,
+        r#"{"op":"add_provider","provider":"grok","server":"ollama","model":"test"}"#,
+        r#"{"op":"remove_provider","provider":"codex"}"#,
+    ] {
+        assert!(f.edit(edit).is_err(), "{edit}");
+        assert_eq!(f.text(), DEFAULT_YAML);
+        assert!(!can_undo(&f.path));
+    }
+}
+
+#[test]
+fn local_provider_chat_reports_the_server_and_keeps_pins_when_switching() {
+    use crate::server::settings;
+    use serde_json::json;
+    let f = fixture(DEFAULT_YAML);
+    let path = &f.path;
+    let change = |edit| settings::change(path, json!({"edit":edit}).as_object().cloned()).unwrap();
+    let add = change(
+        json!({"op":"add_provider","provider":"opencode","server":"ollama","model":"lab/toy:7b"}),
+    );
+    assert!(add.applied && add.can_undo);
+    assert!(add.message.contains("Ollama") && add.message.contains("lab/toy:7b"));
+    assert!(add.message.contains("no quota") && !add.message.contains('%'));
+    let cfg = f.cfg();
+    let id = local_entry(&cfg, "opencode").unwrap().unwrap();
+    change(
+        json!({"op":"set_pins", "kind":"triage", "difficulty":"default","models":[{"model":id,"effort":"auto"}]}),
+    );
+    let before = f.cfg();
+    let switched = change(
+        json!({"op":"add_provider","provider":"opencode","server":"lmstudio","model":"lab/other"}),
+    );
+    assert!(switched.message.contains("LM Studio") && switched.message.contains("lab/other"));
+    assert_eq!(f.cfg().cells, before.cells);
+    let removed = change(json!({"op":"remove_provider","provider":"opencode"}));
+    assert!(removed.applied && removed.can_undo);
+    assert_eq!(f.cfg().cells, cfg.cells);
+    settings::undo(path).unwrap();
+    let restored = f.cfg();
+    assert_eq!(restored.local_app(), Some(LocalApp::LmStudio));
+    assert_eq!(restored.cells, before.cells);
+}

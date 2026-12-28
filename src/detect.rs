@@ -103,7 +103,10 @@ fn state_of(
         return State::NotSupported;
     }
     let found = version(path).and_then(|text| parse_version(&text));
-    // A version that cannot be read is neither too old nor too new.
+    // A local worker relies on the permissions of a known version range.
+    if provider.rank == Rank::Local && found.is_none() {
+        return State::NotSupported;
+    }
     let before = |limit: Option<&str>| {
         let limit = parse_version(limit?)?;
         Some(older(found.as_ref()?, &limit))
@@ -310,7 +313,7 @@ mod tests {
             ("1.40.0", State::Ready),
             ("2.0.0-beta.1", State::NotSupported),
             ("3.1.0", State::NotSupported),
-            ("no number here", State::Ready),
+            ("no number here", State::NotSupported),
         ] {
             let found = tools_in(
                 PROVIDERS,

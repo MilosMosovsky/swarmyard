@@ -223,6 +223,8 @@ mod tests {
             &file,
             &ConfigEdit::AddProvider {
                 provider: "grok".into(),
+                server: None,
+                model: None,
             },
         )
         .unwrap();

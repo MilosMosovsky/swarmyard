@@ -236,7 +236,15 @@ descriptions: {triage: "Summarize edits"}
         let file = dir.path().join("config.yaml");
         std::fs::write(&file, yaml).unwrap();
         let provider = provider.to_string();
-        apply(&file, &ConfigEdit::AddProvider { provider }).unwrap();
+        apply(
+            &file,
+            &ConfigEdit::AddProvider {
+                provider,
+                server: None,
+                model: None,
+            },
+        )
+        .unwrap();
         Config::load(&file).unwrap()
     }
 }

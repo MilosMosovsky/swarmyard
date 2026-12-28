@@ -461,7 +461,7 @@ function priorityPicker(choices) {
   const trigger = button('priority-provider', 'usage-priority', 'Priority', () => {
     usageDialog('Provider priority', 'priority', (dialog, close) => {
       const ids = choices.map(p => p.provider);
-      const hasLocal = ids.some(id => providerFact(id)?.rank === 'local');
+      const hasLocal = ids.some(isLocal);
       dialog.append(el('p', '', hasLocal
         ? 'Send work to this provider first. Local models only take light, read-only work.'
         : 'Send new work to this provider first until it reaches your reserve.'));
@@ -848,8 +848,8 @@ function renderPace() {
     return renderActivity(usage);
   }
   const pending = p => p.state === 'unknown' && p.reason === 'no reading yet';
-  const local = (status?.providers || []).filter(p => providerFact(p.provider)?.rank === 'local');
-  const metered = (status?.providers || []).filter(p => providerFact(p.provider)?.rank !== 'local'
+  const local = (status?.providers || []).filter(p => isLocal(p.provider));
+  const metered = (status?.providers || []).filter(p => !isLocal(p.provider)
     && (p.state !== 'unavailable' || p.provider === status.prioritized));
   const plans = metered.filter(p => !pending(p)).map(usagePlan);
   const routable = plans.filter(plan => !plan.provider.monitor_only);
@@ -1037,8 +1037,11 @@ function order(config, picks, joiner = ', then ') {
 
 // What the prioritized models of a list do, or ''.
 function prioritized(config, picks) {
-  const names = picks.filter(p => p.prioritize && canWork(config, p))
-    .map(p => findModel(config, p.model).name || p.model);
+  const preferred = picks.filter(p => p.prioritize && canWork(config, p));
+  const names = preferred.map(p => findModel(config, p.model).name || p.model);
+  if (preferred.some(p => isLocal(findModel(config, p.model).provider))) {
+    return list(names) + (names.length === 1 ? ' goes' : ' go') + ' first for small, read-only jobs.';
+  }
   if (!names.length) return '';
   return names.length === 1 ? names[0] + ' goes first, even when it’s used too fast, until its quota is used up.'
     : list(names) + ' go first and share the work, even when used too fast, until their quota is used up.';
@@ -1059,6 +1062,9 @@ function levelRule(config, tier) {
 function listRule(config, picks) {
   const active = picks.filter(p => canWork(config, p));
   if (!active.length) return 'No model in this list can work now. Turn on a provider or add another model.';
+  if (active.length === 1 && isLocal(findModel(config, active[0].model).provider)) {
+    return 'Only small, read-only jobs can use this model.';
+  }
   if (active.length === 1) return 'Only ' + entryName(config, active[0]) + ' does this, even when it’s used too fast.';
   const first = prioritized(config, active);
   if (first) return first + ' Then the others are tried in order.';
@@ -1610,14 +1616,24 @@ function renderProviders(config) {
   const installed = config.providers.filter(p => isHere(config, p.name));
   const others = otherTools(installed);
   if (!installed.length && !others.length) return content.append(el('p', 'empty', 'No providers installed.'));
-  const metered = installed.some(p => providerFact(p.name)?.rank !== 'local');
+  const metered = installed.some(p => !isLocal(p.name));
   if (metered) content.append(configHeading('Weekly reserves', 'Keep part of each plan for your own sessions.'));
+  const local = [];
   for (const p of installed) {
     const name = label(p.name);
     const enabled = toggle('enable-' + p.name, name, p.enabled, () =>
       save([{ op: 'set_provider_enabled', provider: p.name, enabled: !p.enabled }]));
-    if (providerFact(p.name)?.rank === 'local') {
-      content.append(group('row cfg-provider', providerTitle(p.name), enabled, el('div', 'cfg-detail', 'No quota')));
+    if (isLocal(p.name)) {
+      const tool = snapshot.tools?.find(t => t.name === p.name);
+      const model = config.models.find(m => m.provider === p.name);
+      const row = group('row cfg-provider', providerTitle(p.name, tool), enabled, el('div', 'cfg-detail', 'No quota'));
+      const section = group('cfg-section', row);
+      if (model) {
+        const choice = { server: p.server, model: model.cli_model_id };
+        section.append(modelAction('local-' + p.name, localModelName(p.name, choice), () => openModel(model, true)));
+      }
+      section.append(hint(localUse));
+      local.push(section);
       continue;
     }
     const field = el('input');
@@ -1645,6 +1661,7 @@ function renderProviders(config) {
   }
   if (metered) content.append(el('p', 'cfg-note', 'Reserve up to 90% per provider.' + (config.pace_slack > 0
     ? ' Swarmyard can go ' + config.pace_slack + '% over pace before switching providers.' : '')));
+  content.append(...local);
   if (others.length) {
     const tools = group('cfg-section', el('h3', '', installed.length ? 'Also found' : 'Found on this Mac'));
     for (const tool of others) {

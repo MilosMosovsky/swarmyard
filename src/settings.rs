@@ -79,6 +79,9 @@ fn format_model_summary(m: &ModelConfig) -> String {
         format!("quotas {}", m.quotas.join("+"))
     };
     let use_text = match m.model_use {
+        ModelUse::Tasks if crate::providers::is_local(&m.provider) => {
+            "for small, read-only jobs after other providers"
+        }
         ModelUse::Tasks => "for tasks",
         ModelUse::OnRequest => "on request only",
     };
@@ -344,8 +347,13 @@ pub const CHANGES: &[ChangeKind] = &[
     },
     ChangeKind {
         op: "add_provider",
-        does: "Add a supported backup provider and its models. When the main providers are ahead of pace or unavailable, the backup can take work. For Grok, xAI receives prompts and project files for those tasks.",
+        does: "Add a supported backup provider and its models. When the main providers are ahead of pace or unavailable, the backup can take work. For Grok, xAI receives prompts and project files for those tasks. To add or change OpenCode, supply provider opencode, server (ollama or lmstudio) and model (the exact local ID). It runs on this computer and takes only small, read-only jobs after the other providers.",
         example: r#"{"op":"add_provider","provider":"grok"}"#,
+    },
+    ChangeKind {
+        op: "remove_provider",
+        does: "Remove OpenCode, its local model and its assignments.",
+        example: r#"{"op":"remove_provider","provider":"opencode"}"#,
     },
     ChangeKind {
         op: "edit_model",

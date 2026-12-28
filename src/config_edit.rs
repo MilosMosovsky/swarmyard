@@ -17,6 +17,7 @@ use crate::config::{
 };
 use crate::model_updates::ModelUpdate;
 use crate::providers;
+use crate::runner::opencode::{LocalApp, refuse_model};
 use crate::store::Store;
 use jiff::{SignedDuration, Timestamp};
 use schemars::JsonSchema;
@@ -81,6 +82,13 @@ pub enum ConfigEdit {
     /// Adds a supported provider beside the main ones, with the models and level
     /// entries that come with this version. One that is there but off goes on again.
     AddProvider {
+        provider: String,
+        /// OpenCode requires both the server (ollama or lmstudio) and its model ID.
+        server: Option<String>,
+        model: Option<String>,
+    },
+    /// Remove a local provider and its selected model together.
+    RemoveProvider {
         provider: String,
     },
     /// The model's ID never changes; only fields present are changed.
@@ -333,7 +341,39 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
             model_use.as_deref(),
             levels,
         ),
-        ConfigEdit::AddProvider { provider } => plan_add_provider(cfg, provider),
+        ConfigEdit::AddProvider {
+            provider,
+            server,
+            model,
+        } => {
+            if providers::is_local(provider) {
+                plan_local(cfg, raw, provider, server.as_deref(), model.as_deref())
+            } else if server.is_some() || model.is_some() {
+                Err("Only OpenCode takes a local server and model.".into())
+            } else {
+                plan_add_provider(cfg, provider)
+            }
+        }
+        ConfigEdit::RemoveProvider { provider } => {
+            if !providers::is_local(provider) {
+                return Err(
+                    "Only local providers can be removed. You can switch other providers off."
+                        .into(),
+                );
+            }
+            if !cfg.providers.contains_key(provider) {
+                return Err(no_provider(cfg, provider));
+            }
+            let mut plans = match local_entry(cfg, provider)? {
+                Some(id) => plan_remove_model(cfg, raw, id)?,
+                None => Vec::new(),
+            };
+            plans.push(Plan {
+                path: vec!["providers".into(), provider.into()],
+                leaf: Leaf::Remove,
+            });
+            Ok(plans)
+        }
         ConfigEdit::EditModel {
             model,
             name,
@@ -1487,6 +1527,90 @@ fn plan_remove_model(cfg: &Config, raw: &Value, model_id: &str) -> R<Vec<Plan>> 
         path: vec!["models".to_string(), model_id.to_string()],
         leaf: Leaf::Remove,
     });
+    Ok(plans)
+}
+
+/// Hand-written settings can have more than one model on a server. Changing
+/// the server or removing the provider in that case would affect them all.
+fn local_entry<'a>(cfg: &'a Config, provider: &str) -> R<Option<&'a str>> {
+    let mut ids = cfg
+        .models
+        .iter()
+        .filter(|(_, m)| m.provider == provider)
+        .map(|(id, _)| id.as_str());
+    let first = ids.next();
+    if ids.next().is_some() {
+        return Err("OpenCode has several models. Edit those models individually.".into());
+    }
+    Ok(first)
+}
+
+/// Keep the same key across server and model changes so pins and user
+/// preferences still point to the selected model. Never save the template ID.
+fn plan_local(
+    cfg: &Config,
+    raw: &Value,
+    provider: &str,
+    server: Option<&str>,
+    model: Option<&str>,
+) -> R<Vec<Plan>> {
+    let Some(app) = server.and_then(LocalApp::from_token) else {
+        return Err(format!(
+            "Choose a local server ({}) and its model.",
+            LocalApp::ALL.map(LocalApp::token).join(" or ")
+        ));
+    };
+    let model = model.ok_or("Choose a local model.")?;
+    if let Some(why) = refuse_model(model) {
+        return Err(why.to_string());
+    }
+    check_cli_model_id(provider, model, false)?;
+    let mut plans = Vec::new();
+    if cfg.local_app() != Some(app) {
+        plans.push(Plan {
+            path: vec!["providers".into(), provider.into(), "server".into()],
+            leaf: Leaf::Scalar(app.token().into()),
+        });
+    }
+    if cfg.providers.contains_key(provider) && !cfg.enabled(provider) {
+        plans.push(flag(&["providers", provider, "enabled"], true));
+    }
+    if let Some(id) = local_entry(cfg, provider)? {
+        if cfg.models[id].cli_model_id != model {
+            for field in ["name", "cli_model_id"] {
+                plans.push(Plan {
+                    path: vec!["models".into(), id.into(), field.into()],
+                    leaf: Leaf::Scalar(scalar(model)),
+                });
+            }
+        }
+        return Ok(plans);
+    }
+    let more = more_providers();
+    let id = local_entry(more, provider)?.ok_or("No local model template.")?;
+    if cfg.models.contains_key(id) {
+        return Err(format!("There is already a model called {id:?}."));
+    }
+    plans.extend(migrate_legacy_levels(cfg, raw));
+    plans.push(Plan {
+        path: vec!["models".into(), id.into()],
+        leaf: Leaf::FlowYaml(flow_model_map(
+            model,
+            provider,
+            model,
+            &[],
+            &[],
+            ModelUse::Tasks,
+        )),
+    });
+    let light = TIERS[0];
+    let mut entries = cfg.levels[light].clone();
+    entries.extend(more.levels[light].iter().filter(|e| e.model == id).cloned());
+    upsert_plan(
+        &mut plans,
+        vec!["levels".into(), light.into()],
+        Leaf::Entries(entries),
+    );
     Ok(plans)
 }
 
@@ -3232,7 +3356,9 @@ fn verify(old_text: &str, new_text: &str, plan: &Plan) -> R<()> {
 fn edit_text(text: &str, edit: &ConfigEdit) -> R<Option<String>> {
     match edit {
         ConfigEdit::AdoptModel { update } => adopt_text(text, model_update(update)?, edit),
-        ConfigEdit::AddProvider { provider } => add_provider_text(text, provider, edit),
+        ConfigEdit::AddProvider { provider, .. } if !providers::is_local(provider) => {
+            add_provider_text(text, provider, edit)
+        }
         _ => planned_text(text, edit),
     }
 }

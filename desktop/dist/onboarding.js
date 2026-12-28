@@ -39,6 +39,7 @@ let check = { status: 'waiting', edits: [] };
 // The checker can reorder its results, or fail between two successful checks.
 const skipped = new Set();
 const providerChoices = new Map();
+let pickedLocal;
 const editKey = edit => JSON.stringify([edit.file, edit.old, edit.new]);
 const selectedEdits = () => check.edits.flatMap((edit, i) => skipped.has(editKey(edit)) ? [] : [i]);
 const opened = new Set(); // the rows that are unfolded
@@ -74,14 +75,26 @@ function planOf(provider) {
 
 // --- What was found and chosen
 
+function setupModel(tool) {
+  return localSelection(tool, pickedLocal === undefined ? tool.current : pickedLocal);
+}
+
 function choices() {
-  return Object.fromEntries((snapshot?.tools || []).filter(t => t.checked != null)
-    .map(t => [t.name, providerChoices.get(t.name) ?? t.checked]));
+  const selected = {};
+  for (const tool of snapshot?.tools || []) {
+    if (tool.checked == null) continue;
+    const on = providerChoices.get(tool.name) ?? tool.checked;
+    if (on && isLocal(tool.name)) {
+      const choice = setupModel(tool);
+      if (choice) selected[tool.name] = choice;
+    } else selected[tool.name] = on;
+  }
+  return selected;
 }
 
 function selectedPlans() {
   const on = choices();
-  return snapshot.providers.filter(p => on[p.name]);
+  return snapshot.providers.filter(p => on[p.name] && !isLocal(p.name));
 }
 
 function agents() {
@@ -199,15 +212,34 @@ function providerRow(tool) {
   const plan = snapshot.providers.find(p => p.name === name);
   const row = el(checked == null ? 'div' : 'label', 'row');
   const title = group('grow', el('strong', '', toolName(name)));
-  const details = [fact.company];
+  const local = isLocal(name);
+  const details = local ? [] : [fact.company];
+  if (tool.local_models?.length > 1) details.push(count(tool.local_models.length, 'model', 'models') + ' available');
   if (plan?.plan) details.push(planOf(plan));
-  title.append(el('span', 'small', details.join(', ')));
+  if (details.length) title.append(el('span', 'small', details.join(', ')));
   row.append(providerLogo(name), title, el('span', 'value', toolState(tool)));
   if (checked != null) {
-    const tick = input('checkbox', 'provider-' + name, providerChoices.get(name) ?? checked,
-      on => providerChoices.set(name, on));
+    const tick = input('checkbox', 'provider-' + name, providerChoices.get(name) ?? checked, on => {
+      providerChoices.set(name, on);
+      if (local) render();
+    });
     tick.setAttribute('aria-label', 'Use ' + toolName(name));
     row.append(tick);
+    if (local) {
+      const box = group('', row, el('p', 'hint', localUse));
+      const choice = setupModel(tool);
+      if (tool.local_models.length === 1 && choice) {
+        title.append(el('span', 'small', localModelName(name, choice)));
+      } else {
+        const menu = localModelMenu(name, tool.local_models, choice, model => {
+          pickedLocal = model || null;
+        });
+        menu.disabled = !tick.checked;
+        menu.options[0].text = 'Choose a model or skip for now';
+        box.append(menu);
+      }
+      return box;
+    }
   }
   return row;
 }
@@ -223,13 +255,16 @@ function providerSections() {
   }
   if (others.length) {
     const extra = section('Also found', group('plans', ...others.map(providerRow)));
-    if (others.some(t => t.checked != null && t.state === 'ready')) {
+    if (others.some(t => !isLocal(t.name) && t.checked != null && t.state === 'ready')) {
       extra.append(el('p', 'hint', 'Backups take work when no main provider at that level can stay on pace.'));
     }
     sections.push(extra);
   }
-  if (tools.some(t => t.checked != null)) {
-    sections.at(-1).append(el('p', 'hint', 'When you finish setup, the companies behind the checked providers will receive prompts and project files for their tasks.'));
+  if (tools.some(t => t.checked != null && !isLocal(t.name))) {
+    const message = tools.some(t => isLocal(t.name) && t.checked != null)
+      ? 'Only the checked cloud providers receive prompts and project files for their tasks.'
+      : 'When you finish setup, the companies behind the checked providers will receive prompts and project files for their tasks.';
+    sections.at(-1).append(el('p', 'hint', message));
   }
   sections.at(-1).append(button('look-again', 'link', 'Look again', load));
   return sections;
@@ -340,7 +375,17 @@ function ownModels(kind) {
 }
 
 function levelNames(tier) {
-  return automaticModels(snapshot.levels?.[tier] || []).map(model => model.name);
+  const models = automaticModels(snapshot.levels?.[tier] || []);
+  const names = models.filter(m => !isLocal(m.provider)).map(m => m.name);
+  if (tier === 'light') {
+    const selected = choices();
+    for (const tool of snapshot.tools) {
+      const choice = selected[tool.name];
+      if (!isLocal(tool.name) || !choice) continue;
+      if (!tool.current || models.some(m => m.provider === tool.name)) names.push(choice.model + ' (read-only)');
+    }
+  }
+  return names;
 }
 
 function nextModels(models) {
@@ -386,7 +431,9 @@ function profilePage() {
   return [
     hero('Choose a starting mode', suggestedReason()),
     section('Workload', cards),
-    group('check', who, el('p', 'hint', 'The weekly limit applies to each provider for a single swarm. Adjust the limits on the next screen.')),
+    group('check', who, el('p', 'hint', Object.entries(choices()).some(([name, choice]) => isLocal(name) && choice)
+      ? 'Weekly limits apply only to providers with a quota. You can adjust them on the next screen.'
+      : 'The weekly limit applies to each provider for a single swarm. Adjust the limits on the next screen.')),
   ];
 }
 
@@ -513,7 +560,8 @@ function setupPage() {
     }));
   }
   const there = agents();
-  const selected = Object.entries(choices()).filter(([, on]) => on).map(([name]) => toolName(name));
+  const selected = Object.entries(choices()).filter(([, on]) => on).map(([name, choice]) =>
+    isLocal(name) ? toolName(name) + ' (' + localModelName(name, choice) + ')' : toolName(name));
   const jobs = button('jobs', 'row press', '', () => openDetail('jobs'));
   jobs.append(el('strong', 'grow', 'Task assignments'),
     el('span', 'value', count(Object.keys(profile().kinds).length, 'task', 'tasks')), icon('next'));
@@ -757,6 +805,7 @@ function reopened() {
     opened.clear();
     skipped.clear();
     providerChoices.clear();
+    pickedLocal = undefined;
     if (check.status !== 'working') check = { status: 'waiting', edits: [] };
   }
   leaveProblem();

@@ -143,9 +143,13 @@ fn shown(app: &AppHandle, id: &str) -> Result<Card, String> {
 }
 
 /// One undo in the app takes the change back.
-pub fn accept(app: &AppHandle, id: &str) -> Result<(), String> {
+pub fn accept(
+    app: &AppHandle,
+    id: &str,
+    selected: Option<provider_offer::Selection>,
+) -> Result<(), String> {
     match shown(app, id)? {
-        Card::Provider(o) => provider_offer::apply(&[(o.provider.to_string(), true)].into())?,
+        Card::Provider(o) => o.accept(selected)?,
         Card::Model(_) => {
             let update = id.to_string();
             config_edit::apply(&config::default_path(), &ConfigEdit::AdoptModel { update })?;
