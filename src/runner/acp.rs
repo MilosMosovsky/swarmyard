@@ -1,8 +1,10 @@
-//! One Grok turn over ACP. The worker's Watch owns the session and its clock.
-//! Only the writes run on another thread, so a full pipe cannot stop the clock.
+//! One turn of Grok or OpenCode over ACP. The worker's Watch owns the session and
+//! its clock. Only the writes run on another thread, so a full pipe cannot stop
+//! the clock.
 
 use super::RunnerError;
-use super::worker::{Access, CliWorkers, LONGEST_EVENT, MAILBOX, WorkerSpec, check_command};
+use super::opencode;
+use super::worker::{Access, Cli, CliWorkers, LONGEST_EVENT, MAILBOX, WorkerSpec, check_command};
 use crate::provider::grok::{AUTH_INFO, check_worker_account, initialize_params};
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Write};
@@ -13,10 +15,10 @@ use std::thread;
 use std::time::Duration;
 
 // Grok silently skips the server when it is called "swarmyard".
-const SERVER: &str = "swarmyard_worker";
+pub(super) const SERVER: &str = "swarmyard_worker";
 // Grok ends its turn when a tool call is refused. This often it may go on without it.
 const LONGEST_REFUSALS: u64 = 8;
-pub(super) const MALFORMED: &str = "Grok: unreadable ACP message";
+const MALFORMED: &str = "unreadable ACP message";
 
 pub(super) fn args(access: Access, refused: Vec<String>) -> Vec<String> {
     let sandbox = match access {
@@ -107,10 +109,44 @@ fn check_directory(dir: &Path, home: &Path, grok: &Path) -> Result<(), RunnerErr
     Ok(())
 }
 
-// The requests go out one at a time. Their numbers are also their JSON-RPC ids.
+/// What the agents do not have in common.
+enum Agent {
+    Grok {
+        effort: String,
+        permissions: Permissions,
+    },
+    /// Its settings already allow all it may use, so every request is refused.
+    OpenCode,
+}
+
+impl Agent {
+    fn cli(&self) -> Cli {
+        match self {
+            Self::Grok { .. } => Cli::Grok,
+            Self::OpenCode => Cli::OpenCode,
+        }
+    }
+
+    /// The name under which the agent shows a mailbox tool to its model.
+    fn tool(&self, tool: &str) -> String {
+        match self {
+            Self::Grok { .. } => format!("{SERVER}__{tool}"),
+            Self::OpenCode => opencode::tool(tool),
+        }
+    }
+
+    fn allows(&self, call: &Value) -> bool {
+        match self {
+            Self::Grok { permissions, .. } => permissions.allows(call),
+            Self::OpenCode => false,
+        }
+    }
+}
+
+// The requests go out one at a time.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Request {
-    Initialize = 1,
+    Initialize,
     Account,
     New,
     Effort,
@@ -120,14 +156,15 @@ enum Request {
 }
 
 pub(super) struct Session {
+    agent: Agent,
     writer: Option<SyncSender<Value>>,
     pending: Request,
+    /// The JSON-RPC id of `pending`.
+    last_id: u64,
     open: Value,
     id: String,
-    effort: String,
     model: String,
     prompt: String,
-    permissions: Permissions,
     /// How often the turn went on after a refusal.
     resumed: u64,
     refused: bool,
@@ -137,21 +174,56 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn new(
+    pub(super) fn grok(
         workers: &CliWorkers,
         spec: &WorkerSpec,
         input: &[u8],
     ) -> Result<Self, RunnerError> {
+        let agent = Agent::Grok {
+            effort: spec.effort.clone(),
+            permissions: Permissions {
+                dir: spec.dir.canonicalize()?,
+                access: spec.access,
+                checks: spec.checks.clone(),
+            },
+        };
+        Self::new(agent, workers, spec, input, &allowed_commands(&spec.checks))
+    }
+
+    pub(super) fn opencode(
+        workers: &CliWorkers,
+        spec: &WorkerSpec,
+        input: &[u8],
+    ) -> Result<Self, RunnerError> {
+        let mut session = Self::new(Agent::OpenCode, workers, spec, input, opencode::RULES)?;
+        // The advisor's CLI is signed in there, not in the worker's empty home.
+        if let (Some(home), Some(env)) = (
+            super::lockdown::home_dir()?.to_str(),
+            session.open["mcpServers"][0]["env"].as_array_mut(),
+        ) {
+            env.push(json!({"name": "HOME", "value": home}));
+        }
+        Ok(session)
+    }
+
+    fn new(
+        agent: Agent,
+        workers: &CliWorkers,
+        spec: &WorkerSpec,
+        input: &[u8],
+        rules: &str,
+    ) -> Result<Self, RunnerError> {
+        let product = agent.cli().product();
         let dir = spec.dir.canonicalize()?;
         if !dir.starts_with(spec.top.canonicalize()?) {
-            return Err(RunnerError::Invalid(
-                "Grok: the folder is outside the worktree".into(),
-            ));
+            return Err(RunnerError::Invalid(format!(
+                "{product}: the folder is outside the worktree"
+            )));
         }
         let path = |p: &Path| {
             p.to_str()
                 .map(String::from)
-                .ok_or_else(|| RunnerError::Invalid("Grok: ACP needs UTF-8 paths".into()))
+                .ok_or_else(|| RunnerError::Invalid(format!("{product}: ACP needs UTF-8 paths")))
         };
         let server = json!({
             "name": SERVER,
@@ -164,26 +236,21 @@ impl Session {
             ]
         });
         // A dispatched prompt may include a join header or name another CLI's tools.
-        let tools = MAILBOX.map(|tool| format!("{SERVER}__{tool}")).join(", ");
+        let tools = MAILBOX.map(|tool| agent.tool(tool)).join(", ");
         let mut prompt = String::from_utf8_lossy(input).replace(&spec.token, "self");
         prompt.push_str(&format!(
-            "\nIn Grok the Swarmyard mailbox tools are {tools}. Use these names wherever \
-             the task or instructions mention the mailbox. Give them `self` as the token.\n{}\n",
-            allowed_commands(&spec.checks)
+            "\nIn {product} the Swarmyard mailbox tools are {tools}. Use these names wherever \
+             the task or instructions mention the mailbox. Give them `self` as the token.\n{rules}\n"
         ));
         Ok(Self {
+            agent,
             writer: None,
             pending: Request::Initialize,
+            last_id: 1,
             open: json!({"cwd": path(&dir)?, "mcpServers": [server]}),
             id: String::new(),
-            effort: spec.effort.clone(),
             model: spec.cli_model_id.clone(),
             prompt,
-            permissions: Permissions {
-                dir,
-                access: spec.access,
-                checks: spec.checks.clone(),
-            },
             resumed: 0,
             refused: false,
             remaining: LONGEST_EVENT,
@@ -192,12 +259,24 @@ impl Session {
         })
     }
 
+    pub(super) fn cli(&self) -> Cli {
+        self.agent.cli()
+    }
+
+    fn says(&self, why: &str) -> String {
+        format!("{}: {why}", self.cli().product())
+    }
+
+    pub(super) fn malformed(&self) -> String {
+        self.says(MALFORMED)
+    }
+
     pub(super) fn start(&mut self, mut stdin: ChildStdin) {
         let (tx, rx) = mpsc::sync_channel(16);
         self.writer = Some(tx);
         let init = json!({
             "jsonrpc": "2.0",
-            "id": Request::Initialize as u64,
+            "id": self.last_id,
             "method": "initialize",
             "params": initialize_params()
         });
@@ -215,7 +294,28 @@ impl Session {
             .as_ref()
             .expect("started before reading")
             .try_send(message)
-            .map_err(|_| "Grok: stopped accepting messages".into())
+            .map_err(|_| self.says("stopped accepting messages"))
+    }
+
+    fn request(&mut self, next: Request, method: &str, params: Value) -> Result<(), String> {
+        self.pending = next;
+        self.last_id += 1;
+        self.send(json!({"jsonrpc":"2.0","id":self.last_id,"method":method,"params":params}))
+    }
+
+    fn prompt(&mut self, text: &str) -> Result<(), String> {
+        let params = json!({"sessionId":self.id,"prompt":[{"type":"text","text":text}]});
+        self.request(Request::Prompt, "session/prompt", params)
+    }
+
+    fn set_option(&mut self, next: Request, option: &str, value: &str) -> Result<(), String> {
+        let params = json!({"sessionId":self.id,"configId":option,"value":value});
+        self.request(next, "session/set_config_option", params)
+    }
+
+    fn open(&mut self) -> Result<(), String> {
+        let params = self.open.take();
+        self.request(Request::New, "session/new", params)
     }
 
     pub(super) fn cancel(&mut self) {
@@ -240,22 +340,22 @@ impl Session {
         self.remaining = self
             .remaining
             .checked_sub(bytes)
-            .ok_or("Grok: its output is too long")?;
+            .ok_or_else(|| self.says("its output is too long"))?;
         Ok(())
     }
 
     pub(super) fn event(&mut self, message: Value) -> Result<(), String> {
         if message["jsonrpc"] != "2.0" {
-            return Err(MALFORMED.into());
+            return Err(self.malformed());
         }
         // The agent's requests have their own id space, independent of ours.
         if let Some(method) = message.get("method") {
             let params = &message["params"];
-            let method = method.as_str().ok_or(MALFORMED)?;
+            let method = method.as_str().ok_or_else(|| self.malformed())?;
             if let Some(id) = message.get("id") {
                 let reply = if method == "session/request_permission" {
                     let ours = self.pending == Request::Prompt && params["sessionId"] == self.id;
-                    let allowed = ours && self.permissions.allows(&params["toolCall"]);
+                    let allowed = ours && self.agent.allows(&params["toolCall"]);
                     self.refused |= ours && !allowed;
                     let decision = outcome(params, allowed);
                     json!({"jsonrpc":"2.0", "id":id, "result":{"outcome":decision}})
@@ -266,66 +366,74 @@ impl Session {
             }
             if method == "session/update"
                 && self.pending == Request::Prompt
-                && params["sessionId"].as_str().ok_or(MALFORMED)? == self.id
+                && (params["sessionId"].as_str()).ok_or_else(|| self.malformed())? == self.id
             {
-                self.update(&params["update"])?;
+                return self
+                    .update(&params["update"])
+                    .ok_or_else(|| self.malformed());
             }
             return Ok(());
         }
         if let Some(error) = message.get("error") {
-            let code = error["code"].as_i64().ok_or(MALFORMED)?;
-            let why = error["message"].as_str().ok_or(MALFORMED)?;
+            let code = error["code"].as_i64().ok_or_else(|| self.malformed())?;
+            let why = (error["message"].as_str()).ok_or_else(|| self.malformed())?;
             let detail = error["data"]
                 .as_str()
                 .or_else(|| error["data"]["message"].as_str());
             return Err(match detail {
-                Some(detail) => format!("Grok: {why} ({code}) {detail}"),
-                None => format!("Grok: {why} ({code})"),
+                Some(detail) => self.says(&format!("{why} ({code}) {detail}")),
+                None => self.says(&format!("{why} ({code})")),
             });
         }
-        if message["id"] != self.pending as u64 + self.resumed || !message["result"].is_object() {
-            return Err(MALFORMED.into());
+        if message["id"] != self.last_id || !message["result"].is_object() {
+            return Err(self.malformed());
         }
         let result = &message["result"];
-        let (next, method, params) = match self.pending {
+        match self.pending {
             Request::Initialize => {
                 if result["protocolVersion"] != 1 {
-                    return Err("Grok: expected ACP protocol version 1".into());
+                    return Err(self.says("expected ACP protocol version 1"));
                 }
-                (Request::Account, AUTH_INFO, json!({}))
+                match self.agent {
+                    Agent::Grok { .. } => self.request(Request::Account, AUTH_INFO, json!({})),
+                    // A model on this computer has no account.
+                    Agent::OpenCode => self.open(),
+                }
             }
             Request::Account => {
                 check_worker_account(result)?;
-                (Request::New, "session/new", self.open.take())
+                self.open()
             }
             Request::New => {
                 self.id = result["sessionId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .ok_or(MALFORMED)?
+                    .ok_or_else(|| self.malformed())?
                     .to_string();
-                (
-                    Request::Effort,
-                    "session/set_config_option",
-                    json!({"sessionId":self.id,"configId":"reasoning_effort","value":self.effort}),
-                )
+                match &self.agent {
+                    Agent::Grok { effort, .. } => {
+                        let effort = effort.clone();
+                        self.set_option(Request::Effort, "reasoning_effort", &effort)
+                    }
+                    Agent::OpenCode => {
+                        opencode::check_model(result, &self.model).map_err(|why| self.says(why))?;
+                        self.first_prompt()
+                    }
+                }
             }
-            Request::Effort => (
-                Request::Model,
-                "session/set_config_option",
-                json!({"sessionId":self.id,"configId":"model","value":self.model}),
-            ),
-            Request::Model => (
-                Request::Prompt,
-                "session/prompt",
-                json!({"sessionId":self.id,"prompt":[{"type":"text","text":self.prompt}]}),
-            ),
+            Request::Effort => {
+                let model = self.model.clone();
+                self.set_option(Request::Model, "model", &model)
+            }
+            Request::Model => self.first_prompt(),
             Request::Prompt => {
-                let why = result["stopReason"].as_str().ok_or(MALFORMED)?;
-                if why == "cancelled" && self.refused && self.resumed < LONGEST_REFUSALS {
-                    self.refused = false;
-                    self.resumed += 1;
-                    let edits = match self.permissions.access {
+                let why = (result["stopReason"].as_str()).ok_or_else(|| self.malformed())?;
+                if why == "cancelled"
+                    && self.refused
+                    && self.resumed < LONGEST_REFUSALS
+                    && let Agent::Grok { permissions, .. } = &self.agent
+                {
+                    let edits = match permissions.access {
                         Access::Read => "",
                         Access::Edit => " You may still edit files in your folder.",
                     };
@@ -333,34 +441,34 @@ impl Session {
                         "Swarmyard refused one tool call, and Grok dropped the others you sent \
                          with it. {}{edits} Repeat the dropped calls you need, go on with the \
                          task without the refused one, and say in your answer what you could not do.",
-                        allowed_commands(&self.permissions.checks)
+                        allowed_commands(&permissions.checks)
                     );
-                    return self.send(json!({
-                        "jsonrpc": "2.0",
-                        "id": self.pending as u64 + self.resumed,
-                        "method": "session/prompt",
-                        "params": {"sessionId":self.id,"prompt":[{"type":"text","text":text}]}
-                    }));
+                    self.refused = false;
+                    self.resumed += 1;
+                    return self.prompt(&text);
                 }
                 if why != "end_turn" {
-                    return Err(format!("Grok: the turn stopped early ({why})"));
+                    return Err(self.says(&format!("the turn stopped early ({why})")));
                 }
                 self.pending = Request::Done;
-                return Ok(());
+                Ok(())
             }
-            Request::Done => return Ok(()),
-        };
-        self.pending = next;
-        self.send(json!({"jsonrpc":"2.0","id":next as u64,"method":method,"params":params}))
+            Request::Done => Ok(()),
+        }
     }
 
-    fn update(&mut self, update: &Value) -> Result<(), String> {
-        match update["sessionUpdate"].as_str().ok_or(MALFORMED)? {
+    fn first_prompt(&mut self) -> Result<(), String> {
+        let text = std::mem::take(&mut self.prompt);
+        self.prompt(&text)
+    }
+
+    /// `None` when the update is not in the form ACP has for it.
+    fn update(&mut self, update: &Value) -> Option<()> {
+        match update["sessionUpdate"].as_str()? {
             "agent_message_chunk" => {
                 let content = &update["content"];
-                if content["type"].as_str().ok_or(MALFORMED)? == "text" {
-                    self.text
-                        .push_str(content["text"].as_str().ok_or(MALFORMED)?);
+                if content["type"].as_str()? == "text" {
+                    self.text.push_str(content["text"].as_str()?);
                 }
             }
             "tool_call" => {
@@ -371,7 +479,7 @@ impl Session {
             }
             _ => {}
         }
-        Ok(())
+        Some(())
     }
 
     pub(super) fn answer(&mut self, schema: bool) -> (String, Option<Value>) {

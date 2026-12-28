@@ -103,27 +103,29 @@ pub(crate) const GROK: Provider = Provider {
     can_edit: true,
 };
 
+pub(crate) const OPENCODE: Provider = Provider {
+    name: "opencode",
+    product: "OpenCode",
+    company: "Anomaly",
+    origin: "local",
+    program: "opencode",
+    min_version: None,
+    rank: Rank::Local,
+    default_quota: None,
+    extra_quotas: &[],
+    reserve: 0.0,
+    efforts: &[],
+    wrapper: "",
+    supported: false,
+    can_edit: false,
+};
+
 pub const PROVIDERS: &[Provider] = &[
     CLAUDE,
     CODEX,
     ANTIGRAVITY,
     GROK,
-    Provider {
-        name: "opencode",
-        product: "OpenCode",
-        company: "Anomaly",
-        origin: "local",
-        program: "opencode",
-        min_version: None,
-        rank: Rank::Local,
-        default_quota: None,
-        extra_quotas: &[],
-        reserve: 0.0,
-        efforts: &[],
-        wrapper: "",
-        supported: false,
-        can_edit: false,
-    },
+    OPENCODE,
     Provider {
         name: "cursor",
         product: "Cursor",

@@ -672,6 +672,7 @@ impl<'a> Engine<'a> {
                 cli,
                 cli_model_id: model.cli_model_id.clone(),
                 effort: model.effort.clone(),
+                server: None,
                 access: if step.edits {
                     Access::Edit
                 } else {

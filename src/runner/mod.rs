@@ -8,6 +8,7 @@ pub mod args;
 pub mod codex;
 pub(crate) mod instructions;
 pub(crate) mod lockdown;
+pub mod opencode;
 mod user_mcp;
 pub mod worker;
 
@@ -418,6 +419,7 @@ impl Runner {
                     .unwrap_or_default()
                     .into(),
                 effort,
+                server: None,
                 access: if args.iter().any(|a| a == "--edits") {
                     Access::Edit
                 } else {
