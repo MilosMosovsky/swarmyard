@@ -16,6 +16,7 @@
     "allow-remove-from-clis",
     "allow-set-ultracode",
     "allow-control-swarm",
+    "allow-read-result",
     "allow-open-result",
     "allow-clear-usage",
     "allow-export-usage",

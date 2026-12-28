@@ -9,12 +9,6 @@ const taglines = {
   frontier: 'The hardest jobs',
 };
 const planNames = { claude: 'Claude', codex: 'ChatGPT', antigravity: 'Gemini' };
-const limitRows = [
-  { key: 'at_once', name: 'Agents at once', min: 1, max: 8, step: 1, text: String },
-  { key: 'agents', name: 'Agents per swarm', min: 1, max: 40, step: 1, text: String },
-  { key: 'hours', name: 'Time limit', min: 0.5, max: 6, step: 0.5, text: hoursText },
-  { key: 'weekly_share', name: 'Weekly share per provider', min: 1, max: 100, step: 5, text: n => n + '%' },
-];
 
 const main = $('main');
 const problemBox = $('#problem');
@@ -47,11 +41,6 @@ let finishing = ''; // '', 'working', 'failed', 'done'
 let problem = '';
 
 // --- Words
-
-function hoursText(hours) {
-  if (hours < 1) return Math.round(hours * 60) + ' minutes';
-  return hours === 1 ? '1 hour' : hours + ' hours';
-}
 
 function list(items, last = 'and') {
   if (items.length < 2) return items.join('');
@@ -445,24 +434,36 @@ function fromProfile(text) {
 
 function limitRow(row) {
   const value = valueOf('limits', row.key);
-  const select = el('select');
-  select.dataset.key = 'limit-' + row.key;
-  select.setAttribute('aria-label', row.name);
-  const choices = new Set([value, row.min]);
-  for (let i = row.step; i <= row.max; i += row.step) choices.add(i);
-  for (const n of [...choices].sort((a, b) => a - b)) {
-    select.append(new Option(row.text(n), n, false, n === value));
-  }
-  select.addEventListener('change', () => {
-    select.focus({ preventScroll: true });
-    setValue('limits', row.key, Number(select.value));
-    announce(row.name + ' ' + select.selectedOptions[0].text);
+  const commit = next => {
+    problem = '';
+    setValue('limits', row.key, next);
+    announce(row.name + ' ' + row.text(next));
     render();
-  });
+  };
+  let control;
+  if (row.numeric) {
+    control = agentNumber(row, value, commit, message => {
+      problem = message;
+      announce(message);
+      renderFrame();
+    });
+  } else {
+    const select = el('select');
+    select.dataset.key = 'limit-' + row.key;
+    select.setAttribute('aria-label', row.name);
+    for (const [n, label] of limitChoices(row, value)) {
+      select.append(new Option(label, n, false, n === value));
+    }
+    select.addEventListener('change', () => {
+      select.focus({ preventScroll: true });
+      commit(Number(select.value));
+    });
+    control = group('amount', select, icon('down'));
+  }
   const name = group('grow', el('strong', '', row.name));
   if (differs('limits', row.key)) name.append(fromProfile(row.text(profile().limits[row.key])));
   const line = el('label', 'row limit');
-  line.append(name, group('amount', select, icon('down')));
+  line.append(name, control);
   return line;
 }
 

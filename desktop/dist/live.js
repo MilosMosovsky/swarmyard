@@ -5,14 +5,21 @@ const farewell = 8000;
 // Long enough to come back after slipping off the edge.
 const grace = 300;
 let entries = new Map();
+let capacity = swarmLoad([]);
 let expandedUntil = 0;
 // Explicitly minimized cards stay compact across updates until clicked or idle.
 let minimized = false;
 // A dock never expands because an agent started or changed state.
 let dock = false;
 let hoverEnabled = false;
+let cardPreferences;
 let pinned = false;
 let peek = false;
+let tuckedQuestion;
+const currentQuestion = () => setup ? 'setup:' + setup.key : notices.length ? 'notice:' + notices[0].id
+  : offer ? 'offer:' + offer.id : null;
+const questionVisible = () => !!currentQuestion() && tuckedQuestion !== currentQuestion();
+function hideQuestion() { tuckedQuestion = currentQuestion(); }
 let tuckTimer;
 let pointerEpoch = 0;
 
@@ -23,20 +30,23 @@ function resetDock() {
   pinned = false;
   peek = false;
   hovering = false;
+  resetDockList();
 }
 
 function setCard(card) {
   const edge = card?.card_style;
+  const preferences = JSON.stringify([card?.live_card, edge, card?.dock_hover]);
+  if (preferences === cardPreferences) return false;
+  cardPreferences = preferences;
   const side = edge === 'dock_left' ? 'left' : edge === 'dock_right' ? 'right' : '';
-  const hover = !!card?.dock_hover;
-  if (side === (document.body.dataset.dock || '') && hover === hoverEnabled) return;
   resetDock();
   minimized = false;
   expandedUntil = 0;
   dock = !!side;
-  hoverEnabled = hover;
+  hoverEnabled = !!card?.dock_hover;
   if (dock) document.body.dataset.dock = side;
   else delete document.body.dataset.dock;
+  return true;
 }
 let hovering = false;
 let confirmingOff = false;
@@ -71,7 +81,7 @@ async function invoke(command, args) {
 function accept(data) {
   received = true;
   applyTheme(data.theme);
-  setCard(data.card);
+  const seed = setCard(data.card);
   syncClock(data.now);
   const next = new Map();
   const time = Date.now();
@@ -85,7 +95,7 @@ function accept(data) {
     if (next.has(key)) key += item.id;
     const old = entries.get(key);
     // Closed means this start of it; the next one shows again.
-    const entry = { key, item, closed: old?.closed && old.item.id === item.id, expires: old?.expires };
+    const entry = { item, closed: old?.closed && old.item.id === item.id, expires: old?.expires };
     next.set(key, entry);
     if (entry.closed) continue;
     if (isOpen(item)) {
@@ -107,6 +117,8 @@ function accept(data) {
     }
   }
   entries = next;
+  capacity = { ...swarmLoad(data.groups), limit: data.at_once };
+  observeActivity(data, seed);
   refresh();
 }
 
@@ -337,7 +349,7 @@ function offerSection() {
 
 document.addEventListener('keydown', event => {
   if (event.key === 'Enter' && event.repeat) event.preventDefault();
-  if (event.key === 'Escape' && !event.repeat && !confirmation.open && content.querySelector('[data-offer]')) closeOffer(false);
+  if (!event.defaultPrevented && event.key === 'Escape' && !event.repeat && !confirmation.open && content.querySelector('[data-offer]')) closeOffer(false);
 });
 
 function acceptModes(next) {
@@ -410,7 +422,9 @@ function noticeSection(notice) {
     body.append(group('buttons', choice('primary', no, dismiss), undo));
   } else if (yes) body.append(group('buttons', choice('primary', yes, accept), choice('secondary', no, dismiss)));
   else body.append(group('buttons', choice('secondary', 'Got it', dismiss)));
-  return nudge(title, body, closeAction(dismiss));
+  const section = nudge(title, body, closeAction(dismiss));
+  section.dataset.key = 'notice-' + notice.id;
+  return section;
 }
 
 async function changeBurn(command) {
@@ -433,6 +447,7 @@ function burnSection(left) {
   body.append(group('buttons', choice('primary', 'Add 1 hour', () => changeBurn('extend_burn')),
     choice('secondary', 'Turn off', () => changeBurn('end_mode'))));
   const section = nudge('Burn ends ' + shortTime(now + left), body);
+  section.dataset.key = 'burn';
   section.querySelector('h2').title = inHours(left) + ' left';
   return section;
 }
@@ -466,6 +481,7 @@ function refresh() {
   const expanded = useDock ? pinned || peek : (visible.length || burn) && (hovering || time < expandedUntil);
   if (!useDock && !hovering && expandedUntil > time) until = Math.min(until, expandedUntil);
   if (!hovering && finite(until)) deadline = setTimeout(refresh, until - time);
+  if (tuckedQuestion !== currentQuestion() || focusQuestion) tuckedQuestion = null;
   const pendingNotice = setup || notice || offer;
   if (!visible.length && !burn && !pendingNotice) {
     hovering = false;
@@ -473,24 +489,31 @@ function refresh() {
     minimized = false;
     return present(null);
   }
+  if (useDock && (expanded || minimized || pendingNotice)) clearActivity();
   if (minimized) {
-    if (pendingNotice) {
-      const review = action('face pill', useDock ? pinDock : expand);
+    if (pendingNotice && !useDock) {
+      const review = action('face pill', expand);
       review.setAttribute('aria-expanded', 'false');
       review.append(el('span', 'mark'), 'Review update', icon('up'));
       return present(review);
     }
-    return present(useDock ? dockHandle(visible, burn) : pill(visible, burn));
+    return present(useDock ? dockView(visible, burn) : pill(visible, burn));
   }
   // What asks stays until it is answered; folded work is one line below it.
   const asks = setup ? setupSection() : notice ? noticeSection(notice) : offer ? offerSection() : null;
   const burns = burn ? [burnSection(burn)] : [];
-  present(asks ? sheet(visible, !expanded, asks, ...burns)
-    : expanded ? sheet(visible, false, ...burns)
-    : useDock ? dockHandle(visible, burn) : pill(visible, burn));
+  const panel = asks && useDock && !expanded
+    ? (questionVisible() ? group('face sheet', asks) : null)
+    : asks ? sheet(visible, !expanded, asks, ...burns)
+    : expanded ? sheet(visible, false, ...burns) : null;
+  present(useDock ? dockView(visible, burn, panel) : panel || pill(visible, burn));
 }
 
 function minimize() {
+  if (dock) {
+    minimized = true;
+    return dismissDock();
+  }
   resetDock();
   expandedUntil = 0;
   minimized = true;
@@ -510,7 +533,7 @@ const pointed = () => bridge.core.invoke('live_pointed').catch(() => false);
 // last saw it. Only the system knows, or the card would open and close forever.
 let asking = false;
 async function arrive() {
-  if (minimized || hovering || asking) return;
+  if ((minimized && !dock) || hovering || asking) return;
   const epoch = pointerEpoch;
   asking = true;
   const here = await pointed();
@@ -518,13 +541,8 @@ async function arrive() {
   if (!here || epoch !== pointerEpoch || moving) return;
   hovering = true;
   clearTimeout(tuckTimer);
-  const handle = content.querySelector('.dock-handle');
-  if (handle) {
-    if (hoverEnabled) hoverTimer = setTimeout(() => {
-      if (!hovering || !handle.isConnected || moving) return;
-      peek = true;
-      refresh();
-    }, 280);
+  if (dockFrame.isConnected) {
+    if (dockHandle.matches(':hover')) hoverDock();
   } else if (setup || offer || notices.length || content.querySelector('.pill')) {
     hoverTimer = setTimeout(expand, 180);
   }
@@ -537,11 +555,8 @@ function leave() {
   clearTimeout(hoverTimer);
   if (!hovering) return;
   hovering = false;
-  if (dock && peek) {
-    tuckTimer = setTimeout(() => {
-      peek = false;
-      refresh();
-    }, 900);
+  if (dock && (peek || questionVisible())) {
+    tuckDock();
   } else {
     expandedUntil = Date.now() + grace;
   }
@@ -607,30 +622,6 @@ function pinDock() {
   refresh();
 }
 
-function dockHandle(visible, burn) {
-  const items = visible.map(e => e.item);
-  const running = runningCount(items);
-  const failed = items.some(item => item.state === 'failed' || count(item.agents, 'failed'));
-  const paused = items.every(item => item.state === 'paused');
-  const stopped = items.some(item => item.state === 'stopped');
-  const active = items.some(isOpen);
-  const state = failed ? 'Failed' : paused ? 'Paused' : active ? activity(items) : stopped ? 'Stopped' : 'Complete';
-  const handle = action('face dock-handle', pinDock);
-  const label = [state, burn ? 'Burn ' + inHours(burn) : '', 'Click to open', 'Drag to move'].filter(Boolean).join('. ');
-  handle.title = label;
-  handle.setAttribute('aria-label', label);
-  handle.setAttribute('aria-expanded', 'false');
-  handle.append(el('span', 'mark'));
-  if (failed || paused || !active) {
-    handle.append(failed ? el('strong', 'danger', '!') : paused ? icon('pause') : stopped ? icon('stop') : icon('check'));
-  } else {
-    handle.append(el('strong', '', running || '…'));
-  }
-  if (burn) handle.append(flame());
-  else if (active && !paused && !failed) handle.append(el('span', 'card-dot'));
-  return handle;
-}
-
 function pill(entries, burn) {
   const items = entries.map(e => e.item);
   const button = action('face pill', expand);
@@ -655,11 +646,11 @@ function summary(items) {
   const done = count(agents, 'done');
   const failed = count(agents, 'failed');
   const line = group('summary');
-  if (state === 'running') line.append(el('span', '', activity(items)));
+  if (state === 'running') line.append(el('span', 'running', activity(items)));
   else if (state === 'paused' || state === 'stopped' || (state === 'failed' && !failed) || (!done && !failed)) {
     line.append(status(swarmStates[state]));
   }
-  if (done) line.append(el('span', '', done + ' complete'));
+  if (done) line.append(el('span', 'done good', done + ' complete'));
   if (failed) line.append(el('span', 'danger', failed + ' failed'));
   const finished = Date.parse(items[0].finished_at);
   if (items.length === 1 && !isOpen(items[0]) && finite(finished)) {
@@ -669,15 +660,19 @@ function summary(items) {
 }
 
 // Keep project identity stable across agents and status changes.
+function projectColor(project) {
+  const colors = ['#52ba82', '#45b4b1', '#b6aa51', '#6689db', '#8bbb58', '#7b9fbb', '#409ddd', '#3cb4ce'];
+  let index = 0;
+  for (const char of project) index = (index * 3 + char.charCodeAt(0)) % colors.length;
+  return colors[index];
+}
+
 function projectFace(item, provider) {
   const name = item.project_name || item.project?.split('/').pop() || label(item.kind);
   const words = name.replace(/([a-z])([A-Z])/g, '$1 $2').match(/[\p{L}\p{N}]+/gu) || [];
   const initials = words.length > 1 ? [...words[0]][0] + [...words[1]][0] : [...name].slice(0, 2).join('');
-  const colors = ['#52ba82', '#45b4b1', '#b6aa51', '#6689db', '#8bbb58', '#7b9fbb', '#409ddd', '#3cb4ce'];
-  let index = 0;
-  for (const char of item.project || name) index = (index * 3 + char.charCodeAt(0)) % colors.length;
   const tile = el('span', 'project-face', initials.toUpperCase());
-  tile.style.setProperty('--project', colors[index]);
+  tile.style.setProperty('--project', projectColor(item.project || name));
   tile.setAttribute('aria-hidden', 'true');
   if (providers.includes(provider)) {
     const badge = el('span', 'provider-badge');
@@ -687,15 +682,27 @@ function projectFace(item, provider) {
   return tile;
 }
 
+function taskDuration(ms) {
+  const seconds = Math.floor(ms / 1000);
+  return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+}
+
 function agentRow(item, agent, open) {
   const row = action('agent', open);
-  const { provider, model, effort, state, level } = agent;
+  const { provider, effort, state, level } = agent;
   const [symbol, tone, name] = stepStates[state];
-  const task = agent.title?.trim() || 'Agent';
-  const called = model || label(provider);
+  const task = projectText(item, agent.title?.trim()) || 'Agent';
+  const called = dock ? modelName(agent) : agent.model || label(provider);
   const hard = effort ? label(effort) + ' effort' : '';
   const using = group('model', el('strong', '', called));
-  const status = group('state ' + state + ' ' + tone, group('state-label', stepMark(state, symbol), name));
+  const mark = stepMark(state, symbol);
+  if (dock && state === 'running') {
+    mark.querySelectorAll('circle').forEach((dot, i) => {
+      dot.setAttribute('opacity', 1 - .08 * i);
+      dot.style.setProperty('--delay', -120 * (i % 3 + Math.floor(i / 3)) + 'ms');
+    });
+  }
+  const status = group('state ' + state + ' ' + tone, group('state-label', mark, name));
   if (roles[level]) {
     const tier = el('span', 'tier');
     tier.append(strength(level), roles[level]);
@@ -705,35 +712,44 @@ function agentRow(item, agent, open) {
   const start = Date.parse(agent.started_at);
   const end = Date.parse(agent.finished_at || item.finished_at);
   if (finite(start) && (finite(end) || state === 'running')) {
-    const elapsed = timed(() => span(Math.max(0, (finite(end) ? end : now) - start)));
+    const format = dock ? taskDuration : span;
+    const elapsed = timed(() => format(Math.max(0, (finite(end) ? end : now) - start)));
     elapsed.dataset.period = [start, end].join('/');
     elapsed.id = ['duration', item.kind, item.id, agent.id].join('-');
     row.setAttribute('aria-describedby', elapsed.id);
     status.append(elapsed);
   }
-  row.dataset.key = JSON.stringify([item.kind, item.id, agent.id]);
+  row.dataset.key = rowKey(item, agent);
   row.title = [task, label(provider), called, hard, roles[level]].filter(Boolean).join(', ');
   row.setAttribute('aria-label', [task, label(provider), called, hard, roles[level], name].filter(Boolean).join(', '));
-  row.append(projectFace(item, provider), group('copy', el('span', 'task', task), using), status);
+  const logo = dock ? providerLogo(provider, true) : projectFace(item, provider);
+  row.append(logo, group('copy', el('span', 'task', task), using), status);
   return row;
 }
 
-function taskFor({ key, item }, limit, named) {
+// Project paths stay in memory for grouping, never in DOM keys or titles.
+function projectText(item, text) {
+  return item.project && item.project.length > 1
+    ? text?.replaceAll(item.project, item.project_name?.split('/').pop() || label(item.kind)) : text;
+}
+
+function taskFor({ item }, limit, named) {
   const { id, kind, agents } = item;
   const open = () => invoke('live_open', { id, kind });
   const task = group('work');
+  const key = runKey(item);
   task.dataset.key = key;
   if (named && item.name) {
     const name = action('name', open);
-    name.title = item.name;
-    name.append(el('span', '', item.name));
+    name.title = projectText(item, item.name);
+    name.append(el('span', '', name.title));
     task.append(name);
   }
   const priority = { failed: 0, running: 1, done: 2 };
-  const shown = agents.length <= limit ? agents :
-    [...agents].sort((a, b) => priority[a.state] - priority[b.state]).slice(0, limit);
-  for (const agent of shown) task.append(agentRow(item, agent, open));
-  if (agents.length > limit) {
+  const overflow = agents.length > limit;
+  const ordered = overflow ? [...agents].sort((a, b) => priority[a.state] - priority[b.state]) : agents;
+  for (const agent of ordered.slice(0, limit)) task.append(agentRow(item, agent, open));
+  if (overflow) {
     const more = action('more', open);
     more.textContent = '+' + (agents.length - limit) + ' more';
     task.append(more);
@@ -743,22 +759,21 @@ function taskFor({ key, item }, limit, named) {
 
 function sectionFor(tasks, folded) {
   const items = tasks.map(({ entry }) => entry.item);
-  const { id, kind, project, project_name: folder } = items[0];
+  const { id, kind, project_name: folder } = items[0];
   const goal = action('goal', () => invoke('live_open', { id, kind }));
-  goal.title = folder || label(kind);
-  const [only, ...others] = items.map(item => item.name);
+  goal.title = folder?.split('/').pop() || label(kind);
+  const [only, ...others] = items.map(item => projectText(item, item.name));
   goal.append(group('brand', el('span', 'mark'), el('span', 'folder', goal.title)));
   if (only && !others.length) goal.append(el('span', 'task-name', only));
   goal.append(summary(items));
   const close = closeAction(() => {
-    for (const { entry } of tasks) {
-      const current = entries.get(entry.key);
-      if (current) current.closed = true;
-    }
+    const runs = new Set(items.map(runKey));
+    for (const current of entries.values()) if (runs.has(runKey(current.item))) current.closed = true;
     refresh();
   }, 'Close ' + goal.title);
+  if (dock) close.title = close.getAttribute('aria-label');
   const header = el('header');
-  header.dataset.key = project;
+  header.dataset.key = JSON.stringify(items.map(item => [item.kind, item.id]));
   header.append(goal, close);
   const section = el('section');
   section.append(header);
@@ -768,6 +783,7 @@ function sectionFor(tasks, folded) {
 }
 
 function sheet(entries, folded, ...before) {
+  if (dock && entries.length) return projectSheet(entries, folded, ...before);
   // Share the six places round-robin so a large group can't hide a small one.
   const limits = entries.map(() => 0);
   let left = 6;
@@ -791,8 +807,9 @@ function sheet(entries, folded, ...before) {
   const minimizeAll = action('minimize', minimize);
   minimizeAll.title = 'Minimize all';
   minimizeAll.setAttribute('aria-label', minimizeAll.title);
-  minimizeAll.append(icon('remove'), minimizeAll.title);
-  panel.querySelector('header').append(minimizeAll);
+  minimizeAll.append(icon('remove'), dock ? el('span', '', minimizeAll.title) : minimizeAll.title);
+  const first = panel.querySelector('header');
+  first.insertBefore(minimizeAll, dock && first.querySelector('.goal') ? first.querySelector('.close') : null);
   return panel;
 }
 
@@ -821,9 +838,15 @@ function footer(finished) {
   if (finished) {
     const { id, kind } = finished;
     line.classList.add('result');
-    line.append(choice('primary', kind === 'swarm' ? 'View swarm' : 'Open Swarmyard', () => invoke('live_open', { id, kind })));
+    const open = choice('primary', kind === 'swarm' ? 'View swarm' : 'Open Swarmyard', () => invoke('live_open', { id, kind }));
+    open.dataset.key = 'finish-' + runKey(finished);
+    line.append(open);
   } else if (!dock) line.append(el('span', '', 'Drag to move'));
-  if (dock && !pinned) line.append(choice('link', 'Pin open', pinDock));
+  if (dock) {
+    const pin = choice('link pin', pinned ? 'Unpin' : 'Pin open', togglePin);
+    pin.setAttribute('aria-pressed', String(pinned));
+    line.append(pin);
+  }
   if (!dock || !finished) line.append(choice('link', 'Turn off card', turnOff));
   return line;
 }
@@ -871,12 +894,24 @@ async function resize(width, height) {
 }
 
 async function change(face) {
-  const old = content.firstElementChild;
+  let old = content.firstElementChild;
+  if (face?.dock) {
+    hidden = false;
+    return drawDock(face);
+  }
+  if (old === dockFrame && face) {
+    old.remove();
+    old = null;
+  }
   if (!face) {
     if (old) {
       old.classList.add('leaving');
       await motion(old, { opacity: 1 }, { opacity: 0, transform: 'translate(8px,-5px)' }, 180);
       old.remove();
+      if (old === dockFrame) {
+        old.classList.remove('leaving');
+        old.getAnimations().forEach(animation => animation.cancel());
+      }
     }
     if (!hidden && pending === undefined) {
       hidden = true;
@@ -890,7 +925,6 @@ async function change(face) {
 
   const back = group('panel');
   const next = group('frame measuring', back, face);
-  if (face.classList.contains('dock-handle')) next.classList.add('compact-dock');
   document.body.append(next);
   const width = next.offsetWidth;
   const height = next.offsetHeight;
@@ -992,6 +1026,9 @@ async function start() {
     updateTimes();
   }, 1000);
   await bridge.event.listen('theme-changed', event => applyTheme(event.payload));
+  await bridge.event.listen('dock-offset', event => {
+    dockHandle.style.translate = '0 ' + event.payload + 'px';
+  });
   await bridge.event.listen('live', event => accept(event.payload));
   let told = false;
   await bridge.event.listen('setup', event => {

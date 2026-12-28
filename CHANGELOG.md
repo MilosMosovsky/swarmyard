@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.0
+
+Update both the app and CLI before raising the agent limit above eight. If you go back to 0.6.0, first set the limit to eight or fewer in **Config → Agent limits**.
+
+### Added
+
+- **See which swarms are waiting.** The floating dock shows how many agents are working, how many slots are in use and how many steps are queued. Select the queue count to bring waiting projects to the top. Expand a project in place to see its agents and completed work.
+- **Adjust capacity in Config → Agent limits.** Type a limit above eight, or review a suggested change of one slot based on demand and available quota. Suggestions never change settings. With local logging on, Swarmyard keeps one sample per minute for up to 30 days. Each sample contains counts and the slot limit, without project names or prompts.
+- **Read results inside Swarmyard.** Open a formatted Markdown report from the Swarm tab, widen it or copy the source.
+
+### Changed
+
+- Hovering over the dock or clicking it opens a temporary panel. Only **Pin open** keeps it visible after the pointer leaves. Up to three swarms expand by default. Larger groups start collapsed.
+- The Activity page groups calls by tool, model and task so you can find failures and history settings without scrolling through every combination.
+- **Tokens per hour** now averages local Codex and Claude Code output over the last three hours, including idle time. Open the chart for last-minute and last-hour totals.
+
 ## 0.6.0
 
 ### Added

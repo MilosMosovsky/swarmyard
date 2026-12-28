@@ -112,6 +112,9 @@ pub struct SwarmView {
     pub why: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_at: Option<Timestamp>,
+    /// Ready steps currently requesting a shared slot, for desktop snapshots only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<usize>,
     pub done: usize,
     /// Tasks known so far: lists and further rounds add more.
     pub total: usize,
@@ -366,6 +369,7 @@ fn view_of(tx: &Tx<'_>, s: Swarm) -> Result<SwarmView, StoreError> {
         state: s.state,
         why: s.why,
         resume_at: s.resume_at,
+        queued: None,
         done: tasks.iter().filter(|t| t.state == TaskState::Done).count(),
         total: tasks.len(),
         tasks,
@@ -380,6 +384,70 @@ fn view_of(tx: &Tx<'_>, s: Swarm) -> Result<SwarmView, StoreError> {
 
 pub(crate) fn view(tx: &Tx<'_>, id: i64) -> Result<Option<SwarmView>, StoreError> {
     swarm(tx, id)?.map(|s| view_of(tx, s)).transpose()
+}
+
+/// Recent history must not push open swarms out of the desktop counters.
+pub(crate) fn desktop_views(
+    tx: &Tx<'_>,
+    history: usize,
+    now: Timestamp,
+) -> Result<Vec<SwarmView>, StoreError> {
+    let condition = "state IN ('running','paused') OR run_id IN (
+        SELECT run_id FROM swarms WHERE state NOT IN ('running','paused')
+        ORDER BY run_id DESC LIMIT ?1) ORDER BY run_id DESC";
+    let found = swarms(tx, condition, [i64::try_from(history).unwrap_or(i64::MAX)])?;
+    let mut views = found
+        .into_iter()
+        .map(|s| view_of(tx, s))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !views.is_empty()
+        && tx.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='swarm_queue')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        let counts = slot_counts(tx, now)?;
+        for view in views.iter_mut().filter(|v| v.state == SwarmState::Running) {
+            view.queued = Some(counts.get(&view.id).map_or(0, |c| c.queued as usize));
+        }
+    }
+    Ok(views)
+}
+
+#[derive(Default)]
+pub(super) struct Counts {
+    pub running: i64,
+    pub pending: i64,
+    pub queued: i64,
+}
+
+/// The dock and the history must count the same requests. A pending step can
+/// still be waiting on a dependency, and a dead engine stops renewing its request.
+pub(super) fn slot_counts(
+    tx: &Tx<'_>,
+    now: Timestamp,
+) -> Result<BTreeMap<i64, Counts>, StoreError> {
+    let mut stmt = tx.conn().prepare_cached(
+        "SELECT s.run_id, COUNT(*) FILTER (WHERE t.state='running'),
+                COUNT(*) FILTER (WHERE t.state='waiting'), COALESCE(q.wants, 0)
+         FROM swarms s LEFT JOIN swarm_tasks t ON t.run_id=s.run_id
+         LEFT JOIN swarm_queue q ON q.run_id=s.run_id AND q.seen > ?1 AND q.wants > 0
+             AND s.stop_requested=0 AND NOT EXISTS (SELECT 1 FROM swarm_pauses p WHERE p.run_id=s.run_id)
+         WHERE s.state='running' GROUP BY s.run_id"
+    )?;
+    let rows = stmt.query_map([now.as_millisecond() - STILL_WAITS_MS], |r| {
+        let pending = r.get::<_, i64>(2)?;
+        Ok((
+            r.get(0)?,
+            Counts {
+                running: r.get(1)?,
+                pending,
+                queued: pending.min(r.get(3)?),
+            },
+        ))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The newest first.

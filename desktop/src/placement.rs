@@ -232,27 +232,35 @@ pub fn locate(screens: &[Screen], primary: usize, click: Click) -> Option<Anchor
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placement {
+    pub width: f64,
     pub x: f64,
     pub y: f64,
     pub height: f64,
 }
 
 /// Centres the popup under the item and keeps it inside the usable area.
-pub fn place(anchor: Anchor, height: f64) -> Placement {
+#[cfg(test)]
+fn place(anchor: Anchor, height: f64) -> Placement {
+    place_popup(anchor, height, false)
+}
+
+pub fn place_popup(anchor: Anchor, height: f64, wide: bool) -> Placement {
+    let width = if wide { 680_f64 } else { WIDTH }.min(anchor.work.w);
     let Anchor { item, work } = anchor;
 
     let lowest_top = (work.bottom() - MARGIN - MIN_HEIGHT).max(work.y);
     let y = (item.bottom() + GAP).clamp(work.y, lowest_top);
 
     let left = work.x + MARGIN;
-    let right = work.right() - MARGIN - WIDTH;
+    let right = work.right() - MARGIN - width;
     let x = if right < left {
         work.x
     } else {
-        (item.x + item.w / 2.0 - WIDTH / 2.0).clamp(left, right)
+        (item.x + item.w / 2.0 - width / 2.0).clamp(left, right)
     };
 
     Placement {
+        width,
         x,
         y,
         height: fit_height(height, y, work),
@@ -331,6 +339,17 @@ mod tests {
         // The usable area starts at 38 points, below the item.
         assert_eq!(p.y, 38.0);
         assert_eq!(p.height, 400.0);
+    }
+
+    #[test]
+    fn expanded_report_stays_on_screen_and_restores_the_original_position() {
+        let screens = [laptop()];
+        let anchor = anchor_at(&screens, 1490.0, 2.0, 1500.0);
+        let compact = place(anchor, 400.);
+        let wide = place_popup(anchor, 650., true);
+        assert!(wide.width > compact.width);
+        assert!(wide.x + wide.width <= anchor.work.right() - MARGIN);
+        assert_eq!(place_popup(anchor, 400., false), compact);
     }
 
     #[test]

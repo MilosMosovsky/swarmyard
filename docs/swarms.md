@@ -81,7 +81,7 @@ Antigravity only gets steps that read.
 | Limit | Value |
 |---|---|
 | Swarms at a time | No limit |
-| Workers at a time, in all swarms together | 4 by default, configurable from 1 to 8 |
+| Workers at a time, in all swarms together | 4 by default. Enter a positive whole number in **Config → Agent limits**. |
 | Workers in total, retries included | 20 by default, configurable from 1 to 40, or fewer if you say so |
 | Time, not counting sleep | 2 hours by default, configurable from 0.5 to 6 |
 | Time per worker | 30 minutes |
@@ -96,7 +96,7 @@ When no provider has room, the swarm pauses, says why and when it goes on, and t
 
 ## Watching and stopping
 
-Choose **Floating bubble** or **Swarm Dock** during setup or in **Config → App settings**. The bubble expands as agents join. The dock stays compact until you click it. With **Open on hover** enabled, you can also hover to see agents and choose **Pin open** to keep the panel visible. Choose **Collapse** to put it away. Drag the dock vertically or onto another display. Turn off **Show agent activity** to hide both styles while keeping setup and Burn notices. The app's **Swarm** page has the steps, the models, and buttons to pause and stop. In a terminal:
+Choose **Floating bubble** or **Swarm Dock** during setup or in **Config → App settings**. The bubble expands as agents join. Click the dock or enable **Open on hover** to see agents. The panel closes when you leave it unless you choose **Pin open**. Select the queued count to see which swarms are waiting for slots. Drag the dock vertically or onto another display. Turn off **Show agent activity** to hide both styles while keeping setup and Burn notices. The app's **Swarm** page has the steps, the models, and buttons to pause and stop. In a terminal:
 
 ```sh
 swarmyard swarm list

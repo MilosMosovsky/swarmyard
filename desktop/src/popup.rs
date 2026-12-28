@@ -70,7 +70,8 @@ pub struct PopupState {
     wanted_height: f64,
     open: bool,
     /// Where it was last shown, for resizing while it is open.
-    placed: Option<(Placement, placement::Area)>,
+    anchor: Option<placement::Anchor>,
+    wide: bool,
 }
 
 impl PopupState {
@@ -79,7 +80,8 @@ impl PopupState {
             gate: ClickGate::default(),
             wanted_height: FIRST_HEIGHT,
             open: false,
-            placed: None,
+            anchor: None,
+            wide: false,
         }
     }
 }
@@ -142,13 +144,12 @@ pub fn show(app: &AppHandle, click: Click) {
         eprintln!("swarmyard-desktop: no monitor to show the popup on");
         return;
     };
-    let wanted = tray::lock(app).popup.wanted_height;
-    let placed = placement::place(anchor, wanted);
-    {
+    let placed = {
         let mut tray = tray::lock(app);
         tray.popup.open = true;
-        tray.popup.placed = Some((placed, anchor.work));
-    }
+        tray.popup.anchor = Some(anchor);
+        placement::place_popup(anchor, tray.popup.wanted_height, tray.popup.wide)
+    };
     apply(&window, placed);
     tray::emit_snapshot(app);
     tray::refresh_swarms_async(app);
@@ -162,7 +163,7 @@ pub fn show(app: &AppHandle, click: Click) {
 /// Size first: the window grows from its bottom edge, so the position is set
 /// again afterwards.
 fn apply(window: &WebviewWindow, placed: Placement) {
-    let size = tauri::LogicalSize::new(WIDTH, placed.height);
+    let size = tauri::LogicalSize::new(placed.width, placed.height);
     let at = tauri::LogicalPosition::new(placed.x, placed.y);
     if let Err(err) = window.set_size(size).and_then(|()| window.set_position(at)) {
         eprintln!("swarmyard-desktop: place the popup: {err}");
@@ -199,24 +200,18 @@ fn blurred(app: &AppHandle) {
 }
 
 /// The page asks for a height. Ignored when it is not a number.
-pub fn resize(app: &AppHandle, height: f64) {
+pub fn resize(app: &AppHandle, height: f64, wide: bool) {
     let Some(wanted) = placement::sanitize_height(height) else {
         return;
     };
     let shown = {
         let mut tray = tray::lock(app);
         tray.popup.wanted_height = wanted;
-        match tray.popup.placed {
-            Some(placed) if tray.popup.open => Some(placed),
-            _ => None,
-        }
+        tray.popup.wide = wide;
+        tray.popup.anchor.filter(|_| tray.popup.open)
     };
-    let Some((placed, work)) = shown else { return };
-    let placed = Placement {
-        height: placement::fit_height(wanted, placed.y, work),
-        ..placed
-    };
-    tray::lock(app).popup.placed = Some((placed, work));
+    let Some(anchor) = shown else { return };
+    let placed = placement::place_popup(anchor, wanted, wide);
     if let Some(window) = window(app) {
         apply(&window, placed);
     }

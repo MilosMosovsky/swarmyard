@@ -136,15 +136,23 @@ The card comes only when the provider is in use and its CLI offers the model to 
 
 ## Live output
 
-The sky on **Usage** shows the estimated rate in output tokens per hour. It updates every second while the overview is visible. The app weights the last 60 seconds of reports linearly, giving the newest second 60 times the weight of the oldest. That smooths out batches and lets the rate fall to zero after a quiet minute. New or resumed session files can take up to 10 seconds to appear.
+The sky on **Usage** shows average output tokens per hour over the last three hours. Swarmyard divides the total by three, including idle time. For example, 9,000 tokens in one burst count as 3,000 tokens/h until they leave the window. The number updates every second while the overview is visible. New or resumed session files can take up to 10 seconds to appear.
 
 **Target** is an estimate of the hourly average that would use the remaining long-term quota by reset. It assumes similar work spread around the clock. A short burst above target is fine. Models, input size, caching and activity on other devices can change the relationship between local output and quota use. Shorter limits can still interrupt work. The estimate has no effect on provider selection or routing.
 
-For each provider, Swarmyard matches local output to the change between two quota readings in the same reset window over the last 12 hours. It requires a fresh, single default account, at least an hour of history and a rise of at least two percentage points without a drop. It divides measured output by the points used, multiplies by the points left, then divides by the hours left at the latest reading. The combined target adds those estimates only when all providers with output in the last hour have a target. It can take a few seconds to calculate on first open.
+For each provider, Swarmyard matches local output to the change between two quota readings in the same reset window over the last 12 hours. It requires a fresh, single default account, at least an hour of history and a rise of at least two percentage points without a drop. It divides measured output by the points used, multiplies by the points left, then divides by the hours left at the latest reading. The combined target adds those estimates only when all providers with output in the last three hours have a target. It can take a few seconds to calculate on first open.
 
 Click the sky to see each target and the actual counts for the last minute and hour. The app reads recent output counts from local Codex session files in `~/.codex/sessions` and Claude Code project files in `~/.claude/projects`. It respects `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set for the desktop app. The count includes all projects in those folders. Antigravity, remote sessions without local logs and other account folders are outside its scope.
 
 Each bar shows one minute of reported output, with the most recent minute on the right. Counts can arrive in batches. Input and cached input are excluded. The app keeps counters and identifiers in memory, sends only totals to the popup and stops polling when you leave the Usage overview or close the popup. This feature does not write to the local activity log or affect routing.
+
+## Agent limits and queue history
+
+**Config → Agent limits** shows the peak queue and how often steps waited while every slot was in use. The counts cover up to seven days since the last observed change to the limit. An active minute has at least one running agent or a step ready to start. A step waiting for a dependency or quota does not count toward the queue. A queue can also appear while agents are starting or when an older engine still uses a lower limit.
+
+After 120 active minutes spanning at least 24 hours at the current limit, Swarmyard can suggest changing it by one slot. It only suggests an increase if the queue met a full machine in at least a quarter of those minutes and the enabled plans have room after reserves and the weekly share. If usage reached the slot limit and a plan risks running out, it can suggest a lower limit. Temporary modes, paid usage and missing or stale forecasts suppress suggestions. You decide whether to edit the number.
+
+With local logging on, the desktop app and running swarms share one sample per minute in the local database. Each sample stores the minute, running agents, pending steps, how many of them are ready for a slot, and the effective slot limit. Missing minutes stay empty. Samples expire after 30 days or the shorter log retention you chose. Deleting the log clears them. The log export excludes these samples.
 
 ## The local log
 

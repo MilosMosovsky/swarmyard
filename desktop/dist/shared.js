@@ -48,6 +48,7 @@ function svg(tag, attributes) {
 }
 
 const paths = {
+  search: 'M11.5 6.7a4.8 4.8 0 1 1-9.6 0 4.8 4.8 0 0 1 9.6 0m-1.3 3.4 4 4',
   under: 'M4 4l8 8m-7 0h7V5',
   ahead: 'M4 12l8-8M5 4h7v7',
   even: 'M2 8h12m-5-5 5 5-5 5',
@@ -238,6 +239,30 @@ function stepMark(state, symbol) {
   }
   mark.append(dots);
   return mark;
+}
+
+// Only running swarms consume shared slots. Waiting on a dependency
+// does not put a step in the scheduler's ready queue.
+function swarmLoad(swarms) {
+  let working = 0;
+  let queued = 0;
+  for (const swarm of swarms || []) {
+    if (swarm.state !== 'running' || swarm.kind === 'run') continue;
+    working += (swarm.tasks || swarm.agents || []).filter(t => t.state === 'running').length;
+    queued += swarm.queued || 0;
+  }
+  return { working, queued };
+}
+
+function slotSummary(working, limit) {
+  return working > limit ? working + ' working, limit ' + limit : working + ' of ' + limit + ' working';
+}
+
+function queueNote(working, limit) {
+  if (!limit) return 'Waiting for an agent.';
+  if (working >= limit) return 'All slots are busy. Steps start as slots free up.';
+  const free = limit - working;
+  return free + (free === 1 ? ' slot open.' : ' slots open.') + ' Older runs may use a lower limit.';
 }
 
 function isOpen(swarm) {
@@ -435,7 +460,107 @@ function cardPicker({ live_card = true, card_style = 'bubble', dock_hover = fals
   box.append(group('card-line', 'Screen edge', edge),
     group('card-line', 'Open on hover', toggle('dock-hover', 'Open on hover', dock_hover,
       () => update({ dock_hover: !dock_hover }))),
-    el('p', '', dock_hover ? 'Hover to preview. Click to pin. Drag to move.'
+    el('p', '', dock_hover ? 'Hover or click to open. Choose Pin open to keep it visible.'
       : 'Click to open. Drag up or down to move.'));
   return box;
+}
+
+// Both surfaces count open runs, even when several share a project. A snapshot
+// must not reset a user's disclosure choices unless the density changes.
+function runDisclosures() {
+  let compact = false;
+  const overrides = new Map();
+  const completed = new Set();
+  function set(key, open) {
+    if (compact && open) overrides.clear();
+    overrides.set(key, open);
+  }
+  return {
+    sync(keys, visibleKeys = keys) {
+      const current = new Set(visibleKeys);
+      const next = new Set(keys).size > 3;
+      if (next !== compact) overrides.clear();
+      compact = next;
+      for (const key of overrides.keys()) if (!current.has(key)) overrides.delete(key);
+      for (const key of completed) if (!current.has(key)) completed.delete(key);
+    },
+    get compact() { return compact; },
+    open: (key, active = true) => overrides.get(key) ?? (active && !compact),
+    set,
+    toggle(key) { set(key, !this.open(key)); },
+    doneOpen: key => completed.has(key),
+    showDone(key, show) { if (show) completed.add(key); else completed.delete(key); },
+    reset() { compact = false; overrides.clear(); completed.clear(); },
+  };
+}
+
+function agentPile(agents) {
+  const pile = el('span', 'agent-pile');
+  pile.setAttribute('aria-hidden', 'true');
+  for (const { provider } of agents.slice(0, 4)) {
+    const face = el('span', 'agent-face');
+    face.append(providerLogo(provider || '', true));
+    pile.append(face);
+  }
+  return pile;
+}
+
+const limitRows = [
+  { key: 'at_once', name: 'Agents at once', numeric: true, min: 1, text: String },
+  { key: 'agents', name: 'Agents per swarm', numeric: true, min: 1, max: 40, text: String },
+  { key: 'hours', name: 'Time limit', min: 0.5, max: 6, step: 0.5, text: hoursText },
+  { key: 'weekly_share', name: 'Weekly share per provider', min: 1, max: 100, step: 5, text: n => n + '%' },
+];
+
+function hoursText(hours) {
+  if (hours < 1) return Math.round(hours * 60) + ' minutes';
+  return hours === 1 ? '1 hour' : hours + ' hours';
+}
+
+function limitChoices(row, value) {
+  const choices = new Set([value, row.min]);
+  for (let i = row.step; i <= row.max; i += row.step) choices.add(i);
+  return [...choices].sort((a, b) => a - b).map(n => [n, row.text(n)]);
+}
+
+function agentNumber(row, current, save, reject) {
+  const field = el('input', 'agent-number');
+  field.type = 'number';
+  field.inputMode = 'numeric';
+  field.required = true;
+  field.min = row.min;
+  field.step = '1';
+  if (row.max) field.max = row.max;
+  field.value = current;
+  field.dataset.key = 'limit-' + row.key;
+  field.setAttribute('aria-label', row.name);
+  field.addEventListener('keydown', event => {
+    if (event.isComposing || !['Escape', 'Enter'].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'Escape') field.value = current;
+    field.blur();
+  });
+  field.addEventListener('change', () => {
+    const value = field.valueAsNumber;
+    if (!field.validity.valid || !Number.isSafeInteger(value)) {
+      field.value = current;
+      reject(row.max ? 'Enter a whole number from 1 to ' + row.max + '.' : 'Enter a positive whole number.');
+    } else if (value !== current) save(value);
+  });
+  return field;
+}
+
+function slotMeter(working, limit) {
+  const bar = group('agent-slots');
+  bar.setAttribute('aria-hidden', 'true');
+  if (limit > 20) {
+    const fill = el('i', 'taken');
+    fill.style.width = Math.min(100, 100 * working / limit) + '%';
+    bar.classList.add('continuous');
+    bar.append(fill);
+  } else {
+    for (let i = 0; i < limit; i++) bar.append(el('i', i < working ? 'taken' : ''));
+  }
+  return bar;
 }

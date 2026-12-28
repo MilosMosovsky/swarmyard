@@ -15,6 +15,7 @@ const COMMANDS: &[&str] = &[
     "remove_from_clis",
     "set_ultracode",
     "control_swarm",
+    "read_result",
     "open_result",
     "clear_usage",
     "export_usage",

@@ -14,6 +14,7 @@ mod flow;
 pub mod git;
 mod hold;
 mod plan;
+pub mod pressure;
 mod prompt;
 mod report;
 pub mod saved;
@@ -403,12 +404,17 @@ pub fn views(store: &Store, limit: usize) -> Result<Vec<SwarmView>, SwarmError> 
     Ok(store.view(|tx| store::views(tx, limit))?)
 }
 
-/// The same inside a transaction.
-pub(crate) fn views_tx(
+/// All open swarms plus recent history, so a busy project cannot hide live work.
+pub fn desktop_views(store: &Store, history: usize) -> Result<Vec<SwarmView>, SwarmError> {
+    Ok(store.view(|tx| desktop_views_tx(tx, history, jiff::Timestamp::now()))?)
+}
+
+pub(crate) fn desktop_views_tx(
     tx: &crate::store::Tx<'_>,
     limit: usize,
+    now: jiff::Timestamp,
 ) -> Result<Vec<SwarmView>, crate::store::StoreError> {
-    store::views(tx, limit)
+    store::desktop_views(tx, limit, now)
 }
 
 /// One swarm as stored, without waking engines or writing to the database.

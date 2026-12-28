@@ -21,7 +21,7 @@ pub fn load(settings: &UsageConfig) -> Summary {
 
 fn load_at(path: &Path, settings: &UsageConfig, now: Timestamp) -> Summary {
     match Store::open_read_only_or_empty(path) {
-        Ok(store) => usage::summary(&store, settings, DEFAULT_DAYS, now),
+        Ok(store) => usage::activity(&store, settings, DEFAULT_DAYS, now),
         Err(err) => Summary {
             enabled: settings.enabled,
             text: settings.keeps_text(),

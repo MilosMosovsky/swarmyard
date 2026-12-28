@@ -244,36 +244,61 @@ pub(crate) fn lookup_raw_tx(tx: &Tx<'_>, id: &str) -> Result<RawLookup, AdvisorE
         .map_err(|e| AdvisorError::Execution(format!("look up advisor job: {e}")))
 }
 
+/// Past this age no answer is coming any more.
+fn past_deadline(since_ms: i64, now: Timestamp) -> bool {
+    let deadline_ms = (JOB_TIMEOUT + Duration::from_secs(60)).as_millis() as i64;
+    now.as_millisecond() - since_ms > deadline_ms
+}
+
+/// Whether somebody is at `target`: a process by its ID, a group by minus its ID.
+#[cfg(unix)]
+fn process_exists(target: libc::pid_t) -> std::io::Result<bool> {
+    // SAFETY: signal 0 sends nothing, it only asks whether there is a receiver.
+    if unsafe { libc::kill(target, 0) } == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EPERM) => Ok(true),
+        Some(libc::ESRCH) => Ok(false),
+        _ => Err(err),
+    }
+}
+
 /// Checks if a non-terminal job is abandoned past `JOB_TIMEOUT + 1 minute`.
 /// Returns `Ok(true)` if it should be marked failed, `Ok(false)` if still alive or within deadline.
 pub(crate) fn should_reap_abandoned(raw: &RawLookup, now: Timestamp) -> Result<bool, AdvisorError> {
-    if raw.result.is_terminal() {
-        return Ok(false);
-    }
-    let deadline_ms = (JOB_TIMEOUT + Duration::from_secs(60)).as_millis() as i64;
-    if now.as_millisecond() - raw.since_ms <= deadline_ms {
+    if raw.result.is_terminal() || !past_deadline(raw.since_ms, now) {
         return Ok(false);
     }
     #[cfg(unix)]
     if let Some(pid) = raw.worker_pid
         && pid > 0
     {
-        let rc = unsafe { libc::kill(-(pid as libc::pid_t), 0) };
-        if rc == 0 {
-            return Ok(false);
-        }
-        let err = std::io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::EPERM) => return Ok(false),
-            Some(libc::ESRCH) => {}
-            _ => {
-                return Err(AdvisorError::Execution(format!(
-                    "check advisor process group: {err}"
-                )));
-            }
-        }
+        let alive = process_exists(-(pid as libc::pid_t))
+            .map_err(|e| AdvisorError::Execution(format!("check advisor process group: {e}")))?;
+        return Ok(!alive);
     }
     Ok(true)
+}
+
+/// Whether a running job can still be answered, for those who only look and
+/// change nothing: within the deadline of `should_reap_abandoned`, and its worker
+/// process is there. The worker does not lead its process group, so only the
+/// process itself can tell.
+pub(crate) fn still_working(since_ms: i64, worker_pid: Option<i64>, now: Timestamp) -> bool {
+    if past_deadline(since_ms, now) {
+        return false;
+    }
+    #[cfg(unix)]
+    if let Some(pid) = worker_pid
+        && pid > 0
+    {
+        return process_exists(pid as libc::pid_t).unwrap_or(true);
+    }
+    #[cfg(not(unix))]
+    let _ = worker_pid;
+    true
 }
 
 #[derive(Clone)]

@@ -100,16 +100,16 @@
   margin-top: 1px;
 }
 .output-units {
+  white-space: nowrap;
   position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 550;
 }
 .output-units svg:last-child { width: 11px; }
 .output-toggle[aria-expanded=true] .output-units svg:last-child { transform: rotate(180deg); }
-.output-toggle.flowing .output-units svg:first-child { color: var(--usage-accent); }
 .output-toggle:hover .output-readout { background: color-mix(in srgb, var(--surface) 28%, transparent); }
 .output-toggle:hover .output-units svg:last-child { color: var(--usage-accent); }
 .live-output { padding-block: 12px; color: var(--secondary); }

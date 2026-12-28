@@ -47,7 +47,7 @@ pub struct Forecast {
 
 impl Forecast {
     /// Avoid acting on a burst just after reset when we lack a day of readings.
-    pub(crate) fn provisional(&self, used: f64) -> bool {
+    pub fn provisional(&self, used: f64) -> bool {
         self.basis == Basis::WindowAverage
             && used < self.pct_per_day * MIN_RECENT_SPAN.as_secs_f64() / DAY_SECS
             && (self.recent.len() != STEPS || self.recent.iter().any(Option::is_none))
