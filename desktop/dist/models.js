@@ -39,6 +39,11 @@ function isHere(config, provider) {
   return !config?.providers?.some(p => p.name === provider && p.installed === false);
 }
 
+// Switched off, or the CLI is gone: no work goes there.
+function isOff(config, provider) {
+  return !!config?.providers?.some(p => p.name === provider && p.enabled === false);
+}
+
 function shown(config, pick) {
   const model = findModel(config, pick.model);
   return !model || isHere(config, model.provider);
@@ -46,8 +51,7 @@ function shown(config, pick) {
 
 function canWork(config, pick) {
   const model = findModel(config, pick.model);
-  return model && model.use !== 'on_request' &&
-    !config.providers?.some(p => p.name === model.provider && p.enabled === false);
+  return model && model.use !== 'on_request' && !isOff(config, model.provider);
 }
 
 function effortName(value) {
@@ -73,7 +77,7 @@ function modelIdentity(model) {
   if (model.provider && !known) detail.append(el('span', '', label(model.provider)));
   if (model.use === 'on_request') detail.append(el('span', '', 'By request only'));
   else if (!model.provider) detail.append('Not configured');
-  else if (snapshot.config?.providers?.some(p => p.name === model.provider && p.enabled === false)) detail.append(el('span', '', 'Off'));
+  else if (isOff(snapshot.config, model.provider)) detail.append(el('span', '', 'Off'));
   const id = group('identity', el('span', 'model-label', name));
   if (detail.hasChildNodes()) id.append(detail);
   const row = group('model-name', id);
@@ -442,7 +446,7 @@ function renderModels(config, head) {
     const row = modelAction('model-' + model.id, model.name || model.id, () => openModel(model, true),
       assignmentSummary(config, model));
     row.title = model.cli_model_id || model.id;
-    if (config.providers.some(p => p.name === model.provider && p.enabled === false)) {
+    if (isOff(config, model.provider)) {
       row.firstChild.append(el('span', 'model-detail', 'Provider off'));
     }
     return { row, model };
@@ -770,17 +774,22 @@ function renderAdvisor(config) {
     { op: 'set_advisor_enabled', enabled: !enabled }));
   content.append(settings);
   if (!enabled) return;
-  const models = catalog(config, true).filter(m => !config.providers.some(p => p.name === m.provider && p.enabled === false));
+  const models = catalog(config, true).filter(m => !isOff(config, m.provider));
   const companies = new Set(models.map(m => m.provider));
   const policy = select('advisor-who', 'Who can advise?', [
     ['other_company', 'Another provider'], ['any_other_model', 'Any other model'],
   ], who || 'other_company', value => save([{ op: 'set_advisor_who', who: value }]));
   settings.append(modelSetting('Advisor', modelMenu(policy)));
-  if (!companies.size) settings.append(hint('No model is available to advise.'));
-  else if (who !== 'any_other_model' && companies.size === 1) {
-    settings.append(hint('With one provider, nobody can advise unless you choose “Any other model”.'));
-  } else if (models.length === 1) settings.append(hint('A model can’t advise itself. Add another model for a second opinion.'));
   const lists = advisorLists(config);
+  // A custom list is never left, so it has to name a model that is on.
+  const listed = automatic || [...lists.normal, ...lists.last_resort].some(p => models.some(m => m.id === p.model));
+  if (!companies.size) settings.append(hint('No model is available to advise.'));
+  else if (models.length === 1) settings.append(hint('A model can’t advise itself. Add another model for a second opinion.'));
+  else if (who !== 'any_other_model' && companies.size === 1) {
+    settings.append(hint(advisor.who_explicit ? 'With one provider, nobody can advise unless you choose “Any other model”.'
+      : listed ? 'With one provider, another model on your plan advises, and the answer is labelled as from the same company.'
+      : 'With one provider, nobody can advise until a list has one of its models.'));
+  }
   choices('Model selection',
     choice('automatic', null, 'Follow Frontier', '', !!automatic, () => save([{ op: 'set_advisors_automatic' }])),
     choice('custom', null, 'Custom list', '', !automatic, () => {

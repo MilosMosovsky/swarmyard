@@ -5,12 +5,14 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use swarmyard::config::{
-    AUTO_CHOOSER, Config, ConfigError, DEFAULT_CHOOSER_PROVIDER, KNOWN_EFFORTS, ModelConfig,
-    ModelEntry, ModelUse, TIERS, by_preference, default_model_name, default_quotas_for_provider,
-    is_agy_model_id, provider_rank, quota_choices_for_provider, split_agy_effort_suffix,
+    AUTO_CHOOSER, ChooserConfig, Config, ConfigError, DEFAULT_CHOOSER_PROVIDER, KNOWN_EFFORTS,
+    ModelConfig, ModelEntry, ModelUse, TIERS, by_preference, default_model_name,
+    default_quotas_for_provider, is_agy_model_id, provider_rank, quota_choices_for_provider,
+    split_agy_effort_suffix,
 };
 use swarmyard::config_edit;
 use swarmyard::installed;
+use swarmyard::provider::Reading;
 use swarmyard::settings::{self, AdvisorView};
 use swarmyard::store::{Store, default_db_path};
 use swarmyard::trigger::{self, KeywordsView};
@@ -205,7 +207,17 @@ pub fn load_all(path: &Path) -> Loaded {
 fn found_chooser(cfg: &Config) -> Option<ChooserOptionView> {
     let store = Store::open_read_only_or_empty(default_db_path()).ok()?;
     let readings = store.view(|tx| tx.latest_readings()).ok()?;
-    let found = swarmyard::chooser::resolved(cfg, &readings, |_| true);
+    picks_now(cfg, &readings, |who| {
+        swarmyard::chooser::can_run_on(&who.provider)
+    })
+}
+
+fn picks_now(
+    cfg: &Config,
+    readings: &BTreeMap<String, Reading>,
+    usable: impl Fn(&ChooserConfig) -> bool,
+) -> Option<ChooserOptionView> {
+    let found = swarmyard::chooser::resolved(cfg, readings, usable);
     (found.enabled && found != cfg.chooser).then(|| ChooserOptionView {
         label: label_for_cli_model(cfg, &found.provider, &found.cli_model_id),
         provider: found.provider,
@@ -787,6 +799,21 @@ app: {monitor_grok: false}
         assert!(enabled.chooser.options.iter().all(|o| o.provider != "grok"));
         cfg.providers.get_mut("grok").unwrap().enabled = Some(false);
         assert_eq!(from_config(String::new(), &cfg).monitor_grok, Some(false));
+    }
+
+    #[test]
+    fn who_picks_is_a_provider_that_is_on_and_can_run_the_picker() {
+        let mut cfg = Config::from_yaml(YAML, "test.yaml").unwrap();
+        cfg.providers.get_mut("claude").unwrap().enabled = Some(false);
+        cfg.providers.get_mut("antigravity").unwrap().enabled = Some(false);
+        let picks = |cfg: &Config, usable: bool| {
+            picks_now(cfg, &BTreeMap::new(), |_| usable).map(|who| who.provider)
+        };
+        assert_eq!(picks(&cfg, true).as_deref(), Some("codex"));
+        // A Codex CLI that cannot run the picker is not said to pick.
+        assert_eq!(picks(&cfg, false), None);
+        cfg.providers.get_mut("codex").unwrap().enabled = Some(false);
+        assert_eq!(picks(&cfg, true), None);
     }
 
     #[test]
