@@ -11,7 +11,7 @@ use crate::providers::is_local;
 use crate::runner::worker::{Access, Cli, RunningWorker, WorkerEnd, WorkerSpec};
 use crate::server::{self, ServerError, ToolMode, plan::assign_with_exclude, plan::plan_input};
 use crate::swarm::budget::{
-    Blocked, Budget, Options, Standing, SwarmLimits, Usage, estimate, note_first_use,
+    Blocked, Budget, NotStarting, Options, Standing, SwarmLimits, Usage, estimate, note_first_use,
 };
 use crate::swarm::flow::Flow;
 use crate::swarm::git::{self, Change, Snapshot, swarm_dir};
@@ -87,6 +87,9 @@ struct Engine<'a> {
     cfg: Arc<Config>,
     runtime: tokio::runtime::Runtime,
     active: Vec<Active>,
+    /// They get no more work from this engine. A resume starts a new one, which
+    /// asks them again.
+    not_starting: NotStarting,
     /// After a refusal, so that the chooser is not asked at every turn.
     choose_again: Instant,
     queue_again: Instant,
@@ -132,6 +135,17 @@ pub fn run_engine(deps: &SwarmDeps, id: i64) -> Result<SwarmView, SwarmError> {
     super::show_stored(deps, id)
 }
 
+/// Only for text whose hidden characters are gone: they could split the token.
+/// It is URL-safe, so it looks the same inside JSON.
+fn without_token(text: &str, token: &str) -> String {
+    text.replace(token, "[REDACTED]")
+}
+
+/// What a worker or its program said went wrong.
+fn reason_to_store(why: &str, token: &str) -> String {
+    foreign::reason(&without_token(&foreign::visible(why), token))
+}
+
 /// Keeps this Mac from idle sleep as long as this process lives.
 fn keep_awake() {
     let _ = std::process::Command::new("/usr/bin/caffeinate")
@@ -158,6 +172,7 @@ impl<'a> Engine<'a> {
                 .enable_all()
                 .build()?,
             active: Vec::new(),
+            not_starting: NotStarting::new(),
             choose_again: Instant::now(),
             queue_again: Instant::now(),
             others: BTreeMap::new(),
@@ -446,7 +461,7 @@ impl<'a> Engine<'a> {
         let mut group_uses = BTreeSet::new();
         let mut could_start = 0;
         for task in waiting() {
-            match budget.options(self.plan.step(&task.step)) {
+            match budget.options_without(self.plan.step(&task.step), &self.not_starting) {
                 Options::Never(why) => cut.push((task, why)),
                 Options::Wait(reasons) => blocked.extend(reasons),
                 Options::Start(free) => {
@@ -681,7 +696,11 @@ impl<'a> Engine<'a> {
             worktree: self.worktree(task),
             place: None,
         };
-        let mut start = || {
+        // Another task of the same choice may just have been refused.
+        if let Some(why) = self.not_starting.get(&model.provider).cloned() {
+            return self.take_back(attempt, &why);
+        }
+        let mut prepare = || -> Result<WorkerSpec, String> {
             let cli = Cli::from_provider(&model.provider).ok_or("a provider without workers")?;
             let files = (self.snapshot)
                 .check_out(self.held.id, &attempt.worktree, step.edits)
@@ -701,7 +720,7 @@ impl<'a> Engine<'a> {
                 top: &top,
             };
             let prompt = prompt::build(&place, &self.plan, tasks, task);
-            self.deps.workers.start(WorkerSpec {
+            Ok(WorkerSpec {
                 cli,
                 cli_model_id: model.cli_model_id.clone(),
                 effort: model.effort.clone(),
@@ -724,7 +743,11 @@ impl<'a> Engine<'a> {
                 deadline: Duration::from_millis(self.limits.worker_deadline_ms),
             })
         };
-        match start() {
+        let spec = match prepare() {
+            Ok(spec) => spec,
+            Err(reason) => return self.end_attempt(attempt, WorkerEnd::Failed { reason }),
+        };
+        match self.deps.workers.start(spec) {
             Ok(worker) => {
                 self.active.push(Active {
                     attempt,
@@ -736,8 +759,28 @@ impl<'a> Engine<'a> {
                 });
                 self.save_processes()
             }
-            Err(reason) => self.end_attempt(attempt, WorkerEnd::Failed { reason }),
+            // A local server can stop at any time. That costs a try, and the
+            // server is looked at again.
+            Err(reason) if is_local(&attempt.provider) => {
+                self.end_attempt(attempt, WorkerEnd::Failed { reason })
+            }
+            Err(reason) => self.take_back(attempt, &reason),
         }
+    }
+
+    /// A worker that never started costs nothing: its task is as before, and its
+    /// provider gets no more work.
+    fn take_back(&mut self, attempt: Attempt, why: &str) -> Result<(), SwarmError> {
+        let task = &attempt.task;
+        let mut spent = self.held.load()?.0.spent;
+        if let Some(used) = spent.get_mut(&attempt.provider) {
+            *used = (*used - estimate(&self.cfg, self.plan.step(&task.step))).max(0.0);
+        }
+        (self.deps.store).write_tx(|tx| store::drop_attempt(tx, self.held.id, task, &spent))?;
+        git::remove(&attempt.worktree);
+        let why = reason_to_store(why, &attempt.token);
+        self.not_starting.entry(attempt.provider).or_insert(why);
+        Ok(())
     }
 
     fn save_processes(&mut self) -> Result<(), SwarmError> {
@@ -791,9 +834,7 @@ impl<'a> Engine<'a> {
     }
 
     fn end_attempt(&mut self, attempt: Attempt, end: WorkerEnd) -> Result<(), SwarmError> {
-        // Only after hidden characters are gone: they could split the token. It is
-        // URL-safe, so it looks the same inside JSON.
-        let hide = |text: &str| text.replace(&attempt.token, "[REDACTED]");
+        let hide = |text: &str| without_token(text, &attempt.token);
         let task = &attempt.task;
         let step = self.plan.step(&task.step);
         let minutes = self.limits.worker_deadline_ms / 60_000;
@@ -839,13 +880,8 @@ impl<'a> Engine<'a> {
                 };
                 let now = (self.deps.now)();
                 self.deps.store.write_tx(|tx| {
-                    store::end_task(
-                        tx,
-                        id,
-                        task.id,
-                        state,
-                        &foreign::reason(&hide(&foreign::visible(&why))),
-                    )?;
+                    let why = reason_to_store(&why, &attempt.token);
+                    store::end_task(tx, id, task.id, state, &why)?;
                     store::note_progress(tx, id, now)
                 })?;
             }

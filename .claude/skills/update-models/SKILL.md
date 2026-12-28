@@ -50,7 +50,8 @@ These stay as they are, whatever the scores say, unless the maintainer asks:
 
 - Fable stays `use: on_request` and in no list.
 - Antigravity runs Gemini models only.
-- Astra has the star (`prioritize: true`) for `ui`, `animation` and `critique`, with Opus behind it. A newer Astra takes over its place and its star.
+- Astra has the star (`prioritize: true`) for `ui`, `animation` and `critique`, with Opus and Neon behind it. A newer Astra takes over its place and its star.
+- A model that stands in for another in an own list (`cells`) must be its equal: at most 2 points of the index below the first model of the list, each at the effort it really gets there. That is why `ui`, `animation` and `critique` list Astra, Opus and Neon at high. Helium at high is weaker and was left out.
 - Opus and Astra have `usual_effort: medium`. Astra raises it for `ui`, `animation` and `critique`: the index does not measure visual work.
 - `image` never goes to Claude.
 

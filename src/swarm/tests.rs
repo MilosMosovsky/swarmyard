@@ -26,6 +26,8 @@ fn t0() -> Timestamp {
 /// What a fake worker does.
 enum Fake {
     Ends(WorkerEnd),
+    /// Does not start at all.
+    Refuses,
     /// The engine dies while this worker runs.
     Kills,
     /// Runs until the flag is set or it is stopped.
@@ -84,6 +86,7 @@ impl RunningWorker for FakeWorker {
 
     fn wait(&mut self, at_most: Duration) -> Option<WorkerEnd> {
         match &self.fake {
+            Fake::Refuses => unreachable!("it never started"),
             Fake::Ends(end) => return Some(end.clone()),
             Fake::Kills => panic!("killed"),
             Fake::EndsAtStop(end) if self.stopped => return Some(end.clone()),
@@ -104,6 +107,8 @@ impl RunningWorker for FakeWorker {
     }
 }
 
+const REFUSAL: &str = "Codex: disable extra MCP servers before running a worker";
+
 type Handler = dyn Fn(usize, &WorkerSpec) -> Fake + Send + Sync;
 
 struct FakeWorkers {
@@ -120,11 +125,15 @@ impl Workers for FakeWorkers {
             started.push(spec.clone());
             started.len() - 1
         };
+        let handler = Arc::clone(&self.handler.lock().unwrap());
+        let fake = handler(number, &spec);
+        if matches!(fake, Fake::Refuses) {
+            return Err(REFUSAL.into());
+        }
         let active = self.active.fetch_add(1, SeqCst) + 1;
         self.most_active.fetch_max(active, SeqCst);
-        let handler = Arc::clone(&self.handler.lock().unwrap());
         Ok(Box::new(FakeWorker {
-            fake: handler(number, &spec),
+            fake,
             process: ProcessId {
                 group: 1000 + number as i32,
                 started: 7,
@@ -571,6 +580,95 @@ fn a_failed_worker_gets_one_more_try_at_another_provider() {
         text.contains("## Failed\n\n- bad:") && text.contains("## Skipped"),
         "{text}"
     );
+}
+
+/// Codex never starts, and every other worker does what `others` says.
+fn codex_refuses(
+    others: impl Fn(usize) -> Fake + Send + Sync + 'static,
+) -> impl Fn(usize, &WorkerSpec) -> Fake + Send + Sync + 'static {
+    move |n, spec| match spec.cli {
+        Cli::Codex => Fake::Refuses,
+        _ => others(n),
+    }
+}
+
+fn clis(env: &TestEnv) -> Vec<Cli> {
+    env.started().iter().map(|w| w.cli).collect()
+}
+
+#[test]
+fn a_provider_that_refuses_to_start_costs_no_step_a_try() {
+    // The first try fails, so the second goes to Codex.
+    let env = TestEnv::new(codex_refuses(|n| match n {
+        0 => Fake::Ends(WorkerEnd::TimedOut),
+        _ => end("ok"),
+    }));
+    let id = env.begin(vec![step("a"), after("b", &["a"]), after("c", &["b"])]);
+    let view = finish(&env, id);
+    assert_eq!(
+        (view.state, view.done),
+        (SwarmState::Done, 3),
+        "{}",
+        view.why
+    );
+    // Offered once, and not to the later steps.
+    let claude = Cli::Claude;
+    assert_eq!(clis(&env), [claude, Cli::Codex, claude, claude, claude]);
+    let spent = env.store.view(|tx| store::swarm(tx, id)).unwrap();
+    assert_eq!(spent.unwrap().spent.get("codex").copied(), Some(0.0));
+}
+
+#[test]
+fn steps_chosen_together_offer_a_refusing_provider_only_once() {
+    let env = TestEnv::new(codex_refuses(|_| end("ok")));
+    env.read(fresh("claude", t0(), 75.0, 10.0));
+    let id = env.begin(["a", "b", "c"].map(step).into());
+    assert_eq!(finish(&env, id).state, SwarmState::Paused);
+    assert_eq!(clis(&env), [Cli::Codex]);
+}
+
+#[test]
+fn a_swarm_fails_at_once_when_its_only_provider_refuses() {
+    let env = TestEnv::new(codex_refuses(|_| end("ok")));
+    env.read(no_reading("claude", t0(), ReadingStatus::Unavailable));
+    let id = env.begin(vec![step("a"), after("b", &["a"]), step("c")]);
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Failed);
+    assert!(view.why.contains(REFUSAL), "{}", view.why);
+    assert_eq!(clis(&env), [Cli::Codex]);
+}
+
+#[test]
+fn a_refusal_waits_for_the_others_and_a_resume_asks_again() {
+    let env = TestEnv::new(codex_refuses(|_| end("ok")));
+    env.read(fresh("claude", t0(), 75.0, 10.0));
+    let id = env.begin(vec![step("a")]);
+    let view = finish(&env, id);
+    assert_eq!(view.state, SwarmState::Paused, "{}", view.why);
+    assert_eq!(view.resume_at, Some(t0() + SignedDuration::from_hours(2)));
+    assert!(view.why.contains(REFUSAL), "{}", view.why);
+    assert_eq!(clis(&env), [Cli::Codex]);
+
+    // A pause that ends by itself asks once more. A refusal is no progress, so
+    // that ends after twelve hours.
+    let now = env.later(SignedDuration::from_mins(121));
+    env.read(fresh("claude", now, 75.0, 10.0));
+    env.read(fresh("codex", now, 10.0, 10.0));
+    assert_eq!(env.revive_until_quiet(&env.deps()), 1);
+    let now = env.later(SignedDuration::from_hours(13));
+    assert_eq!(env.revive_until_quiet(&env.deps()), 0);
+    assert_eq!(env.stored(id).resume_at, None);
+    assert_eq!(clis(&env), [Cli::Codex, Cli::Codex]);
+    env.read(fresh("codex", now, 10.0, 10.0));
+
+    control(&env.deps(), id, Action::Stop).unwrap();
+    control(&env.deps(), id, Action::Resume).unwrap();
+    env.on(|_, _| end("ok"));
+    assert_eq!(finish(&env, id).state, SwarmState::Done);
+    assert_eq!(clis(&env), [Cli::Codex, Cli::Codex, Cli::Codex]);
+    // Its first try, after all.
+    let tasks = env.store.view(|tx| store::tasks(tx, id)).unwrap();
+    assert_eq!(tasks[0].attempt, 1);
 }
 
 #[test]

@@ -85,6 +85,9 @@ fn risen(before: &[Window], reading: &Reading, now: Timestamp) -> f64 {
         .fold(0.0, f64::max)
 }
 
+/// Providers that would not start a worker, and why.
+pub(crate) type NotStarting = BTreeMap<String, String>;
+
 /// When a provider may be free again, as far as that is known, and why it is not.
 pub(crate) type Blocked = (Option<Timestamp>, String);
 
@@ -97,7 +100,8 @@ pub(crate) enum Standing {
     Used(String),
     /// Disabled, not installed or not made for this step.
     Out(String),
-    /// An unreadable or blocked backup. Waiting for a quota reset won't help.
+    /// An unreadable or blocked backup, or one that would not start. Waiting for
+    /// a quota reset won't help, and a swarm that waits still names it.
     Unread(String),
 }
 
@@ -122,6 +126,11 @@ pub(crate) struct Budget<'a> {
 
 impl Budget<'_> {
     pub fn options(&self, step: &PlanStepSpec) -> Options {
+        self.options_without(step, &NotStarting::new())
+    }
+
+    /// Nothing starts at, or waits for, a provider in `not_starting`.
+    pub fn options_without(&self, step: &PlanStepSpec, not_starting: &NotStarting) -> Options {
         let cfg = self.input.config;
         let cell = match step.cell(cfg) {
             Ok(cell) => cell,
@@ -136,7 +145,11 @@ impl Budget<'_> {
         let (mut free, mut later, mut blocked) = (BTreeSet::new(), Vec::new(), Vec::new());
         let mut unread = Vec::new();
         for provider in providers {
-            match self.standing_in(step, provider, &cell) {
+            let standing = match not_starting.get(provider) {
+                Some(why) => Standing::Unread(why.clone()),
+                None => self.standing_in(step, provider, &cell),
+            };
+            match standing {
                 Standing::Free => drop(free.insert(provider.clone())),
                 Standing::Later(at, why) => later.push((at, why)),
                 Standing::Used(why) | Standing::Out(why) => blocked.push(why),

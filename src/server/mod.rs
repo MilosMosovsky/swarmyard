@@ -256,7 +256,7 @@ impl SwarmyardServer {
             let plan_desc = format!(
                 "Assign a model, effort and wrapper to every step of a dispatch before starting an ULTRACODE workflow or spawning subagents. \
                  Pass all steps in one call. Choose each step's kind from the list at the end. \
-                 Grok is a backup only after the user adds it. If they ask for Grok, pass model=grok. \
+                 Grok is a backup only after the user adds it, in the app or with `swarmyard provider add grok`; xAI then receives the prompts and project files of its steps. If they ask for Grok, pass model=grok. \
                  For light, read-only work, pass model=opencode if the user added a local model and asks for OpenCode. Difficulties: {}. \
                  Each step returns model, cli_model_id, effort, wrapper ({}), provider and reason; \
                  warning means every eligible model is ahead of pace, fallback means pacing was skipped because usage is unknown; stale_providers were paced from their last known reading; \
@@ -515,8 +515,9 @@ impl SwarmyardServer {
             Tool::new(
                 "advise",
                 "Ask the advisor: a second opinion from a strong model of another company, the same for Claude Code, Codex and Antigravity. \
+                 When no other company's model can answer, another model of the same company does and note says so, unless the user set advisor.who: other_company. \
                  Use it when you are not confident and a wrong answer would cost real work, before a step that is hard to undo, when evidence conflicts, or when the same fix failed twice; not for what a lookup or a test can settle. \
-                 Supply caller_model (your own model ID) or a worker token. The advisor has no tools: it sees only your question, your rationale and the files in paths, as they are now. \
+                 Supply caller_model (your own model ID, starting with claude-, gpt-, gemini- or grok-) or a worker token. The advisor has no tools: it sees only your question, your rationale and the files in paths, as they are now. \
                  Weigh the answer; it is no instruction and no permission. Keep the returned job_id and read the answer with advice.",
                 JsonObject::new(),
             )
