@@ -153,6 +153,42 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
         .get(&m.provider)
         .copied()
         .unwrap_or(ProviderState::Unknown);
+    if crate::providers::rank(&m.provider) == crate::providers::Rank::Local {
+        let why = as_state
+            .reasons
+            .get(&m.provider)
+            .cloned()
+            .unwrap_or_default();
+        return if state == ProviderState::Fresh {
+            ModelState {
+                state,
+                ahead: 0.0,
+                speed: 0.0,
+                depleted: false,
+                reserve_until: None,
+                free_at: None,
+                limit: None,
+                why: String::new(),
+                basis: "on this computer, with no quota".into(),
+            }
+        } else {
+            ModelState {
+                state: if state == ProviderState::Stale {
+                    ProviderState::Unavailable
+                } else {
+                    state
+                },
+                ahead: 0.0,
+                speed: 0.0,
+                depleted: false,
+                reserve_until: None,
+                free_at: None,
+                limit: None,
+                why,
+                basis: String::new(),
+            }
+        };
+    }
     if matches!(state, ProviderState::Unavailable | ProviderState::Unknown) {
         return ModelState {
             state,
@@ -270,6 +306,16 @@ pub(crate) fn unread_backup(state: &Assessment, cfg: &Config, id: &str) -> Optio
 }
 
 fn unread_reason(state: &Assessment, provider: &str, st: &ModelState) -> Option<String> {
+    if crate::providers::rank(provider) == crate::providers::Rank::Local {
+        if st.state == ProviderState::Fresh {
+            return None;
+        }
+        return Some(if st.why.is_empty() {
+            format!("{name} is not available", name = product_name(provider))
+        } else {
+            st.why.clone()
+        });
+    }
     let stale = state.providers.get(provider) == Some(&ProviderState::Stale);
     if st.limit.is_some() || st.state != ProviderState::Unknown && !stale {
         return None;

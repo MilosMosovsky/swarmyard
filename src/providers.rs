@@ -109,14 +109,14 @@ pub(crate) const OPENCODE: Provider = Provider {
     company: "Anomaly",
     origin: "local",
     program: "opencode",
-    min_version: None,
+    min_version: Some("1.19.3"),
     rank: Rank::Local,
     default_quota: None,
     extra_quotas: &[],
     reserve: 0.0,
     efforts: &[],
-    wrapper: "",
-    supported: false,
+    wrapper: "opencode-wrapper",
+    supported: true,
     can_edit: false,
 };
 
@@ -186,6 +186,17 @@ pub fn is_main(name: &str) -> bool {
 
 pub fn rank(name: &str) -> Rank {
     get(name).map_or(Rank::Main, |p| p.rank)
+}
+
+impl Provider {
+    /// The first version that this release does not run. OpenCode 2 is out of scope.
+    pub fn unsupported_from(self) -> Option<&'static str> {
+        if self.name == "opencode" {
+            Some("2.0")
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]

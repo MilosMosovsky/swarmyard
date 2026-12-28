@@ -102,14 +102,23 @@ fn state_of(
     if !provider.supported {
         return State::NotSupported;
     }
+    let found = version(path).and_then(|text| parse_version(&text));
     let old = provider.min_version.is_some_and(|min| {
-        let found = version(path).and_then(|text| parse_version(&text));
         found
             .zip(parse_version(min))
             .is_some_and(|(found, min)| older(&found, &min))
     });
     if old {
-        State::UpdateNeeded
+        return State::UpdateNeeded;
+    }
+    // A version that cannot be read is neither too old nor too new.
+    let too_new = provider.unsupported_from().is_some_and(|from| {
+        found
+            .zip(parse_version(from))
+            .is_some_and(|(found, from)| !older(&found, &from))
+    });
+    if too_new {
+        State::NotSupported
     } else {
         account(provider.name, provider.rank, reading)
     }

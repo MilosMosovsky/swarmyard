@@ -22,7 +22,11 @@ pub enum Need {
 }
 
 impl Need {
-    fn age(self, good: bool) -> SignedDuration {
+    fn age(self, good: bool, provider: &str) -> SignedDuration {
+        // A local server costs nothing to ask, so a wrong answer must not last.
+        if crate::providers::rank(provider) == crate::providers::Rank::Local {
+            return SignedDuration::from_secs(15);
+        }
         match self {
             Self::Schedule => SignedDuration::from_mins(10),
             // Somebody who has just signed in should not have to wait.
@@ -53,11 +57,11 @@ struct Turn {
 }
 
 impl Turn {
-    fn is_over(&self, need: Need, now: Timestamp) -> bool {
+    fn is_over(&self, need: Need, now: Timestamp, provider: &str) -> bool {
         // A clock that was set back must not stop the readings.
         self.at > now
             || (self.until.is_none_or(|until| until <= now)
-                && now.duration_since(self.at) >= need.age(self.good || !self.done))
+                && now.duration_since(self.at) >= need.age(self.good || !self.done, provider))
     }
 }
 
@@ -77,7 +81,10 @@ pub fn take(
         let mut mine = Vec::new();
         for name in names {
             let last: Option<Turn> = modes::read(tx, &key(name))?;
-            if last.as_ref().is_some_and(|turn| !turn.is_over(need, now)) {
+            if last
+                .as_ref()
+                .is_some_and(|turn| !turn.is_over(need, now, name))
+            {
                 continue;
             }
             let turn = Turn {
@@ -110,7 +117,9 @@ pub fn finish(
         let turn = Turn {
             at: last.map_or(now, |turn| turn.at),
             done: true,
-            good: reading.status == ReadingStatus::Ok && reading.windows.iter().any(|w| w.ok),
+            good: reading.status == ReadingStatus::Ok
+                && (reading.windows.iter().any(|w| w.ok)
+                    || crate::providers::rank(&reading.provider) == crate::providers::Rank::Local),
             until: limited.map(|limited| now + wait(limited, refusals)),
             refusals,
         };
@@ -120,7 +129,7 @@ pub fn finish(
 
 fn wait(limited: Limited, refusals: u32) -> SignedDuration {
     match limited.retry_after {
-        Some(asked) => asked.clamp(Need::Schedule.age(true), LONGEST_ASKED),
+        Some(asked) => asked.clamp(Need::Schedule.age(true, ""), LONGEST_ASKED),
         None => (FIRST_WAIT * 2_i32.pow(refusals.saturating_sub(1).min(2))).min(LONGEST_WAIT),
     }
 }
@@ -130,7 +139,7 @@ pub fn due(store: &Store, names: &[String], now: Timestamp) -> Result<bool, Stor
     store.view(|tx| -> Result<bool, StoreError> {
         for name in names {
             let last: Option<Turn> = modes::read(tx, &key(name))?;
-            if last.is_none_or(|turn| turn.is_over(Need::Schedule, now)) {
+            if last.is_none_or(|turn| turn.is_over(Need::Schedule, now, name)) {
                 return Ok(true);
             }
         }

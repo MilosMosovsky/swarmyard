@@ -193,6 +193,19 @@ impl Budget<'_> {
     ) -> Standing {
         let cfg = self.input.config;
         let name = product_name(provider);
+        if crate::providers::rank(provider) == crate::providers::Rank::Local {
+            return match self.state.providers.get(provider) {
+                Some(ProviderState::Fresh) => Standing::Free,
+                _ => Standing::Unread(
+                    self.state
+                        .reasons
+                        .get(provider)
+                        .cloned()
+                        .filter(|why| !why.is_empty())
+                        .unwrap_or_else(|| format!("{name} is not available")),
+                ),
+            };
+        }
         let share = self.limits.weekly_share;
         let spent = self.spent.get(provider).copied().unwrap_or_default();
         if spent + estimate(cfg, step) > share + 1e-9 {

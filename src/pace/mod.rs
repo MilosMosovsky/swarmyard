@@ -382,6 +382,10 @@ pub fn assess(input: &Input<'_>) -> Assessment {
         if as_state.providers.get(&name) != Some(&ProviderState::Fresh) {
             continue;
         }
+        // A local model has no quota. An empty reading means the server is up.
+        if crate::providers::rank(&name) == crate::providers::Rank::Local {
+            continue;
+        }
         let mut newest: Option<Timestamp> = None;
         for q in as_state.quotas.values() {
             if q.provider == name

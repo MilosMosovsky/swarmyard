@@ -4,6 +4,7 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod grok;
+pub mod local;
 
 pub const GROK: &str = crate::providers::GROK.name;
 

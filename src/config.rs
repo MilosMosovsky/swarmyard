@@ -95,6 +95,9 @@ pub struct ProviderConfig {
     /// Configured Claude Code accounts (CLAUDE_CONFIG_DIR style); empty means default `~/.claude`.
     #[serde(default)]
     pub accounts: Vec<ClaudeAccount>,
+    /// `ollama` or `lmstudio` when this provider is OpenCode. Empty for every other one.
+    #[serde(default)]
+    pub server: String,
 }
 
 /// Whether the pacer may give a model regular work or keep it for explicit requests.
@@ -1508,19 +1511,82 @@ impl Config {
                 m.efforts.join(", ")
             ));
         }
-        Ok(Cell {
-            key: format!("asked/{id}"),
-            entries: vec![Entry {
-                model: id.clone(),
-                weight: PRIORITY_WEIGHT,
-                effort: m.resolve_effort(effort, difficulty),
-                prioritize: true,
-                level: String::new(),
-            }],
-            source: CellSource::Named,
-            stand_in: false,
+        self.without_unfit_local(
+            Cell {
+                key: format!("asked/{id}"),
+                entries: vec![Entry {
+                    model: id.clone(),
+                    weight: PRIORITY_WEIGHT,
+                    effort: m.resolve_effort(effort, difficulty),
+                    prioritize: true,
+                    level: String::new(),
+                }],
+                source: CellSource::Named,
+                stand_in: false,
+            },
+            kind,
+            false,
+        )
+    }
+
+    /// Light read-only work only. A kind whose description says it edits, and any
+    /// step that edits the project, never gets a local model.
+    pub(crate) fn allows_local(&self, kind: &str, edits: bool) -> bool {
+        if edits || self.descriptions.get(kind).is_some_and(|text| mentions_edits(text)) {
+            return false;
+        }
+        self.kinds.get(kind).is_some_and(|tier| tier == TIERS[0])
+    }
+
+    fn local_model(&self, id: &str) -> bool {
+        self.models.get(id).is_some_and(|m| {
+            providers::rank(&m.provider) == providers::Rank::Local
         })
     }
+
+    pub(crate) fn without_unfit_local(
+        &self,
+        mut cell: Cell,
+        kind: &str,
+        edits: bool,
+    ) -> Result<Cell, ConfigError> {
+        for entry in &cell.entries {
+            let Some(model) = self.models.get(&entry.model) else {
+                continue;
+            };
+            if providers::rank(&model.provider) != providers::Rank::Local {
+                continue;
+            }
+            if let Some(why) = crate::provider::local::refuse_id(&model.cli_model_id) {
+                return Err(ConfigError::Message(why));
+            }
+        }
+        if self.allows_local(kind, edits) {
+            return Ok(cell);
+        }
+        let had_local = cell.entries.iter().any(|e| self.local_model(&e.model));
+        cell.entries.retain(|e| !self.local_model(&e.model));
+        if cell.entries.is_empty() && had_local {
+            return Err(ConfigError::Message(local_refused(
+                edits || self.descriptions.get(kind).is_some_and(|text| mentions_edits(text)),
+            )));
+        }
+        Ok(cell)
+    }
+}
+
+fn mentions_edits(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("edits"))
+}
+
+fn local_refused(edits: bool) -> String {
+    if edits {
+        "OpenCode takes no step that edits files".into()
+    } else {
+        "OpenCode only does small read-only work on this computer".into()
+    }
+}
 
     // A backup may have a single model whose family name is the provider's name.
     fn names_provider(&self, id: &str, word: &str) -> bool {
@@ -1803,6 +1869,11 @@ impl Config {
             if reserve.is_nan() || !(0.0..100.0).contains(&reserve) {
                 errs.push(format!(
                     "provider {name:?}: reserve {reserve} must be in [0, 100)"
+                ));
+            }
+            if !p.server.is_empty() && p.server != "ollama" && p.server != "lmstudio" {
+                errs.push(format!(
+                    "provider {name}: server must be ollama or lmstudio"
                 ));
             }
             if !p.accounts.is_empty() {
