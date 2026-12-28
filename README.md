@@ -122,7 +122,7 @@ Open **Usage** to see whether you’ll have AI access over the next seven days. 
 
 **Track free resets.** If Codex reports a free reset, its row shows how many you have and when the next one expires. Click the count for the full list and any reset advice. Swarmyard never redeems a reset automatically.
 
-**See live output.** The number over the sky on **Usage** estimates output tokens per hour from the last minute of local Codex and Claude Code activity. It updates every second and includes work outside Swarmyard. When enough readings match, **Target** estimates how many output tokens per hour would stretch your remaining quota to reset. Click the sky for actual totals and each provider’s target. [How it’s counted →](docs/configuration.md#live-output)
+**See live output.** The number over the sky on **Usage** shows average output tokens per hour across the last three hours of local Codex and Claude Code activity. It updates every second and includes work outside Swarmyard. When enough readings match, **Target** estimates how many output tokens per hour would stretch your remaining quota to reset. Click the sky for actual totals and each provider’s target. [How it’s counted →](docs/configuration.md#live-output)
 
 **Track Grok usage.** With a personal plan, **Usage** shows the percentage used, forecast and local reset time. You can keep Grok on **Monitor only** or turn monitoring off. Once you enable Grok for work, its quota counts toward your combined access forecast. [Grok setup and limits →](docs/install.md#grok-usage)
 

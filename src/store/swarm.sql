@@ -76,3 +76,12 @@ CREATE TABLE IF NOT EXISTS swarm_checks (
   number INTEGER NOT NULL,                       -- from 1
   total  INTEGER NOT NULL
 );
+
+-- One observation per wall-clock minute, shared by every engine and the tray.
+CREATE TABLE IF NOT EXISTS swarm_pressure (
+  minute INTEGER PRIMARY KEY,                    -- Unix minutes, UTC
+  running INTEGER NOT NULL,
+  pending INTEGER NOT NULL,                      -- all unfinished steps still waiting
+  queued INTEGER NOT NULL,                       -- subset ready for a slot
+  capacity INTEGER NOT NULL
+);

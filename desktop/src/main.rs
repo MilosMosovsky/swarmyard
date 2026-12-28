@@ -14,6 +14,7 @@ mod onboarding;
 mod output;
 mod placement;
 mod popup;
+mod pressure;
 mod provider_offer;
 mod refresh;
 mod single;
@@ -55,6 +56,7 @@ fn main() {
             commands::remove_from_clis,
             commands::set_ultracode,
             commands::control_swarm,
+            commands::read_result,
             commands::open_result,
             commands::clear_usage,
             commands::export_usage,

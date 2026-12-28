@@ -230,14 +230,17 @@ let outputPanel = null;
 let popupVisible = document.hasFocus();
 let outputWatch;
 
+function outputProviders(data) {
+  return ['codex', 'claude'].filter(id => finite(data?.[id]));
+}
+
 function outputTarget(data) {
   if (!data || data.partial || data.estimating) return null;
   let total = null;
-  for (const id of ['codex', 'claude']) {
-    if (!finite(data[id])) continue;
+  for (const id of outputProviders(data)) {
     const target = data.targets?.[id];
     // Never compare two providers' output with just one provider's budget.
-    if (!finite(target) && data[id] > 0) return null;
+    if (!finite(target) && (data.pace_tokens?.[id] ?? data[id]) > 0) return null;
     if (finite(target)) total = (total ?? 0) + target;
   }
   return total;
@@ -248,7 +251,8 @@ function shortTarget(value) {
 }
 
 function drawOutput(panel, data) {
-  if (!data || (!finite(data.codex) && !finite(data.claude))) {
+  const sources = outputProviders(data);
+  if (!sources.length) {
     panel.textContent = !data || data.partial ? 'Couldn’t read local output. Retrying…' :
       'No local Codex or Claude Code session logs found.';
     return;
@@ -257,17 +261,10 @@ function drawOutput(panel, data) {
   const count = n => n.toLocaleString('en');
   const sum = minutes.reduce((a, b) => a + b, 0);
   const recent = minutes.at(-1);
+  const provider = sources.length === 1 ? hosts[sources[0]].name + ' ' : '';
   const totals = group('output-totals',
-    group('', el('strong', '', count(sum)), ' tokens in the last hour'),
+    group('', el('strong', '', count(sum)), ' ' + provider + 'tokens in the last hour'),
     group('', el('strong', '', count(recent)), ' in the last minute'));
-  const sources = group('output-sources');
-  sources.append(el('span', '', 'Provider'), el('span', '', 'Last hour'), el('span', '', 'Est. target'));
-  for (const id of ['codex', 'claude']) {
-    if (!finite(data[id])) continue;
-    const target = data.targets?.[id];
-    sources.append(group('name', providerLogo(id), hosts[id].name), el('strong', '', count(data[id])),
-      el('strong', '', finite(target) ? shortTarget(target) : '—'));
-  }
   const chart = svg('svg', { class: 'output-chart', viewBox: '0 0 360 36', 'aria-hidden': true });
   const peak = Math.max(1, ...minutes);
   minutes.forEach((value, i) => {
@@ -279,16 +276,27 @@ function drawOutput(panel, data) {
     bar.append(title);
     chart.append(bar);
   });
-  panel.replaceChildren(totals, chart, sources);
+  panel.replaceChildren(totals, chart);
+  if (sources.length > 1) {
+    const table = group('output-sources');
+    table.append(el('span', '', 'Provider'), el('span', '', 'Last hour'), el('span', '', 'Est. target'));
+    for (const id of sources) {
+      const target = data.targets?.[id];
+      table.append(group('name', providerLogo(id), hosts[id].name), el('strong', '', count(data[id])),
+        el('strong', '', finite(target) ? shortTarget(target) : '—'));
+    }
+    panel.append(table);
+  }
   const note = partial ? 'Partial count. Some session logs were unreadable.' :
-    data.estimating ? 'Matching local output to quota readings…' :
-    finite(outputTarget(data)) ? 'Targets spread remaining quota evenly to each reset, assuming similar work. Shorter limits can still apply.' :
-    'A combined target needs matching output and quota changes for each active provider.';
+    data.estimating ? 'Estimating your hourly target…' :
+    finite(outputTarget(data)) ? 'The target spreads your remaining quota evenly until reset. Shorter limits may apply.' :
+    sources.length === 1 ? 'No target available for this provider.' :
+    'A combined target needs an estimate for each active provider.';
   panel.append(el('p', 'output-note', note));
 }
 
 function paintRate(toggle, data) {
-  const available = finite(data?.per_hour) && (finite(data.codex) || finite(data.claude));
+  const available = finite(data?.per_hour) && outputProviders(data).length > 0;
   const rate = available ? data.per_hour : null;
   // On first launch the landscape stands on its own until there is output to show.
   toggle.hidden = !available && !outputPanel && toggle.closest('.usage-starting') !== null;
@@ -306,17 +314,21 @@ function paintRate(toggle, data) {
   const budget = toggle.querySelector('.output-target');
   budget.hidden = !finite(target);
   budget.textContent = finite(target) ? 'Target ' + shortTarget(target) : '';
-  toggle.classList.toggle('flowing', rate > 0);
   const reading = available ? formatted + ' tokens per hour' : data === undefined ? 'Reading local sessions' : 'No reading';
   const comparison = finite(target) ? ', estimated target ' + target.toLocaleString('en') + ' tokens per hour' : '';
-  toggle.setAttribute('aria-label', 'Live output, ' + reading + comparison + (data?.partial ? ', partial count' : ''));
+  toggle.setAttribute('aria-label', 'Live output, three-hour average, ' + reading + comparison + (data?.partial ? ', partial count' : ''));
   const hint = (data?.partial ? 'Partial count. ' : '') +
-    'Output pace over the last 60 seconds of local Codex and Claude Code activity.' +
-    (finite(target) ? ' The target estimates what you can average until reset. It is not a provider limit.' : '');
+    'Average output per hour over the last 3 hours of local Codex and Claude Code sessions, including idle time.' +
+    (finite(target) ? ' The target estimates what you can average until reset if you keep doing similar work.' : '');
   if (toggle.title !== hint) toggle.title = hint;
 }
 
 function syncOutput() {
+  // The first snapshot and focus can both precede the native shown listener.
+  if (outputWatch === undefined && !popupVisible) {
+    if (document.hasFocus()) popupVisible = true;
+    else window.addEventListener('focus', popupShown, { once: true });
+  }
   const toggle = $('.output-toggle');
   if (!popupVisible || document.hidden || !toggle) {
     clearInterval(outputWatch?.timer);
@@ -343,7 +355,7 @@ function updateChart() {
   const data = outputWatch?.data;
   if (data === undefined) return;
   // Leave the chart and its hovered bar in place when only the rate changed.
-  const key = JSON.stringify([data?.codex, data?.claude, data?.minutes, data?.partial, data?.targets, data?.estimating]);
+  const key = JSON.stringify([data?.codex, data?.claude, data?.minutes, outputTarget(data), data?.partial, data?.targets, data?.estimating]);
   if (outputWatch.chart === key) return;
   outputWatch.chart = key;
   drawOutput(outputPanel, data);
@@ -375,7 +387,7 @@ function addOutlook(page, outlook) {
   });
   toggle.setAttribute('aria-expanded', String(!!outputPanel));
   const units = el('span', 'output-units');
-  units.append(icon('pulse'), 'tokens/h', icon('down'));
+  units.append('tokens/h · 3h avg', icon('down'));
   toggle.append(group('output-readout', el('span', 'output-rate'), units, el('span', 'output-target')));
   hero.append(toggle);
   paintRate(toggle, outputWatch?.data);
@@ -941,7 +953,7 @@ let shownPace;
 let shownConfig;
 let shownSwarm;
 
-const settingsShown = () => JSON.stringify([snapshot?.config, snapshot?.tools, snapshot?.modes?.auto, snapshot?.modes?.warn]);
+const settingsShown = () => JSON.stringify([snapshot?.config, snapshot?.swarm?.limits, snapshot?.swarm?.weekly_share, snapshot?.swarm?.capacity, at.page === 'limits' && snapshot?.swarm?.pressure, limitSummary(snapshot?.swarm), snapshot?.tools, snapshot?.modes?.auto, snapshot?.modes?.warn]);
 
 function outdated() {
   if (view === 'pace') return snapshot !== shownPace;
@@ -1268,6 +1280,7 @@ function renderHome(config) {
     const advises = advisor.enabled && catalog(config, true).some(m => !isOff(config, m.provider));
     settings.append(configRow('advisor', 'Advisor', advises ? 'On' : 'Off'));
   }
+  settings.append(configRow('limits', 'Agent limits', limitSummary(snapshot.swarm)));
   settings.append(configRow('settings', 'App settings', '', 'Theme, agent activity and updates'));
   content.append(group('cfg-home',
     configHeading('Configuration', total + ' across ' + configCount(companies.size, 'provider')),
@@ -1725,96 +1738,17 @@ function renderProviders(config) {
   }
 }
 
-// --- Activity
-
-function activityPeriod(usage) {
-  return 'Last ' + configCount(usage.days || 7, 'day');
-}
-
-// Pace owns this page independently of the Config and Swarm navigation stacks.
-let activity = null;
-
-function backToPace() {
-  const { top } = activity;
-  activity = null;
-  if (messageView === 'pace') message = '';
-  render('activity', top);
-}
-
-function activityRow(name, detail, value, provider) {
-  const row = el('li', 'cfg-activity-row');
-  if (providers.includes(provider)) {
-    const logo = providerLogo(provider);
-    logo.alt = label(provider);
-    row.append(logo);
-  } else if (provider) detail = label(provider) + ' • ' + detail;
-  row.append(configLabel(name, detail), el('span', 'cfg-value', value));
-  return row;
-}
-
-function activityList(title, rows) {
-  const list = el('ul', 'cfg-activity-list');
-  list.setAttribute('aria-label', title);
-  list.setAttribute('role', 'list');
-  list.append(...rows);
-  return list;
-}
-
-function activityCounts(usage) {
-  const tools = (usage.tools || []).filter(Boolean).sort((a, b) => b.calls - a.calls);
-  const picks = (usage.picks || []).filter(Boolean).sort((a, b) => b.count - a.count);
-  const unknown = (usage.unknown_kinds || []).filter(Boolean);
-  const calls = usage.calls ?? tools.reduce((total, item) => total + item.calls, 0);
-  const period = activityPeriod(usage);
-  if (calls || tools.length) {
-    const heading = configHeading(configCount(calls, 'call'), period);
-    if (usage.failed) heading.lastChild.append(el('span', 'cfg-failed', configCount(usage.failed, 'failure')));
-    content.append(heading);
-  } else if (!usage.error && !picks.length && !unknown.length) {
-    content.append(el('p', 'empty', 'No activity recorded in the ' + period.toLowerCase() + '.'));
-  } else if (picks.length || unknown.length) content.append(hint(period));
-  if (tools.length) {
-    const names = { agent_pick: 'Model selection', advise: 'Second opinions' };
-    content.append(activityList('Tool calls', tools.map(item => {
-      const row = activityRow(Object.hasOwn(names, item.tool) ? names[item.tool] : label(item.tool),
-        item.failed ? configCount(item.failed, 'failure') : 'No failures', configCount(item.calls, 'call'));
-      row.title = item.tool;
-      if (item.failed) row.classList.add('cfg-failed');
-      return row;
-    })));
-  }
-  if (picks.length) content.append(group('cfg-section',
-    el('h3', '', 'Model selections'), activityList('Selections by task and model', picks.map(pick =>
-      activityRow(taskName(pick.kind), findModel(snapshot.config, pick.model)?.name || words(pick.model),
-        pick.count, pick.provider)))));
-  if (unknown.length) content.append(group('cfg-section',
-    el('h3', '', 'Unknown tasks'), activityList('Unknown tasks', unknown.map(item =>
-      activityRow(item.kind, '', configCount(item.calls, 'call')))),
-    hint('Agents requested tasks that aren’t in your settings, so no model was selected.')));
-}
-
-function activityPreview(usage) {
-  const open = button('activity', 'link', 'Activity', () => {
-    activity = { top: main.scrollTop };
-    render('title', 0);
-  });
-  open.prepend(icon('pulse'));
-  open.title = usage.error ? 'Records unavailable' : usage.enabled === false ? 'Recording off' : activityPeriod(usage);
-  return open;
-}
-
-function renderActivity(usage) {
-  const head = subhead('Activity', 'Usage', backToPace);
-  head.classList.add('cfg-activity-head');
+// --- Local activity log
+function renderHistory(usage) {
+  subhead('Local history', 'Activity', activityBack);
   const { enabled, error } = usage;
   if (error) content.append(el('p', 'alert', error));
-  activityCounts(usage);
   const keep = usage.keep_days || 90;
   const keeps = KEEP_DAYS.some(([days]) => days === keep) ? KEEP_DAYS
     : [...KEEP_DAYS, [keep, configCount(keep, 'day')]].sort((a, b) => a[0] - b[0]);
   const menu = select('keep-days', 'Keep the log for', keeps.map(([days, text]) => [String(days), text]), String(keep),
     days => save([{ op: 'set_usage_keep_days', days: Number(days) }]));
-  const settings = group('cfg-section cfg-history', el('h3', '', 'Local history'),
+  const settings = group('cfg-section cfg-history',
     switchRow('keep-records', 'Keep a log', enabled, { op: 'set_usage_enabled', enabled: !enabled }));
   if (enabled) settings.append(switchRow('keep-texts', 'Include prompts and responses', !!usage.text,
     { op: 'set_usage_text', enabled: !usage.text }));
@@ -1856,7 +1790,7 @@ function pageTitle(page = at) {
   if (page.page === 'task' && !page.draft) return taskName(page.kind);
   if (page.page === 'rating') return label(page.rating) + ' jobs';
   return {
-    home: 'Config', models: 'Models', suggestions: 'Add model', assigned: 'Assigned to',
+    home: 'Config', limits: 'Agent limits', models: 'Models', suggestions: 'Add model', assigned: 'Assigned to',
     options: 'Model options', effort: 'Effort', settings: 'App settings', tasks: 'Tasks',
     task: 'Description', ratings: 'Difficulty', add: 'Add task', chooser: 'Pacer AI',
     advisor: 'Advisor', providers: 'Providers',
@@ -1906,6 +1840,7 @@ function renderConfig() {
   else if (at.page === 'options') renderModelOptions(config);
   else if (at.page === 'effort') renderEffort(config);
   else if (at.page === 'assigned') renderAssigned(config);
+  else if (at.page === 'limits') renderAgentLimits();
   else if (at.page === 'settings') renderAppSettings(config);
   else if (at.page === 'providers') renderProviders(config);
   else if (at.page === 'advisor') renderAdvisor(config);
@@ -2001,7 +1936,7 @@ function rejectHere(message, key = document.activeElement?.dataset.key) {
 
 // Stop and Resume must still work during a Swarm settings change.
 function lockEditor() {
-  const controls = view === 'swarm' ? 'select, .keywords button, .keywords input' : 'button, select, input, textarea';
+  const controls = view === 'swarm' ? 'select, .keywords button, .keywords input, .agent-number' : 'button, select, input, textarea';
   for (const control of content.querySelectorAll(controls)) control.disabled = true;
 }
 
@@ -2278,7 +2213,7 @@ function openSetting(page) {
   $('#config').click();
   openPage({ page });
 }
-for (const page of ['providers', 'chooser']) {
+for (const page of ['providers', 'chooser', 'limits']) {
   const item = $('#' + page + '-page');
   item.append(icon('next'));
   item.addEventListener('click', () => openSetting(page));
@@ -2315,9 +2250,16 @@ window.addEventListener('resize', fitUsageHeadline);
 // Measure unconstrained content even when the host clips the window to the screen.
 function resize() {
   if (!bridge) return;
+  const list = content.querySelector('.activity-page');
+  const reader = view === 'swarm' && place.page === 'report';
+  const wide = reader && !!place.wide;
+  document.body.classList.toggle('wide-report', wide);
+  const desired = list ? parseInt(getComputedStyle(list).getPropertyValue('--activity-height'), 10)
+    : content.getBoundingClientRect().height;
   const height = Math.ceil($('#panel').getBoundingClientRect().height -
-    main.getBoundingClientRect().height + content.getBoundingClientRect().height);
-  Promise.resolve(bridge.core.invoke('resize', { height })).catch(() => {});
+    main.getBoundingClientRect().height + (reader ? 650 :
+      view === 'swarm' && place.page === 'overview' ? Math.min(desired, 620) : desired));
+  Promise.resolve(bridge.core.invoke('resize', { height, wide })).catch(() => {});
 }
 
 function report(error) {
@@ -2397,6 +2339,12 @@ update.addEventListener('click', async () => {
 });
 $('#quit').addEventListener('click', () => action('quit'));
 document.addEventListener('keydown', event => {
+  if (view === 'pace' && activity && (event.metaKey || event.ctrlKey) && event.key === 'f'
+      && !confirmation.open && !options.open) {
+    event.preventDefault();
+    activitySearch();
+    return;
+  }
   // Holding Enter must not also press what takes the place of a button.
   if (event.key === 'Enter' && event.repeat) event.preventDefault();
   if (event.key === 'Escape' && !event.isComposing) {
@@ -2404,7 +2352,7 @@ document.addEventListener('keydown', event => {
     if (options.open || confirmation.open) return closeOverlays();
     if (editPage() && saving) return;
     if (view === 'pace' && activity) {
-      backToPace();
+      activityBack();
       return;
     }
     if (view === 'swarm' ? swarmEscape() : view === 'pace' && closeRow()) return;

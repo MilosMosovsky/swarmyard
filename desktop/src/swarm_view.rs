@@ -23,6 +23,9 @@ const SWARM_LIST_LIMIT: usize = 20;
 pub struct SwarmSnapshot {
     pub clis: Vec<CliSync>,
     pub ultracode: Option<String>,
+    pub limits: Option<swarmyard::config::SwarmLimitConfig>,
+    pub capacity: Option<usize>,
+    pub pressure: Option<crate::pressure::Report>,
     pub weekly_share: Option<f64>,
     pub keywords: KeywordsView,
     pub swarms: Vec<SwarmView>,
@@ -139,7 +142,7 @@ pub fn load_swarms_at(db_path: &Path) -> Result<Vec<SwarmView>, String> {
         return Ok(Vec::new());
     }
     let store = Store::open_read_only_or_empty(db_path).map_err(plain_error)?;
-    swarm::views(&store, SWARM_LIST_LIMIT).map_err(plain_error)
+    swarm::desktop_views(&store, SWARM_LIST_LIMIT).map_err(plain_error)
 }
 
 /// Wakes any paused or orphaned running swarm on the 60-second tick, then reads the list.
@@ -373,7 +376,27 @@ pub fn control_swarm_in(
         .map_err(plain_error)
 }
 
-/// Opens only that swarm's recorded `result.md` from the database, then marks it opened.
+/// Return the stored Markdown and acknowledge the result once it is available.
+pub fn read_result(id: i64) -> Result<String, String> {
+    read_result_in(&default_db_path(), &swarmyard::config::default_path(), id)
+}
+
+// Fetch only the requested report. Never resolve a path supplied by a webview.
+fn read_result_in(db_path: &Path, config_path: &Path, id: i64) -> Result<String, String> {
+    if id <= 0 {
+        return Err("Choose a valid swarm.".to_string());
+    }
+    let store = Store::open_existing(db_path).map_err(plain_error)?;
+    let env = silent_cli_env(db_path, config_path);
+    let deps = deps_for_binary(&env, store, None).map_err(plain_error)?;
+    let markdown = swarm::result_text(&deps, id)
+        .map_err(plain_error)?
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("No result yet for swarm {id}."))?;
+    let _ = swarm::mark_opened(&deps, id);
+    Ok(markdown)
+}
+
 pub fn open_result(id: i64) -> Result<(), String> {
     let db_path = default_db_path();
     let config_path = swarmyard::config::default_path();
@@ -586,6 +609,9 @@ mod tests {
         let snap = SwarmSnapshot {
             clis: cli_check.clis,
             ultracode: cli_check.ultracode,
+            limits: Some(Default::default()),
+            capacity: Some(4),
+            pressure: None,
             weekly_share: Some(10.0),
             keywords: KeywordsView::default(),
             swarms,
@@ -603,6 +629,23 @@ mod tests {
         assert_eq!(val["swarms"][0]["id"], id);
         assert_eq!(val["swarms"][0]["state"], "stopped");
         assert_eq!(val["swarms"][0]["opened"], false);
+    }
+
+    #[test]
+    fn read_report_uses_stored_markdown_even_if_the_file_changes() {
+        let dir = TempDir::new();
+        let db = dir.path().join("swarmyard.db");
+        let cfg = dir.path().join("config.yaml");
+        let (store, deps, id) = seed_swarm(dir.path(), &db);
+        assert_eq!(swarm::desktop_views(&store, 0).unwrap().len(), 1);
+        assert!(read_result_in(&db, &cfg, id).is_err());
+        assert!(read_result_in(&db, &cfg, -1).is_err());
+        swarm::control(&deps, id, Action::Stop).unwrap();
+        assert!(swarm::desktop_views(&store, 0).unwrap().is_empty());
+        let expected = swarm::result_text(&deps, id).unwrap().unwrap();
+        std::fs::write(swarm::result_file(dir.path(), id), "changed").unwrap();
+        assert_eq!(read_result_in(&db, &cfg, id).unwrap(), expected);
+        assert!(swarm::view(&store, id).unwrap().opened);
     }
 
     #[test]

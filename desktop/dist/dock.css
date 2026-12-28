@@ -1,0 +1,420 @@
+/* Native placement leaves 8px at the chosen edge. The frame adds 4px and
+   always grows towards the centre of the display, around the same handle. */
+#dock-news {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.live[data-dock] .dock-frame {
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  padding: 4px;
+  color: var(--ink);
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  --toward-edge: 1;
+  --glass: color-mix(in srgb, var(--surface) 89%, transparent);
+  --clock: #96510a;
+  --bevel: inset 0 0 0 1px #46345f28, inset 0 -2px 6px #2412400f, 0 1px 3px #190e3224;
+  --reflection: linear-gradient(128deg, #fff9, transparent 19%, transparent 76%, #faf6ff80);
+  --glaze: linear-gradient(107deg, var(--wash), transparent 32%, transparent 68%, var(--wash));
+  --shell: linear-gradient(135deg, var(--wash), transparent 54%, var(--wash));
+  --shade: 0 2px 6px #160c2a15, 0 6px 16px #160c2a1c;
+  --wash: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+/* Keep the blue appearance on its shared theme. */
+:root[data-theme="plum"] .dock-frame {
+  --surface: #fffdfb;
+  --ink: #202027;
+  --secondary: #5f5e68;
+  --hairline: #16152a22;
+  --hover: #2111430c;
+  --danger: #ab2d1f;
+  --success: #126c53;
+  --accent: #6745ab;
+  --wash: #ab91ff1c;
+}
+@media (prefers-color-scheme: dark) {
+  .live[data-dock] .dock-frame {
+    --glass: color-mix(in srgb, var(--surface) 87%, transparent);
+    --clock: #ffce86;
+    --bevel: inset 0 0 0 1px #d4ccff22, inset 0 -2px 6px #09051a38, 0 2px 3px #07051066;
+    --reflection: linear-gradient(125deg, #cfc2ff50, transparent 19%, transparent 75%, #a48aff40);
+    --glaze: radial-gradient(ellipse 32% 170% at 0% 85%, #9877ef1e, transparent),
+      linear-gradient(108deg, transparent 57%, #bc9aff0a 78%, transparent);
+    --shell: radial-gradient(ellipse 110% 75% at 5% 85%, #936afd25, transparent),
+      linear-gradient(135deg, #a899ff10, transparent 50%, #57468a1a);
+  }
+  :root[data-theme="plum"] .dock-frame {
+    --surface: #191920;
+    --ink: #fcfbff;
+    --secondary: #bcbac9;
+    --hairline: #ffffff22;
+    --hover: #ffffff10;
+    --danger: #ffa59a;
+    --success: #81e7c8;
+    --accent: #cebbff;
+  }
+}
+.live[data-dock="left"] .dock-frame { flex-direction: row; --toward-edge: -1; }
+.dock-frame :is(.dock-handle, .dock-bubble, .dock-flyout) { pointer-events: auto; }
+.dock-frame.leaving * { pointer-events: none; }
+/* WebKit can miss :hover while another app has focus. */
+.dock-frame .sheet button.pointed:enabled { background-color: var(--hover); }
+.dock-frame .sheet .primary.pointed:enabled { background: var(--accent); box-shadow: inset 0 0 0 1px var(--edge); }
+/* Let the edge catch light without a bright strip behind the labels. */
+.dock-frame :is(.dock-handle, .dock-bubble, .project-sheet) {
+  -webkit-backdrop-filter: blur(20px) saturate(135%);
+  backdrop-filter: blur(20px) saturate(135%);
+}
+.dock-frame :is(.dock-handle, .dock-bubble)::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  padding: 1px;
+  background: var(--reflection);
+  mask: linear-gradient(black, black) content-box, linear-gradient(black, black);
+  mask-composite: exclude;
+}
+.dock-frame .dock-handle {
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  width: 40px;
+  height: 70px;
+  padding: 0;
+  border-radius: 18px;
+  position: relative;
+  overflow: visible;
+  background: var(--shell), var(--glass);
+  box-shadow: var(--bevel);
+  font-size: 17px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  touch-action: manipulation;
+  transition: box-shadow 180ms;
+}
+.dock-frame .dock-handle:is(:hover, .pointed, :focus-visible, .open) {
+  background-color: var(--glass);
+  box-shadow: var(--bevel), inset 0 0 16px var(--wash);
+}
+.dock-frame .dock-handle svg.dock-mark {
+  width: 18px;
+  height: 18px;
+  fill: var(--accent);
+  stroke: none;
+  overflow: visible;
+  transition: transform 160ms cubic-bezier(.23, 1, .32, 1);
+}
+.dock-mark path { transform-box: fill-box; }
+.dock-mark path:first-child { transform-origin: 100% 100%; --turn: 1; }
+.dock-mark path:nth-child(2) { transform-origin: 0 100%; --turn: -1; }
+.dock-handle .indicator { height: 10px; display: flex; align-items: center; gap: 2px; color: var(--accent); }
+.dock-handle .indicator[data-state="failed"] { font-size: 12px; line-height: 14px; font-weight: 700; color: var(--danger); }
+.dock-handle .queue-clock {
+  position: absolute;
+  top: -2px;
+  right: -3px;
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  color: #442600;
+  background: linear-gradient(#ffdfac, #efb56e);
+  box-shadow: inset 0 1px 2px #fff5, 0 1px 3px #11051655, 0 0 0 1px var(--surface);
+}
+[data-dock="left"] .queue-clock { right: auto; left: -3px; }
+.queue-clock .glyph { width: 13px; height: 13px; stroke-width: 1.8; }
+.dock-handle i { width: 2px; height: 4px; background: currentColor; border-radius: 2px; opacity: .65; }
+.dock-handle i:nth-child(even) { height: 7px; opacity: .8; }
+.dock-handle i:nth-child(2) { --delay: 50ms; }
+.dock-handle i:nth-child(3) { --delay: 100ms; height: 10px; opacity: 1; }
+.dock-handle i:nth-child(4) { --delay: 150ms; }
+.dock-handle i:nth-child(5) { --delay: 200ms; }
+@media (prefers-reduced-motion: no-preference) {
+  .dock-handle:is(:hover, .pointed, :focus-visible, .open) .dock-mark { transform: translateY(-1px) scale(1.07); }
+  .dock-handle:is(:hover, .pointed, :focus-visible, .open) .dock-mark path:nth-child(-n+2) {
+    animation: flutter 490ms cubic-bezier(.22, .74, .3, 1);
+  }
+  .dock-handle[data-running] i {
+    animation: ripple 1480ms ease-in-out calc(var(--delay, 0ms) * 2.8 - 1s) infinite;
+  }
+  .dock-handle[data-running] i:nth-child(even) { animation-duration: 1210ms; }
+  .dock-handle[data-running] i:nth-child(3) { animation-duration: 1730ms; }
+  .dock-frame .dock-handle:active .dock-mark { transform: scale(.92); }
+}
+@keyframes flutter {
+  0%, 100% { transform: rotate(0); }
+  25% { transform: rotate(calc(var(--turn) * -26deg)); }
+  50% { transform: rotate(calc(var(--turn) * 15deg)); }
+  72% { transform: rotate(calc(var(--turn) * -9deg)); }
+}
+@keyframes ripple {
+  0%, 100% { transform: scaleY(.65); }
+  24% { transform: scaleY(1.25); opacity: 1; }
+  51% { transform: scaleY(.47); }
+  73% { transform: scaleY(1.04); opacity: .9; }
+}
+
+/* The padding is a continuous hit target between the handle and the list. */
+.dock-flyout { position: relative; padding-right: 8px; }
+[data-dock="left"] .dock-flyout { padding: 0 0 0 8px; }
+.dock-flyout .face {
+  background: linear-gradient(175deg, transparent 58%, var(--wash) 120%), var(--glass);
+  box-shadow: var(--bevel), var(--shade);
+}
+.live[data-dock] .dock-frame .sheet {
+  padding: 14px 18px 9px;
+  max-width: calc(100vw - 56px);
+  max-height: min(868px, 100vh - 8px);
+  border-radius: 17px;
+  scrollbar-width: thin;
+  transform-origin: center right;
+  container-type: inline-size;
+}
+[data-dock="left"] .dock-frame .sheet { transform-origin: center left; }
+.live[data-dock] .dock-frame.sizing .sheet { max-width: none; max-height: 868px; }
+
+/* The project, run title and totals share one target for opening the run. */
+.live .dock-frame :is(.goal, .name, .agent) {
+  width: calc(100% + 24px);
+  margin-inline: -12px;
+  padding-inline: 12px;
+  outline-offset: -2px;
+}
+.live .dock-frame .goal { padding-bottom: 7px; }
+.live .dock-frame .brand { height: 30px; gap: 7px; font-size: 13px; letter-spacing: -.15px; }
+.live .dock-frame .mark { width: 16px; height: 16px; margin: 0; }
+.live .dock-frame :is(.minimize, .close, .more, .foot:not(.result) .link) {
+  height: 30px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--secondary);
+}
+.live .dock-frame :is(.minimize, .close) { top: 0; right: -7px; }
+.live .dock-frame .close .glyph { width: 15px; height: 15px; stroke-width: 1.6; }
+.live .dock-frame .minimize { padding-inline: 9px; gap: 5px; }
+.live .dock-frame header:has(.close) .minimize { right: 25px; }
+.live .dock-frame .minimize .glyph { stroke-width: 1.7; }
+.live .dock-frame .task-name { font-size: 17px; font-weight: 610; margin-top: 7px; line-height: 1.28; }
+.live .dock-frame .summary { margin-top: 5px; gap: 4px 13px; font-size: 12px; line-height: 18px; color: var(--secondary); }
+.live .dock-frame .summary > span::before { content: none; }
+.dock-frame .summary .running { color: var(--accent); }
+.dock-frame .summary .done { color: var(--tone); }
+.live .dock-frame .tasks { margin-top: 5px; padding-block: 5px; }
+.live .dock-frame .work + .work { margin-top: 5px; padding-top: 5px; }
+.live .dock-frame .agent {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  gap: 10px;
+  padding-block: 9px;
+  margin-block: 0;
+  border-radius: 11px;
+  min-height: 57px;
+}
+.live .dock-frame .sheet .agent:is(:hover, .pointed) { background: transparent; }
+.live .dock-frame .agent + .agent { margin-top: 2px; }
+.live .dock-frame .task { font-weight: 560; letter-spacing: -.16px; line-height: 19px; }
+.live .dock-frame .model { gap: 3px 10px; flex-wrap: wrap; font-size: 11.5px; font-weight: 420; }
+.live .dock-frame .model strong { color: var(--ink); font-size: 12px; }
+.live .dock-frame .model :is(.tier, .effort) { font: inherit; margin: 0; }
+.live .dock-frame .model .strength { width: 11px; }
+.dock-frame .model .strength .off { fill: var(--accent); opacity: .26; }
+.live .dock-frame .model .effort {
+  padding: 0 0 0 9px;
+  border-left: 1px solid var(--hairline);
+  border-radius: 0;
+  background: none;
+  line-height: 12px;
+}
+.live .dock-frame .state { align-self: start; font-weight: 540; line-height: 19px; }
+.dock-frame .state .timed { font-variant-numeric: tabular-nums; }
+.dock-frame .agent .step-mark, .dock-frame .step-mark.running svg { width: 13px; height: 13px; background: none; }
+.dock-frame .agent .logo { width: 18px; height: 18px; color: var(--secondary); transition: transform 180ms; }
+.dock-frame .agent.inspecting .logo { color: var(--ink); }
+@media (prefers-reduced-motion: no-preference) {
+  .dock-frame .inspecting .logo { transform: scale(1.09); }
+  .dock-frame .step-mark.running circle { animation: dock-wave 1.15s ease-in-out var(--delay) infinite; }
+}
+@keyframes dock-wave {
+  0%, 100% { opacity: .32; }
+  42% { opacity: 1; }
+}
+.dock-highlight {
+  position: absolute;
+  top: 0;
+  left: 0;
+  background: var(--hover);
+  pointer-events: none;
+  border-radius: 11px;
+  opacity: 0;
+  transition: opacity 140ms, transform 200ms cubic-bezier(.2, .8, .25, 1), height 200ms;
+}
+.dock-highlight.active { opacity: 1; }
+.live .dock-frame .more { margin: 3px 0 3px -6px; outline-offset: -2px; }
+.live .dock-frame .foot { margin-top: 0; justify-content: space-between; }
+.live .dock-frame section:not(:has(.tasks)) + .foot { margin-top: 5px; }
+.live .dock-frame .foot:not(.result) .link { margin-inline: -8px; }
+.live .dock-frame .foot.result .pin { flex: none; padding-inline: 16px; }
+.live .dock-frame :is(.foot:not(.result) .pin, .more) { color: var(--accent); font-weight: 560; }
+.live .dock-frame :is(.minimize, .close, .more, .foot:not(.result) .link):is(:hover, .pointed) { color: var(--ink); }
+
+/* A native window can be narrower than the requested panel. */
+@container (max-width: 330px) {
+  .live .dock-frame .minimize span { display: none; }
+  .live .dock-frame header:has(.minimize) .brand { padding-right: 64px; }
+  .live .dock-frame .task-name { font-size: 15px; }
+  .live .dock-frame .summary { column-gap: 8px; }
+  .live .dock-frame .agent {
+    grid-template-columns: 15px minmax(0, 1fr) auto;
+    grid-template-areas: "logo title title" "meta meta meta" "state state duration";
+    gap: 0 7px;
+  }
+  .dock-frame .agent :is(.copy, .state) { display: contents; }
+  .dock-frame .agent .logo { grid-area: logo; width: 15px; height: 15px; }
+  .live .dock-frame .task { grid-area: title; font-size: 13px; }
+  .live .dock-frame .model { grid-area: meta; column-gap: 7px; margin: 4px 0; }
+  .live .dock-frame .state-label { grid-area: state; justify-self: start; }
+  .live .dock-frame .state .timed { grid-area: duration; margin: 0; }
+}
+
+/* Stack offsets are measured from the centre of the handle. */
+.dock-stack {
+  position: relative;
+  height: 0;
+  margin-block: var(--extent);
+  margin-right: 12px;
+  width: min(320px, 100vw - 60px);
+}
+[data-dock="left"] .dock-stack { margin: var(--extent) 0 var(--extent) 12px; }
+.dock-frame.sizing .dock-stack { width: 320px; }
+.dock-frame .dock-bubble {
+  position: absolute;
+  inset-inline: 0;
+  margin-top: -20px;
+  width: 100%;
+  height: 40px;
+  border-radius: 20px;
+  padding: 0 15px 0 12px;
+  gap: 8px;
+  justify-content: flex-start;
+  background: var(--glaze), var(--glass);
+  color: var(--secondary);
+  font-size: 13px;
+  font-weight: 420;
+  letter-spacing: -.08px;
+  box-shadow: var(--bevel), var(--shade);
+  transition: top 370ms cubic-bezier(.2, .88, .3, 1.08), background-color 160ms, box-shadow 180ms;
+  transform-origin: right center;
+}
+[data-dock="left"] .dock-bubble { transform-origin: left center; }
+.dock-frame .dock-bubble:is(:hover, .pointed, :focus-visible) {
+  background-color: color-mix(in srgb, var(--glass) 94%, var(--accent));
+  box-shadow: var(--bevel), var(--shade);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .dock-bubble {
+    animation: bubble-in 485ms cubic-bezier(.21,.76,.26,1) var(--arrival) backwards;
+  }
+  .dock-bubble .event-label {
+    animation: reveal-label 320ms cubic-bezier(.2,.8,.24,1) calc(var(--arrival) + 95ms) backwards;
+  }
+  .dock-bubble :is(.event-logo, .agent-pile) {
+    animation: lift-logo 415ms cubic-bezier(.22,.77,.24,1) calc(var(--arrival) + 80ms) backwards;
+  }
+  .dock-bubble :is(.event-logo > .glyph, .second-logo, .messages) {
+    animation: lift-logo 340ms cubic-bezier(.22,.77,.24,1) calc(var(--arrival) + 190ms) backwards;
+  }
+}
+@keyframes bubble-in {
+  from { opacity: 0; transform: translateX(calc(var(--toward-edge) * 14px)) scale(.72,.74); }
+  38% { opacity: 1; transform: scale(1.008,1.04); }
+  67% { transform: scale(.991,.984); }
+  to { transform: none; }
+}
+@keyframes reveal-label {
+  from { opacity: 0; translate: calc(var(--toward-edge) * 13px) 0; }
+}
+@keyframes lift-logo {
+  from { opacity: 0; scale: .54; rotate: -9deg; }
+  50% { opacity: 1; scale: 1.11; rotate: 2deg; }
+  76% { scale: .97; rotate: -1deg; }
+  to { scale: 1; rotate: 0deg; }
+}
+.event-logo {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 26px;
+  color: var(--ink);
+  padding: 0 6px 3px 0;
+}
+.event-logo > .glyph {
+  position: absolute;
+  right: 3px;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  padding: 2px;
+  border-radius: 50%;
+  color: #1e172c;
+  background: color-mix(in srgb, var(--accent) 50%, white);
+  box-shadow: inset 0 1px 2px #ffffff38, 0 0 0 1.5px color-mix(in srgb, var(--surface) 90%, var(--accent));
+  stroke-width: 2.4;
+}
+.advising .event-logo .glyph { background: #ffd185; color: #442600; }
+.finished .event-logo .glyph { background: #81e7c8; color: #063a30; }
+.chat .event-logo { padding: 0; }
+.pair .logo { width: 17px; height: 17px; }
+.pair > .logo { transform: translateY(-3px); }
+.pair .second-logo {
+  margin-left: -4px;
+  transform: translateY(3px);
+  mask-image: radial-gradient(circle at -4.5px 2.5px, transparent 9.5px, black 10.5px);
+}
+.event-label {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  min-width: 0;
+  overflow: hidden;
+  white-space: normal;
+  text-wrap: balance;
+  line-height: 15px;
+  text-align: left;
+}
+.chat:has(.messages) .event-label { font-size: 12px; }
+.event-label strong { color: var(--ink); font-weight: 560; white-space: nowrap; }
+.dock-bubble .messages {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 0 7px;
+  line-height: 20px;
+  border-radius: 10px;
+  background: var(--tint);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .live[data-dock] .dock-frame { --glass: var(--surface); }
+  .dock-frame :is(.dock-handle, .dock-bubble, .project-sheet) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}

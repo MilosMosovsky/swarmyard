@@ -139,7 +139,7 @@ def capture(context, view):
         "codex": 146000, "claude": 54000, "minutes": [3300] * 59 + [5300], "per_hour": 318000,
         "targets": {"codex": 180000, "claude": 220000},
     }})
-    page.locator(".output-toggle.flowing").wait_for()
+    page.get_by_text("318,000", exact=True).wait_for()
 
     def shoot(key):
         page.mouse.move(900, 0)
@@ -179,11 +179,11 @@ def capture(context, view):
     page.close()
     page = page_for(context, "live.html", {"live_snapshot": dict(data, card=prefs)})
     page.locator(".dock-handle").wait_for()
-    images["handle"] = page.locator(panel).screenshot(omit_background=True)
+    images["handle"] = page.locator(".dock-handle").screenshot(omit_background=True)
     page.locator(".dock-handle").click()
     page.mouse.move(900, 0)
     page.locator(".sheet").wait_for()
-    images["open"] = page.locator(panel).screenshot(omit_background=True)
+    images["open"] = page.locator(".dock-frame").screenshot(omit_background=True, animations="disabled")
     page.close()
     return images
 

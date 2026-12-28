@@ -5,13 +5,14 @@
 //! the ones Swarmyard started itself and from Claude Code's own events; the
 //! others end with their run.
 
+use crate::advisor::jobs::still_working;
 use crate::config::origin_provider;
 use crate::store::{Store, StoreError, Tx};
 use crate::swarm::{self, Checking, SwarmState, TaskState};
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::path::Path;
 
@@ -52,9 +53,43 @@ pub struct Group {
     pub finished_at: Option<Timestamp>,
     /// How many agents are expected so far.
     pub planned: usize,
+    pub queued: Option<usize>,
     /// The check that runs on the result, once the agents are done.
     pub checking: Option<Checking>,
     pub agents: Vec<LiveAgent>,
+    /// What its workers said to everybody and answered each other; `None` when
+    /// none of those shown started to talk.
+    pub chat: Option<Chat>,
+    /// The questions of its workers that the advisor is answering now.
+    pub advising: Vec<Advice>,
+}
+
+/// The first message of a worker to everybody and the replies of workers to it.
+/// Who and when only: what was said is never read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Chat {
+    /// The message that started it.
+    pub id: i64,
+    pub run_id: i64,
+    /// The agent that started it.
+    pub from: i64,
+    /// The agent of the first other worker who replied.
+    pub replier: Option<i64>,
+    pub messages: u32,
+    pub started_at: Timestamp,
+    pub last_at: Timestamp,
+}
+
+/// A question to the advisor. Who and when only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Advice {
+    pub id: i64,
+    /// The agent that asked.
+    pub agent_id: i64,
+    /// The advisor's provider and model.
+    pub provider: String,
+    pub model: String,
+    pub started_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -69,6 +104,8 @@ pub struct LiveAgent {
     /// looks up; `None` when the model is in no level.
     pub level: Option<String>,
     pub state: AgentState,
+    /// It is done and was seen to succeed, not only taken to be over.
+    pub confirmed: bool,
     pub started_at: Option<Timestamp>,
     pub finished_at: Option<Timestamp>,
 }
@@ -129,7 +166,16 @@ pub(crate) fn name_run(
     Ok(())
 }
 
+/// A reader changes nothing, so it can see a database from before a table.
+fn has_table(tx: &Tx<'_>, name: &str) -> Result<bool, StoreError> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)";
+    Ok(tx.conn().query_row(sql, [name], |r| r.get(0))?)
+}
+
 fn name_of(tx: &Tx<'_>, run_id: i64) -> Result<Option<(String, String)>, StoreError> {
+    if !has_table(tx, "run_task")? {
+        return Ok(None);
+    }
     let sql = "SELECT project, name FROM run_task WHERE run_id = ?1";
     Ok((tx.conn())
         .query_row(sql, [run_id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -261,7 +307,10 @@ fn load_since(
         groups.extend(run_groups(tx, home, now, started_up)?);
         groups.sort_by_key(|g| std::cmp::Reverse((g.started_at, g.id)));
         let mut groups = in_place(groups);
-        groups.truncate(LIMIT);
+        groups.sort_by_key(|group| group.finished_at.is_some());
+        let active = groups.partition_point(|group| group.finished_at.is_none());
+        groups.truncate(active.max(LIMIT));
+        add_activity(tx, &mut groups, now)?;
         Ok(Live { now, groups })
     })
 }
@@ -304,13 +353,131 @@ fn in_place(groups: Vec<Group>) -> Vec<Group> {
     out
 }
 
+/// Gives each group what its agents do with each other and with the advisor.
+fn add_activity(tx: &Tx<'_>, groups: &mut [Group], now: Timestamp) -> Result<(), StoreError> {
+    let asked = advising(tx, now)?;
+    let talks = has_table(tx, "messages")?;
+    for group in groups {
+        let shown: HashSet<i64> = group.agents.iter().map(|a| a.id).collect();
+        group.advising = (asked.iter())
+            .filter(|a| shown.contains(&a.agent_id))
+            .cloned()
+            .collect();
+        if !talks {
+            continue;
+        }
+        // A group can hold agents of several runs; it shows the latest talk.
+        let mut runs = BTreeSet::new();
+        for &id in &shown {
+            let sql = "SELECT run_id FROM agents WHERE id = ?1";
+            let run = (tx.conn()).query_row(sql, [id], |r| r.get::<_, i64>(0));
+            runs.extend(run.optional()?);
+        }
+        let mut chats = Vec::new();
+        for run in runs {
+            chats.extend(chat_of(tx, run, &shown)?);
+        }
+        group.chat = chats.into_iter().max_by_key(|c| (c.last_at, c.id));
+    }
+    Ok(())
+}
+
+/// The chat of a run, if the worker who started it is one of those `shown`.
+fn chat_of(tx: &Tx<'_>, run_id: i64, shown: &HashSet<i64>) -> Result<Option<Chat>, StoreError> {
+    // Neither the body nor the topic is selected: they are nobody's to show here.
+    let mut stmt = tx.conn().prepare(
+        "SELECT m.id, m.from_agent, m.reply_to, m.created_at \
+         FROM messages m JOIN agents a ON a.id = m.from_agent \
+         WHERE m.run_id = ?1 AND m.to_agent IS NULL AND a.role = 'worker' ORDER BY m.id",
+    )?;
+    let rows = stmt.query_map([run_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut chat: Option<Chat> = None;
+    let mut linked = HashSet::new();
+    for row in rows {
+        let (id, from, reply_to, at) = row?;
+        let Some(at) = time(Some(at)) else { continue };
+        match &mut chat {
+            None => {
+                linked.insert(id);
+                chat = Some(Chat {
+                    id,
+                    run_id,
+                    from,
+                    replier: None,
+                    messages: 1,
+                    started_at: at,
+                    last_at: at,
+                });
+            }
+            // A reply is always newer than what it replies to, so one pass finds all.
+            Some(chat) if reply_to.is_some_and(|to| linked.contains(&to)) => {
+                linked.insert(id);
+                chat.messages += 1;
+                chat.last_at = chat.last_at.max(at);
+                if chat.replier.is_none() && from != chat.from && shown.contains(&from) {
+                    chat.replier = Some(from);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(chat.filter(|c| shown.contains(&c.from)))
+}
+
+/// The questions of workers that the advisor is answering now.
+fn advising(tx: &Tx<'_>, now: Timestamp) -> Result<Vec<Advice>, StoreError> {
+    if !has_table(tx, "advise_jobs")? {
+        return Ok(Vec::new());
+    }
+    // What was asked and answered is not selected, nor is the key of the job.
+    let mut stmt = tx.conn().prepare(
+        "SELECT j.id, j.requester, j.provider, j.model, \
+                COALESCE(j.started_at, j.created_at), j.worker_pid \
+         FROM advise_jobs j JOIN agents a ON a.id = j.requester \
+         WHERE j.state = 'running' AND a.role = 'worker' ORDER BY 5, j.id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, Option<i64>>(5)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, agent_id, provider, model, since, pid) = row?;
+        if let Some(started_at) = time(Some(since))
+            && still_working(since, pid, now)
+        {
+            out.push(Advice {
+                id,
+                agent_id,
+                provider,
+                model,
+                started_at,
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn recent(ended: Option<Timestamp>, now: Timestamp) -> bool {
     ended.is_none_or(|at| now.as_millisecond() - at.as_millisecond() < TELL_END_MS)
 }
 
 fn swarm_groups(tx: &Tx<'_>, now: Timestamp) -> Result<Vec<Group>, StoreError> {
     let mut out = Vec::new();
-    for view in swarm::views_tx(tx, LIMIT)? {
+    for view in swarm::desktop_views_tx(tx, LIMIT, now)? {
         if !recent(view.finished_at, now) {
             continue;
         }
@@ -340,6 +507,7 @@ fn swarm_groups(tx: &Tx<'_>, now: Timestamp) -> Result<Vec<Group>, StoreError> {
                 effort: work.effort,
                 level: None,
                 state,
+                confirmed: task.state == TaskState::Done,
                 started_at: work.began,
                 finished_at: work.ended,
             });
@@ -354,8 +522,14 @@ fn swarm_groups(tx: &Tx<'_>, now: Timestamp) -> Result<Vec<Group>, StoreError> {
             started_at: view.started_at,
             finished_at: view.finished_at,
             planned: agents.len(),
-            checking: swarm::checking(tx, view.id)?.filter(|_| view.finished_at.is_none()),
+            queued: view.queued,
+            checking: match view.finished_at {
+                None if has_table(tx, "swarm_checks")? => swarm::checking(tx, view.id)?,
+                _ => None,
+            },
             agents,
+            chat: None,
+            advising: Vec::new(),
         });
     }
     Ok(out)
@@ -373,6 +547,9 @@ pub(crate) fn effort_of(tx: &Tx<'_>, agent_id: i64) -> Result<Option<String>, St
 }
 
 fn work_of(tx: &Tx<'_>, agent_id: i64) -> Result<Work, StoreError> {
+    if !has_table(tx, "agent_work")? {
+        return Ok(Work::default());
+    }
     let sql = "SELECT effort, began_at, ended_at FROM agent_work WHERE agent_id = ?1";
     let found = (tx.conn())
         .query_row(sql, [agent_id], |r| {
@@ -400,6 +577,9 @@ fn run_groups(
     now: Timestamp,
     started_up: Option<Timestamp>,
 ) -> Result<Vec<Group>, StoreError> {
+    if !has_table(tx, "agent_work")? {
+        return Ok(Vec::new());
+    }
     let mut stmt = tx.conn().prepare(
         "SELECT r.id, r.closed_at, COALESCE(r.workspace_root, ''), MIN(w.began_at), \
                 MAX(MAX(COALESCE(w.began_at, 0), COALESCE(w.ended_at, 0), COALESCE(a.last_seen, 0))) \
@@ -459,8 +639,11 @@ fn run_groups(
             started_at: time(Some(began)).unwrap_or(now),
             finished_at: over,
             planned: agents.len(),
+            queued: None,
             checking: None,
             agents,
+            chat: None,
+            advising: Vec::new(),
         });
     }
     Ok(out)
@@ -512,6 +695,7 @@ fn run_agents(
             effort: some_text(r.get(5)?),
             level: None,
             state,
+            confirmed: state == AgentState::Done && ok == Some(true),
             started_at: began,
             finished_at: began.and(ended.or(closed)),
         })
@@ -684,8 +868,11 @@ mod tests {
             started_at: at,
             finished_at,
             planned: 0,
+            queued: None,
             checking: None,
             agents: Vec::new(),
+            chat: None,
+            advising: Vec::new(),
         };
         let shown = |groups| -> Vec<i64> { in_place(groups).iter().map(|g| g.id).collect() };
         assert_eq!(shown(vec![swarm(2, None), swarm(1, None)]), [2, 1]);
@@ -748,6 +935,369 @@ mod tests {
 
         start("Write the docs", 1);
         assert_eq!(load(&store, None, later(1)).unwrap().groups.len(), 2);
+    }
+
+    /// A run whose workers have all joined, and their agent IDs.
+    fn at_work(store: &Store, project: &Path, steps: usize) -> (RunCredentials, Vec<i64>) {
+        let run = run(store, Timestamp::now(), project, steps);
+        let ids: Vec<i64> = (1..=steps)
+            .map(|step| agent(store, run.run_id, &step.to_string()))
+            .collect();
+        for &id in &ids {
+            write(store, |tx| joined(tx, id));
+        }
+        (run, ids)
+    }
+
+    /// Writes a message the way it is stored and gives its ID.
+    fn say(store: &Store, from: i64, to: Option<i64>, reply_to: Option<i64>, at: i64) -> i64 {
+        store
+            .write_tx(|tx| {
+                Ok::<i64, StoreError>(tx.conn().query_row(
+                    "INSERT INTO messages(run_id, from_agent, to_agent, topic, body, reply_to, created_at) \
+                     SELECT run_id, id, ?2, 'SENTINEL-topic', 'SENTINEL-body', ?3, ?4 \
+                     FROM agents WHERE id = ?1 RETURNING id",
+                    params![from, to, reply_to, at],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    /// Queues or runs a question to the advisor, with a sentinel in every text of it.
+    fn ask(store: &Store, requester: Option<i64>, state: &str, pid: i64, at: i64) -> i64 {
+        store
+            .write_tx(|tx| {
+                Ok::<i64, StoreError>(tx.conn().query_row(
+                    "INSERT INTO advise_jobs(job_key, run_id, requester, model, provider, state, \
+                         question, rationale, evidence, answer, error, created_at, started_at, worker_pid) \
+                     VALUES ('SENTINEL-key-' || hex(randomblob(8)), \
+                         (SELECT run_id FROM agents WHERE id = ?1), ?1, 'sol', 'codex', ?2, \
+                         'SENTINEL-question', 'SENTINEL-rationale', 'SENTINEL-evidence', \
+                         'SENTINEL-answer', 'SENTINEL-error', ?4, ?4, ?3) RETURNING id",
+                    params![requester, state, pid, at],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    /// An agent of a run that is not one of its steps.
+    fn other(store: &Store, run_id: i64, step: &str, role: &str) -> i64 {
+        store
+            .write_tx(|tx| {
+                hub::add_agent(tx, run_id, step, role, &Participant::default())?;
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+        agent(store, run_id, step)
+    }
+
+    fn only_group(store: &Store) -> Group {
+        let mut groups = load(store, None, later(1)).unwrap().groups;
+        assert_eq!(groups.len(), 1);
+        groups.remove(0)
+    }
+
+    fn own_pid() -> i64 {
+        std::process::id().into()
+    }
+
+    #[test]
+    fn nothing_that_was_said_or_asked_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_memory().unwrap();
+        let (_, ids) = at_work(&store, dir.path(), 2);
+        let root = say(&store, ids[0], None, None, now_ms());
+        say(&store, ids[1], None, Some(root), now_ms());
+        ask(&store, Some(ids[0]), "running", own_pid(), now_ms());
+        let live = load(&store, None, later(1)).unwrap();
+        // Both are told of, so the texts had their chance to slip out.
+        assert!(live.groups[0].chat.is_some());
+        assert_eq!(live.groups[0].advising.len(), 1);
+        let told = serde_json::to_string(&live).unwrap();
+        assert!(!told.contains("SENTINEL"), "{told}");
+    }
+
+    #[test]
+    fn a_chat_is_the_first_broadcast_of_a_worker_and_the_replies_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_memory().unwrap();
+        let (run, ids) = at_work(&store, dir.path(), 3);
+        let (one, two, three) = (ids[0], ids[1], ids[2]);
+        let coord = agent(&store, run.run_id, hub::COORDINATOR);
+        let advisor = other(&store, run.run_id, "advisor-1", hub::ADVISOR_ROLE);
+        let session = other(&store, run.run_id, "another session", hub::COORDINATOR);
+        let at = now_ms() - 10_000;
+        let chat = || only_group(&store).chat;
+
+        // None of these starts a chat.
+        for from in [coord, advisor, session] {
+            say(&store, from, None, None, at);
+        }
+        let direct = say(&store, one, Some(two), None, at);
+        assert_eq!(chat(), None);
+
+        let root = say(&store, one, None, None, at + 1000);
+        let first = chat().unwrap();
+        assert_eq!(
+            (first.id, first.run_id, first.from, first.replier),
+            (root, run.run_id, one, None)
+        );
+        assert_eq!((first.messages, first.started_at), (1, first.last_at));
+
+        // A reply to oneself counts, but nobody else replied.
+        let own = say(&store, one, None, Some(root), at + 2000);
+        assert_eq!(
+            (chat().unwrap().messages, chat().unwrap().replier),
+            (2, None)
+        );
+
+        // Direct replies, unlinked broadcasts and those of others are no replies.
+        say(&store, two, Some(one), Some(root), at + 3000);
+        say(&store, two, None, None, at + 3000);
+        say(&store, two, None, Some(direct), at + 3000);
+        say(&store, coord, None, Some(root), at + 3000);
+        say(&store, session, None, Some(own), at + 3000);
+        assert_eq!(
+            (chat().unwrap().messages, chat().unwrap().replier),
+            (2, None)
+        );
+
+        // Linked through the chain, and the first other worker stays the replier.
+        let linked = say(&store, two, None, Some(own), at + 4000);
+        say(&store, three, None, Some(linked), at + 5000);
+        let talk = chat().unwrap();
+        assert_eq!((talk.id, talk.replier, talk.messages), (root, Some(two), 4));
+        assert_eq!(talk.started_at.as_millisecond(), at + 1000);
+        assert_eq!(talk.last_at.as_millisecond(), at + 5000);
+    }
+
+    #[test]
+    fn a_group_of_several_runs_shows_the_latest_talk_of_those_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_memory().unwrap();
+        let named = |steps| {
+            let (run, ids) = at_work(&store, dir.path(), steps);
+            write(&store, |tx| {
+                name_run(tx, run.run_id, Path::new("/code/shop"), "Fix")
+            });
+            ids
+        };
+        let old = named(2);
+        let new = named(1);
+        let at = now_ms() - 10_000;
+        // The first step was planned again: its old agent is shown no more.
+        say(&store, old[0], None, None, at + 3000);
+        say(&store, new[0], None, None, at);
+        assert_eq!(only_group(&store).chat.unwrap().from, new[0]);
+        ask(&store, Some(old[0]), "running", own_pid(), now_ms());
+        assert!(only_group(&store).advising.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_memory().unwrap();
+        let named = |steps| {
+            let (run, ids) = at_work(&store, dir.path(), steps);
+            write(&store, |tx| {
+                name_run(tx, run.run_id, Path::new("/code/shop"), "Fix")
+            });
+            ids
+        };
+        let old = named(2);
+        let new = named(1);
+        say(&store, new[0], None, None, at);
+        say(&store, old[1], None, None, at + 3000);
+        assert_eq!(only_group(&store).chat.unwrap().from, old[1]);
+    }
+
+    #[test]
+    fn only_a_question_that_is_being_answered_is_advising() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_memory().unwrap();
+        let (run, ids) = at_work(&store, dir.path(), 2);
+        let coord = agent(&store, run.run_id, hub::COORDINATOR);
+        let at = now_ms();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = i64::from(child.id());
+        child.wait().unwrap();
+
+        ask(&store, Some(ids[0]), "queued", own_pid(), at);
+        ask(&store, Some(ids[0]), "done", own_pid(), at);
+        ask(&store, Some(ids[0]), "failed", own_pid(), at);
+        ask(&store, None, "running", own_pid(), at);
+        ask(&store, Some(coord), "running", own_pid(), at);
+        ask(&store, Some(ids[0]), "running", gone, at);
+        ask(&store, Some(ids[0]), "running", own_pid(), at - 12 * 60_000);
+        assert!(only_group(&store).advising.is_empty());
+
+        let job = ask(&store, Some(ids[1]), "running", own_pid(), at);
+        let advising = only_group(&store).advising;
+        assert_eq!(
+            advising,
+            [Advice {
+                id: job,
+                agent_id: ids[1],
+                provider: "codex".into(),
+                model: "sol".into(),
+                started_at: Timestamp::from_millisecond(at).unwrap(),
+            }]
+        );
+        // Looking changes nothing, also for the jobs that are abandoned.
+        let running: i64 = store
+            .view(|tx| {
+                let sql = "SELECT count(*) FROM advise_jobs WHERE state = 'running'";
+                Ok::<_, StoreError>(tx.conn().query_row(sql, [], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(running, 5);
+    }
+
+    #[test]
+    fn only_a_success_that_was_seen_is_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_memory().unwrap();
+        let (run, ids) = at_work(&store, dir.path(), 3);
+        write(&store, |tx| ended(tx, ids[0], true));
+        write(&store, |tx| ended(tx, ids[1], false));
+        let seen = || -> Vec<(AgentState, bool)> {
+            (only_group(&store).agents.iter())
+                .map(|a| (a.state, a.confirmed))
+                .collect()
+        };
+        use AgentState::{Done, Failed, Running};
+        assert_eq!(seen(), [(Done, true), (Failed, false), (Running, false)]);
+        store
+            .write_tx(|tx| hub::close_run_tx(tx, run.run_id, Timestamp::now()))
+            .unwrap();
+        assert_eq!(seen(), [(Done, true), (Failed, false), (Done, false)]);
+    }
+
+    #[test]
+    fn queued_swarms_never_hide_older_workers_and_stale_requests_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_memory().unwrap();
+        let now = Timestamp::now();
+        for index in 0..12 {
+            let busy = index < 6;
+            let run = run(&store, now, dir.path(), 1);
+            write(&store, |tx| {
+                tx.conn().execute(
+                    "INSERT INTO swarms(run_id, goal, project, plan_json, weekly_share, state,
+                     progress_at, started_at) VALUES (?1, 'Check', '/sample', '{}', 1.0, 'running', ?2, ?2)",
+                    params![run.run_id, now.as_millisecond()],
+                )?;
+                for step in 0..if busy { 1 } else { 4 } {
+                    tx.conn().execute(
+                        "INSERT INTO swarm_tasks(run_id, step, round, state) VALUES (?1, ?2, 1, ?3)",
+                        params![run.run_id, format!("step{step}"), if busy { "running" } else { "waiting" }],
+                    )?;
+                }
+                if !busy {
+                    // The fourth task still depends on another step.
+                    tx.conn().execute(
+                        "INSERT INTO swarm_queue(run_id, wants, since, seen) VALUES (?1, 3, ?2, ?2)",
+                        params![run.run_id, now.as_millisecond()],
+                    )?;
+                }
+                Ok(())
+            });
+        }
+        let groups = load(&store, None, now).unwrap().groups;
+        assert_eq!(groups.len(), 12);
+        assert_eq!(
+            groups
+                .iter()
+                .flat_map(|g| &g.agents)
+                .filter(|a| a.state == AgentState::Running)
+                .count(),
+            6
+        );
+        assert_eq!(groups.iter().filter_map(|g| g.queued).sum::<usize>(), 18);
+        let mut sampler = crate::swarm::pressure::Sampler::default();
+        let log = crate::config::UsageConfig::default();
+        sampler.observe(&store, now, &log, 6);
+        sampler.observe(&store, now + jiff::SignedDuration::from_secs(60), &log, 6);
+        let counts = store
+            .view::<_, _, StoreError>(|tx| {
+                let mut query = tx
+                    .conn()
+                    .prepare("SELECT running,pending,queued FROM swarm_pressure ORDER BY minute")?;
+                Ok(query
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        assert_eq!(counts, [(6, 24, 18), (6, 24, 0)]);
+        assert!(
+            load(&store, None, later(17))
+                .unwrap()
+                .groups
+                .iter()
+                .all(|g| g.queued == Some(0))
+        );
+    }
+
+    #[test]
+    fn a_swarm_has_the_same_and_confirms_its_done_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_memory().unwrap();
+        let (run, ids) = at_work(&store, dir.path(), 2);
+        write(&store, |tx| {
+            tx.conn().execute(
+                "INSERT INTO swarms(run_id, goal, project, plan_json, weekly_share, state, \
+                     progress_at, started_at) \
+                 VALUES (?1, 'Fix', '/code/shop', '{}', 1.0, 'running', ?2, ?2)",
+                params![run.run_id, now_ms()],
+            )?;
+            for (step, (&id, state)) in ids.iter().zip(["done", "running"]).enumerate() {
+                tx.conn().execute(
+                    "INSERT INTO swarm_tasks(run_id, step, round, agent_id, state) \
+                     VALUES (?1, ?2, 1, ?3, ?4)",
+                    params![run.run_id, format!("step{step}"), id, state],
+                )?;
+            }
+            Ok(())
+        });
+        say(&store, ids[1], None, None, now_ms());
+        ask(&store, Some(ids[1]), "running", own_pid(), now_ms());
+        let g = only_group(&store);
+        assert_eq!(g.kind, GroupKind::Swarm);
+        assert_eq!(
+            g.agents.iter().map(|a| a.confirmed).collect::<Vec<_>>(),
+            [true, false]
+        );
+        assert_eq!(g.chat.unwrap().from, ids[1]);
+        assert_eq!(g.advising[0].agent_id, ids[1]);
+
+        write(&store, |tx| {
+            Ok(tx.conn().execute_batch("DROP TABLE swarm_checks")?)
+        });
+        assert_eq!(only_group(&store).checking, None);
+    }
+
+    #[test]
+    fn a_database_from_before_a_table_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_memory().unwrap();
+        at_work(&store, dir.path(), 1);
+        write(&store, |tx| {
+            Ok(tx.conn().execute_batch(
+                "DROP TABLE deliveries; DROP TABLE messages; \
+                 DROP TABLE advise_jobs; DROP TABLE run_task;",
+            )?)
+        });
+        let g = only_group(&store);
+        assert_eq!((g.chat, g.advising), (None, Vec::new()));
+        write(&store, |tx| {
+            Ok(tx.conn().execute_batch("DROP TABLE agent_work")?)
+        });
+        assert!(load(&store, None, later(1)).unwrap().groups.is_empty());
     }
 
     #[test]

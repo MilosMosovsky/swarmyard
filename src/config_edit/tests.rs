@@ -1665,11 +1665,13 @@ fn swarm_limits_can_be_edited_independently() {
             ..Default::default()
         }
     );
-    let bad = f.edit(r#"{"op":"set_swarm_limits","at_once":9,"hours":1}"#);
+    let bad = f.edit(r#"{"op":"set_swarm_limits","at_once":0,"hours":1}"#);
     assert!(bad.is_err());
     assert_eq!(f.text(), after);
     undo(&f.path).unwrap();
     assert_eq!(f.text(), source);
+    f.edit(r#"{"op":"set_swarm_limits","at_once":16}"#).unwrap();
+    assert_eq!(f.cfg().swarm.limits.at_once, 16);
 }
 
 #[test]

@@ -92,6 +92,8 @@ pub struct ProviderView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<LocalApp>,
     pub reserve: f64,
+    #[serde(skip)]
+    pub paid: bool,
     pub accounts: Vec<String>,
     pub default_quotas: Vec<String>,
     pub quota_choices: Vec<String>,
@@ -161,6 +163,8 @@ pub struct ChooserView {
 pub struct Loaded {
     pub view: ConfigView,
     /// `None` when the file fails to parse.
+    pub capacity: Option<usize>,
+    pub swarm_limits: Option<swarmyard::config::SwarmLimitConfig>,
     pub swarm_weekly_share: Option<f64>,
     pub swarm_keywords: KeywordsView,
     /// The settings of the local log; off while the file is broken, because
@@ -172,6 +176,7 @@ pub struct Loaded {
 pub fn load_all(path: &Path) -> Loaded {
     let home = std::env::var_os("HOME");
     let loaded = Config::load_or_builtin(path).map(|cfg| cfg.with_missing(installed::missing()));
+    let swarm_limits = loaded.as_ref().ok().map(|cfg| cfg.swarm.limits);
     let share = loaded.as_ref().ok().map(|cfg| cfg.swarm.weekly_share);
     let swarm_keywords = match &loaded {
         Ok(cfg) => trigger::keywords_view(&cfg.swarm.keywords),
@@ -191,6 +196,16 @@ pub fn load_all(path: &Path) -> Loaded {
     };
     let found = loaded.as_ref().ok().and_then(found_chooser);
     let modes = loaded.as_ref().ok().and_then(mode_control::view);
+    let capacity = loaded.as_ref().ok().map(|cfg| {
+        if let Some(active) = modes.as_ref().and_then(|m| m.active.as_ref()) {
+            swarmyard::modes::applied(cfg, &active.mode)
+                .swarm
+                .limits
+                .at_once
+        } else {
+            cfg.swarm.limits.at_once
+        }
+    });
     let mut view = describe(path, home.as_deref().map(Path::new), loaded);
     view.chooser.found = found;
     view.suggested_models = suggested;
@@ -205,6 +220,8 @@ pub fn load_all(path: &Path) -> Loaded {
     });
     Loaded {
         view,
+        capacity,
+        swarm_limits,
         swarm_weekly_share: share,
         swarm_keywords,
         usage,
@@ -321,6 +338,7 @@ fn from_config(path: String, cfg: &Config) -> ConfigView {
                     None
                 },
                 reserve: p.reserve.unwrap_or(0.0),
+                paid: cfg.allows_paid_usage(name),
                 accounts: p.accounts.iter().map(|a| a.name.clone()).collect(),
                 default_quotas: default_quotas_for_provider(name),
                 quota_choices: quota_choices_for_provider(name, extra_quotas),

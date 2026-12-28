@@ -115,13 +115,15 @@ fn counts_calls_failures_tools_and_picks_of_the_last_days() {
 }
 
 #[test]
-fn at_most_fifty_picks_are_shown() {
+fn only_the_cli_limits_picks_to_fifty() {
     let log = UsageLog::inline(Store::open_memory().unwrap());
     let mut big = call("plan", 1, None);
     big.picks = (0..60)
         .map(|i| pick(&format!("kind{i:02}"), "opus", "claude"))
         .collect();
     log.record(big);
+    let full = activity(&log.store, &crate::config::UsageConfig::default(), 7, now());
+    assert_eq!(full.picks.len(), 60);
     assert_eq!(
         log.summary(&crate::config::UsageConfig::default(), 7, now())
             .picks

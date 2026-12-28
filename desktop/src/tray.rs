@@ -110,6 +110,9 @@ struct Reading {
     forecasts: Vec<Forecast>,
     output_windows: crate::output::Windows,
     config: ConfigView,
+    capacity: Option<usize>,
+    pressure: Option<crate::pressure::Report>,
+    swarm_limits: Option<swarmyard::config::SwarmLimitConfig>,
     swarm_weekly_share: Option<f64>,
     swarm_keywords: KeywordsView,
     usage: Summary,
@@ -130,12 +133,16 @@ impl Reading {
             Err(err) => (Err(err.to_string()), Vec::new(), Default::default()),
         };
         let loaded = config_view::load_all(&path);
+        let pressure = crate::pressure::report(&loaded, status.as_ref().ok(), &forecasts);
         Self {
             config_file,
             status,
             forecasts,
             output_windows,
             config: loaded.view,
+            capacity: loaded.capacity,
+            pressure,
+            swarm_limits: loaded.swarm_limits,
             swarm_weekly_share: loaded.swarm_weekly_share,
             swarm_keywords: loaded.swarm_keywords,
             usage: usage_view::load(&loaded.usage),
@@ -193,6 +200,10 @@ pub struct Tray {
 }
 
 impl Tray {
+    pub fn swarm_capacity(&self) -> Option<usize> {
+        self.reading.capacity
+    }
+
     pub fn can_review_offer(&self) -> bool {
         self.live.offer.is_some() && self.live.setup.is_none() && self.notices.is_empty()
     }
@@ -234,6 +245,9 @@ impl Tray {
             swarm: SwarmSnapshot {
                 clis: self.cli_check.clis.clone(),
                 ultracode: self.cli_check.ultracode.clone(),
+                limits: self.reading.swarm_limits,
+                capacity: self.swarm_capacity(),
+                pressure: self.reading.pressure,
                 weekly_share: self.reading.swarm_weekly_share,
                 keywords: self.reading.swarm_keywords.clone(),
                 swarms,
@@ -532,8 +546,22 @@ fn poll(app: AppHandle) {
         let mut last_poll = Instant::now();
         let mut last_swarm = Instant::now();
         let mut live_seen = None;
+        let mut sampler = swarmyard::swarm::pressure::Sampler::default();
         loop {
             std::thread::sleep(CONFIG_INTERVAL);
+            let now = jiff::Timestamp::now();
+            if sampler.due(now) && lock(&app).reading.usage.enabled {
+                // A temporary mode can expire or change independently of config.yaml.
+                // Read the same effective settings as the engines, off the UI thread.
+                let path = swarmyard::store::default_db_path();
+                if path.exists()
+                    && let Ok(cfg) = swarmyard::cli::CliEnv::new_default().load_config()
+                    && cfg.usage.enabled
+                    && let Ok(store) = swarmyard::store::Store::open(path)
+                {
+                    sampler.observe(&store, now, &cfg.usage, cfg.swarm.limits.at_once);
+                }
+            }
             follow_live(&app, &mut live_seen);
             on_main(&app, live::settle);
             let mode_over = (lock(&app).modes())

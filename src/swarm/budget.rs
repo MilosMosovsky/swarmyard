@@ -30,6 +30,8 @@ pub struct SwarmLimits {
 }
 
 impl SwarmLimits {
+    pub const FIVE_HOUR_LIMIT_PCT: f64 = 70.0;
+
     /// `max_workers` is what the user allowed this swarm; it can only lower the limit.
     pub fn new(config: &SwarmConfig, max_workers: Option<usize>) -> Self {
         Self {
@@ -40,7 +42,7 @@ impl SwarmLimits {
             max_awake_ms: (config.limits.hours * 3_600_000.0).round() as i64,
             worker_deadline_ms: crate::runner::worker::WORKER_DEADLINE.as_millis() as u64,
             weekly_share: config.weekly_share,
-            five_hour_limit_pct: 70.0,
+            five_hour_limit_pct: Self::FIVE_HOUR_LIMIT_PCT,
         }
     }
 }
