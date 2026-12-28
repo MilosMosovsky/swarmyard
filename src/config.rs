@@ -272,6 +272,7 @@ fn is_full_claude_id(asked: &str, alias: &str) -> bool {
 
 /// The one job only some models can do, so no other stands in for them.
 pub const IMAGE_KIND: &str = "image";
+const EXPLORATION_KIND: &str = "exploration";
 
 pub fn difficulty_effort(difficulty: &str) -> &'static str {
     match difficulty {
@@ -1563,7 +1564,7 @@ impl Config {
         })
     }
 
-    fn light_work(&self, kind: &str, difficulty: &str) -> bool {
+    pub(crate) fn light_work(&self, kind: &str, difficulty: &str) -> bool {
         kind != IMAGE_KIND && self.minimum_level(kind, difficulty) == 0
     }
 
@@ -1571,6 +1572,21 @@ impl Config {
         self.models
             .get(id)
             .is_some_and(|m| providers::is_local(&m.provider))
+    }
+
+    /// `exploration` also covers running tests and asking APIs, which a local worker
+    /// cannot do. It gets such a step only by the user's choice or when nobody else is left.
+    pub(crate) fn spare_local(&self, kind: &str, mut cell: Cell) -> Cell {
+        let chosen = matches!(cell.source, CellSource::Named | CellSource::Pinned);
+        if kind == EXPLORATION_KIND
+            && !chosen
+            && cell.entries.iter().any(|e| {
+                !self.local_model(&e.model) && self.enabled(&self.models[&e.model].provider)
+            })
+        {
+            cell.entries.retain(|e| !self.local_model(&e.model));
+        }
+        cell
     }
 
     /// Without an edit flag, `plan` and `agent_pick` require an explicit request
@@ -4805,6 +4821,30 @@ kinds: {triage: light, docs: standard}
         }
         let err = load("{server: olama}").unwrap_err().to_string();
         assert!(err.contains("use ollama or lmstudio"), "{err}");
+    }
+
+    #[test]
+    fn a_local_model_explores_only_by_choice_or_when_nobody_else_can() {
+        let yaml = "providers: {claude: {}, opencode: {server: ollama}}
+models:
+  main: {provider: claude, cli_model_id: haiku}
+  toy: {provider: opencode, cli_model_id: toy:7b}
+levels: {light: [{model: main}, {model: toy}]}
+kinds: {triage: light, exploration: light}
+";
+        let cfg = Config::from_yaml(yaml, "local").unwrap();
+        let has_local = |cell: Cell| cell.entries.iter().any(|e| cfg.local_model(&e.model));
+        let listed = |kind| cfg.cell(kind, "low").unwrap();
+        assert!(has_local(listed("triage")) && has_local(listed("exploration")));
+        assert!(has_local(cfg.spare_local("triage", listed("triage"))));
+        assert!(!has_local(
+            cfg.spare_local("exploration", listed("exploration"))
+        ));
+        let named = cfg.provider_cell("exploration", "low", "opencode").unwrap();
+        assert!(has_local(cfg.spare_local("exploration", named)));
+        let mut alone = listed("exploration");
+        alone.entries.retain(|e| cfg.local_model(&e.model));
+        assert!(has_local(cfg.spare_local("exploration", alone)));
     }
 
     #[test]

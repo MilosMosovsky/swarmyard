@@ -41,7 +41,7 @@ After you [start a local server](install.md#local-models), choose a chat model i
 
 OpenCode handles only light, read-only jobs, such as classifying log entries or finding references in code. In a swarm or `agent_run`, Swarmyard can pick it automatically when other light models are unavailable or ahead of pace. You can give it priority or ask for it by name. For `plan` and `agent_pick`, you must name OpenCode or the local model yourself.
 
-The local model has no quota and does not count toward your weekly forecast. If the server stops answering, Swarmyard skips it. Editing, image jobs and `ultrahard` steps always require another provider. With the default settings, research also requires another provider.
+The local model has no quota and does not count toward your weekly forecast. If the server stops answering, Swarmyard skips it. For `exploration`, which also covers running tests, it steps in only when you chose it or no other provider is left. Editing, image jobs and `ultrahard` steps always require another provider. With the default settings, research also requires another provider.
 
 To switch models, open the local model in **Config** or repeat `add_provider` with the new server and ID. Your assignments follow the new model. To remove it and its assignments, use `{"edit":{"op":"remove_provider","provider":"opencode"}}`. You can undo each change with `config_undo`.
 

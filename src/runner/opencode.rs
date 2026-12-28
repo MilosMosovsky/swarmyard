@@ -2,7 +2,7 @@
 
 use super::RunnerError;
 use super::acp::SERVER;
-use super::worker::{MAILBOX, WorkerSpec};
+use super::worker::WorkerSpec;
 use reqwest::redirect::Policy;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -19,8 +19,11 @@ use std::time::Duration;
 
 const PROVIDER: &str = "swarmyard-local";
 const TOOLS: [&str; 4] = ["read", "glob", "grep", "list"];
+/// The mailbox without the advisor, which would send local work to another company.
+pub(super) const MAILBOX: [&str; 3] = ["join", "post", "inbox"];
 pub(super) const RULES: &str = "You can only read, list and search files in your folder and use \
-     the mailbox. Do not try to edit files or run commands. Say in your answer what you could not do.";
+     the mailbox. Do not try to edit files or run commands. There is no advisor: ignore any advice to \
+     ask for a second opinion. Say in your answer what you could not do.";
 /// Variables inherited from the parent alongside `PATH`.
 const ENV: [&str; 4] = ["USER", "LANG", "LC_ALL", "LC_CTYPE"];
 /// What it would otherwise load from the project or from the internet.
@@ -537,8 +540,6 @@ pub(crate) mod tests {
                 "grep",
                 "list",
                 "read",
-                "swarmyard_worker_advice",
-                "swarmyard_worker_advise",
                 "swarmyard_worker_inbox",
                 "swarmyard_worker_join",
                 "swarmyard_worker_post",

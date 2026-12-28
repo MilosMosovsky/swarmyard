@@ -2259,3 +2259,34 @@ fn local_provider_chat_reports_the_server_and_keeps_pins_when_switching() {
     assert_eq!(restored.local_app(), Some(LocalApp::LmStudio));
     assert_eq!(restored.cells, before.cells);
 }
+
+#[test]
+fn a_local_model_is_pinned_only_to_light_tasks() {
+    let f = fixture(DEFAULT_YAML);
+    f.edit(r#"{"op":"add_provider","provider":"opencode","server":"ollama","model":"lab/toy:7b"}"#)
+        .unwrap();
+    let cfg = f.cfg();
+    let id = local_entry(&cfg, "opencode").unwrap().unwrap();
+    let pin = |kind: &str, difficulty: &str| {
+        f.edit(&format!(
+            r#"{{"op":"set_pins","kind":"{kind}","difficulty":"{difficulty}","models":[{{"model":"{id}","effort":"auto"}}]}}"#
+        ))
+    };
+    for (kind, difficulty) in [
+        ("research", "default"),
+        ("image", "default"),
+        ("triage", "ultrahard"),
+    ] {
+        assert!(pin(kind, difficulty).is_err(), "{kind}/{difficulty}");
+    }
+    pin("triage", "low").unwrap();
+    pin("triage", "default").unwrap();
+    let add = |tier: &str| {
+        f.edit(&format!(
+            r#"{{"op":"add_kind","kind":"k{}","description":"","tier":{tier},"models":[{{"model":"{id}","effort":"auto"}}]}}"#,
+            tier.len()
+        ))
+    };
+    assert!(add("null").is_err() && add(r#""standard""#).is_err());
+    add(r#""light""#).unwrap();
+}

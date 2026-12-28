@@ -520,6 +520,12 @@ pub fn view(
             Some(p) if p.state == "unavailable" => {
                 format!("{} is unavailable.", product_name(&p.provider))
             }
+            Some(p) if p.state == "unknown" => {
+                format!(
+                    "{} is checked before work starts.",
+                    product_name(&p.provider)
+                )
+            }
             Some(p) => format!(
                 "{} runs on this computer without a quota.",
                 product_name(&p.provider)
@@ -1133,6 +1139,9 @@ mod tests {
         );
         assert!(only.marks.is_empty());
         assert!(only.words.contains("OpenCode") && !only.words.contains('%'));
+        let unread = status(vec![provider("opencode", "unknown", vec![])]);
+        let unread = view(&Ok(unread), &[], &TimeZone::UTC, AppTheme::Plum);
+        assert!(unread.words.contains("checked before work starts"));
         let main = provider("codex", "fresh", vec![quota("weekly", 25.0, 0.0)]);
         let together = view(
             &Ok(status(vec![main, local])),

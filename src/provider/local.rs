@@ -45,6 +45,8 @@ enum Kind {
     Linked,
     /// Its place or its use cannot be told.
     Unclear,
+    /// This Ollama does not say yet what its models can do.
+    OldServer,
 }
 
 impl Kind {
@@ -55,6 +57,9 @@ impl Kind {
             Self::Cloud => "This model runs in the cloud. Choose one that runs on this computer.",
             Self::Linked => "This model may run on another computer. Choose a local model.",
             Self::Unclear => "Swarmyard cannot tell whether this model runs on this computer.",
+            Self::OldServer => {
+                "This version of Ollama does not say what its models can do. Update Ollama."
+            }
         }
     }
 }
@@ -178,6 +183,8 @@ fn ollama_model(row: &Value) -> Option<(String, Kind)> {
         Kind::Usable
     } else if can("embedding") {
         Kind::Embedding
+    } else if row["capabilities"].is_null() {
+        Kind::OldServer
     } else {
         Kind::Unclear
     };
@@ -439,7 +446,7 @@ mod tests {
             ("host", "cloud"),
             ("a:cloud", "cloud"),
             ("vectors:latest", "cannot chat"),
-            ("quiet", "cannot tell"),
+            ("quiet", "Update Ollama"),
             ("gone", "does not have gone"),
         ] {
             let said = serves_now(&ollama, model).unwrap_err();

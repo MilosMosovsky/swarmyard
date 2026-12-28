@@ -284,7 +284,7 @@ function providerQuestion(body, done) {
       body.append(el('p', '', localModelName(offer.provider, offer.local_models[0])));
     } else {
       const menu = localModelMenu(offer.provider, offer.local_models, selected, choice => {
-        pickedLocal = choice;
+        pickedLocal = choice || null;
         body.querySelector('.primary').disabled = !choice;
       });
       menu.disabled = offerStep !== 'asked';

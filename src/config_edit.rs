@@ -1910,6 +1910,14 @@ fn check_local_level(provider: &str, level: &str) -> R<()> {
     Ok(())
 }
 
+/// Routing would drop such a pin, and leave the task without a model.
+fn check_local_pins(cfg: &Config, light: bool, pins: &[Pin]) -> R<()> {
+    if light || !pins.iter().any(|p| cfg.local_model(&p.model)) {
+        return Ok(());
+    }
+    Err("Local models only take light, read-only steps. Pin them to a task of the light level, and not at ultrahard.".into())
+}
+
 fn no_tasks_model(cfg: &Config, model: &str) -> String {
     let names: Vec<&str> = cfg
         .models
@@ -1992,6 +2000,12 @@ fn plan_pins(cfg: &Config, kind: &str, difficulty: &str, models: &[ModelEntry]) 
     }
     let current = cfg.cells.get(kind).and_then(|by| by.get(difficulty));
     let pins = keep_weights(validate_pins(cfg, models)?, current.map_or(&[], |v| v));
+    let hardest = if difficulty == DEFAULT_DIFFICULTY {
+        "medium"
+    } else {
+        difficulty
+    };
+    check_local_pins(cfg, cfg.light_work(kind, hardest), &pins)?;
     if pins.is_empty() {
         let others = cfg
             .cells
@@ -2076,6 +2090,7 @@ fn plan_add_kind(
         return Err("Pick a minimum tier or at least one model.".to_string());
     }
     let pins = validate_pins(cfg, models)?;
+    check_local_pins(cfg, tier == Some(TIERS[0]), &pins)?;
 
     let mut plans = Vec::new();
     if let Some(t) = tier {

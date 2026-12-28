@@ -45,7 +45,7 @@ While Grok is absent from your settings or switched off, **Config → App settin
 2. Start Ollama on `127.0.0.1:11434` or LM Studio on `127.0.0.1:1234` with a chat model you already have. For LM Studio, make sure `lms` is on your `PATH` or in `~/.lmstudio/bin` so Swarmyard can check where the model runs.
 3. Check **OpenCode** under **Also found** and finish setup, or choose **Add** in the popup. If several models are available, pick one. Without the app, [add it with `config_change`](configuration.md#local-models).
 
-Keep the server running while you work. Swarmyard skips cloud models, models on linked computers and models that only produce embeddings. Local jobs need no sign-in or API key. Swarmyard downloads nothing for them.
+Keep the server running while you work. Swarmyard skips cloud models, models on linked computers and models that only produce embeddings. Local jobs need no sign-in or API key. Swarmyard downloads no model. OpenCode itself may download small helper packages, and the search tool ripgrep if your computer has none. Ollama must be new enough to say what its models can do; if none is offered, update it.
 
 Cursor, Copilot and Kimi appear as **Found, not supported yet**.
 

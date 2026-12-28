@@ -1601,7 +1601,12 @@ receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"
         assert!(prompt.contains("token=self") && prompt.contains("house rules"));
         assert!(!prompt.contains("swarmyard_worker__") && !prompt.contains("Grok"));
         for tool in MAILBOX {
-            assert!(prompt.contains(&format!("swarmyard_worker_{tool}")));
+            let offered = !tool.starts_with("advi");
+            assert_eq!(
+                prompt.contains(&format!("swarmyard_worker_{tool}")),
+                offered,
+                "{tool}"
+            );
         }
     }
 

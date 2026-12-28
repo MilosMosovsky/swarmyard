@@ -88,7 +88,7 @@ One provider is enough. In setup, check the apps you want under **Main** and cho
 
 **Grok is an optional backup.** Check Grok under **Also found** in setup, choose **Add** in the popup or ask your agent to add Grok with `config_change`. When Claude, Codex and Gemini are unavailable or ahead of pace at the level you need, Grok can take the task. **xAI receives the prompts and project files for Grok tasks.**
 
-**Run small, read-only jobs locally.** Add a chat model that Ollama or LM Studio serves on this computer. OpenCode can then summarize a diff or search your files. Swarmyard uses no cloud models or API keys for these jobs and downloads nothing. [Set up a local model →](docs/install.md#local-models)
+**Run small, read-only jobs locally.** Add a chat model that Ollama or LM Studio serves on this computer. OpenCode can then summarize a diff or search your files. These jobs use no cloud model and no API key. [Set up a local model →](docs/install.md#local-models)
 
 Cursor, Copilot and Kimi appear as **Found, not supported yet** in **Config → Providers** and `swarmyard status`.
 

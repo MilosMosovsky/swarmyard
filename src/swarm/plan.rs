@@ -118,7 +118,7 @@ impl PlanStepSpec {
             // cell_for also refuses effort without a named model.
             _ => cfg.cell_for(kind, difficulty, self.named_model(), &self.effort),
         }?;
-        cfg.for_access(cell, Some(self.edits))
+        cfg.for_access(cfg.spare_local(kind, cell), Some(self.edits))
     }
 
     pub(super) fn may_use_local(&self, cfg: &Config) -> bool {

@@ -193,8 +193,7 @@ impl Session {
         input: &[u8],
     ) -> Result<Self, RunnerError> {
         let mut session = Self::new(Agent::OpenCode, workers, spec, input, opencode::RULES)?;
-        // The advisor's CLI is signed in there, not in the worker's empty home.
-        // It can outlive the worker, so it keeps its files elsewhere too.
+        // The mailbox belongs to the user's Swarmyard, not to the worker's empty home.
         if let Some(env) = session.open["mcpServers"][0]["env"].as_array_mut() {
             let folders = [
                 ("HOME", super::lockdown::home_dir()?),
@@ -239,7 +238,12 @@ impl Session {
             ]
         });
         // A dispatched prompt may include a join header or name another CLI's tools.
-        let tools = MAILBOX.map(|tool| agent.tool(tool)).join(", ");
+        let names: &[&str] = match agent {
+            Agent::OpenCode => &opencode::MAILBOX,
+            _ => &MAILBOX,
+        };
+        let tools: Vec<String> = names.iter().map(|tool| agent.tool(tool)).collect();
+        let tools = tools.join(", ");
         let mut prompt = String::from_utf8_lossy(input).replace(&spec.token, "self");
         prompt.push_str(&format!(
             "\nIn {product} the Swarmyard mailbox tools are {tools}. Use these names wherever \
