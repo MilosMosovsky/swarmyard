@@ -156,6 +156,9 @@ pub struct ModelConfig {
     /// next higher one. Empty: the difficulty alone decides.
     #[serde(default)]
     pub usual_effort: String,
+    /// Kinds of task whose `medium` steps get that next higher effort as well.
+    #[serde(default)]
+    pub raise_for: Vec<String>,
     #[serde(default)]
     pub quotas: Vec<String>,
     #[serde(rename = "use", default)]
@@ -172,8 +175,21 @@ impl ModelConfig {
             || self.provider == providers::ANTIGRAVITY.name
     }
 
-    /// Resolves `"auto"` (or a fixed entry effort) against what this model supports.
+    /// Resolves `"auto"` (or a fixed entry effort) against what this model supports,
+    /// for work that is no task, such as advice.
     pub fn resolve_effort(&self, entry_effort: &str, difficulty: &str) -> String {
+        self.effort_when(entry_effort, difficulty, difficulty == "ultrahard")
+    }
+
+    /// The same for a step of this kind.
+    pub fn resolve_effort_for(&self, kind: &str, entry_effort: &str, difficulty: &str) -> String {
+        let raised = difficulty == "ultrahard"
+            || (difficulty == "medium" && self.raise_for.iter().any(|k| k == kind));
+        self.effort_when(entry_effort, difficulty, raised)
+    }
+
+    /// `raised`: one effort above the usual one, where the model has a usual one.
+    fn effort_when(&self, entry_effort: &str, difficulty: &str, raised: bool) -> String {
         if self.efforts.is_empty() {
             return String::new();
         }
@@ -182,8 +198,7 @@ impl ModelConfig {
         }
         let target = match effort_rank(&self.usual_effort) {
             usual if usual < KNOWN_EFFORTS.len() => {
-                let up = usize::from(difficulty == "ultrahard");
-                KNOWN_EFFORTS[(usual + up).min(KNOWN_EFFORTS.len() - 1)]
+                KNOWN_EFFORTS[(usual + usize::from(raised)).min(KNOWN_EFFORTS.len() - 1)]
             }
             _ => difficulty_effort(difficulty),
         };
@@ -727,6 +742,8 @@ struct RawModelConfig {
     #[serde(default)]
     usual_effort: Option<String>,
     #[serde(default)]
+    raise_for: Option<Vec<String>>,
+    #[serde(default)]
     quotas: Vec<String>,
     #[serde(rename = "use", default)]
     model_use: Option<ModelUse>,
@@ -1004,11 +1021,18 @@ fn builtin_model(provider: &str, cli_model_id: &str) -> Option<&'static RawModel
         .find(|m| m.provider == provider && m.cli_model_id == cli_model_id)
 }
 
-/// The usual effort the shipped config gives a CLI model; empty when it gives none.
-fn builtin_usual_effort(provider: &str, cli_model_id: &str) -> String {
-    builtin_model(provider, cli_model_id)
-        .and_then(|m| m.usual_effort.clone())
-        .unwrap_or_default()
+/// The usual effort the shipped config gives a CLI model, empty when it gives none,
+/// and the kinds of task it raises it for.
+fn builtin_usual_effort(provider: &str, cli_model_id: &str) -> (String, Vec<String>) {
+    let shipped = builtin_model(provider, cli_model_id);
+    (
+        shipped
+            .and_then(|m| m.usual_effort.clone())
+            .unwrap_or_default(),
+        shipped
+            .and_then(|m| m.raise_for.clone())
+            .unwrap_or_default(),
+    )
 }
 
 /// The shipped name of a CLI model, when `name` is that name with an older
@@ -1254,9 +1278,14 @@ impl Config {
                 .unwrap_or_else(|| default_model_name(&id));
 
             // A file from before this setting, or without it, follows the shipped one.
-            let usual_effort = rm
-                .usual_effort
-                .unwrap_or_else(|| builtin_usual_effort(&rm.provider, &cli_model_id));
+            // The kinds belong to that effort: with an own one, only own kinds count.
+            let (usual_effort, raise_for) = match rm.usual_effort {
+                Some(own) => (own, rm.raise_for.unwrap_or_default()),
+                None => {
+                    let (usual, kinds) = builtin_usual_effort(&rm.provider, &cli_model_id);
+                    (usual, rm.raise_for.unwrap_or(kinds))
+                }
+            };
             if !usual_effort.is_empty() && !efforts.contains(&usual_effort) && !efforts.is_empty() {
                 errs.push(format!(
                     "model {id:?}: usual_effort {usual_effort:?} must be one of {}",
@@ -1268,6 +1297,7 @@ impl Config {
                 id,
                 ModelConfig {
                     usual_effort,
+                    raise_for,
                     name,
                     provider: rm.provider,
                     cli_model_id,
@@ -1513,7 +1543,7 @@ impl Config {
             entries: vec![Entry {
                 model: id.clone(),
                 weight: PRIORITY_WEIGHT,
-                effort: m.resolve_effort(effort, difficulty),
+                effort: m.resolve_effort_for(kind, effort, difficulty),
                 prioritize: true,
                 level: String::new(),
             }],
@@ -2205,13 +2235,13 @@ impl Config {
             .filter(|m| m.model_use == ModelUse::Tasks)
     }
 
-    fn resolve_cell_entries(&self, entries: &[Entry], difficulty: &str) -> Vec<Entry> {
+    fn resolve_cell_entries(&self, kind: &str, entries: &[Entry], difficulty: &str) -> Vec<Entry> {
         entries
             .iter()
             .map(|e| {
                 let (effort, level) = match self.models.get(&e.model) {
                     Some(m) => {
-                        let usual = m.resolve_effort(&e.effort, difficulty);
+                        let usual = m.resolve_effort_for(kind, &e.effort, difficulty);
                         let lvl = if e.level.is_empty() {
                             self.model_level_for_effort(&e.model, &usual)
                                 .unwrap_or_default()
@@ -2265,7 +2295,7 @@ impl Config {
         }
         let at = self.minimum_level(kind, difficulty);
         for tier in TIERS[..=at].iter().rev() {
-            let mut entries = self.tier_entries(tier, difficulty);
+            let mut entries = self.tier_entries(kind, tier, difficulty);
             entries.retain(here);
             if !entries.is_empty() {
                 cell.entries = entries;
@@ -2289,7 +2319,7 @@ impl Config {
 
     pub(crate) fn light_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let listed = self.listed_cell(kind, difficulty)?;
-        let mut entries = self.level_entries(&["light"], difficulty);
+        let mut entries = self.level_entries(kind, &["light"], difficulty);
         entries.retain(|e| self.installed(&self.models[&e.model].provider));
         if kind == IMAGE_KIND {
             // The image list says which models can do the work. Keep the light effort.
@@ -2340,7 +2370,7 @@ impl Config {
         }
         // A pin may have left this provider out.
         for level in &TIERS[self.minimum_level(kind, difficulty)..] {
-            cell.entries = self.level_entries(&[level], difficulty);
+            cell.entries = self.level_entries(kind, &[level], difficulty);
             cell.entries.retain(matches);
             if !cell.entries.is_empty() {
                 return Ok(cell);
@@ -2391,7 +2421,7 @@ impl Config {
                 key: cell_key(kind, key),
                 source: CellSource::Pinned,
                 stand_in: false,
-                entries: self.resolve_cell_entries(entries, difficulty),
+                entries: self.resolve_cell_entries(kind, entries, difficulty),
             });
         }
         if min_tier.is_none() {
@@ -2403,7 +2433,11 @@ impl Config {
             key: cell_key(kind, difficulty),
             source: CellSource::Levels,
             stand_in: false,
-            entries: self.level_entries(&TIERS[self.minimum_level(kind, difficulty)..], difficulty),
+            entries: self.level_entries(
+                kind,
+                &TIERS[self.minimum_level(kind, difficulty)..],
+                difficulty,
+            ),
         })
     }
 
@@ -2515,14 +2549,14 @@ impl Config {
         out
     }
 
-    pub fn tier_entries(&self, min_tier: &str, difficulty: &str) -> Vec<Entry> {
+    pub fn tier_entries(&self, kind: &str, min_tier: &str, difficulty: &str) -> Vec<Entry> {
         let Some(lo) = TIERS.iter().position(|&t| t == min_tier) else {
             return Vec::new();
         };
-        self.level_entries(&TIERS[lo..], difficulty)
+        self.level_entries(kind, &TIERS[lo..], difficulty)
     }
 
-    fn level_entries(&self, levels: &[&str], difficulty: &str) -> Vec<Entry> {
+    fn level_entries(&self, kind: &str, levels: &[&str], difficulty: &str) -> Vec<Entry> {
         let mut out = Vec::new();
         for (offset, &tier) in levels.iter().enumerate() {
             for le in self.levels.get(tier).into_iter().flatten() {
@@ -2542,7 +2576,7 @@ impl Config {
                     model: le.model.clone(),
                     weight: if prioritize { PRIORITY_WEIGHT } else { weight },
                     prioritize,
-                    effort: self.effort_now(m, m.resolve_effort(&le.effort, difficulty)),
+                    effort: self.effort_now(m, m.resolve_effort_for(kind, &le.effort, difficulty)),
                     level: tier.to_string(),
                 });
             }
@@ -3537,8 +3571,8 @@ cells:
         format!("{} {}", c.key, parts.join(" "))
     }
 
-    /// The one model of the shipped config with a usual effort.
-    fn opus_effort(difficulty: &str) -> String {
+    /// What a usual effort of `medium` gives, as Opus and Astra have it.
+    fn usual_medium(difficulty: &str) -> String {
         let high = difficulty == "ultrahard";
         if high { "high" } else { "medium" }.to_string()
     }
@@ -3548,14 +3582,14 @@ cells:
         let cfg = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
         for diff in DIFFICULTIES {
             let opus = &cfg.models["opus"];
-            assert_eq!(opus.resolve_effort("auto", diff), opus_effort(diff));
+            assert_eq!(opus.resolve_effort("auto", diff), usual_medium(diff));
             // What the user fixed stays.
             assert_eq!(opus.resolve_effort("xhigh", diff), "xhigh");
             let sonnet = &cfg.models["sonnet"];
             assert_eq!(sonnet.resolve_effort("auto", diff), difficulty_effort(diff));
         }
         let with = |usual: &str| {
-            let yaml = DEFAULT_YAML.replace("usual_effort: medium", usual);
+            let yaml = DEFAULT_YAML.replacen("usual_effort: medium", usual, 1);
             Config::from_yaml(&yaml, "test")
         };
         let high = with("usual_effort: high").unwrap();
@@ -3570,6 +3604,38 @@ cells:
     }
 
     #[test]
+    fn astra_thinks_longer_only_for_hard_steps_and_design() {
+        let efforts = |yaml: &str, kind: &str| {
+            let cfg = Config::from_yaml(yaml, "test").unwrap();
+            ["low", "medium", "ultrahard"].map(|diff| {
+                let cell = cfg.cell_for(kind, diff, "astra", "").unwrap();
+                let listed = cfg.cell(kind, diff).unwrap();
+                for e in listed.entries.iter().filter(|e| e.model == "astra") {
+                    assert_eq!(e.effort, cell.entries[0].effort, "{kind}/{diff}");
+                }
+                cell.entries[0].effort.clone()
+            })
+        };
+        let setting = "usual_effort: medium, raise_for: [ui, animation, critique], ";
+        let saved = DEFAULT_YAML.replace(setting, "");
+        assert_ne!(saved, DEFAULT_YAML);
+        // A file saved before the setting follows the shipped one.
+        for yaml in [DEFAULT_YAML, &saved] {
+            for kind in ["review", "architecture", "implementation"] {
+                assert_eq!(efforts(yaml, kind), ["medium", "medium", "high"], "{kind}");
+            }
+            for kind in ["ui", "animation", "critique"] {
+                assert_eq!(efforts(yaml, kind), ["medium", "high", "high"], "{kind}");
+            }
+        }
+        // The user's own usual effort counts for every kind.
+        let own = DEFAULT_YAML.replace(setting, "usual_effort: high, ");
+        assert_eq!(efforts(&own, "ui"), ["high", "high", "xhigh"]);
+        let off = DEFAULT_YAML.replace(setting, "usual_effort: '', ");
+        assert_eq!(efforts(&off, "review"), ["medium", "high", "xhigh"]);
+    }
+
+    #[test]
     fn kind_tier_expands_to_every_model_at_or_above_it() {
         let dir = TempDir::new().unwrap();
         let cfg = Config::load(&write_cfg(&dir, TIERED_YAML)).unwrap();
@@ -3580,11 +3646,11 @@ cells:
             ),
             (
                 ("exploration", "ultrahard"),
-                "exploration/ultrahard astra:50:xhigh carbon:50:high opus:50:high",
+                "exploration/ultrahard astra:50:high carbon:50:high opus:50:high",
             ),
             (
                 ("review", "medium"),
-                "review/medium astra:50:high carbon:50:high opus:50:medium",
+                "review/medium astra:50:medium carbon:50:high opus:50:medium",
             ),
             (("ui", "medium"), "ui/medium astra:50:high"),
             (
@@ -4089,8 +4155,8 @@ kinds:
                 if pos < lo {
                     continue;
                 }
-                let eff = if id == "opus" {
-                    opus_effort(diff)
+                let eff = if matches!(id, "opus" | "astra") {
+                    usual_medium(diff)
                 } else if fixed.is_empty() {
                     auto_eff.clone()
                 } else {
@@ -4211,10 +4277,14 @@ kinds:
                         )
                     })
                     .collect();
-                let auto_eff = difficulty_effort(diff).to_string();
                 let mut want = Vec::new();
                 if caller_origin != "openai" {
-                    want.push(("astra".into(), "gpt-6.3-astra".into(), 50, auto_eff.clone()));
+                    want.push((
+                        "astra".into(),
+                        "gpt-6.3-astra".into(),
+                        50,
+                        usual_medium(diff),
+                    ));
                 }
                 if caller_origin != "google" {
                     want.push((
@@ -4231,7 +4301,7 @@ kinds:
                     ));
                 }
                 if caller_origin != "anthropic" {
-                    want.push(("opus".into(), "opus".into(), 50, opus_effort(diff)));
+                    want.push(("opus".into(), "opus".into(), 50, usual_medium(diff)));
                     if diff == "ultrahard" {
                         want.push(("fable".into(), "fable".into(), 1, "xhigh".into()));
                     }
