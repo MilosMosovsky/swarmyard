@@ -124,19 +124,19 @@ function forecastText(plan) {
   return 'No estimate yet';
 }
 
-// The menu bar uses the same colour pair from this quota's verdict.
-function applyPaceColor(node, color) {
-  if (!color) return;
+function applyPaceColor(node, plan) {
+  const used = finite(plan.used) ? plan.used : 0;
+  const ahead = finite(plan.account?.ahead) ? plan.account.ahead : 0;
+  const heat = Math.max((used - 80) * 5, plan.risk ? 40 + ahead * 1.5 : 0);
   node.classList.add('pace-color');
-  node.style.setProperty('--pace-light', 'rgb(' + color.light.join(',') + ')');
-  node.style.setProperty('--pace-dark', 'rgb(' + color.dark.join(',') + ')');
+  node.style.setProperty('--heat', point(plan.stale ? 0 : heat));
 }
 
 function usageBar(plan, showTarget = false) {
   const { used, estimate, account } = plan;
   const track = el('span', 'usage-track');
   track.setAttribute('aria-hidden', 'true');
-  applyPaceColor(track, plan.judged.color);
+  applyPaceColor(track, plan);
   const fill = (name, value) => {
     if (!finite(value)) return;
     const bar = el('span', value >= 100 ? name + ' full' : name);
@@ -462,8 +462,8 @@ function severalPlans() {
 
 function usageInfo(together) {
   usageDialog('Usage forecast', 'info', dialog => {
-    dialog.append(el('p', '', 'The solid part shows usage so far. The lighter part estimates additional use at your current pace. If you may reach 100% before reset, the time appears below the bar. The countdown is always to the reset.'));
-    dialog.append(el('p', '', (snapshot.config?.theme === 'blue' ? 'Blue' : 'Lilac') + ' means well below pace, teal on pace, yellow and orange above pace and red at the limit. A menu bar icon only takes a color when that provider may run out before its reset or is at a limit.'));
+    dialog.append(el('p', '', 'The solid fill shows how much you’ve used. The lighter fill estimates how much more you’ll use before reset. Bars turn from gray toward red as you approach the limit or risk running out early. Hover over a provider for its forecast.'));
+    dialog.append(el('p', '', 'The dot marks the current time. On five-hour and seven-day plans, the timeline runs from the estimated start to the scheduled reset. The countdown shows how much time is left.'));
     if (!together) return;
     const reset = Date.parse(together.next_reset);
     const several = severalPlans();
@@ -530,32 +530,310 @@ function usageHeading(plans, together, period) {
     plans.length > 1 || snapshot.status.prioritized ? priorityPicker(plans) : '');
 }
 
+let resetPanelOpen;
+const resetHelpOpen = new Set();
+
+function resetBalance(provider) {
+  const list = provider.credits || [];
+  const seen = new Set();
+  const credits = list.filter(c => {
+    if (c?.status !== 'available' || !(Date.parse(c.expires_at) > now)) return false;
+    if (c.id && seen.has(c.id)) return false;
+    if (c.id) seen.add(c.id);
+    return true;
+  }).sort((a, b) => Date.parse(a.expires_at) - Date.parse(b.expires_at));
+  const fallback = Number.isSafeInteger(provider.available_credits) ? Math.max(0, provider.available_credits) : 0;
+  const count = list.length ? credits.length : fallback;
+  const accounts = (provider.quotas || []).flatMap(q => q.accounts || []).filter(a => !a.inactive);
+  const stale = provider.state !== 'fresh' || (accounts.length > 0 && accounts.every(a => a.stale));
+  return { credits, count, stale, first: Date.parse(credits[0]?.expires_at) };
+}
+
+function timeLeft(ms) {
+  return span(Math.ceil(ms / 60000) * 60000);
+}
+
+function lastSeenText(provider) {
+  const taken = Date.parse(provider.reading_taken_at);
+  return finite(taken) ? ago(taken) : '';
+}
+
+function providerAdvice(provider, balance = resetBalance(provider), primary = usagePlan(provider)) {
+  if (balance.stale || !balance.count) return [];
+  const windows = [primary, ...primary.extra].filter(p =>
+    !p.stale && p.account && !p.account.inactive && p.quota.quota !== 'five_hour' && p.reset > now);
+  const advice = [];
+  for (const item of snapshot.status?.reset_advice || []) {
+    if (item.provider !== provider.provider) continue;
+    if (item.credit_expires_at && !(Date.parse(item.credit_expires_at) > now)) continue;
+    if (item.credit_id && !balance.credits.some(c => c.id === item.credit_id)) continue;
+    // A provider can have several accounts. Advice belongs to one reading.
+    const plan = windows.find(p => p.reset === Date.parse(item.resets_at) && p.used === item.used_pct);
+    if (plan) advice.push({ ...item, plan });
+  }
+  return advice;
+}
+
+function bankNotice() {
+  const tab = $('#pace');
+  const count = (snapshot?.status?.providers || []).reduce((sum, provider) => {
+    const balance = resetBalance(provider);
+    return balance.stale ? sum : sum + balance.count;
+  }, 0);
+  if (view !== 'pace' && count) {
+    tab.dataset.banked = count;
+    tab.title = 'Usage, ' + count + (count === 1 ? ' banked reset' : ' banked resets');
+    tab.setAttribute('aria-label', tab.title);
+  } else {
+    delete tab.dataset.banked;
+    tab.removeAttribute('aria-label');
+    tab.removeAttribute('title');
+  }
+}
+
+function creditMedallion(many) {
+  const art = el('span', 'bank-art');
+  art.setAttribute('aria-hidden', 'true');
+  const mark = svg('svg', { width: 48, height: 48, viewBox: '0 0 48 48', fill: 'none' });
+  const defs = svg('defs', {});
+  const rim = svg('linearGradient', { id: 'bank-rim', x1: '.2', y1: '0', x2: '.8', y2: '1' });
+  rim.append(
+    svg('stop', { 'stop-color': '#fff5c3' }),
+    svg('stop', { offset: '.46', 'stop-color': '#ffcd75' }),
+    svg('stop', { offset: '1', 'stop-color': '#ac6429' }),
+  );
+  const foil = svg('radialGradient', { id: 'bank-foil', cx: '.35', cy: '.1', r: '1' });
+  foil.append(
+    svg('stop', { 'stop-color': '#ffe2a1' }),
+    svg('stop', { offset: '.58', 'stop-color': '#eaa154' }),
+    svg('stop', { offset: '1', 'stop-color': '#b6662e' }),
+  );
+  defs.append(rim, foil);
+  mark.append(defs);
+  if (many) {
+    mark.append(
+      svg('circle', { cx: 27, cy: 27, r: 15, stroke: '#e9a34e', 'stroke-width': 1.5, fill: '#844b23' }),
+      svg('circle', { cx: 27, cy: 27, r: 12, stroke: '#bc7936' }),
+    );
+  }
+  mark.append(
+    svg('circle', { cx: 21, cy: 23, r: 16.5, fill: '#4a281b' }),
+    svg('circle', { cx: 21, cy: 22, r: 16, fill: 'url(#bank-rim)' }),
+    svg('circle', { cx: 21, cy: 22, r: 13.5, fill: 'url(#bank-foil)', stroke: '#a4632b', 'stroke-width': 1 }),
+    svg('path', {
+      d: 'M14.4 21a7 7 0 1 1 1 5m-1-10v5h5',
+      stroke: '#683713', 'stroke-width': 2.35, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+    }),
+    svg('path', { d: 'M37 1Q37.6 7.3 43.5 8Q37.6 8.6 37 15Q36.4 8.6 30.5 8Q36.4 7.3 37 1Z', fill: '#fff0b0' }),
+  );
+  art.append(mark);
+  return art;
+}
+
+function bankExplain({ provider, plan, count, stale, first, redeem }) {
+  if (stale) {
+    return 'Refresh Usage to check if ' + (count > 1 ? 'these credits are' : 'this credit is') + ' still available.';
+  }
+  const periodText = plan.period ? plan.period.toLowerCase() + ' quota' : 'quota';
+  const reset = plan.reset;
+  if (redeem && finite(reset) && reset > now) {
+    const usage = finite(plan.account?.used_pct)
+      ? label(provider.provider) + ' is at ' + percent.format(plan.account.used_pct) + '%. ' : '';
+    if (finite(first) && first < reset) {
+      return usage + (count > 1 ? 'The first credit' : 'This credit')
+        + ' expires before your ' + periodText + ' resets in ' + timeLeft(reset - now) + '.';
+    }
+    return usage + 'Your ' + periodText + ' resets in ' + timeLeft(reset - now) + '.';
+  }
+  if (finite(reset) && reset > now) {
+    return 'Your ' + periodText + ' resets in ' + timeLeft(reset - now) + '.';
+  }
+  if (finite(reset)) return 'Your ' + periodText + ' reset is due.';
+  return count + (count === 1 ? ' reset credit' : ' reset credits') + ' available.';
+}
+
+function bankHelp(provider, advice, named = false) {
+  const id = provider.provider;
+  const helpText = advice.kind === 'redeem' && advice.command && !advice.command.includes('--credit')
+    ? 'In Terminal, run ' + advice.command + '. This spends a credit only if Swarmyard still recommends a reset after checking your usage.'
+    : advice.message;
+  if (!helpText) return [];
+  const open = resetHelpOpen.has(id);
+  const help = el('p', 'bank-help', helpText);
+  help.id = 'bank-help-' + id;
+  help.hidden = !open;
+  const title = advice.kind === 'expiry'
+    ? (named ? label(id) + ' expiry details' : 'Expiry details')
+    : (named ? 'How to use a ' + label(id) + ' reset' : 'How to use a reset');
+  const how = button('bank-how-' + id, 'bank-how', title, () => {
+      const next = help.hidden;
+      help.hidden = !next;
+      if (next) resetHelpOpen.add(id);
+      else resetHelpOpen.delete(id);
+      how.setAttribute('aria-expanded', String(next));
+      resize();
+    });
+  how.setAttribute('aria-expanded', String(open));
+  how.setAttribute('aria-controls', help.id);
+  how.append(icon('next'));
+  return [how, help];
+}
+
+function bankProviderRow(entry) {
+  const { provider, plan, credits: available, count, stale, first } = entry;
+  const key = provider.provider;
+  const title = group('bank-identity', providerLogo(key, true), el('strong', '', label(key)));
+  if (!stale && finite(plan.account?.used_pct)) title.append(el('span', '', usedText(plan.account)));
+  else if (stale) title.append(el('span', '', 'Last seen'));
+  const which = group('bank-which', title);
+  if (stale) {
+    const seen = lastSeenText(provider);
+    which.append(el('span', 'bank-normal', seen ? 'Updated ' + seen : 'Refresh Usage to check'));
+  } else if (finite(plan.reset)) {
+    which.append(el('span', 'bank-normal', plan.reset > now
+      ? 'Quota resets in ' + timeLeft(plan.reset - now) : 'Quota reset due'));
+  } else if (count > 1) {
+    which.append(el('span', 'bank-normal', count + ' credits available'));
+  }
+  const deadline = group('bank-deadline');
+  if (available.length) {
+    deadline.append(el('strong', '', stale ? 'Last known expiry' : 'Expires in ' + timeLeft(first - now)));
+    for (let i = 0; i < available.length; i++) {
+      const time = Date.parse(available[i].expires_at);
+      const text = available.length > 1 ? 'Reset ' + (i + 1) + ' · ' + calendarTime(time) : calendarTime(time);
+      deadline.append(el('span', '', text));
+    }
+  } else {
+    deadline.append(el('strong', '', 'Expiry unknown'),
+      el('span', '', count + (count === 1 ? ' credit' : ' credits')));
+  }
+  return group('bank-provider', which, deadline);
+}
+
+function banked(plans) {
+  const banks = [];
+  for (const primary of plans) {
+    const { provider } = primary;
+    if (provider.state === 'unavailable') continue;
+    const balance = resetBalance(provider);
+    if (!balance.count) continue;
+    const advice = providerAdvice(provider, balance, primary);
+    const redeem = advice.find(a => a.kind === 'redeem');
+    const reading = redeem || advice.find(a => a.kind === 'expiry');
+    banks.push({ ...balance, provider, plan: reading?.plan || primary, redeem, reading });
+  }
+  banks.sort((a, b) => Number(a.stale) - Number(b.stale)
+    || (finite(a.first) ? a.first : Infinity) - (finite(b.first) ? b.first : Infinity));
+
+  const advised = banks.filter(b => b.reading);
+  const activeHelp = new Set(advised.map(b => b.provider.provider));
+  for (const id of resetHelpOpen) {
+    if (!activeHelp.has(id)) resetHelpOpen.delete(id);
+  }
+  if (!banks.length) {
+    resetPanelOpen = undefined;
+    return null;
+  }
+
+  const lead = banks[0];
+  const { provider, credits: available, count, stale, first, redeem } = lead;
+  // Unverified balances are shown separately in the expanded list.
+  const counted = banks.filter(b => b.stale === stale);
+  const total = counted.reduce((sum, b) => sum + b.count, 0);
+  const multi = banks.length > 1;
+  const soon = !stale && finite(first) && first - now < 48 * 3600000;
+  const expanded = resetPanelOpen ?? (!stale && !!redeem && finite(first) && first - now <= 3600000);
+
+  const container = group('bank-wrap');
+  const panel = group('bank' + (stale ? ' stale' : soon ? ' urgent' : '') + (multi ? ' multiple' : ''));
+  const details = group('bank-fold' + (expanded ? ' open' : ''));
+  details.inert = !expanded;
+  details.id = 'bank-details';
+  const toggle = button('bank', 'bank-toggle', '', () => {
+    resetPanelOpen = details.inert;
+    toggle.setAttribute('aria-expanded', String(resetPanelOpen));
+    details.classList.toggle('open', resetPanelOpen);
+    details.inert = !resetPanelOpen;
+    resize();
+  });
+  toggle.setAttribute('aria-expanded', String(expanded));
+  toggle.setAttribute('aria-controls', details.id);
+
+  const heading = el('strong', 'bank-title', total + (total === 1 ? ' banked reset' : ' banked resets'));
+  const caption = group('bank-caption');
+  for (const b of counted) {
+    const key = b.provider.provider;
+    caption.append(providerLogo(key, true), el('span', '', label(key)));
+  }
+  if (counted.length < banks.length) caption.append(el('span', '', '· Check other balances'));
+  const badge = el('span', 'bank-exp', stale ? 'Last seen'
+    : !finite(first) ? 'Expiry unknown'
+    : multi ? label(provider.provider) + ' expires in'
+    : total > 1 ? 'First expires in' : 'Expires in');
+  if (stale) {
+    const seen = lastSeenText(provider);
+    if (seen) badge.append(el('b', '', seen));
+  } else if (finite(first)) {
+    badge.append(el('b', '', timeLeft(first - now)));
+  }
+  toggle.append(creditMedallion(total > 1), group('bank-copy', heading, caption), badge, icon('down'));
+
+  details.addEventListener('transitionend', event => {
+    if (event.target === details && event.propertyName === 'grid-template-rows') resize();
+  });
+  const inner = group('bank-inner');
+  if (multi) {
+    for (const b of banks) inner.append(bankProviderRow(b));
+  } else {
+    inner.append(el('p', 'bank-explain', bankExplain(lead)));
+    for (let i = 0; i < available.length; i++) {
+      const time = Date.parse(available[i].expires_at);
+      const caption = stale ? 'Last known expiry' : count > 1 ? 'Reset ' + (i + 1) : 'Expires';
+      inner.append(group('bank-date', el('span', '', caption), el('strong', '', calendarTime(time))));
+    }
+    if (!available.length) {
+      inner.append(el('p', 'bank-explain', label(provider.provider) + ' hasn’t provided expiry dates.'));
+    }
+  }
+  for (const b of advised) inner.append(...bankHelp(b.provider, b.reading, multi));
+
+  const body = group('bank-body', inner);
+  body.tabIndex = 0;
+  body.setAttribute('role', 'region');
+  body.setAttribute('aria-label', 'Reset expiry dates');
+  details.append(body);
+  panel.append(toggle, details);
+  container.append(panel);
+  return container;
+}
+
 function credits(provider) {
-  const available = (provider.credits || [])
-    .filter(c => c.status === 'available' && Date.parse(c.expires_at) > now)
-    .sort((a, b) => Date.parse(a.expires_at) - Date.parse(b.expires_at));
-  const n = provider.credits?.length ? available.length : provider.available_credits;
+  const { credits: available, count: n, stale } = resetBalance(provider);
   if (!(n > 0)) return '';
   const count = n + (n === 1 ? ' free reset' : ' free resets');
   const trigger = button('credits-' + provider.provider, 'usage-credits', count, () => {
     usageDialog(label(provider.provider) + ' resets', 'info', dialog => {
-      dialog.append(el('p', '', count + ' available.'));
+      dialog.append(el('p', '', stale ? count + ' last seen. Refresh Usage to check.' : count + ' available.'));
       for (const credit of available) {
         const time = Date.parse(credit.expires_at);
-        dialog.append(el('p', '', 'Expires ' + calendarTime(time)));
+        dialog.append(el('p', '', (stale ? 'Last known expiry ' : 'Expires ') + calendarTime(time)));
+      }
+      if (!available.length) {
+        dialog.append(el('p', '', label(provider.provider) + ' hasn’t provided expiry dates.'));
       }
       dialog.append(...resetAdvice(provider));
     });
   });
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.prepend(icon('credit'));
-  trigger.append(el('span', '', available.length ? (n === 1 ? 'Expires ' : 'First expires ') +
-    usageTime(Date.parse(available[0].expires_at)) : ''), icon('next'));
+  trigger.append(el('span', '', stale ? 'Last seen'
+    : available.length ? (n === 1 ? 'Expires ' : 'First expires ') + usageTime(Date.parse(available[0].expires_at)) : ''),
+    icon('next'));
   return trigger;
 }
 
 function resetAdvice(provider) {
-  return (snapshot.status.reset_advice || []).filter(a => a.provider === provider.provider).map(advice => {
+  return providerAdvice(provider).map(advice => {
     const block = group('advice', el('strong', '', 'Reset advice'), el('p', '', advice.message));
     if (advice.command && !advice.message?.includes(advice.command)) {
       block.append(el('p', '', advice.command));
@@ -683,28 +961,80 @@ function furtherLimits(plan, detail) {
   return rows;
 }
 
+// The snapshot gives the next reset, not the previous one. Only draw a
+// ruler for fixed windows whose inferred start is already in the past.
+function resetWindow({ quota, reset, stale }) {
+  if (stale || !quota || quota.monthly || !finite(reset) || reset <= now) return null;
+  const hours = quota.quota === 'five_hour' ? 5 : ['weekly', 'gemini'].includes(quota.quota) ? 168 : 0;
+  const start = reset - hours * 3600000;
+  if (!hours || start > now) return null;
+  return { start, reset, units: hours === 5 ? 5 : 7, position: (now - start) / (reset - start) };
+}
+
+function resetScale({ start, reset, units, position }) {
+  const scale = el('span', 'window-scale');
+  const rail = el('span', 'window-rail');
+  rail.style.setProperty('--pos', point(position * 100));
+  rail.title = 'Now ' + calendarTime(now);
+  rail.setAttribute('aria-hidden', 'true');
+  for (let i = 1; i <= units; i++) {
+    const tick = el('i', 'unit');
+    tick.style.left = 'calc(' + point(i * 100 / units) + ' - 1px)';
+    rail.append(tick);
+  }
+  rail.append(el('i', 'marker'));
+  const stamp = time => (units === 7 || new Date(time).toDateString() !== new Date(now).toDateString()
+    ? date.format(time) + ' ' : '') + clock.format(time);
+  const from = el('span', 'edge-start', stamp(start));
+  from.title = 'Estimated start ' + calendarTime(start);
+  from.setAttribute('aria-label', from.title);
+  const to = el('time', 'edge-end', stamp(reset));
+  to.dateTime = new Date(reset).toISOString();
+  to.title = resetDescription(reset);
+  to.setAttribute('aria-label', to.title);
+  const left = el('span', 'duration-text', timeLeft(reset - now) + ' left');
+  scale.append(rail, group('window-stamps', from, left, to));
+  return scale;
+}
+
 function usageRow(plan, period) {
   const { provider, account, reset, stale } = plan;
   const id = provider.provider;
   const row = button('provider-' + id, 'usage-provider' + usageTone(plan), '', () => openProvider(plan));
   const title = el('span', 'usage-line');
+  const ruler = resetWindow(plan);
   if (providers.includes(id)) {
     const logo = providerLogo(id, true);
-    applyPaceColor(logo, plan.judged.color);
+    applyPaceColor(logo, plan);
     title.append(logo);
   }
   title.append(el('strong', '', label(id)));
   if (provider.monitor_only) title.append(el('small', '', 'Monitor only'));
-  if (plan.period && (period !== plan.period || plan.period !== 'Weekly')) title.append(el('small', '', plan.period));
+  if (ruler) {
+    title.append(el('small', 'window-duration', ruler.units === 5 ? '5h' : '7d'));
+    if (plan.paused) {
+      const pause = el('span', 'window-paused');
+      pause.setAttribute('role', 'img');
+      pause.setAttribute('aria-label', forecastText(plan));
+      title.append(pause);
+    }
+  } else if (plan.period && period !== plan.period) {
+    title.append(el('small', '', plan.period));
+  }
   title.append(el('strong', 'usage-used', usedText(account)));
   if (!stale) title.append(icon('next'));
-  const meta = el('span', 'usage-meta');
-  meta.append(forecastLabel(plan), resetTime(reset));
-  row.append(title, usageBar(plan), meta);
+  row.append(title, usageBar(plan));
+  const hold = plan.paused ? '' : held(plan);
+  if (ruler) {
+    row.append(resetScale(ruler));
+    row.title = [forecastText(plan), hold?.textContent].filter(Boolean).join('. ');
+    row.setAttribute('aria-description', row.title);
+  } else {
+    row.append(group('usage-meta', forecastLabel(plan), resetTime(reset)));
+  }
   const box = group('usage-plan usage-divider', row);
   if (stale) box.append(usageRefresh('retry-' + id));
-  box.append(...providerNotes(plan), plan.paused ? '' : held(plan), ...furtherLimits(plan, false),
-    credits(provider), ...resetAdvice(provider));
+  box.append(...providerNotes(plan), ruler ? '' : hold, ...furtherLimits(plan, false));
   return box;
 }
 
@@ -924,9 +1254,13 @@ function renderPace() {
     const extra = group('usage-extras usage-divider', ...furtherLimits(detail, true),
       credits(detail.provider), ...resetAdvice(detail.provider));
     if (extra.childElementCount) body.append(extra);
-  } else if (plans.length) {
-    body.append(usageHeading(choices, snapshot.together, period), ...plans.map(plan => usageRow(plan, period)));
-    for (const p of local) body.append(el('p', 'usage-note', label(p.provider) + ' · ' + localStatus(p)));
+  } else {
+    const bank = banked(plans);
+    if (bank) body.append(bank);
+    if (plans.length) {
+      body.append(usageHeading(choices, snapshot.together, period), ...plans.map(plan => usageRow(plan, period)));
+      for (const p of local) body.append(el('p', 'usage-note', label(p.provider) + ' · ' + localStatus(p)));
+    }
   }
   if (!plans.length && metered.length) {
     for (const p of local) body.append(el('p', 'usage-note', label(p.provider) + ' · ' + localStatus(p)));
@@ -2041,6 +2375,7 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
       position = 0;
     }
   }
+  tick();
   controls();
   showFeedback();
   if (snapshot) {
@@ -2048,7 +2383,6 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
     content.replaceChildren();
     delete content.dataset.scene;
     delete content.dataset.detail;
-    tick();
     if (view === 'pace') {
       shownPace = snapshot;
       renderPace();
@@ -2174,7 +2508,8 @@ for (const tab of document.querySelectorAll('nav button')) {
 // link can still open its run after this reset. Keep unsaved forms intact.
 function popupShown() {
   popupVisible = true;
-  syncOutput();
+  if (snapshot?.status && view === 'pace' && !activity && !fieldActive() && !pressed) render();
+  else syncOutput();
 }
 
 function popupHidden() {
@@ -2309,6 +2644,7 @@ function controls() {
   const unread = !!snapshot?.swarm?.swarms?.some(s => s && isNew(s));
   $('#swarm').classList.toggle('unread', unread);
   $('#swarm').setAttribute('aria-label', unread ? 'Swarm, new result' : 'Swarm');
+  bankNotice();
 }
 
 refresh.addEventListener('mousedown', event => {
@@ -2404,7 +2740,12 @@ async function start() {
     if (!snapshot) accept({ error: String(error) });
   }
   setInterval(() => {
-    if (!document.hidden && view === 'pace' && !activity && !pressed && !fieldActive() && snapshot?.status) render();
+    if (document.hidden || !snapshot?.status) return;
+    if (view === 'pace' && !activity && !pressed && !fieldActive()) render();
+    else {
+      tick();
+      bankNotice();
+    }
   }, 60000);
   setInterval(() => {
     if (document.hidden || view !== 'swarm' || !snapshot) return;

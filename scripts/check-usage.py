@@ -4,6 +4,7 @@
 # dependencies = ["playwright", "Pillow"]
 # ///
 """Exercise a Saturday reset, combined coverage and reopening the desktop popup."""
+from datetime import datetime, timedelta
 import json
 import runpy
 from pathlib import Path
@@ -221,7 +222,7 @@ def check_grok(context, snapshot):
     row.hover()
     expect(row).to_contain_text("Grok")
     expect(row).to_contain_text("Monitor only")
-    expect(row).to_contain_text("Est. 67% used at reset")
+    expect(row).to_have_attribute("title", "Est. 67% used at reset")
     expect(row.locator("time")).to_be_visible()
     assert row.evaluate("r => r.scrollWidth <= r.clientWidth")
     page.locator('[data-key="priority-provider"]').click()
@@ -266,6 +267,257 @@ def check_grok(context, snapshot):
         page.close()
 
 
+def check_banked(context, snapshot):
+    status = snapshot["status"]
+    codex = next(p for p in status["providers"] if p["provider"] == "codex")
+    claude = next(p for p in status["providers"] if p["provider"] == "claude")
+    base = datetime.fromisoformat(status["now"])
+    at = lambda minutes: (base + timedelta(minutes=minutes)).isoformat()
+    expired_past = at(-60)
+    expired_now = at(0)
+    soon = at(60 * 5)
+    mid = at(60 * 6 + 15)
+    used_future = at(60 * 24 + 40)
+    redeemed_future = at(60 * 48 + 25)
+    later = at(60 * 72 + 50)
+    fresh_at = status["now"]
+
+    # Single provider with two eligible credits listed out of order.
+    codex.update(state="fresh", reading_taken_at=fresh_at, available_credits=2, credits=[
+        dict(id="later", status="available", expires_at=later),
+        dict(id="sooner", status="available", expires_at=soon),
+    ])
+    claude.update(state="fresh", reading_taken_at=fresh_at, available_credits=0, credits=[])
+    status["reset_advice"] = []
+
+    page = pictures["page_for"](context, "index.html", {"snapshot": snapshot})
+    clock_text = lambda ts: page.evaluate("t => clock.format(Date.parse(t))", ts)
+    wrap = page.locator(".bank-wrap")
+    toggle = wrap.locator(".bank-toggle")
+    title = wrap.locator(".bank-title")
+    fold = wrap.locator(".bank-fold")
+    pace = page.locator("#pace")
+
+    def assert_before_heading():
+        expect(wrap).to_be_visible()
+        assert wrap.evaluate("""w => {
+            const h = document.querySelector('.usage-heading');
+            return !!(h && (w.compareDocumentPosition(h) & Node.DOCUMENT_POSITION_FOLLOWING));
+        }""")
+
+    def ensure_open():
+        if toggle.get_attribute("aria-expanded") != "true":
+            toggle.press("Enter")
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        expect(fold).to_be_visible()
+        expect(page.get_by_role("dialog")).to_have_count(0)
+
+    def assert_order(locator, first, second):
+        expect(locator).to_contain_text(first)
+        expect(locator).to_contain_text(second)
+        text = locator.inner_text()
+        assert text.index(first) < text.index(second), f"expected {first!r} before {second!r} in {text!r}"
+
+    def check_tab_badge(expected):
+        expect(page.locator("#pace[data-banked]")).to_have_count(0)
+        page.locator("#config").click()
+        if expected is None:
+            expect(page.locator("#pace[data-banked]")).to_have_count(0)
+        else:
+            expect(pace).to_have_attribute("data-banked", str(expected))
+        page.locator("#swarm").click()
+        if expected is None:
+            expect(page.locator("#pace[data-banked]")).to_have_count(0)
+        else:
+            expect(pace).to_have_attribute("data-banked", str(expected))
+        pace.click()
+        expect(page.locator("#pace[data-banked]")).to_have_count(0)
+
+    def update():
+        page.evaluate("s => accept(s)", snapshot)
+
+    assert_before_heading()
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    expect(title).to_have_text("2 banked resets")
+    expect(fold).not_to_be_visible()
+    expect(page.locator("#pace[data-banked]")).to_have_count(0)
+    toggle.click()
+    expect(fold).to_be_visible()
+    expect(wrap.locator(".bank-provider")).to_have_count(0)
+    assert_order(fold, clock_text(soon), clock_text(later))
+    toggle.press("Enter")
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    expect(fold).not_to_be_visible()
+
+    # Mixed used, redeemed and expired entries leave only the single eligible credit.
+    codex.update(available_credits=4, credits=[
+        dict(id="expired-past", status="available", expires_at=expired_past),
+        dict(id="expired-now", status="available", expires_at=expired_now),
+        dict(id="used", status="used", expires_at=used_future),
+        dict(id="redeemed", status="redeemed", expires_at=redeemed_future),
+        dict(id="eligible", status="available", expires_at=mid),
+    ])
+    update()
+    expect(title).to_have_text("1 banked reset")
+    ensure_open()
+    expect(fold).to_contain_text(clock_text(mid))
+    for excluded in (expired_past, used_future, redeemed_future):
+        expect(fold).not_to_contain_text(clock_text(excluded))
+    check_tab_badge(1)
+
+    # No eligible credits hides the strip and clears the badge on other tabs.
+    codex.update(available_credits=0, credits=[])
+    update()
+    expect(wrap).to_have_count(0)
+    check_tab_badge(None)
+
+    # Fallback count when the credit list is empty.
+    codex.update(available_credits=2, credits=[])
+    update()
+    assert_before_heading()
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    expect(title).to_have_text("2 banked resets")
+    ensure_open()
+    check_tab_badge(2)
+
+    # Stale provider keeps credit info visible without actionable redeem advice.
+    codex.update(state="stale", reading_taken_at=at(-180), available_credits=1, credits=[
+        dict(id="stale-reset", status="available", expires_at=mid),
+    ])
+    status["reset_advice"] = [dict(
+        provider="codex", kind="redeem", credit_id="stale-reset", credit_expires_at=mid,
+        used_pct=92, resets_at=later, command="swarmyard redeem codex --credit stale-reset",
+        message="Redeem credit stale-reset", key="codex:stale-reset:redeem",
+    )]
+    update()
+    expect(wrap.locator(".bank.stale")).to_have_count(1)
+    expect(title).to_have_text("1 banked reset")
+    ensure_open()
+    expect(wrap).not_to_contain_text("swarmyard redeem")
+    expect(wrap).not_to_contain_text("Redeem credit")
+    expect(wrap).not_to_contain_text("Reset advice")
+
+    # Synthetic Claude credit uses the same provider fields to verify multi-provider
+    # nearest-expiry ordering (does not imply Claude supports real reset credits).
+    status["reset_advice"] = []
+    codex.update(state="fresh", reading_taken_at=fresh_at, available_credits=1, credits=[
+        dict(id="codex-soon", status="available", expires_at=soon),
+    ])
+    claude.update(state="fresh", reading_taken_at=fresh_at, available_credits=1, credits=[
+        dict(id="synthetic-claude-later", status="available", expires_at=later),
+    ])
+    update()
+    assert_before_heading()
+    expect(wrap.locator(".bank.stale")).to_have_count(0)
+    expect(title).to_have_text("2 banked resets")
+    ensure_open()
+    rows = wrap.locator(".bank-provider")
+    expect(rows).to_have_count(2)
+    expect(rows.nth(0)).to_contain_text("Codex")
+    expect(rows.nth(0)).to_contain_text(clock_text(soon))
+    expect(rows.nth(1)).to_contain_text("Claude")
+    expect(rows.nth(1)).to_contain_text(clock_text(later))
+    check_tab_badge(2)
+
+    # Swapping expiries reverses row order so array/alphabetical order cannot pass.
+    codex["credits"][0]["expires_at"] = later
+    claude["credits"][0]["expires_at"] = soon
+    update()
+    ensure_open()
+    expect(rows).to_have_count(2)
+    expect(rows.nth(0)).to_contain_text("Claude")
+    expect(rows.nth(0)).to_contain_text(clock_text(soon))
+    expect(rows.nth(1)).to_contain_text("Codex")
+    expect(rows.nth(1)).to_contain_text(clock_text(later))
+
+    # Mixed freshness never counts the old balance as available.
+    claude["state"] = "stale"
+    update()
+    expect(title).to_have_text("1 banked reset")
+    check_tab_badge(1)
+    claude["state"] = "fresh"
+
+    # Advice is tied to both a live credit and the window it describes.
+    claude["credits"] = []
+    claude["available_credits"] = 0
+    codex["credits"] *= 2
+    account = codex["quotas"][0]["accounts"][0]
+    account.update(used_pct=96, resets_at=soon)
+    codex["quotas"].append(dict(quota="five_hour", accounts=[dict(stale=True, resets_at=mid)]))
+    status["reset_advice"] = [dict(provider="codex", kind="redeem", credit_id="codex-soon",
+        credit_expires_at=later, resets_at=soon, used_pct=96, message="Check before using this reset")]
+    update()
+    ensure_open()
+    expect(title).to_have_text("1 banked reset")
+    expect(fold.locator(".bank-how")).to_be_visible()
+    expect(fold.locator(".bank-explain")).to_contain_text("96%")
+    check_tab_badge(1)
+    status["reset_advice"][0].update(kind="expiry", message="Your free reset expires soon")
+    update()
+    fold.locator(".bank-how").press("Enter")
+    expect(fold.locator(".bank-help")).to_have_text("Your free reset expires soon")
+    status["reset_advice"][0]["resets_at"] = mid
+    update()
+    expect(fold.locator(".bank-how")).to_have_count(0)
+    status["reset_advice"][0]["resets_at"] = soon
+    status["reset_advice"][0]["credit_expires_at"] = expired_now
+    update()
+    expect(fold.locator(".bank-how")).to_have_count(0)
+    status["reset_advice"][0]["credit_expires_at"] = later
+    codex["quotas"][0]["accounts"][0]["stale"] = True
+    update()
+    expect(fold.locator(".bank-how")).to_have_count(0)
+    check_tab_badge(None)
+
+    codex["state"] = "unavailable"
+    update()
+    expect(wrap).to_have_count(0)
+    check_tab_badge(None)
+    codex["state"] = "fresh"
+
+    # Clearing both providers hides the strip again.
+    codex.update(available_credits=0, credits=[])
+    claude.update(available_credits=0, credits=[])
+    update()
+    expect(wrap).to_have_count(0)
+    page.close()
+
+
+def check_rulers(context, snapshot):
+    provider = snapshot["status"]["providers"][0]
+    quota = provider["quotas"][0]
+    account = quota["accounts"][0]
+    page = pictures["page_for"](context, "index.html", {"snapshot": snapshot})
+    row = page.locator('[data-key="provider-claude"]')
+    expect(row.locator(".unit")).to_have_count(7)
+    expect(row.locator(".duration-text")).to_have_text("3d 3h left")
+    expect(row.locator(".edge-start")).to_have_text("22 Dec 20:55")
+    expect(row.locator(".edge-end")).to_have_text("29 Dec 20:55")
+    quota["quota"] = "five_hour"
+    account["resets_at"] = pictures["timestamp"](120)
+    page.evaluate("s => accept(s)", snapshot)
+    expect(row.locator(".unit")).to_have_count(5)
+    expect(row.locator(".edge-start")).to_have_text("14:55")
+    expect(row.locator(".edge-end")).to_have_text("19:55")
+    expect(row.locator(".duration-text")).to_have_text("2h left")
+    assert row.evaluate("""row => {
+        const rect = selector => row.querySelector(selector).getBoundingClientRect();
+        const bar = rect('.usage-track'), rail = rect('.window-rail'), dot = rect('.marker');
+        return bar.left === rail.left && bar.right === rail.right
+            && Math.abs((dot.left + dot.width/2 - rail.left)/rail.width - .6) < .001;
+    }""")
+    account["stale"] = True
+    page.evaluate("s => accept(s)", snapshot)
+    expect(row.locator(".window-rail")).to_have_count(0)
+    expect(row).to_contain_text("Forecast unavailable")
+    account["stale"] = False
+    quota.update(monthly=True, quota="weekly")
+    page.evaluate("s => accept(s)", snapshot)
+    expect(row.locator(".window-rail")).to_have_count(0)
+    expect(row.locator(".usage-reset")).to_be_visible()
+    page.close()
+
+
 def check(context, snapshot):
     status = snapshot["status"]
     status["now"] = "2026-12-26T09:33:00Z"
@@ -281,8 +533,9 @@ def check(context, snapshot):
     expect(hero).to_contain_text("2 plans should last until reset")
     page.get_by_role("button", name="About the usage forecast").click()
     expect(page.get_by_role("dialog")).to_contain_text("Each plan uses its own recent pace")
+    expect(page.get_by_role("dialog")).to_contain_text("The dot marks the current time")
     page.keyboard.press("Escape")
-    expect(row).to_contain_text("May hit 100% Sun 10:06")
+    expect(row).to_have_attribute("title", "May hit 100% Sun 10:06")
     expect(row.locator("time")).to_have_attribute("title", "Resets Sat 2 Jan 07:21 (in 165h)")
     assert row.evaluate("""row => {
         const color = selector => getComputedStyle(row.querySelector(selector)).color;
@@ -379,6 +632,8 @@ if __name__ == "__main__":
             check_early_show(context, pictures["popup"](config), snapshot_first=theme == "light")
             check_activity(context, pictures["popup"](config))
             check_pressure(context, pictures["popup"](config))
+            check_banked(context, pictures["popup"](config))
+            check_rulers(context, pictures["popup"](config))
             check(context, pictures["popup"](config))
             check_local(context, pictures["popup"](config))
             check_grok(context, pictures["popup"](dict(config, monitor_grok=True)))
