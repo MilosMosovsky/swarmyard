@@ -226,6 +226,15 @@ impl CliWorkers {
             .or_else(|| std::env::var_os("PATH"))
             .unwrap_or_default();
         let mut program = find_program(spec.cli, &path)?;
+        let local = &crate::providers::OPENCODE;
+        if spec.cli == Cli::OpenCode && !crate::detect::version_allows(local, &program, &path) {
+            return Err(RunnerError::Invalid(format!(
+                "this version of {} is not supported: install {} or later, below {}",
+                local.product,
+                local.min_version.unwrap_or_default(),
+                local.unsupported_from.unwrap_or_default(),
+            )));
+        }
         if spec.cli == Cli::Grok {
             // A token can outlive the account on which the plan was made.
             let readings = crate::store::Store::open_read_only_or_empty(&self.db_path)
@@ -1010,7 +1019,9 @@ receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"
             fs::write(
                 &file,
                 format!(
-                    "#!/bin/sh\nD='{dir}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$D/args\"\n\
+                    "#!/bin/sh\nD='{dir}'\n\
+                     if [ \"$1\" = --version ]; then cat \"$D/version\" 2>/dev/null || echo 1.19.3; exit 0; fi\n\
+                     for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$D/args\"\n\
                      env > \"$D/env\"\npwd > \"$D/pwd\"\n{input}\n{script}\n"
                 ),
             )
@@ -1580,7 +1591,8 @@ receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"
                 {"name":"SWARMYARD_TOKEN","value":TOKEN},
                 {"name":"SWARMYARD_DB","value":s.workers.db_path},
                 {"name":"SWARMYARD_CONFIG","value":s.workers.config_path},
-                {"name":"HOME","value":home_dir().unwrap()}
+                {"name":"HOME","value":home_dir().unwrap()},
+                {"name":"TMPDIR","value":std::env::temp_dir()}
             ])
         );
         assert_eq!(s.read("stdin").matches(TOKEN).count(), 1);
@@ -1733,6 +1745,19 @@ receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"
         );
         assert!(!lives(pid));
         assert_eq!(s.requests()[3]["method"], "session/cancel");
+    }
+
+    #[test]
+    fn a_local_worker_does_not_start_on_a_version_that_changed() {
+        let s = Scene::new();
+        s.fake(Cli::OpenCode, "");
+        let server = ModelServer::new();
+        for version in ["2.0.0", "1.19.2", "unknown"] {
+            fs::write(s.path("version"), version).unwrap();
+            let why = s.workers.start(s.local(&server)).err().unwrap();
+            assert!(why.contains("is not supported"), "{version}: {why}");
+        }
+        assert!(!s.path("args").exists());
     }
 
     #[test]

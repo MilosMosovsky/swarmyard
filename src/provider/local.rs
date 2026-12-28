@@ -13,7 +13,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -237,20 +236,18 @@ impl Places {
 }
 
 async fn ask_lms(lms: &Path, question: &[&str], server: &LocalServer) -> Option<Value> {
-    let mut command = tokio::process::Command::new(lms);
+    let mut command = std::process::Command::new(lms);
     command
         .args(question)
         // Without a port, lms starts LM Studio if it is offline.
         .args(["--json", "--port", &server.port().to_string()])
         .env_clear()
-        .envs(["HOME", "PATH"].map(|key| (key, std::env::var_os(key).unwrap_or_default())))
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(TOOL, command.output())
+        .envs(["HOME", "PATH"].map(|key| (key, std::env::var_os(key).unwrap_or_default())));
+    // Kills the whole process group on time out. It blocks, so it gets a thread.
+    let output = tokio::task::spawn_blocking(move || crate::git::output_within(command, &[], TOOL))
         .await
         .ok()?
-        .ok()?;
+        .ok()??;
     (output.status.success()).then(|| serde_json::from_slice(&output.stdout).ok())?
 }
 
@@ -276,17 +273,32 @@ fn block<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> R
 
 /// Refresh only the local server's availability before picking a model.
 pub fn refresh(store: &Store, cfg: &Config, now: Timestamp) -> Result<(), StoreError> {
+    refresh_for(store, cfg, Need::Collect, now)
+}
+
+/// Look again now, for a request or after a failed worker: the server may have
+/// stopped, or the settings may name another one.
+pub fn recheck(store: &Store, cfg: &Config, now: Timestamp) -> Result<(), StoreError> {
+    refresh_for(store, cfg, Need::AgentFailed, now)
+}
+
+fn refresh_for(store: &Store, cfg: &Config, need: Need, now: Timestamp) -> Result<(), StoreError> {
     if !cfg.enabled(NAME) {
         return Ok(());
     }
     let reader = LocalReader::default();
     reader.configure(cfg);
-    refresh_from(store, &reader, now)
+    refresh_from(store, &reader, need, now)
 }
 
-fn refresh_from(store: &Store, reader: &LocalReader, now: Timestamp) -> Result<(), StoreError> {
+fn refresh_from(
+    store: &Store,
+    reader: &LocalReader,
+    need: Need,
+    now: Timestamp,
+) -> Result<(), StoreError> {
     let names = [NAME.to_string()];
-    if usage_turn::take(store, &names, Need::Collect, now)?.is_empty() {
+    if usage_turn::take(store, &names, need, now)?.is_empty() {
         return usage_turn::wait_for_others(store, &names, now, 2 * TOOL);
     }
     let choice = reader.choice();
@@ -534,12 +546,33 @@ mod tests {
             assert_eq!(readings.len(), 1);
             readings[NAME].status
         };
-        refresh_from(&store, &reader, now).unwrap();
+        refresh_from(&store, &reader, Need::Collect, now).unwrap();
         assert_eq!(status(), ReadingStatus::Ok);
         drop(server);
-        refresh_from(&store, &reader, now + SignedDuration::from_secs(14)).unwrap();
+        refresh_from(
+            &store,
+            &reader,
+            Need::Collect,
+            now + SignedDuration::from_secs(14),
+        )
+        .unwrap();
         assert_eq!(status(), ReadingStatus::Ok);
-        refresh_from(&store, &reader, now + SignedDuration::from_secs(15)).unwrap();
+        refresh_from(
+            &store,
+            &reader,
+            Need::Collect,
+            now + SignedDuration::from_secs(15),
+        )
+        .unwrap();
         assert_eq!(status(), ReadingStatus::Unavailable);
+
+        // A failed worker does not wait for the reading to age.
+        let server = serving(json!([chat("toy")]));
+        reader.0.lock().unwrap().server = Some(at(LocalApp::Ollama, &server));
+        let later = now + SignedDuration::from_secs(16);
+        refresh_from(&store, &reader, Need::Collect, later).unwrap();
+        assert_eq!(status(), ReadingStatus::Unavailable);
+        refresh_from(&store, &reader, Need::AgentFailed, later).unwrap();
+        assert_eq!(status(), ReadingStatus::Ok);
     }
 }

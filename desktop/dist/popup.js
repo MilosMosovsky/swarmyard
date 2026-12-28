@@ -855,7 +855,8 @@ function renderPace() {
   const routable = plans.filter(plan => !plan.provider.monitor_only);
   const choices = [...routable.map(plan => plan.provider), ...local.filter(p => p.state !== 'unavailable' || p.provider === status.prioritized)];
   const localStatus = p => p.state === 'no_quota' ? 'Ready for light, read-only work. No quota.'
-    : pending(p) ? 'Checked before work starts.' : p.reason || 'Unavailable';
+    : pending(p) ? 'Checked before work starts.' : (p.reason || 'Unavailable')
+      + (p.provider === status.prioritized && status.priority_state === 'unavailable' ? '. Priority paused' : '');
   const detail = plans.find(p => p.provider.provider === usageDetail?.name);
   const period = plans.length && plans.every(p => p.period === plans[0].period) ? plans[0].period : '';
   const page = group('usage-page');
@@ -872,7 +873,7 @@ function renderPace() {
         ? weeklyOutlook(forecast, together, metered.some(p => pending(p) && providerFact(p.provider)?.rank !== 'backup'))
         : detailOutlook(plans[0]));
     }
-    if (!plans.length && local.length && !error) {
+    if (!metered.length && local.length && !error) {
       addOutlook(page, usageHero('Local model', label(local[0].provider), localStatus(local[0])));
     } else if (!plans.length && !error) {
       const known = snapshot.config?.providers || [];
@@ -899,6 +900,9 @@ function renderPace() {
     if (extra.childElementCount) body.append(extra);
   } else if (plans.length) {
     body.append(usageHeading(choices, snapshot.together, period), ...plans.map(plan => usageRow(plan, period)));
+    for (const p of local) body.append(el('p', 'usage-note', label(p.provider) + ' · ' + localStatus(p)));
+  }
+  if (!plans.length && metered.length) {
     for (const p of local) body.append(el('p', 'usage-note', label(p.provider) + ' · ' + localStatus(p)));
   }
   if (plans.length && !detail) {
@@ -1039,10 +1043,16 @@ function order(config, picks, joiner = ', then ') {
 function prioritized(config, picks) {
   const preferred = picks.filter(p => p.prioritize && canWork(config, p));
   const names = preferred.map(p => findModel(config, p.model).name || p.model);
-  if (preferred.some(p => isLocal(findModel(config, p.model).provider))) {
-    return list(names) + (names.length === 1 ? ' goes' : ' go') + ' first for small, read-only jobs.';
-  }
   if (!names.length) return '';
+  const local = preferred.filter(p => isLocal(findModel(config, p.model).provider));
+  if (local.length) {
+    const locals = local.map(p => findModel(config, p.model).name || p.model);
+    const goes = list(locals) + (locals.length === 1 ? ' goes' : ' go');
+    if (local.length === preferred.length) return goes + ' first for small, read-only jobs.';
+    // A model with a quota goes before the local one in a shared list.
+    return prioritized(config, preferred.filter(p => !local.includes(p)))
+      + ' ' + list(locals) + (locals.length === 1 ? ' takes' : ' take') + ' small, read-only jobs after that.';
+  }
   return names.length === 1 ? names[0] + ' goes first, even when it’s used too fast, until its quota is used up.'
     : list(names) + ' go first and share the work, even when used too fast, until their quota is used up.';
 }

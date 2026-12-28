@@ -2189,6 +2189,26 @@ fn local_provider_add_switch_and_remove_each_take_one_undo() {
 }
 
 #[test]
+fn a_local_model_is_refused_above_the_light_level() {
+    let f = fixture(DEFAULT_YAML);
+    let add = json(
+        r#"{"op":"add_provider","provider":"opencode","server":"ollama","model":"lab/toy:7b"}"#,
+    );
+    apply_from_chat(&f.path, &add).unwrap();
+    let cfg = f.cfg();
+    let id = local_entry(&cfg, "opencode").unwrap().unwrap();
+    let before = f.text();
+    for level in ["standard", "frontier"] {
+        let edit = json(&format!(
+            r#"{{"op":"set_level","level":"{level}","entries":[{{"model":"{id}"}}]}}"#
+        ));
+        let why = apply_from_chat(&f.path, &edit).unwrap_err().to_string();
+        assert!(why.contains("light, read-only"), "{level}: {why}");
+    }
+    assert_eq!(f.text(), before);
+}
+
+#[test]
 fn local_provider_needs_a_server_and_a_safe_model_id() {
     let f = fixture(DEFAULT_YAML);
     for edit in [

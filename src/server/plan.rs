@@ -303,7 +303,7 @@ where
         let store = deps.store.clone();
         let cfg = cfg.clone();
         let now = (deps.now)();
-        tokio::task::spawn_blocking(move || crate::provider::local::refresh(&store, &cfg, now))
+        tokio::task::spawn_blocking(move || crate::provider::local::recheck(&store, &cfg, now))
             .await
             .map_err(|e| ServerError::Message(format!("check local models: {e}")))??;
     }
@@ -692,11 +692,19 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                 {
                     return PriorityState::Unavailable;
                 }
+                // A local server is checked when work for it starts.
+                let unchecked = crate::providers::is_local(name)
+                    && matches!(
+                        as_p.providers.get(name),
+                        None | Some(pace::ProviderState::Unknown)
+                    );
                 let hold = cfg
                     .models
                     .iter()
                     .filter(|(_, m)| m.provider == name && m.model_use == config::ModelUse::Tasks)
-                    .filter(|(id, _)| pace::select::unread_backup(&as_p, &cfg, id).is_none())
+                    .filter(|(id, _)| {
+                        unchecked || pace::select::unread_backup(&as_p, &cfg, id).is_none()
+                    })
                     .map(|(id, _)| pace::select::priority_hold(&as_p, &cfg, id))
                     .min();
                 match hold {
@@ -1175,6 +1183,14 @@ mod tests {
             "codex claude antigravity"
         );
     }
+    #[test]
+    fn a_starred_local_model_that_was_not_checked_yet_is_not_paused() {
+        let (cfg, _server) = crate::providers::test_support::with_local_server();
+        let cfg = crate::priority::applied(&cfg, "opencode");
+        let st = status(&test_deps(cfg, Timestamp::now(), vec![], None)).unwrap();
+        assert_eq!(st.priority_state, Some(PriorityState::Active));
+    }
+
     #[tokio::test]
     async fn local_plan_requires_a_name_and_checks_the_chosen_server_again() {
         let (cfg, server) = crate::providers::test_support::with_local_server();
@@ -1203,7 +1219,8 @@ mod tests {
         assert_eq!(local.state, "no_quota");
         assert!(local.quotas.is_empty());
         drop(server);
-        deps.now = Arc::new(move || now + SignedDuration::from_secs(16));
+        // A request looks again at once, however fresh the last reading is.
+        deps.now = Arc::new(move || now + SignedDuration::from_secs(1));
         let why = plan(&deps, ask("opencode")).await.unwrap_err().to_string();
         assert!(why.contains("does not answer"), "{why}");
         assert_eq!(status(&deps).unwrap().providers[0].state, "unavailable");

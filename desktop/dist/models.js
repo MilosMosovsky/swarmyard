@@ -681,7 +681,7 @@ function renderLocalModel(config, model) {
       if (!selected || !unchanged(model, findModel(snapshot.config, model.id))) return;
       save([{ op: 'add_provider', provider, ...selected }], { done: leave, text: 'Local model saved' });
     });
-    commit.disabled = !selected || (selected.model === current.model && selected.server === current.server);
+    commit.disabled = !selected || (saved.enabled && selected.model === current.model && selected.server === current.server);
     content.append(menu);
     actions.append(commit);
   }

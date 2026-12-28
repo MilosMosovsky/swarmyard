@@ -839,7 +839,9 @@ impl<'a> Engine<'a> {
             }
         }
         git::remove(&attempt.worktree);
-        if failed {
+        if failed && is_local(&attempt.provider) {
+            local::recheck(&self.deps.store, &self.cfg, (self.deps.now)())?;
+        } else if failed {
             // Perhaps its quota is used up. The reading knows, the message may not.
             self.read_usage(Need::AgentFailed, |p| p == attempt.provider)?;
         }

@@ -1551,7 +1551,7 @@ impl Config {
         edits: Option<bool>,
     ) -> Result<Cell, ConfigError> {
         let local = providers::OPENCODE.name;
-        if !self.providers.contains_key(local) {
+        if !self.enabled(local) {
             return Ok(cell);
         }
         let named = cell.source == CellSource::Named;
@@ -1566,11 +1566,10 @@ impl Config {
                 }
         });
         let removed = before != cell.entries.len();
-        if (removed || self.enabled(local))
-            && !cell
-                .entries
-                .iter()
-                .any(|e| self.enabled(&self.models[&e.model].provider))
+        if !cell
+            .entries
+            .iter()
+            .any(|e| self.enabled(&self.models[&e.model].provider))
         {
             if !removed {
                 return Err(ConfigError::Message(format!(
@@ -1639,6 +1638,9 @@ impl Config {
                     && !(name.len() == 1 && self.names_provider(id, &name[0]))
                     && said.windows(name.len()).any(|part| part == name.as_slice())
             }) || (names.iter().flatten())
+                // A local model's ID is made of common words, such as "latest":
+                // only the whole name counts.
+                .filter(|_| !self.local_model(id))
                 .filter(|w| {
                     w.len() >= 3
                         && w.chars().all(char::is_alphabetic)
@@ -2339,7 +2341,10 @@ impl Config {
     fn installed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let mut cell = self.listed_cell(kind, difficulty)?;
         if cell.entries.is_empty() {
-            if self.enabled(providers::OPENCODE.name) && !self.light_work(kind, difficulty) {
+            // Also when it is off: an empty list would leave a swarm waiting.
+            if self.providers.contains_key(providers::OPENCODE.name)
+                && !self.light_work(kind, difficulty)
+            {
                 return Err(local_level_error(kind, difficulty));
             }
             return Ok(cell);
@@ -4730,6 +4735,34 @@ kinds: {triage: light, docs: standard}
         }
         let err = load("{server: olama}").unwrap_err().to_string();
         assert!(err.contains("use ollama or lmstudio"), "{err}");
+    }
+
+    #[test]
+    fn a_switched_off_local_model_refuses_nothing_and_leaves_no_empty_list() {
+        use crate::providers::test_support::LOCAL;
+        let off = LOCAL.replace("{server: ollama}", "{server: ollama, enabled: false}");
+        assert_ne!(off, LOCAL);
+        let cfg = Config::from_yaml(&off, "off").unwrap();
+        let cell = cfg.cell("mechanical", "low").unwrap();
+        for edits in [None, Some(true)] {
+            assert!(cfg.for_access(cell.clone(), edits).is_ok(), "{edits:?}");
+        }
+        let pinned =
+            format!("{off}\ncells: {{research: {{default: [{{model: toy, effort: auto}}]}}}}");
+        let cfg = Config::from_yaml(&pinned, "pin").unwrap();
+        assert!(cfg.cell("research", "medium").is_err());
+    }
+
+    #[test]
+    fn common_words_of_a_local_model_id_do_not_name_it() {
+        use crate::providers::test_support::LOCAL;
+        let yaml = LOCAL.replace("toy:7b", "coder:latest");
+        let cfg = Config::from_yaml(&yaml, "local").unwrap();
+        assert!(
+            cfg.models_named_in("Run the latest coder locally")
+                .is_empty()
+        );
+        assert_eq!(cfg.models_named_in("Ask coder:latest"), ["toy"]);
     }
 
     #[test]

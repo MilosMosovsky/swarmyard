@@ -194,11 +194,17 @@ impl Session {
     ) -> Result<Self, RunnerError> {
         let mut session = Self::new(Agent::OpenCode, workers, spec, input, opencode::RULES)?;
         // The advisor's CLI is signed in there, not in the worker's empty home.
-        if let (Some(home), Some(env)) = (
-            super::lockdown::home_dir()?.to_str(),
-            session.open["mcpServers"][0]["env"].as_array_mut(),
-        ) {
-            env.push(json!({"name": "HOME", "value": home}));
+        // It can outlive the worker, so it keeps its files elsewhere too.
+        if let Some(env) = session.open["mcpServers"][0]["env"].as_array_mut() {
+            let folders = [
+                ("HOME", super::lockdown::home_dir()?),
+                ("TMPDIR", std::env::temp_dir()),
+            ];
+            for (name, value) in folders {
+                if let Some(value) = value.to_str() {
+                    env.push(json!({"name": name, "value": value}));
+                }
+            }
         }
         Ok(session)
     }

@@ -912,6 +912,7 @@ fn plan_set_level(cfg: &Config, raw: &Value, level: &str, entries: &[ModelEntry]
         let Some(m) = cfg.models.get(&e.model) else {
             return Err(no_tasks_model(cfg, &e.model));
         };
+        check_local_level(&m.provider, level)?;
         if m.model_use == ModelUse::OnRequest {
             return Err(format!(
                 "{:?} is an on-request model and cannot be added to a level.",
@@ -1098,6 +1099,7 @@ fn plan_add_model(
     let mut seen_placements = BTreeSet::new();
     for p in placements {
         check_tier(&p.level)?;
+        check_local_level(provider, &p.level)?;
         let eff = check_entry_effort(&id, &temp_model, &p.effort)?;
         if !seen_placements.insert((p.level.clone(), eff)) {
             return Err(format!(
@@ -1893,6 +1895,17 @@ fn no_provider(cfg: &Config, provider: &str) -> String {
         "There is no provider called {provider:?}; the providers are {}.",
         names.join(", ")
     )
+}
+
+/// Routing leaves a local model out of every other level.
+fn check_local_level(provider: &str, level: &str) -> R<()> {
+    if crate::providers::is_local(provider) && level != TIERS[0] {
+        return Err(format!(
+            "Local models only take light, read-only steps, so they belong in the {} level.",
+            TIERS[0]
+        ));
+    }
+    Ok(())
 }
 
 fn no_tasks_model(cfg: &Config, model: &str) -> String {

@@ -26,7 +26,11 @@ impl Need {
     fn age(self, good: bool, provider: &str) -> SignedDuration {
         // Check local availability more often than subscription usage.
         if is_local(provider) {
-            return SignedDuration::from_secs(15);
+            // Asking costs nothing, and a failed worker may mean a stopped server.
+            return match self {
+                Self::AgentFailed => SignedDuration::ZERO,
+                _ => SignedDuration::from_secs(15),
+            };
         }
         match self {
             Self::Schedule => SignedDuration::from_mins(10),
