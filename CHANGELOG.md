@@ -4,13 +4,13 @@
 
 ### Changed
 
-- **Menu bar icons only take a color when a provider needs attention.** They are white, or black on a light menu bar, while you are on or below pace. Yellow and orange mean ahead of pace, and red means at the limit.
-- **Menu bar icons are in the same order as the list in Usage.** Providers with the most room come first.
+- **Menu bar icons only take a color when a provider needs attention.** They are white, or black on a light menu bar, while your quota should last until its reset. Yellow and orange mean it may run out before, and red means a limit is reached, also the 5-hour one.
+- **Menu bar icons are in the same order as the list in Usage.** The provider you prioritize comes first, then those that should last.
 - **On pace is now teal in Usage.** It was yellow, which looked like a warning.
 
 ### Fixed
 
-- **A small lead right after a reset is no longer a warning.** With 3% used a few hours into the week, a provider could show "May hit 100%". Now it needs to be more than 2 points ahead of even use, or to have a day of readings that point to the limit.
+- **A small lead right after a reset is no longer a warning.** With 3% used a few hours into the week, a provider could show "May hit 100%". With less than a day of readings, it now has to be more than 2 points ahead of even use.
 
 ## 0.7.0
 

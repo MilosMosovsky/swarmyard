@@ -143,7 +143,8 @@ function usageBar(plan, showTarget = false) {
     bar.style.width = point(value);
     track.append(bar);
   };
-  fill('projected', estimate?.projected_pct_at_reset);
+  // A full bar would say that it runs out.
+  if (estimate?.hits_limit_at || estimate?.projected_pct_at_reset < 100) fill('projected', estimate.projected_pct_at_reset);
   fill('actual', used);
   if (showTarget && finite(account?.line_pct)) {
     const mark = el('span', 'usage-target');
@@ -457,7 +458,7 @@ function usageDialog(title, type, fill) {
 function usageInfo(together) {
   usageDialog('Usage forecast', 'info', dialog => {
     dialog.append(el('p', '', 'The solid part shows usage so far. The lighter part estimates additional use at your current pace. If you may reach 100% before reset, the time appears below the bar. The countdown is always to the reset.'));
-    dialog.append(el('p', '', (snapshot.config?.theme === 'blue' ? 'Blue' : 'Lilac') + ' means well below pace, teal on pace, yellow and orange above pace and red at the limit. Menu bar icons only take a color above pace or at the limit.'));
+    dialog.append(el('p', '', (snapshot.config?.theme === 'blue' ? 'Blue' : 'Lilac') + ' means well below pace, teal on pace, yellow and orange above pace and red at the limit. A menu bar icon only takes a color when that provider may run out before its reset or is at a limit.'));
     if (!together) return;
     const reset = Date.parse(together.next_reset);
     dialog.append(el('h3', '', 'AI access'),

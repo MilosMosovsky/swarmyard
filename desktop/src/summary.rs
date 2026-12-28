@@ -212,11 +212,15 @@ pub fn resets_at(p: &ProviderStatus, quota: &str) -> Option<Timestamp> {
 pub fn best_first(status: &mut StatusResult, forecasts: &[Forecast]) {
     let now = status.now;
     status.providers.sort_by_cached_key(|p| {
+        if status.prioritized.as_deref() == Some(&p.provider) {
+            return 0;
+        }
         if p.monitor_only {
             return 5;
         }
-        if status.prioritized.as_deref() == Some(&p.provider) {
-            return 0;
+        // The list names these below all others.
+        if p.state == "unknown" && p.reason == "no reading yet" {
+            return 6;
         }
         match assess(p, forecasts, now).outlook.heat() {
             Heat::Fine => 1,
@@ -271,7 +275,7 @@ fn judge(
     }
 }
 
-/// Used evenly, less than that, or so little more that nobody needs to act.
+/// Used evenly, less than that, or a little more.
 fn on_pace(a: &AccountStatus) -> bool {
     a.used_pct - a.line_pct <= ON_TRACK
 }
@@ -473,6 +477,22 @@ pub struct Mark {
     pub used_pct: Option<f64>,
 }
 
+/// The verdict that orders the list and writes the tooltip decides here too. `ahead`
+/// is the colour of the main bar while it is ahead of pace.
+fn tone(outlook: Outlook, ahead: impl Fn() -> Option<PaceColor>) -> Tone {
+    match outlook {
+        Outlook::Unknown | Outlook::Stale => Tone::Unknown,
+        Outlook::Fine => Tone::Calm,
+        Outlook::AtLimit { .. } => Tone::Alert(PaceColor::RED),
+        Outlook::RunsOut {
+            within_a_day: true, ..
+        } => Tone::Alert(ahead().unwrap_or(PaceColor::ORANGE)),
+        Outlook::RunsOut { .. } | Outlook::AheadOfPace => {
+            Tone::Alert(ahead().unwrap_or(PaceColor::YELLOW))
+        }
+    }
+}
+
 /// Everything the menu bar item shows and says.
 #[derive(Debug, Clone, PartialEq)]
 pub struct View {
@@ -516,20 +536,16 @@ pub fn view(
             continue;
         }
         let a = assess(p, forecasts, res.now);
-        // The icon and fill follow the main bar. A shorter window can
-        // still explain an interruption in the tooltip and the secondary row.
+        // The fill follows the main bar, the colour the worst of all quotas.
         let primary = PROVIDER_WIDE
             .iter()
             .find_map(|name| p.quotas.iter().find(|q| q.quota == *name))
             .and_then(|q| primary_account(q).map(|account| (q, account)));
         marks.push(Mark {
             brand,
-            tone: primary.map_or(Tone::Unknown, |(q, account)| {
-                match pace_color(theme, p, q, account, res.now) {
-                    None => Tone::Unknown,
-                    Some(color) if color != PaceColor::RED && on_pace(account) => Tone::Calm,
-                    Some(color) => Tone::Alert(color),
-                }
+            tone: tone(a.outlook, || {
+                let (q, account) = primary.filter(|(_, account)| !on_pace(account))?;
+                pace_color(theme, p, q, account, res.now)
             }),
             used_pct: primary
                 .map(|(_, account)| account.used_pct)
@@ -1061,14 +1077,46 @@ mod tests {
                     assert_eq!(row.color, Some(below));
                 }
                 assert_eq!(mark.used_pct, Some(used));
-                let expected = match off <= ON_TRACK && used < 100.0 {
-                    true => Tone::Calm,
-                    false => Tone::Alert(row.color.unwrap()),
-                };
+                // The full 5-hour window stops all work, whatever the week says.
+                let expected = Tone::Alert(PaceColor::RED);
                 assert_eq!(mark.tone, expected);
                 assert_eq!(row.color == Some(PaceColor::RED), used == 100.0);
             }
         }
+    }
+
+    #[test]
+    fn the_icon_says_the_same_as_the_verdict() {
+        let tone = |p, forecasts: &[Forecast]| {
+            let view = view(
+                &Ok(status(vec![p])),
+                forecasts,
+                &TimeZone::UTC,
+                AppTheme::Plum,
+            );
+            view.marks[0].tone
+        };
+        // Far below pace this week, but the 5-hour window is full.
+        let mut paused = weekly(8.0, -24.0);
+        paused.quotas.push(quota("five_hour", 100.0, 40.0));
+        assert_eq!(tone(paused, &[]), Tone::Alert(PaceColor::RED));
+        // Runs out within a day: in the colour of the main bar, unless that is calm.
+        let soon = [forecast(
+            "codex",
+            "weekly",
+            "",
+            Some("2026-12-18T20:15:00Z"),
+        )];
+        let ahead = status(vec![weekly(76.0, 22.0)]);
+        let row = verdicts(&ahead, &soon, AppTheme::Plum)[0].color.unwrap();
+        assert_eq!(tone(weekly(76.0, 22.0), &soon), Tone::Alert(row));
+        assert_eq!(
+            tone(weekly(55.0, -2.0), &soon),
+            Tone::Alert(PaceColor::ORANGE)
+        );
+        // Ahead of even use, but slow enough lately to last.
+        let lasts = [forecast("codex", "weekly", "", None)];
+        assert_eq!(tone(weekly(63.0, 9.0), &lasts), Tone::Calm);
     }
 
     #[test]
