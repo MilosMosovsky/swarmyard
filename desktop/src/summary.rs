@@ -39,7 +39,6 @@ pub enum Brand {
 }
 
 impl Brand {
-    /// In the order they stand in the menu bar.
     pub const ALL: [Brand; 4] = [Brand::Claude, Brand::Codex, Brand::Antigravity, Brand::Grok];
 
     fn key(self) -> &'static str {
@@ -49,6 +48,10 @@ impl Brand {
             Brand::Antigravity => "antigravity",
             Brand::Grok => swarmyard::provider::GROK,
         }
+    }
+
+    fn of(provider: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|brand| brand.key() == provider)
     }
 
     pub fn name(self) -> &'static str {
@@ -257,6 +260,9 @@ fn judge(
         return Outlook::AtLimit { until: a.resets_at };
     }
     match forecast_of(provider, q, a, forecasts) {
+        // An average since the reset makes a big thing of a small lead: 3% on the
+        // first day. Routing does not mind that lead either.
+        Some(f) if f.basis == Basis::WindowAverage && on_pace(a) => Outlook::Fine,
         Some(f) => match f.hits_limit_at.filter(|at| *at < a.resets_at) {
             Some(at) => Outlook::RunsOut {
                 at,
@@ -269,6 +275,11 @@ fn judge(
         None if a.line_pct.is_finite() => Outlook::Fine,
         None => Outlook::Unknown,
     }
+}
+
+/// Used evenly, less than that, or so little more that nobody needs to act.
+fn on_pace(a: &AccountStatus) -> bool {
+    a.used_pct - a.line_pct <= ON_TRACK
 }
 
 /// The short words beside a quota. They never contradict the verdict.
@@ -363,10 +374,12 @@ fn pace_color(
         cool
     } else if off < -10.0 {
         cool.mix(PaceColor::TEAL, (off + 25.0) / 15.0)
-    } else if off < 0.0 {
-        PaceColor::TEAL.mix(PaceColor::YELLOW, (off + 10.0) / 10.0)
+    } else if on_pace(a) {
+        PaceColor::TEAL
+    } else if off < 6.0 {
+        PaceColor::TEAL.mix(PaceColor::YELLOW, (off - ON_TRACK) / (6.0 - ON_TRACK))
     } else {
-        PaceColor::YELLOW.mix(PaceColor::ORANGE, (off / 24.0).min(1.0))
+        PaceColor::YELLOW.mix(PaceColor::ORANGE, ((off - 6.0) / 18.0).min(1.0))
     })
 }
 
@@ -447,11 +460,22 @@ fn primary_account(q: &QuotaStatus) -> Option<&AccountStatus> {
     q.accounts.first()
 }
 
+/// How an icon in the menu bar is painted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tone {
+    /// No reading, or an old one: faded.
+    Unknown,
+    /// Nothing to act on: like every other icon there, white on a dark menu bar.
+    Calm,
+    /// Ahead of pace or at the limit: the colour of its bar in the popup.
+    Alert(PaceColor),
+}
+
 /// One icon in the menu bar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mark {
     pub brand: Brand,
-    pub color: Option<PaceColor>,
+    pub tone: Tone,
     /// For the level mark under the icon; `None` draws an empty one.
     pub used_pct: Option<f64>,
 }
@@ -488,8 +512,11 @@ pub fn view(
 
     let mut marks = Vec::new();
     let mut sentences = Vec::new();
-    for brand in Brand::ALL {
-        let Some(p) = res.providers.iter().find(|p| p.provider == brand.key()) else {
+    // The popup lists them in this order too.
+    let mut sorted = res.clone();
+    best_first(&mut sorted, forecasts);
+    for p in &sorted.providers {
+        let Some(brand) = Brand::of(&p.provider) else {
             continue;
         };
         if p.state == "unavailable" {
@@ -504,7 +531,13 @@ pub fn view(
             .and_then(|q| primary_account(q).map(|account| (q, account)));
         marks.push(Mark {
             brand,
-            color: primary.and_then(|(q, account)| pace_color(theme, p, q, account, res.now)),
+            tone: primary.map_or(Tone::Unknown, |(q, account)| {
+                match pace_color(theme, p, q, account, res.now) {
+                    None => Tone::Unknown,
+                    Some(color) if color != PaceColor::RED && on_pace(account) => Tone::Calm,
+                    Some(color) => Tone::Alert(color),
+                }
+            }),
             used_pct: primary
                 .map(|(_, account)| account.used_pct)
                 .filter(|v| v.is_finite()),
@@ -933,13 +966,18 @@ mod tests {
     }
 
     #[test]
-    fn the_marks_follow_the_menu_bar_order_and_leave_out_what_is_off() {
+    fn the_marks_stand_in_the_order_of_the_popup_and_leave_out_what_is_off() {
         let (mut res, forecasts) = real_day();
-        res.providers.reverse();
-        res.prioritized = Some("antigravity".into());
-        let v = view(&Ok(res), &forecasts, &TimeZone::UTC, AppTheme::Plum);
-        let brands: Vec<_> = v.marks.iter().map(|m| m.brand).collect();
-        assert_eq!(brands, [Brand::Claude, Brand::Codex, Brand::Antigravity]);
+        for priority in [None, Some("codex"), Some("antigravity")] {
+            res.prioritized = priority.map(String::from);
+            let v = view(&Ok(res.clone()), &forecasts, &TimeZone::UTC, AppTheme::Plum);
+            let marks: Vec<_> = v.marks.iter().map(|m| m.brand.key()).collect();
+            let mut popup = res.clone();
+            best_first(&mut popup, &forecasts);
+            assert_eq!(marks.join(" "), names(&popup));
+            // Codex runs out before its reset, so it stands last unless it has priority.
+            assert_eq!(marks[2] == "codex", priority != Some("codex"));
+        }
 
         let (mut res, forecasts) = real_day();
         res.providers[2].state = "unavailable".to_string();
@@ -994,6 +1032,33 @@ mod tests {
     }
 
     #[test]
+    fn a_small_lead_on_the_first_day_is_no_warning() {
+        // Four hours after its reset: 3.2% used where 2.4% is even use.
+        let hits = Some("2026-12-24T02:00:00Z");
+        let first_day = |provider, used, ahead| {
+            let mut f = forecast(provider, "weekly", "", hits);
+            f.basis = Basis::WindowAverage;
+            (weekly(used, ahead), [f])
+        };
+        let (p, f) = first_day("codex", 3.2, 0.8);
+        assert_eq!(heat_of(&p, &f), Heat::Fine);
+        let res = status(vec![p]);
+        let row = &verdicts(&res, &f, AppTheme::Plum)[0];
+        assert_eq!(
+            (row.color, row.trend),
+            (Some(PaceColor::TEAL), Trend::OnTrack)
+        );
+        let mark = view(&Ok(res), &f, &TimeZone::UTC, AppTheme::Plum).marks[0];
+        assert_eq!(mark.tone, Tone::Calm);
+        // A real burst still warns, and so does a full day at that speed.
+        let (p, f) = first_day("codex", 9.0, 6.6);
+        assert_eq!(heat_of(&p, &f), Heat::Warm);
+        let (p, mut f) = first_day("codex", 16.0, 0.8);
+        f[0].basis = Basis::Last24h;
+        assert_eq!(heat_of(&p, &f), Heat::Warm);
+    }
+
+    #[test]
     fn icon_and_popup_share_pace_even_when_the_forecast_is_urgent() {
         let soon = [forecast(
             "codex",
@@ -1015,8 +1080,12 @@ mod tests {
                     assert_eq!(row.color, Some(below));
                 }
                 assert_eq!(mark.used_pct, Some(used));
-                assert_eq!(mark.color, row.color);
-                assert_eq!(mark.color == Some(PaceColor::RED), used == 100.0);
+                let expected = match off <= ON_TRACK && used < 100.0 {
+                    true => Tone::Calm,
+                    false => Tone::Alert(row.color.unwrap()),
+                };
+                assert_eq!(mark.tone, expected);
+                assert_eq!(row.color == Some(PaceColor::RED), used == 100.0);
             }
         }
     }
@@ -1027,12 +1096,16 @@ mod tests {
         let v = view(&Ok(res), &forecasts, &TimeZone::UTC, AppTheme::Plum);
         assert_eq!(
             v.words,
-            "Claude: 8% used, fine. Codex: 54% used, likely to run out Mon 10:58. \
-             Antigravity: 37% used, fine."
+            "Claude: 8% used, fine. Antigravity: 37% used, fine. \
+             Codex: 54% used, likely to run out Mon 10:58."
         );
-        assert!(v.marks.iter().all(|m| m.color.is_some()));
+        assert_eq!(
+            v.marks[..2].iter().map(|m| m.tone).collect::<Vec<_>>(),
+            [Tone::Calm; 2]
+        );
+        assert!(matches!(v.marks[2].tone, Tone::Alert(_)));
         let used: Vec<_> = v.marks.iter().map(|m| m.used_pct).collect();
-        assert_eq!(used, [Some(8.0), Some(54.0), Some(37.0)]);
+        assert_eq!(used, [Some(8.0), Some(37.0), Some(54.0)]);
     }
 
     #[test]
@@ -1162,7 +1235,7 @@ mod tests {
         assert!(
             v.marks
                 .iter()
-                .all(|m| m.color.is_none() && m.used_pct.is_none())
+                .all(|m| m.tone == Tone::Unknown && m.used_pct.is_none())
         );
         assert_eq!(
             v.words,

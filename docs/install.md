@@ -136,7 +136,7 @@ On Linux, a cron line does the same:
 
 New installations and upgrades from 0.3.2 or earlier open in Plum. Select **Config → App settings → Theme → Classic Blue** to restore the previous palette. The app remembers your choice.
 
-`Swarmyard.app` puts one icon in the menu bar for each enabled provider with a quota, in the order Claude, Codex and Antigravity, followed by Grok when enabled or monitored. Each icon and its small bar follow the primary quota shown in **Usage**. Lilac (blue in Classic Blue) and teal mean below pace, yellow means near pace and orange means ahead. Red means the quota has reached its limit or is paused. Missing or stale readings appear faded.
+`Swarmyard.app` puts one icon in the menu bar for each enabled provider with a quota, in the order of the list in **Usage**. Each icon and its small bar follow the primary quota shown there. An icon is white, or black on a light menu bar, while its provider is on or below pace. Yellow and orange mean ahead of pace. Red means the quota has reached its limit or is paused. Missing or stale readings appear faded.
 
 The bar fills to the share already used. Hover over the icons for a forecast, including any shorter window that could interrupt work. If the app cannot read usage or no provider is enabled, the Swarmyard mark appears and its tooltip says why.
 

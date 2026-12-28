@@ -84,7 +84,8 @@ function quotaReading(provider, quota, account) {
   const reset = Date.parse(account?.resets_at);
   const used = account?.used_pct;
   const estimate = !stale && reset > now ? estimateOf(provider, quota, account) : null;
-  const limit = Date.parse(estimate?.hits_limit_at);
+  // The app calls a small lead fine on the first day, whatever the average says.
+  const limit = judged.heat === 'fine' ? NaN : Date.parse(estimate?.hits_limit_at);
   const stopped = Date.parse(quota?.stopped_until);
   const paused = stopped > now ? stopped : !stale && used >= 100 && reset > now ? reset : null;
   const risk = !stale && (!!paused || limit < reset || (reset > now && ['warm', 'hot'].includes(judged.heat)));
@@ -121,6 +122,7 @@ function forecastText(plan) {
     return finite(pct) && pct < 100 ? 'Est. ' + percent.format(pct) + '% used at reset' : 'Should last until reset';
   }
   if (risk && judged.trend === 'too_fast') return 'Ahead of pace';
+  if (estimate && judged.heat === 'fine') return 'On pace so far';
   return 'No estimate yet';
 }
 
@@ -462,7 +464,7 @@ function severalPlans() {
 function usageInfo(together) {
   usageDialog('Usage forecast', 'info', dialog => {
     dialog.append(el('p', '', 'The solid part shows usage so far. The lighter part estimates additional use at your current pace. If you may reach 100% before reset, the time appears below the bar. The countdown is always to the reset.'));
-    dialog.append(el('p', '', (snapshot.config?.theme === 'blue' ? 'Blue' : 'Lilac') + ' means well below pace, yellow near pace, orange above pace and red at the limit.'));
+    dialog.append(el('p', '', (snapshot.config?.theme === 'blue' ? 'Blue' : 'Lilac') + ' means well below pace, teal on pace, yellow and orange above pace and red at the limit. In the menu bar an icon has a colour only above pace or at the limit.'));
     if (!together) return;
     const reset = Date.parse(together.next_reset);
     const several = severalPlans();
