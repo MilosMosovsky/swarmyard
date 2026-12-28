@@ -1,6 +1,8 @@
 //! Built-in setup choices and the suggestion based on installed subscriptions.
 
-use crate::config::{Config, DEFAULT_DIFFICULTY, Entry, IMAGE_KIND, ModelEntry, ModelUse};
+use crate::config::{
+    Config, DEFAULT_DIFFICULTY, Entry, IMAGE_KIND, ModelEntry, ModelUse, default_pin_weight,
+};
 use crate::provider::{Reading, plan_size};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -81,10 +83,10 @@ pub fn missing_own_models(cfg: &Config) -> Vec<OwnModels> {
 pub fn with_own_models(cfg: &Config) -> Config {
     let mut cfg = cfg.clone();
     for own in missing_own_models(&cfg) {
-        let entries = (own.models.into_iter().zip([50, 20]))
-            .map(|(m, weight)| Entry {
+        let entries = (own.models.into_iter().enumerate())
+            .map(|(i, m)| Entry {
                 model: m.model,
-                weight,
+                weight: default_pin_weight(i),
                 effort: m.effort,
                 prioritize: m.prioritize,
                 level: String::new(),
@@ -192,6 +194,14 @@ mod tests {
             }
         );
         assert_eq!(current.kinds, cfg.kinds);
+    }
+
+    #[test]
+    fn a_shown_profile_has_every_model_of_a_list() {
+        let shipped = Config::from_yaml(DEFAULT_YAML, "default").unwrap();
+        let mut old = shipped.clone();
+        old.cells.clear();
+        assert_eq!(with_own_models(&old).cells, shipped.cells);
     }
 
     fn reading(provider: &str, plan: &str) -> Reading {

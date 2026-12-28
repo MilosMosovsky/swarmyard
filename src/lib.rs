@@ -8,6 +8,7 @@ pub mod cli;
 pub mod config;
 pub mod config_edit;
 pub mod detect;
+mod eligibility;
 pub mod forecast;
 mod foreign;
 pub mod git;

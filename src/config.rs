@@ -1,5 +1,6 @@
 //! Loads and validates the routing configuration (YAML).
 
+use crate::eligibility;
 use crate::outdated::{RESTART, is_outdated};
 use crate::provider::QUOTA_WEEKLY;
 use crate::providers::{self, PROVIDERS, Provider, Rank};
@@ -349,7 +350,7 @@ pub struct Cell {
     pub key: String,
     pub entries: Vec<Entry>,
     pub source: CellSource,
-    /// The models listed for this need a CLI that is not installed; these are others.
+    /// No provider of the models listed for this is in use; these are others.
     pub stand_in: bool,
 }
 
@@ -631,6 +632,9 @@ pub struct Config {
     advisor_legacy_off: BTreeSet<String>,
     #[serde(skip)]
     advisor_legacy_no_last_resort: bool,
+    /// The file says who may advise, so nobody else steps in.
+    #[serde(skip)]
+    pub(crate) advisor_who_explicit: bool,
     /// Providers whose CLI is not on this Mac, as of now. Never read from or written to the file.
     #[serde(skip)]
     missing: BTreeSet<String>,
@@ -1061,7 +1065,7 @@ fn builtin_efforts(provider: &str, cli_model_id: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn default_pin_weight(index: usize) -> i32 {
+pub(crate) fn default_pin_weight(index: usize) -> i32 {
     match index {
         0 => 50,
         1 => 20,
@@ -1347,6 +1351,7 @@ impl Config {
 
         let mut advisor_legacy_off = BTreeSet::new();
         let mut advisor_legacy_no_last_resort = false;
+        let advisor_who_explicit = (raw.advisor.as_ref()).is_some_and(|ra| ra.who.is_some());
         let advisor = match raw.advisor {
             None => AdvisorConfig::default(),
             Some(ra) => {
@@ -1396,6 +1401,7 @@ impl Config {
             app: raw.app.unwrap_or_default(),
             advisor_legacy_off,
             advisor_legacy_no_last_resort,
+            advisor_who_explicit,
             missing: BTreeSet::new(),
             think_less: false,
             prioritized: None,
@@ -1482,7 +1488,7 @@ impl Config {
         let name = crate::provider::product_name(provider);
         if !self.providers.contains_key(provider) && provider == providers::GROK.name {
             Some(format!(
-                "{name} is not in the settings. The user must add it in setup, in the popup or with config_change before it can take work"
+                "{name} is not in the settings. The user must add it in setup, in the popup, with config_change or with `swarmyard provider add grok` before it can take work"
             ))
         } else if !self.providers.contains_key(provider) {
             Some(format!("{name} is not in the settings"))
@@ -2268,48 +2274,25 @@ impl Config {
             .collect()
     }
 
-    /// The models for one kind of step, from the CLIs that are installed. When the
-    /// chosen ones all need a missing CLI, the closest level that has others steps in:
-    /// the same or a higher one first, then the strongest below.
+    /// The models for one kind of step, from the providers in use. When none of the
+    /// chosen ones is, the closest level that has others steps in: the same or a
+    /// higher one first, then the strongest below.
     pub fn cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
-        let cell = self.installed_cell(kind, difficulty)?;
+        self.cell_for_edits(kind, difficulty, false)
+    }
+
+    /// The same, and with `edits` only from providers that can change files.
+    pub(crate) fn cell_for_edits(
+        &self,
+        kind: &str,
+        difficulty: &str,
+        edits: bool,
+    ) -> Result<Cell, ConfigError> {
+        let cell = eligibility::eligible_cell(self, kind, difficulty, edits)?;
         Ok(crate::priority::raise(self, cell))
     }
 
-    fn installed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
-        let mut cell = self.listed_cell(kind, difficulty)?;
-        if cell.entries.is_empty() {
-            return Ok(cell);
-        }
-        let here =
-            |e: &Entry| (self.models.get(&e.model)).is_none_or(|m| self.installed(&m.provider));
-        cell.entries.retain(here);
-        if !cell.entries.is_empty() {
-            return Ok(cell);
-        }
-        if kind == IMAGE_KIND {
-            return Err(ConfigError::Message(
-                "no model here can make images: that needs Codex or Antigravity, and neither is installed on this Mac"
-                    .to_string(),
-            ));
-        }
-        let at = self.minimum_level(kind, difficulty);
-        for tier in TIERS[..=at].iter().rev() {
-            let mut entries = self.tier_entries(kind, tier, difficulty);
-            entries.retain(here);
-            if !entries.is_empty() {
-                cell.entries = entries;
-                cell.source = CellSource::Levels;
-                cell.stand_in = true;
-                return Ok(cell);
-            }
-        }
-        Err(ConfigError::Message(format!(
-            "no model for {kind:?} can run: none of the CLIs they need is installed on this Mac"
-        )))
-    }
-
-    fn minimum_level(&self, kind: &str, difficulty: &str) -> usize {
+    pub(crate) fn minimum_level(&self, kind: &str, difficulty: &str) -> usize {
         let wanted = match self.kinds.get(kind) {
             Some(tier) if difficulty != "ultrahard" => tier.as_str(),
             _ => ULTRAHARD_TIER,
@@ -2317,33 +2300,19 @@ impl Config {
         TIERS.iter().position(|&t| t == wanted).unwrap_or(0)
     }
 
+    /// The models of the lightest level that has one in use.
     pub(crate) fn light_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
-        let listed = self.listed_cell(kind, difficulty)?;
-        let mut entries = self.level_entries(kind, &["light"], difficulty);
-        entries.retain(|e| self.installed(&self.models[&e.model].provider));
-        if kind == IMAGE_KIND {
-            // The image list says which models can do the work. Keep the light effort.
-            entries.retain(|e| listed.entries.iter().any(|image| image.model == e.model));
-            if entries.is_empty() {
-                return Err(ConfigError::Message(
-                    "no installed light model is configured to make images".into(),
-                ));
-            }
-        }
-        if entries.is_empty() {
-            return Err(ConfigError::Message(
-                "no model in the light level is installed".into(),
-            ));
-        }
-        Ok(crate::priority::raise(
-            self,
-            Cell {
-                key: format!("cheapest/{kind}/{difficulty}"),
-                entries,
-                source: CellSource::Levels,
-                stand_in: false,
-            },
-        ))
+        self.light_cell_for_edits(kind, difficulty, false)
+    }
+
+    pub(crate) fn light_cell_for_edits(
+        &self,
+        kind: &str,
+        difficulty: &str,
+        edits: bool,
+    ) -> Result<Cell, ConfigError> {
+        let cell = eligibility::cheapest_cell(self, kind, difficulty, edits)?;
+        Ok(crate::priority::raise(self, cell))
     }
 
     pub(crate) fn provider_cell(
@@ -2352,33 +2321,7 @@ impl Config {
         difficulty: &str,
         provider: &str,
     ) -> Result<Cell, ConfigError> {
-        let mut cell = self.listed_cell(kind, difficulty)?;
-        if let Some(why) = self.provider_problem(provider) {
-            return Err(ConfigError::Message(why));
-        }
-        cell.key = format!("provider/{provider}/{kind}/{difficulty}");
-        cell.source = CellSource::Named;
-        let matches = |e: &Entry| self.models[&e.model].provider == provider;
-        cell.entries.retain(matches);
-        if !cell.entries.is_empty() {
-            return Ok(cell);
-        }
-        if kind == IMAGE_KIND {
-            return Err(ConfigError::Message(format!(
-                "{provider} has no model configured to make images"
-            )));
-        }
-        // A pin may have left this provider out.
-        for level in &TIERS[self.minimum_level(kind, difficulty)..] {
-            cell.entries = self.level_entries(kind, &[level], difficulty);
-            cell.entries.retain(matches);
-            if !cell.entries.is_empty() {
-                return Ok(cell);
-            }
-        }
-        Err(ConfigError::Message(format!(
-            "{provider} has no model for {kind} at {difficulty} difficulty"
-        )))
+        eligibility::provider_cell(self, kind, difficulty, provider, false)
     }
 
     /// The user's own list for a kind, and the difficulty it is written under.
@@ -2392,7 +2335,7 @@ impl Config {
     }
 
     /// The models for one kind of step as the settings list them.
-    fn listed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
+    pub(crate) fn listed_cell(&self, kind: &str, difficulty: &str) -> Result<Cell, ConfigError> {
         let mut cell = self.configured_cell(kind, difficulty)?;
         if kind == IMAGE_KIND {
             cell.entries
@@ -2556,7 +2499,12 @@ impl Config {
         self.level_entries(kind, &TIERS[lo..], difficulty)
     }
 
-    fn level_entries(&self, kind: &str, levels: &[&str], difficulty: &str) -> Vec<Entry> {
+    pub(crate) fn level_entries(
+        &self,
+        kind: &str,
+        levels: &[&str],
+        difficulty: &str,
+    ) -> Vec<Entry> {
         let mut out = Vec::new();
         for (offset, &tier) in levels.iter().enumerate() {
             for le in self.levels.get(tier).into_iter().flatten() {
@@ -2695,11 +2643,9 @@ impl Config {
     }
 
     pub fn allows_paid_usage(&self, provider: &str) -> bool {
-        providers::is_main(provider)
-            && self
-                .providers
-                .get(provider)
-                .is_some_and(|p| p.allow_paid_usage)
+        self.providers
+            .get(provider)
+            .is_some_and(|p| p.allow_paid_usage)
     }
 
     pub fn stale_minutes(&self, provider: &str) -> u64 {
@@ -2745,6 +2691,7 @@ pub fn provider_of_model_id(id: &str) -> Option<&'static str> {
         ("claude-", "claude"),
         ("gpt-", "codex"),
         (AGY_MODEL_PREFIX, "antigravity"),
+        ("grok-", "grok"),
     ]
     .into_iter()
     .find(|(prefix, _)| id.starts_with(prefix))
@@ -3339,6 +3286,9 @@ cells:
         let ui = |cfg: &Config, difficulty, provider| {
             cfg.provider_cell("ui", difficulty, provider).unwrap()
         };
+        // As in a list that leaves Antigravity out.
+        let list = cfg.cells.get_mut("ui").unwrap().get_mut("default").unwrap();
+        list.retain(|e| ["astra", "opus"].contains(&&*e.model));
         let pinned = ui(&cfg, "low", "codex");
         assert_eq!(pinned.entries.len(), 1);
         assert_eq!(pinned.entries[0].model, "astra");
@@ -3387,7 +3337,13 @@ cells:
         let entry = &cheap.entries[0];
         assert_eq!((&*entry.model, &*entry.effort), ("helium", "medium"));
         let cfg = cfg.with_missing(BTreeSet::from(["antigravity".into()]));
-        assert!(cfg.light_cell(IMAGE_KIND, "low").is_err());
+        let cheap = cfg.light_cell(IMAGE_KIND, "low").unwrap();
+        assert_eq!(cheap.entries.len(), 1);
+        assert_eq!(cheap.entries[0].model, "sol");
+        assert!(cheap.stand_in);
+        let cfg = cfg.with_missing(["antigravity", "codex"].map(String::from).into());
+        let err = cfg.light_cell(IMAGE_KIND, "low").unwrap_err().to_string();
+        assert!(err.contains("enable Codex or Antigravity"), "{err}");
     }
 
     #[test]
@@ -3964,6 +3920,21 @@ chooser:
     }
 
     #[test]
+    fn a_written_advisor_rule_is_told_from_the_default() {
+        for (block, who, explicit) in [
+            ("", AdvisorWho::OtherCompany, false),
+            ("{enabled: true}", AdvisorWho::OtherCompany, false),
+            ("{who: other_company}", AdvisorWho::OtherCompany, true),
+            ("{who: any_other_model}", AdvisorWho::AnyOtherModel, true),
+        ] {
+            let yaml = format!("{DEFAULT_YAML}\nadvisor: {block}\n");
+            let cfg = Config::from_yaml(&yaml, "t").unwrap();
+            assert_eq!(cfg.advisor.who, who, "{block}");
+            assert_eq!(cfg.advisor_who_explicit, explicit, "{block}");
+        }
+    }
+
+    #[test]
     fn a_misspelled_advisor_or_usage_key_is_an_error_not_silence() {
         for bad in [
             "advisor:\n  enable: false\n",
@@ -4507,7 +4478,7 @@ kinds: {docs: light}
             .cell("review", "medium")
             .unwrap_err();
         assert!(
-            err.to_string().contains("is installed on this Mac"),
+            (err.to_string()).contains("every configured provider is missing or switched off"),
             "{err}"
         );
 
@@ -4545,6 +4516,11 @@ kinds: {docs: light}
                 shipped.advisor_entries(difficulty)
             );
         }
+        for provider in cfg.providers.values_mut() {
+            provider.allow_paid_usage = true;
+        }
+        assert!(cfg.allows_paid_usage("grok") && !shipped.allows_paid_usage("grok"));
+        assert_eq!(provider_of_model_id("grok-4.7"), Some("grok"));
         cfg.models.get_mut("grok-4-7").unwrap().model_use = ModelUse::OnRequest;
         assert_eq!(cfg.effective_advisors(), shipped.effective_advisors());
 

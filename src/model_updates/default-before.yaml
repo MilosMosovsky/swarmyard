@@ -97,11 +97,23 @@ descriptions:
 # pictures, so nothing else stands in for `image`.
 cells:
   ui:
-    default: [{model: astra, effort: auto, prioritize: true}, {model: opus, effort: auto}]
+    default:
+      - {model: astra, effort: auto, prioritize: true}
+      - {model: opus, effort: auto}
+      - {model: neon, effort: high}
+      - {model: hydrogen, effort: high}
   animation:
-    default: [{model: astra, effort: auto, prioritize: true}, {model: opus, effort: auto}]
+    default:
+      - {model: astra, effort: auto, prioritize: true}
+      - {model: opus, effort: auto}
+      - {model: neon, effort: high}
+      - {model: hydrogen, effort: high}
   critique:
-    default: [{model: astra, effort: auto, prioritize: true}, {model: opus, effort: auto}]
+    default:
+      - {model: astra, effort: auto, prioritize: true}
+      - {model: opus, effort: auto}
+      - {model: neon, effort: high}
+      - {model: hydrogen, effort: high}
   image:
     default: [{model: sol, effort: medium}, {model: hydrogen, effort: high}]
 

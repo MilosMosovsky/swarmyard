@@ -291,7 +291,17 @@ fn a_new_model_of_an_added_provider_is_offered_only_to_who_added_it() {
     let offer = offers_of(&updates, &cfg).remove(0);
     assert_eq!((offer.name.as_str(), offer.known), ("Grok 4.7", false));
     let places: Vec<_> = offer.changes.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(places, ["standard", "frontier"]);
+    assert_eq!(
+        places,
+        [
+            "light",
+            "standard",
+            "frontier",
+            "animation",
+            "critique",
+            "ui"
+        ]
+    );
     cfg.providers.get_mut("grok").unwrap().enabled = Some(false);
     assert!(offers_of(&updates, &cfg).is_empty());
 }
