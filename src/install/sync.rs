@@ -329,13 +329,17 @@ fn instruction_notes(root: Option<&Dir>) -> Vec<String> {
     notes
 }
 
-/// Skills that `npx skills` installed for Claude Code and that are not those of this version.
+/// Skills that `npx skills` installed and that are not those of this version. All
+/// CLIs link to the same copy, so each is named once.
 fn npx_notes(root: &Dir, home: &Path) -> Vec<String> {
     crate::skills::all()
         .into_iter()
         .filter_map(|(rel, text)| {
-            let path = format!(".claude/{rel}");
-            let found = crate::install::npx_skill(root, home, &path)?;
+            let (path, found) = [".claude", ".codex", ".gemini"].iter().find_map(|dir| {
+                let path = format!("{dir}/{rel}");
+                let found = crate::install::npx_skill(root, home, &path)?;
+                Some((path, found))
+            })?;
             (found != text.as_bytes()).then(|| {
                 format!(
                     "The {} skill came from `npx skills` and is not the one of this version. `npx skills update -g` gets the newest",

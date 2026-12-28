@@ -977,14 +977,15 @@ pub(crate) fn npx_skill(root: &Dir, home: &Path, path: &str) -> Option<Vec<u8>> 
     skill_text(path)?;
     let name = skill_name(path);
     let dir = Path::new(path).parent()?;
-    let skills_dir = dir.parent()?;
     check_parent_dirs(root, &dir.to_string_lossy()).ok()?;
     if !root.symlink_metadata(dir).ok()?.is_symlink() {
         return None;
     }
+    // Only the two ways to write this very folder: a path through other names could
+    // lead somewhere else on disk than it reads.
     let target = root.read_link_contents(dir).ok()?;
     let shared = Path::new(".agents/skills").join(name);
-    if clean_path(&home.join(skills_dir).join(target)) != home.join(&shared) {
+    if target != Path::new("../..").join(&shared) && target != home.join(&shared) {
         return None;
     }
     let file = shared.join("SKILL.md");

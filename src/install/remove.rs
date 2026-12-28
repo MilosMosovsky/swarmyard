@@ -13,7 +13,7 @@ use crate::install::{
     UninstallOptions, agy, codex, format_utc_stamp, hooks, manifest, publish_all, random_token,
     read_manifest, skills, state_change, write_new,
 };
-use crate::install::{skill_name, skill_paths};
+use crate::install::{check_parent_dirs, skill_name, skill_paths};
 use crate::runner::codex::TRUST_FILE;
 use cap_std::fs::Dir;
 use jiff::Timestamp;
@@ -251,16 +251,17 @@ pub(crate) fn uninstall_with(
         for (rel, text) in skills::all() {
             let path = format!("{dir}/{rel}");
             let text = text.to_string();
-            let named = format!("---\nname: {}\n", skill_name(&path));
+            // Copies from before there was a record are known by their name. Newer skills
+            // always have a record, and someone else may use a plain name like theirs.
+            let named = matches!(skill_name(&path), "swarmyard" | "swarm")
+                .then(|| format!("---\nname: {}\n", skill_name(&path)));
             ctx.handle(&path, "Remove Swarmyard's skill", move |cur, _| {
-                // An older copy of our skill still starts with our name.
-                Ok(
-                    if cur == text.as_bytes() || cur.starts_with(named.as_bytes()) {
-                        Outcome::Delete
-                    } else {
-                        Outcome::Keep
-                    },
-                )
+                let old = named.is_some_and(|n| cur.starts_with(n.as_bytes()));
+                Ok(if cur == text.as_bytes() || old {
+                    Outcome::Delete
+                } else {
+                    Outcome::Keep
+                })
             });
         }
     }
@@ -567,7 +568,13 @@ pub(crate) fn uninstall_with(
     }
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for dir in dirs {
-        let _ = std::fs::remove_dir(dir);
+        // Not through a link: that folder is someone else's.
+        let plain = dir.strip_prefix(&home).map_or(true, |rel| {
+            check_parent_dirs(&ctx.root, &rel.join("x").to_string_lossy()).is_ok()
+        });
+        if plain {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 
     if remove_mcp {

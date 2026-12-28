@@ -19,6 +19,11 @@ pub fn swarm_skill() -> &'static str {
     SWARM_SKILL
 }
 
+/// Returns the embedded review skill markdown (`skills/review-loops/SKILL.md`).
+pub fn review_loops_skill() -> &'static str {
+    REVIEW_LOOPS_SKILL
+}
+
 /// Every skill Swarmyard installs: its path below a CLI's folder, and its text.
 /// `npx skills add MilosMosovsky/swarmyard` offers the same ones, from `skills/`.
 pub fn all() -> [(&'static str, &'static str); 3] {

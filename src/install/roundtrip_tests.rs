@@ -1766,6 +1766,11 @@ fn a_skill_link_that_npx_did_not_make_is_refused() {
     for (target, text) in [
         ("../../.agents/skills/other", "---\nname: swarm\n---\n"),
         ("../../.agents/skills/swarm", "someone else's skill"),
+        // Reads like the right folder, but goes through one that may be a link.
+        (
+            "../../elsewhere/../.agents/skills/swarm",
+            "---\nname: swarm\n---\n",
+        ),
     ] {
         let rig = Rig::empty();
         let name = target.rsplit('/').next().unwrap();
@@ -1777,6 +1782,46 @@ fn a_skill_link_that_npx_did_not_make_is_refused() {
             SyncState::NeedsYou,
             "{target}"
         );
-        assert_eq!(rig.read(&format!(".agents/skills/{name}/SKILL.md")), text);
+        let before = rig.full_tree();
+        let done = apply_with(
+            &rig.home,
+            Path::new(BIN),
+            &rig.db,
+            Timestamp::UNIX_EPOCH,
+            None,
+            &adapters(),
+            SyncOptions::default(),
+        );
+        assert!(done.is_err(), "{target}");
+        assert_same(&rig.full_tree(), &before, target);
     }
+}
+
+/// `review-loops` is a name that others may use too.
+#[test]
+fn uninstall_keeps_a_review_skill_of_the_user() {
+    let mine = "---\nname: review-loops\ndescription: mine\n---\n";
+    let path = ".claude/skills/review-loops/SKILL.md";
+    // Never synced: nothing of ours is there.
+    let rig = Rig::empty();
+    rig.put(path, mine);
+    rig.uninstall(false);
+    assert_eq!(rig.read(path), mine);
+    // Synced over it: uninstall brings it back.
+    rig.install(SyncOptions::default());
+    assert_eq!(rig.read(path), skills::review_loops_skill());
+    rig.uninstall(false);
+    assert_eq!(rig.read(path), mine);
+}
+
+/// The skills folder of a CLI can be a link of the user's own.
+#[cfg(unix)]
+#[test]
+fn uninstall_removes_no_folder_behind_a_link() {
+    let rig = Rig::empty();
+    std::fs::create_dir_all(rig.home.join("mine/swarm")).unwrap();
+    std::fs::create_dir_all(rig.home.join(".claude")).unwrap();
+    std::os::unix::fs::symlink("../mine", rig.home.join(".claude/skills")).unwrap();
+    rig.uninstall(false);
+    assert!(rig.home.join("mine/swarm").is_dir());
 }
