@@ -10,6 +10,7 @@ use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub const ALL: &str = "all";
@@ -255,6 +256,7 @@ pub(crate) fn post_tx(
 }
 
 /// Delivers a completed advisor job to its requester's mailbox inside the completion tx.
+/// A `note` leads the message.
 #[allow(clippy::too_many_arguments)]
 pub fn post_advice_tx(
     tx: &Tx<'_>,
@@ -263,6 +265,7 @@ pub fn post_advice_tx(
     requester: i64,
     job_id: i64,
     model: &Participant,
+    note: &str,
     answer: &str,
     job_key: &str,
 ) -> Result<(), HubError> {
@@ -287,7 +290,11 @@ pub fn post_advice_tx(
     };
     let available = remaining_posts(tx, run_id)?;
     let chunks = MAX_PAIR_POSTS.min(available);
-    let mut rest = answer;
+    let text = match note {
+        "" => Cow::Borrowed(answer),
+        _ => Cow::Owned(format!("{note}\n\n{answer}")),
+    };
+    let mut rest: &str = &text;
     let mut part: i64 = 1;
     while !rest.is_empty() {
         let mut n = rest.len().min(MAX_BODY_BYTES);

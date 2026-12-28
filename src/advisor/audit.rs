@@ -1,5 +1,6 @@
 //! Run-level advisor audit queries (redacting private `job_key` capability).
 
+use crate::advisor::jobs::note_of;
 use crate::advisor::{AdvisorError, AdvisorResult, Jobs};
 use crate::store::{StoreError, Tx};
 use rusqlite::params;
@@ -21,8 +22,7 @@ pub(crate) fn for_run_tx(tx: &Tx<'_>, run_id: i64) -> Result<Vec<JobAudit>, Advi
     let mut stmt = tx
         .conn()
         .prepare(
-            "SELECT j.id, COALESCE(a.step, ''), j.model, j.state, j.question, \
-                    COALESCE(j.rationale, ''), j.evidence, COALESCE(j.answer, ''), COALESCE(j.error, '') \
+            "SELECT j.*, COALESCE(a.step, '') AS step \
              FROM advise_jobs j LEFT JOIN agents a ON a.id = j.requester \
              WHERE j.run_id = ?1 ORDER BY j.id",
         )
@@ -30,18 +30,19 @@ pub(crate) fn for_run_tx(tx: &Tx<'_>, run_id: i64) -> Result<Vec<JobAudit>, Advi
     let rows = stmt
         .query_map(params![run_id], |row| {
             Ok(JobAudit {
-                id: row.get(0)?,
-                requester: row.get(1)?,
+                id: row.get("id")?,
+                requester: row.get("step")?,
                 result: AdvisorResult {
                     job_id: String::new(),
-                    model: row.get(2)?,
-                    state: row.get(3)?,
-                    answer: row.get(7)?,
-                    error: row.get(8)?,
+                    model: row.get("model")?,
+                    state: row.get("state")?,
+                    answer: row.get::<_, Option<_>>("answer")?.unwrap_or_default(),
+                    error: row.get::<_, Option<_>>("error")?.unwrap_or_default(),
+                    note: note_of(row)?,
                 },
-                question: row.get(4)?,
-                rationale: row.get(5)?,
-                evidence: row.get(6)?,
+                question: row.get("question")?,
+                rationale: row.get("rationale")?,
+                evidence: row.get("evidence")?,
             })
         })
         .map_err(StoreError::from)?;

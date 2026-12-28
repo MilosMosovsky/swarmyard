@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -545,40 +545,55 @@ impl Chooser for RejectedChooser {
     }
 }
 
-/// Whether the chooser can run on this provider here. Codex needs a CLI that can
-/// switch its tools off. That check runs a command, so it happens in the
-/// background, the answer is no until it is done, and a no is asked again later.
-pub fn can_run_on(provider: &str) -> bool {
-    static CODEX: std::sync::Mutex<(bool, Option<std::time::Instant>)> =
-        std::sync::Mutex::new((false, None));
+/// The last answer of a CLI probe and when it was asked.
+type Probed = Mutex<Option<(bool, Instant)>>;
+
+/// The first call waits for the probe, so that a usable CLI never reads as not
+/// usable. A no is asked again later, in the background.
+fn probed(known: &'static Probed, probe: impl FnOnce() -> bool + Send + 'static) -> bool {
     const ASK_AGAIN: Duration = Duration::from_secs(3600);
-    match provider {
-        "antigravity" | "claude" => true,
-        "codex" => {
-            let mut known = CODEX.lock().unwrap_or_else(|e| e.into_inner());
-            if !known.0 && known.1.is_none_or(|at| at.elapsed() > ASK_AGAIN) {
-                known.1 = Some(std::time::Instant::now());
-                std::thread::spawn(|| {
-                    let usable = codex_advisor_available();
-                    CODEX.lock().unwrap_or_else(|e| e.into_inner()).0 = usable;
+    let mut last = known.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        None => {
+            let usable = probe();
+            *last = Some((usable, Instant::now()));
+            usable
+        }
+        Some((usable, at)) => {
+            if !usable && at.elapsed() > ASK_AGAIN {
+                *last = Some((false, Instant::now()));
+                std::thread::spawn(move || {
+                    let usable = probe();
+                    *known.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((usable, Instant::now()));
                 });
             }
-            known.0
+            usable
         }
+    }
+}
+
+/// Whether the chooser can run on this provider here. Codex needs a CLI that can
+/// switch its tools off. Asking it runs a command that takes up to two seconds.
+pub fn can_run_on(provider: &str) -> bool {
+    static CODEX: Probed = Mutex::new(None);
+    match provider {
+        "antigravity" | "claude" => true,
+        "codex" => probed(&CODEX, codex_advisor_available),
         _ => false,
     }
 }
 
 /// The settings with `auto` made into a provider and its cheapest model: the
-/// installed provider with the biggest plan that `usable` does not refuse. Also
-/// when the CLI of the named provider is gone. Off when there is none.
+/// enabled provider with the biggest plan that `usable` does not refuse. Also
+/// when the named provider is switched off or its CLI is gone. Off when there is none.
 pub fn resolved(
     cfg: &Config,
     readings: &BTreeMap<String, Reading>,
     usable: impl Fn(&ChooserConfig) -> bool,
 ) -> ChooserConfig {
     let set = &cfg.chooser;
-    if !set.enabled || (set.provider != AUTO_CHOOSER && cfg.installed(&set.provider)) {
+    if !set.enabled || (set.provider != AUTO_CHOOSER && cfg.enabled(&set.provider)) {
         return set.clone();
     }
     let found = (CHOOSER_PROVIDERS.iter())
@@ -607,8 +622,11 @@ pub fn resolved(
 
 /// Whether the AI that picks has used up a limit its provider would bill past.
 pub(crate) fn at_limit(cfg: &Config, state: &Assessment, who: &ChooserConfig) -> bool {
-    let quotas = (cfg.models.values())
-        .find(|m| m.provider == who.provider && m.model_use == ModelUse::Tasks)
+    let ours = || (cfg.models.values()).filter(|m| m.provider == who.provider);
+    // Its own quotas. A model the settings do not list counts as their first.
+    let quotas = ours()
+        .find(|m| m.matches_cli_model_id(&who.cli_model_id))
+        .or_else(|| ours().find(|m| m.model_use == ModelUse::Tasks))
         .map_or(&[][..], |m| &m.quotas);
     state
         .limit_reached(cfg, &who.provider, quotas, &who.cli_model_id)
@@ -641,8 +659,8 @@ pub fn from_config(cfg: &Config) -> Option<Arc<dyn Chooser>> {
     } else {
         cfg.chooser.provider.as_str()
     };
-    // Without its CLI the models take turns, as with the chooser switched off.
-    if !cfg.installed(provider) {
+    // Without its provider the models take turns, as with the chooser switched off.
+    if !cfg.enabled(provider) {
         return None;
     }
     let model_id = cfg.chooser.cli_model_id.clone();
@@ -689,7 +707,6 @@ pub fn from_config(cfg: &Config) -> Option<Arc<dyn Chooser>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
 
     const RECORDED: &str = r#"{"conversation_id":"x","status":"SUCCESS","response":"{...}","duration_seconds":11.2,"num_turns":1,
 "structured_output":{"picks":[{"model":"neon-high","reason":"Furthest under pace.","step":1},{"model":"haiku","reason":"Rotates subscription.","step":2}]}}"#;
@@ -1072,5 +1089,92 @@ mod tests {
         assert_eq!(pick(&named, &[max]), is("antigravity", "gemini-4-neon-low"));
         let gone = named.with_missing(["antigravity".to_string()].into());
         assert_eq!(pick(&gone, &[max]), is("claude", "haiku"));
+    }
+
+    #[test]
+    fn a_switched_off_provider_does_not_pick() {
+        let mut cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        cfg.chooser.provider = "claude".to_string();
+        cfg.chooser.cli_model_id = "haiku".to_string();
+        let switch_off = |cfg: &mut Config, provider: &str| {
+            cfg.providers.get_mut(provider).unwrap().enabled = Some(false);
+        };
+
+        switch_off(&mut cfg, "claude");
+        assert!(from_config(&cfg).is_none());
+        let other = resolved(&cfg, &Default::default(), |_| true);
+        assert!(other.enabled);
+        assert_ne!(other.provider, "claude");
+
+        switch_off(&mut cfg, "codex");
+        switch_off(&mut cfg, "antigravity");
+        assert!(!resolved(&cfg, &Default::default(), |_| true).enabled);
+    }
+
+    #[test]
+    fn a_chooser_is_held_back_by_the_limits_of_its_own_model() {
+        let mut cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        // Haiku is the first Claude model, and it has no such limit.
+        let quotas = &mut cfg.models.get_mut("sonnet").unwrap().quotas;
+        quotas.push("extra".to_string());
+        let now: jiff::Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let week = jiff::SignedDuration::from_hours(24 * 7);
+        let reading: Reading = serde_json::from_value(serde_json::json!({
+            "provider": "claude", "taken_at": now, "status": "ok",
+        }))
+        .unwrap();
+        let full = crate::provider::Window {
+            quota: "extra".to_string(),
+            account: String::new(),
+            used_pct: 100.0,
+            resets_at: now + week,
+            length: week,
+            read_at: now,
+            ok: true,
+            active: true,
+        };
+        let state = crate::pace::assess(&crate::pace::Input {
+            config: &cfg,
+            now,
+            readings: BTreeMap::from([(
+                "claude".to_string(),
+                Reading {
+                    windows: vec![full],
+                    ..reading
+                },
+            )]),
+            pending: Vec::new(),
+            cursors: HashMap::new(),
+            prefer: Vec::new(),
+            exclude: Default::default(),
+        });
+        let held = |model: &str| {
+            let who = ChooserConfig {
+                provider: "claude".to_string(),
+                cli_model_id: model.to_string(),
+                ..cfg.chooser.clone()
+            };
+            at_limit(&cfg, &state, &who)
+        };
+        assert!(held("sonnet"));
+        assert!(!held("haiku"));
+        assert!(!held("not-listed"), "it counts as the first model");
+    }
+
+    #[test]
+    fn the_first_answer_about_a_cli_is_waited_for() {
+        static KNOWN: Probed = Mutex::new(None);
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(50));
+            true
+        };
+        let other = std::thread::spawn(move || probed(&KNOWN, slow));
+        assert!(probed(&KNOWN, slow), "no early no while another asks");
+        assert!(other.join().unwrap());
+        assert!(probed(&KNOWN, || panic!("asked again")));
+
+        static NO: Probed = Mutex::new(None);
+        assert!(!probed(&NO, || false));
+        assert!(!probed(&NO, || panic!("asked again within the hour")));
     }
 }

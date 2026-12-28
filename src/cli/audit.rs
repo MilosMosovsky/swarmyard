@@ -216,6 +216,7 @@ mod tests {
                         state: "done".into(),
                         answer: "answer".into(),
                         error: String::new(),
+                        note: String::new(),
                     },
                     id: 1,
                     requester: "coord".into(),
