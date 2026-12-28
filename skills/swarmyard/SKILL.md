@@ -127,6 +127,10 @@ When the user says "swarm", "ultracode", "parallelize" or "run subagents", use t
    [swarmyard run=... step=... token=...] First call the swarmyard join tool with this token.
    ```
 
+   Write the rest so that it needs no other context: only the evidence the step needs,
+   and which files it may change. Leave out credentials and private data. Start a
+   review read-only, and give each editing step its own worktree.
+
 3. Run each step with its assigned model, effort, and wrapper. Do not start any
    step with a sandbox-bypass flag.
    - `claude-agent`: in Claude, use the native `Agent` tool with that model, or
@@ -151,5 +155,7 @@ When the user says "swarm", "ultracode", "parallelize" or "run subagents", use t
    outside the terminal sandbox through the normal approval prompt.
 6. Pass a `session_note` in the answer of `plan` on to the user: their session runs
    an older version of a model, and native subagents get that version too.
-7. Call `run_close(coordinator_token)` at the end and report the unread
+7. When a step fails, read why and start it again only when that can change it. Never
+   replace a missing answer by calling a provider directly: say that it is missing.
+8. Call `run_close(coordinator_token)` at the end and report the unread
    counts it returns. A worker can finish before its next tool boundary.
