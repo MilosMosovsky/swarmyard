@@ -1778,6 +1778,17 @@ fn a_profile_gives_design_and_images_their_models() {
     f.edit(apply).unwrap();
     for kind in ["ui", "animation", "critique"] {
         assert_eq!(names(&f.cfg(), kind), ["astra", "opus", "neon"], "{kind}");
+        // Pace decides between equal weights, so they must survive.
+        let weights = f.cfg().cells[kind]["default"]
+            .iter()
+            .map(|e| e.weight)
+            .collect::<Vec<_>>();
+        let judges = kind == "critique";
+        assert_eq!(
+            weights,
+            if judges { [50, 50, 50] } else { [50, 20, 20] },
+            "{kind}"
+        );
     }
     assert_eq!(names(&f.cfg(), "image"), ["sol", "helium"]);
     assert_eq!(f.cfg().kinds["image"], "standard");
@@ -2059,13 +2070,14 @@ fn a_provider_is_added_to_a_file_of_any_form() {
         for kind in ["ui", "animation", "critique"] {
             let list = cfg.cells.get(kind).and_then(|by| by.get("default"));
             let last = list.and_then(|l| l.last()).map(|e| (&*e.model, e.weight));
-            let expected = (text == DEFAULT_YAML).then_some(("grok-4-7", 17));
+            let weight = if kind == "critique" { 49 } else { 19 };
+            let expected = (text == DEFAULT_YAML).then_some(("grok-4-7", weight));
             assert_eq!(last, expected, "{kind}");
             if text == DEFAULT_YAML {
                 let shipped = Config::from_yaml(text, "default").unwrap();
                 let own = &cfg.cells[kind]["default"][..3];
                 assert_eq!(own, shipped.cells[kind]["default"], "{kind}");
-                assert!(own[0].model == "astra" && own[0].prioritize);
+                assert_eq!(own[0].model, "astra");
             }
         }
         undo(&f.path).unwrap();

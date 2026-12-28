@@ -612,18 +612,19 @@ fn plan(edit: &ConfigEdit, cfg: &Config, raw: &Value) -> R<Vec<Plan>> {
                 }
             }
             for own in crate::profiles::missing_own_models(cfg) {
+                let models = own.models.iter().map(ModelEntry::of).collect();
                 let edit = if names.contains(&own.kind) {
                     ConfigEdit::SetPins {
                         kind: own.kind,
                         difficulty: DEFAULT_DIFFICULTY.to_string(),
-                        models: own.models,
+                        models,
                     }
                 } else {
                     ConfigEdit::AddKind {
                         tier: profile.kinds.get(&own.kind).cloned(),
                         kind: own.kind,
                         description: own.description,
-                        models: own.models,
+                        models,
                     }
                 };
                 plans.extend(plan(&edit, cfg, raw)?);
@@ -1963,24 +1964,30 @@ fn validate_pins(cfg: &Config, models: &[ModelEntry]) -> R<Vec<Pin>> {
 }
 
 /// The same models in the same order keep their own weights and their place in
-/// the file: changing an effort must not change which model is preferred.
+/// the file: changing an effort must not change which model is preferred. More models
+/// at the end come after them.
 fn keep_weights(pins: Vec<Pin>, current: &[crate::config::Entry]) -> Vec<Pin> {
     let preferred = crate::config::by_preference(current);
-    let same = preferred.len() == pins.len()
+    let same = preferred.len() <= pins.len()
         && preferred.iter().zip(&pins).all(|(e, p)| e.model == p.model);
-    if !same {
+    let Some(last) = preferred.last().filter(|_| same) else {
         return pins;
-    }
-    current
-        .iter()
-        .filter_map(|e| {
-            let pin = pins.iter().find(|p| p.model == e.model)?;
-            Some(Pin {
-                weight: e.weight,
-                ..pin.clone()
-            })
+    };
+    let added = pins[preferred.len()..].iter().enumerate();
+    let added = added.map(|(i, pin)| Pin {
+        weight: default_pin_weight(preferred.len() + i)
+            .min(last.weight - 1 - i as i32)
+            .max(1),
+        ..pin.clone()
+    });
+    let kept = current.iter().filter_map(|e| {
+        let pin = pins.iter().find(|p| p.model == e.model)?;
+        Some(Pin {
+            weight: e.weight,
+            ..pin.clone()
         })
-        .collect()
+    });
+    kept.chain(added).collect()
 }
 
 fn plan_pins(cfg: &Config, kind: &str, difficulty: &str, models: &[ModelEntry]) -> R<Plan> {
@@ -1993,7 +2000,9 @@ fn plan_pins(cfg: &Config, kind: &str, difficulty: &str, models: &[ModelEntry]) 
         ));
     }
     let current = cfg.cells.get(kind).and_then(|by| by.get(difficulty));
-    let pins = keep_weights(validate_pins(cfg, models)?, current.map_or(&[], |v| v));
+    let shipped = (current.is_none()).then(|| crate::profiles::shipped_list(cfg, kind));
+    let known = current.or(shipped.as_ref().and_then(Option::as_ref));
+    let pins = keep_weights(validate_pins(cfg, models)?, known.map_or(&[], |v| v));
     let hardest = if difficulty == DEFAULT_DIFFICULTY {
         "medium"
     } else {
@@ -2083,7 +2092,8 @@ fn plan_add_kind(
     } else if models.is_empty() {
         return Err("Pick a minimum tier or at least one model.".to_string());
     }
-    let pins = validate_pins(cfg, models)?;
+    let shipped = crate::profiles::shipped_list(cfg, &key).unwrap_or_default();
+    let pins = keep_weights(validate_pins(cfg, models)?, &shipped);
     check_local_pins(cfg, tier == Some(TIERS[0]), &pins)?;
 
     let mut plans = Vec::new();

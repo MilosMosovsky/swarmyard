@@ -11,6 +11,8 @@
 
 ### Changed
 
+- **Design work moves on when Astra is under pressure.** Astra still goes first for `ui` and `animation`, but no longer until its quota is gone. When it is ahead of pace, Opus and Gemini Neon share the work by pace. All three share the judging of designs (`critique`). This is the default for new setups; your own lists stay.
+- **Models with the same `weight` share the work by pace,** and the app now says so.
 - **Grok alone gets work on its own,** also while its quota cannot be read, unless it is signed out or uses an API key. `allow_paid_usage` now counts for Grok too.
 - **Impossible work is refused at the start** of a swarm or `agent_run`, with the reason, instead of pausing for hours.
 - **A provider that does not start costs a step no try.** Another one takes the step.

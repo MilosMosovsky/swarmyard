@@ -1241,6 +1241,59 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
         );
     }
 
+    /// Astra leads design while it is on pace. Then Opus and Gemini share the work by
+    /// pace. All three judge.
+    #[test]
+    fn design_leaves_astra_when_it_is_ahead_of_pace_and_judging_is_shared() {
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let picks = |kind: &str, codex: f64, claude: f64, gemini: f64| {
+            let window = |quota: &str, used| vec![win(quota, "", used, 0.5)];
+            let input = Input {
+                config: &cfg,
+                now: now(),
+                readings: BTreeMap::from([
+                    ("codex".into(), ok_reading("codex", window("weekly", codex))),
+                    (
+                        "claude".into(),
+                        ok_reading("claude", window("weekly", claude)),
+                    ),
+                    (
+                        "antigravity".into(),
+                        ok_reading("antigravity", window("gemini", gemini)),
+                    ),
+                ]),
+                pending: vec![],
+                cursors: HashMap::new(),
+                prefer: vec![],
+                exclude: Default::default(),
+            };
+            let out = plan(&input, &steps(kind, "medium", 12)).unwrap();
+            let models = out.assignments.into_iter().map(|a| a.model);
+            models.collect::<std::collections::BTreeSet<_>>()
+        };
+        for kind in ["ui", "animation"] {
+            assert_eq!(
+                picks(kind, 10.0, 10.0, 10.0),
+                ["astra".into()].into(),
+                "{kind}"
+            );
+            let both = ["neon".into(), "opus".into()];
+            assert_eq!(picks(kind, 70.0, 10.0, 10.0), both.into(), "{kind}");
+            assert_eq!(
+                picks(kind, 70.0, 70.0, 10.0),
+                ["neon".into()].into(),
+                "{kind}"
+            );
+            assert_eq!(
+                picks(kind, 70.0, 10.0, 70.0),
+                ["opus".into()].into(),
+                "{kind}"
+            );
+        }
+        let all = ["astra".into(), "neon".into(), "opus".into()];
+        assert_eq!(picks("critique", 10.0, 10.0, 10.0), all.into());
+    }
+
     #[test]
     fn a_priority_counts_only_in_the_level_that_was_asked_for() {
         let mut cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
@@ -1258,7 +1311,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
         };
         assert_eq!(first("review"), ["opus"]);
         assert!(first("implementation").is_empty() && first("triage").is_empty());
-        assert_eq!(first("critique"), ["astra"]);
+        assert!(first("critique").is_empty());
     }
 
     #[test]

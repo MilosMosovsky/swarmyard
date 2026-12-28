@@ -1,8 +1,6 @@
 //! Built-in setup choices and the suggestion based on installed subscriptions.
 
-use crate::config::{
-    Config, DEFAULT_DIFFICULTY, Entry, IMAGE_KIND, ModelEntry, ModelUse, default_pin_weight,
-};
+use crate::config::{Config, DEFAULT_DIFFICULTY, Entry, IMAGE_KIND, ModelUse};
 use crate::provider::{Reading, plan_size};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -41,58 +39,59 @@ pub struct OwnModels {
     pub kind: String,
     /// For a job `cfg` does not know yet.
     pub description: String,
-    pub models: Vec<ModelEntry>,
+    pub models: Vec<Entry>,
 }
 
 /// The shipped jobs with models of their own that `cfg` has no models for yet.
 /// What the user chose stays. Without the first choice a job follows its level,
 /// save for images, which need one of their models.
 pub fn missing_own_models(cfg: &Config) -> Vec<OwnModels> {
+    (crate::model_updates::shipped().cells.keys())
+        .filter(|kind| cfg.cells.get(*kind).is_none_or(BTreeMap::is_empty))
+        .filter_map(|kind| {
+            Some(OwnModels {
+                kind: kind.clone(),
+                description: crate::model_updates::shipped()
+                    .descriptions
+                    .get(kind)
+                    .cloned()
+                    .unwrap_or_default(),
+                models: shipped_list(cfg, kind)?,
+            })
+        })
+        .collect()
+}
+
+/// The list a job has in the shipped config, with the names `cfg` has for the models.
+pub(crate) fn shipped_list(cfg: &Config, kind: &str) -> Option<Vec<Entry>> {
     let shipped = crate::model_updates::shipped();
     let theirs = |entry: &Entry| {
         let model = &shipped.models[&entry.model];
-        let same = cfg.models.iter().find(|(_, m)| {
+        let (name, _) = cfg.models.iter().find(|(_, m)| {
             m.provider == model.provider
                 && m.cli_model_id == model.cli_model_id
                 && m.model_use == ModelUse::Tasks
         })?;
-        Some(ModelEntry {
-            model: same.0.clone(),
-            effort: entry.effort.clone(),
-            prioritize: entry.prioritize,
+        Some(Entry {
+            model: name.clone(),
+            ..entry.clone()
         })
     };
-    (shipped.cells.iter())
-        .filter(|(kind, _)| cfg.cells.get(*kind).is_none_or(BTreeMap::is_empty))
-        .filter_map(|(kind, by)| {
-            let models: Vec<_> = by[DEFAULT_DIFFICULTY].iter().map(theirs).collect();
-            if kind != IMAGE_KIND {
-                models.first()?.as_ref()?;
-            }
-            let models: Vec<_> = models.into_iter().flatten().collect();
-            (!models.is_empty()).then(|| OwnModels {
-                kind: kind.clone(),
-                description: shipped.descriptions.get(kind).cloned().unwrap_or_default(),
-                models,
-            })
-        })
-        .collect()
+    let models: Vec<_> = (shipped.cells.get(kind)?[DEFAULT_DIFFICULTY].iter())
+        .map(theirs)
+        .collect();
+    if kind != IMAGE_KIND {
+        models.first()?.as_ref()?;
+    }
+    let models: Vec<_> = models.into_iter().flatten().collect();
+    (!models.is_empty()).then_some(models)
 }
 
 /// `cfg` with the models a profile adds, to show what it will do.
 pub fn with_own_models(cfg: &Config) -> Config {
     let mut cfg = cfg.clone();
     for own in missing_own_models(&cfg) {
-        let entries = (own.models.into_iter().enumerate())
-            .map(|(i, m)| Entry {
-                model: m.model,
-                weight: default_pin_weight(i),
-                effort: m.effort,
-                prioritize: m.prioritize,
-                level: String::new(),
-            })
-            .collect();
-        let by = BTreeMap::from([(DEFAULT_DIFFICULTY.to_string(), entries)]);
+        let by = BTreeMap::from([(DEFAULT_DIFFICULTY.to_string(), own.models)]);
         cfg.cells.insert(own.kind, by);
     }
     cfg

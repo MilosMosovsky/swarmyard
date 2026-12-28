@@ -145,6 +145,17 @@ pub struct ModelEntry {
     pub prioritize: bool,
 }
 
+impl ModelEntry {
+    /// Without the weight, which an edit gives by the order of the list.
+    pub(crate) fn of(e: &Entry) -> Self {
+        Self {
+            model: e.model.clone(),
+            effort: e.effort.clone(),
+            prioritize: e.prioritize,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelConfig {
     #[serde(default)]
@@ -3425,7 +3436,6 @@ cells:
         let pinned = ui(&cfg, "low", "codex");
         assert_eq!(pinned.entries.len(), 1);
         assert_eq!(pinned.entries[0].model, "astra");
-        assert!(pinned.entries[0].prioritize);
         let unpinned = cfg.provider_cell("docs", "medium", "codex").unwrap();
         assert_eq!(
             unpinned

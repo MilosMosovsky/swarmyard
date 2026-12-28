@@ -8,7 +8,7 @@ function editorConfig(config) {
   if (!config || config.error) return config;
   const items = rows => (rows || []).filter(Boolean);
   const entries = rows => items(rows).filter(e => e.model)
-    .map(e => ({ model: e.model, effort: e.effort || 'auto', ...(e.prioritize && { prioritize: true }) }));
+    .map(e => ({ model: e.model, effort: e.effort || 'auto', ...(e.prioritize && { prioritize: true }), ...(e.weight && { weight: e.weight }) }));
   return {
     ...config,
     providers: items(config.providers),
@@ -146,7 +146,8 @@ function changeList(config, slot, entries, focus, moved) {
     edit = { op: 'set_advisors', ...advisorLists(config), [slot]: entries };
     const other = otherList(slot);
     if (moved) edit[other] = [...edit[other], moved];
-  } else edit = { op: 'set_pins', kind: page.kind, difficulty: slot, models: entries };
+  } else edit = { op: 'set_pins', kind: page.kind, difficulty: slot,
+    models: entries.map(({ weight, ...entry }) => entry) };
   save([edit], { focus, done });
 }
 

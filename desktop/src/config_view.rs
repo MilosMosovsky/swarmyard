@@ -5,8 +5,8 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use swarmyard::config::{
-    AUTO_CHOOSER, ChooserConfig, Config, ConfigError, DEFAULT_CHOOSER_PROVIDER, KNOWN_EFFORTS,
-    ModelConfig, ModelEntry, ModelUse, TIERS, by_preference, default_model_name,
+    AUTO_CHOOSER, ChooserConfig, Config, ConfigError, DEFAULT_CHOOSER_PROVIDER, Entry,
+    KNOWN_EFFORTS, ModelConfig, ModelEntry, ModelUse, TIERS, by_preference, default_model_name,
     default_quotas_for_provider, is_agy_model_id, provider_rank, quota_choices_for_provider,
     split_agy_effort_suffix,
 };
@@ -131,7 +131,8 @@ pub struct KindView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PinnedView {
     pub difficulty: String,
-    pub models: Vec<ModelEntry>,
+    /// The highest weight first. Equal ones share the work by pace.
+    pub models: Vec<Entry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -405,14 +406,7 @@ fn from_config(path: String, cfg: &Config) -> ConfigView {
                 .flatten()
                 .map(|(difficulty, entries)| PinnedView {
                     difficulty: difficulty.clone(),
-                    models: by_preference(entries)
-                        .into_iter()
-                        .map(|e| ModelEntry {
-                            model: e.model.clone(),
-                            effort: e.effort.clone(),
-                            prioritize: e.prioritize,
-                        })
-                        .collect(),
+                    models: by_preference(entries).into_iter().cloned().collect(),
                 })
                 .collect();
             pinned.sort_by_key(|p| difficulty_rank(&p.difficulty));

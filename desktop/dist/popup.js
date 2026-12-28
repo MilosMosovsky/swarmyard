@@ -1061,7 +1061,12 @@ function order(config, picks, joiner = ', then ') {
   picks = [...picks].sort((a, b) => !!b.prioritize - !!a.prioritize);
   const names = picks.slice(0, 2).map(p => entryName(config, p));
   if (picks.length > 2) names.push(picks.length - 2 + ' more');
-  return names.join(joiner);
+  return names.reduce((text, name, i) => text + (sharesWork(picks[i - 1], picks[i]) ? ' or ' : joiner) + name);
+}
+
+// Two models of a list that pace decides between. A new draft has no weights yet.
+function sharesWork(a, b) {
+  return !!a.weight && a.weight === b.weight && !a.prioritize === !b.prioritize;
 }
 
 // What the prioritized models of a list do, or ''.
@@ -1120,6 +1125,17 @@ function listRule(config, picks, task, rating) {
   if (active.length === 1) return 'Only ' + entryName(config, active[0]) + ' does this, even when it’s used too fast.';
   const first = prioritized(config, active);
   if (first) return first + ' Then the others are tried in order.';
+  const groups = [];
+  active.forEach((p, i) => {
+    if (i && sharesWork(active[i - 1], p)) groups.at(-1).push(p);
+    else groups.push([p]);
+  });
+  const names = picks => list(picks.map(p => findModel(config, p.model).name || p.model));
+  if (groups.length === 1) return names(active) + ' share the work by pace.';
+  if (groups.length === 2 && groups[1].length > 1) {
+    return names(groups[0]) + (groups[0].length > 1 ? ' go' : ' goes') + ' first. When used too fast, '
+      + names(groups[1]) + ' take over and share the work by pace.';
+  }
   return 'Models are tried in order. If all are used too fast, the one closest to on track does it.';
 }
 
