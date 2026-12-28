@@ -435,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_gets_no_step_that_edits() {
+    fn antigravity_can_edit_but_a_tool_without_a_runner_cannot() {
         let config = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
         let input = pace::Input {
             config: &config,
@@ -454,16 +454,21 @@ mod tests {
             spent: &BTreeMap::new(),
             others: &BTreeMap::new(),
         };
-        let is_out = |provider: &str, edits: bool| {
-            let step = serde_json::json!({
-                "id": "a", "kind": "implementation", "difficulty": "low", "prompt": "p", "edits": edits,
-            });
-            let step = serde_json::from_value(step).unwrap();
-            matches!(budget.standing(&step, provider), Standing::Out(_))
+        let step = PlanStepSpec {
+            kind: "implementation".into(),
+            difficulty: "low".into(),
+            edits: true,
+            ..Default::default()
         };
-        assert!(is_out("antigravity", true));
-        assert!(!is_out("antigravity", false));
-        assert!(!is_out("claude", true));
+        assert!(step.edit_problem("opencode").is_some());
+        for provider in ["antigravity", "claude"] {
+            assert!(step.edit_problem(provider).is_none());
+            // Only a reading is missing.
+            assert!(matches!(
+                budget.standing(&step, provider),
+                Standing::Later(..)
+            ));
+        }
     }
 
     #[test]
@@ -523,6 +528,21 @@ mod tests {
             });
         };
         let by_name = "Grok requires a request by name";
+
+        // A pin can leave out a main provider that is still switched on.
+        let mut pinned = config.clone();
+        let ui = pinned
+            .cells
+            .get_mut("ui")
+            .unwrap()
+            .get_mut("default")
+            .unwrap();
+        ui.retain(|e| e.model == "grok-4-7");
+        with(&pinned, 10.0, 0.0, &|budget| {
+            let mut task = step(None);
+            task.kind = "ui".into();
+            assert!(matches!(budget.options(&task), Options::Never(why) if why.contains(by_name)));
+        });
 
         with(&config, 10.0, 0.0, &|budget| {
             let Options::Start(free) = budget.options(&step(None)) else {

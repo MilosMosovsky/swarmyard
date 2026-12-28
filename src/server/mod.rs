@@ -3530,6 +3530,8 @@ mod tests {
     async fn no_advisor_is_synchronous() {
         for reason in ["disabled", "unavailable"] {
             let mut cfg = shipped_config();
+            // Another company or nobody.
+            cfg.advisor_who_explicit = true;
             let db = TestDb::open_memory();
             if reason == "disabled" {
                 for p in ["claude", "antigravity"] {
@@ -3881,6 +3883,8 @@ mod tests {
     #[tokio::test]
     async fn no_advisor_when_only_codex_lacks_allowlist() {
         let mut cfg = shipped_config();
+        // Another company or nobody.
+        cfg.advisor_who_explicit = true;
         cfg.providers.get_mut("antigravity").unwrap().enabled = Some(false);
         let env = Arc::new(TestServerEnv {
             db: TestDb::open_memory(),

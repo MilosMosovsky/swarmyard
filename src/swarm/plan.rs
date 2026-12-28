@@ -1,6 +1,6 @@
 //! What a lead may ask for: the plan of a swarm, and the checks before anything is spent.
 
-use crate::config::{Cell, CellSource, Config, ConfigError, ModelChoice};
+use crate::config::{Cell, Config, ConfigError, ModelChoice};
 use crate::pace::Step;
 use crate::provider::product_name;
 use crate::runner::worker::check_command;
@@ -113,11 +113,18 @@ impl PlanStepSpec {
         if !model.is_empty() || !self.effort.is_empty() {
             // cell_for also refuses effort without a named model.
             let cell = cfg.cell_for(kind, difficulty, model, &self.effort)?;
+            if let Some(entry) = cell.entries.first()
+                && let Some(why) = self.edit_problem(&cfg.models[&entry.model].provider)
+            {
+                return Err(ConfigError::Message(why));
+            }
             return cfg.for_access(cell, Some(self.edits));
         }
         let cell = match &self.choice {
             Some(ModelChoice::Cheapest) => cfg.light_cell_for_edits(kind, difficulty, self.edits),
-            Some(ModelChoice::Provider(provider)) => cfg.provider_cell(kind, difficulty, provider),
+            Some(ModelChoice::Provider(provider)) => {
+                crate::eligibility::provider_cell(cfg, kind, difficulty, provider, self.edits)
+            }
             _ => cfg.cell_for_edits(kind, difficulty, self.edits),
         }?;
         cfg.for_access(cfg.spare_local(kind, cell), Some(self.edits))
@@ -220,14 +227,7 @@ impl Plan {
         }
         request.name = crate::live::checked_name("name", &request.name)?;
         for s in &request.steps {
-            let cell = s.cell(cfg).map_err(|e| format!("step {:?}: {e}", s.id))?;
-            // Automatic choices already account for edits. A named choice has one provider.
-            if cell.source == CellSource::Named
-                && let Some(entry) = cell.entries.first()
-                && let Some(why) = s.edit_problem(&cfg.models[&entry.model].provider)
-            {
-                return Err(format!("step {:?}: {why}", s.id));
-            }
+            s.cell(cfg).map_err(|e| format!("step {:?}: {e}", s.id))?;
         }
         let plan = Self::of(request)?;
         let workers = plan.fixed_workers();

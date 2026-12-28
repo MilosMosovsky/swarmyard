@@ -376,10 +376,9 @@ fn pace_color(
         cool.mix(PaceColor::TEAL, (off + 25.0) / 15.0)
     } else if on_pace(a) {
         PaceColor::TEAL
-    } else if off < 6.0 {
-        PaceColor::TEAL.mix(PaceColor::YELLOW, (off - ON_TRACK) / (6.0 - ON_TRACK))
     } else {
-        PaceColor::YELLOW.mix(PaceColor::ORANGE, ((off - 6.0) / 18.0).min(1.0))
+        // No blend from teal: a warning must not start out green.
+        PaceColor::YELLOW.mix(PaceColor::ORANGE, ((off - ON_TRACK) / 22.0).min(1.0))
     })
 }
 
@@ -1050,6 +1049,10 @@ mod tests {
         );
         let mark = view(&Ok(res), &f, &TimeZone::UTC, AppTheme::Plum).marks[0];
         assert_eq!(mark.tone, Tone::Calm);
+        // Just past that it is yellow at once, not a shade of green.
+        let ahead = verdicts(&status(vec![weekly(50.0, 2.1)]), &[], AppTheme::Plum);
+        let [r, g, _] = ahead[0].color.unwrap().dark;
+        assert!(r >= g, "{:?}", ahead[0].color);
         // A real burst still warns, and so does a full day at that speed.
         let (p, f) = first_day("codex", 9.0, 6.6);
         assert_eq!(heat_of(&p, &f), Heat::Warm);

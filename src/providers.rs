@@ -87,8 +87,7 @@ pub(crate) const ANTIGRAVITY: Provider = Provider {
     efforts: AGY_DEFAULT_EFFORTS,
     wrapper: "agy-wrapper",
     supported: true,
-    // Its server and hooks live in files that an edit would take along.
-    can_edit: false,
+    can_edit: true,
 };
 
 pub(crate) const GROK: Provider = Provider {
@@ -231,6 +230,11 @@ descriptions: {triage: "Summarize edits"}
         (cfg, server)
     }
 
+    /// Local models have tests of their own: they take light work only.
+    pub(crate) fn remote_providers() -> impl Iterator<Item = &'static str> {
+        (super::PROVIDER_ORDER.iter().copied()).filter(|p| !super::is_local(p))
+    }
+
     pub(crate) fn added(yaml: &str, provider: &str) -> Config {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config.yaml");
@@ -319,7 +323,7 @@ mod tests {
                 "gemini",
                 &all[..4],
                 "agy-wrapper",
-                false,
+                true,
             ),
         ]
         .into_iter()

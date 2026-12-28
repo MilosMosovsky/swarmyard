@@ -2,9 +2,13 @@
 
 use crate::BoxFuture;
 use crate::advisor::{AdvisorResult, evidence, jobs};
-use crate::config::{AdvisorWho, Cell, Config, ConfigError, DIFFICULTIES, Entry, ModelConfig};
+use crate::config::{
+    AdvisorWho, Cell, Config, ConfigError, DIFFICULTIES, Entry, ModelConfig, ModelUse,
+    ULTRAHARD_TIER,
+};
 use crate::hub::{ADVISOR_ROLE, Agent, COORDINATOR, Hub, HubError, check_advisor_limit};
 use crate::pace::{Assignment, Step};
+use crate::providers::{self, CHOOSER_PROVIDERS};
 use crate::store::{StoreError, Tx};
 use jiff::Timestamp;
 use schemars::JsonSchema;
@@ -41,7 +45,7 @@ pub struct Request {
     pub token: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(
-        description = "your own full model ID, which starts with claude-, gpt- or gemini-; not needed with a worker token"
+        description = "your own full model ID, starting with claude-, gpt-, gemini- or grok-. Omit it with a worker token"
     )]
     pub caller_model: String,
     pub question: String,
@@ -67,6 +71,42 @@ pub struct Prepared {
     pub evidence: String,
 }
 
+/// Keep the alternate route separate from the evidence and job payload.
+#[derive(Debug, Clone)]
+pub struct AdvisorPlan {
+    job: Prepared,
+    fallback_cell: Option<Cell>,
+    same_company: bool,
+}
+
+impl std::ops::Deref for AdvisorPlan {
+    type Target = Prepared;
+
+    fn deref(&self) -> &Prepared {
+        &self.job
+    }
+}
+
+impl AdvisorPlan {
+    pub(crate) fn use_fallback(&mut self) -> bool {
+        let Some(cell) = self.fallback_cell.take() else {
+            return false;
+        };
+        self.job.cell = cell;
+        self.same_company = true;
+        true
+    }
+
+    pub fn enqueue(
+        &self,
+        tx: &Tx<'_>,
+        now: Timestamp,
+        assignment: &Assignment,
+    ) -> Result<AdvisorResult, AdvisorError> {
+        self.job.enqueue_for(tx, now, assignment, self.same_company)
+    }
+}
+
 impl Prepared {
     /// Records the job in the same transaction as the selected model's pending use and cursor.
     pub fn enqueue(
@@ -75,11 +115,30 @@ impl Prepared {
         now: Timestamp,
         assignment: &Assignment,
     ) -> Result<AdvisorResult, AdvisorError> {
+        self.enqueue_for(tx, now, assignment, false)
+    }
+
+    fn enqueue_for(
+        &self,
+        tx: &Tx<'_>,
+        now: Timestamp,
+        assignment: &Assignment,
+        same_company: bool,
+    ) -> Result<AdvisorResult, AdvisorError> {
         if assignment.unavailable {
             return Err(AdvisorError::NoAdvisor);
         }
         check_advisor_limit(tx, self.agent.as_ref(), now)?;
-        jobs::insert_job(tx, now, self, assignment)
+        if !same_company {
+            return jobs::insert_job(tx, now, self, assignment);
+        }
+        let company = providers::get(&assignment.provider)
+            .ok_or(AdvisorError::NoAdvisor)?
+            .company;
+        let note = format!(
+            "Same-company second opinion ({company}): no other company's advisor was available."
+        );
+        jobs::insert_job_with_note(tx, now, self, assignment, &note)
     }
 }
 
@@ -114,7 +173,7 @@ pub async fn prepare(
     cfg: &Config,
     req: Request,
     codex_available: Option<&CodexAdvisorCheck>,
-) -> Result<Prepared, AdvisorError> {
+) -> Result<AdvisorPlan, AdvisorError> {
     let env_advisor = std::env::var(crate::ADVISOR_ENV).ok();
     let env_token = std::env::var(crate::TOKEN_ENV).ok();
     prepare_with(
@@ -142,7 +201,7 @@ pub(crate) async fn prepare_with(
     env_token: Option<&str>,
     default_workspace: &str,
     default_identity: &str,
-) -> Result<Prepared, AdvisorError> {
+) -> Result<AdvisorPlan, AdvisorError> {
     if env_advisor == Some("1") {
         return Err(AdvisorError::RecursionRejected);
     }
@@ -181,7 +240,7 @@ pub(crate) async fn prepare_with(
         ));
     }
 
-    let mut cell = candidate_cell_with(cfg, &model, &origin, &req.difficulty, ops)?;
+    let (mut cell, mut fallback_cell) = candidates(cfg, &model, &origin, &req.difficulty, ops)?;
     hub.can_advise(agent.as_ref())?;
     let evidence = evidence::snapshot(&root, &identity, &cwd, &req.paths)?;
 
@@ -191,16 +250,20 @@ pub(crate) async fn prepare_with(
             .is_some_and(|m| m.wrapper == "codex-wrapper")
     };
     if let Some(check) = codex_available
-        && cell.entries.iter().any(is_codex)
+        && std::iter::once(&cell)
+            .chain(&fallback_cell)
+            .flat_map(|c| &c.entries)
+            .any(is_codex)
         && !check().await
     {
         cell.entries.retain(|e| !is_codex(e));
-        if cell.entries.is_empty() {
-            return Err(AdvisorError::NoAdvisor);
+        if let Some(fallback) = &mut fallback_cell {
+            fallback.entries.retain(|e| !is_codex(e));
         }
+        fallback_cell = fallback_cell.filter(|c| !c.entries.is_empty());
     }
 
-    Ok(Prepared {
+    let job = Prepared {
         cell,
         step: Step {
             kind: "advise".to_string(),
@@ -211,16 +274,25 @@ pub(crate) async fn prepare_with(
         question: req.question,
         rationale: req.rationale,
         evidence,
-    })
+    };
+    let mut plan = AdvisorPlan {
+        job,
+        fallback_cell,
+        same_company: false,
+    };
+    if plan.cell.entries.is_empty() && !plan.use_fallback() {
+        return Err(AdvisorError::NoAdvisor);
+    }
+    Ok(plan)
 }
 
-pub(crate) fn candidate_cell_with(
+fn candidates(
     cfg: &Config,
     model: &str,
     origin: &str,
     difficulty: &str,
     ops: &dyn AdvisorConfigOps,
-) -> Result<Cell, AdvisorError> {
+) -> Result<(Cell, Option<Cell>), AdvisorError> {
     if !DIFFICULTIES.contains(&difficulty) {
         return Err(AdvisorError::InvalidRequest(format!(
             "unknown difficulty {difficulty:?}"
@@ -235,7 +307,7 @@ pub(crate) fn candidate_cell_with(
         .or_else(|| crate::config::provider_of_model_id(model))
     else {
         return Err(AdvisorError::InvalidRequest(format!(
-            "unknown caller model {model:?}: pass your own full model ID, which starts with claude-, gpt- or gemini-"
+            "unknown caller model {model:?}. Pass your own full model ID starting with claude-, gpt-, gemini- or grok-"
         )));
     };
     let caller_id = listed.map_or(model, |(id, _)| id.as_str());
@@ -261,15 +333,13 @@ pub(crate) fn candidate_cell_with(
                 m.provider == caller.provider && m.cli_model_id == caller.cli_model_id
             })
     };
-    let company_allows = |m: &ModelConfig| -> bool {
-        match cfg.advisor.who {
-            AdvisorWho::AnyOtherModel => true,
-            AdvisorWho::OtherCompany => {
-                let m_origin = ops.model_origin(m).unwrap_or("");
-                !m_origin.is_empty() && m_origin != resolved_origin
-            }
-        }
+    let eligible = |id: &str, m: &ModelConfig| {
+        CHOOSER_PROVIDERS.contains(&m.provider.as_str())
+            && ops.provider_enabled(cfg, &m.provider)
+            && !same_as_caller(id, m)
     };
+    let same_company = |m: &ModelConfig| ops.model_origin(m) == Some(resolved_origin.as_str());
+    let allow_fallback = cfg.advisor.who == AdvisorWho::OtherCompany && !cfg.advisor_who_explicit;
 
     let key = match cfg.advisor.who {
         AdvisorWho::OtherCompany => format!("advise/{resolved_origin}/{difficulty}"),
@@ -281,20 +351,32 @@ pub(crate) fn candidate_cell_with(
         key,
         entries: Vec::new(),
     };
+    let mut fallback = Vec::new();
     for e in ops.advisor_entries(cfg, difficulty) {
-        if let Some(m) = cfg.models.get(&e.model)
-            && !same_as_caller(&e.model, m)
-            && company_allows(m)
-            && ops.provider_enabled(cfg, &m.provider)
+        let Some(m) = cfg.models.get(&e.model).filter(|m| eligible(&e.model, m)) else {
+            continue;
+        };
+        if cfg.advisor.who == AdvisorWho::AnyOtherModel
+            || ops
+                .model_origin(m)
+                .is_some_and(|origin| origin != resolved_origin)
         {
             cell.entries.push(e);
+        } else if allow_fallback && same_company(m) {
+            fallback.push(e);
         }
     }
-    if cell.entries.is_empty() {
+    if allow_fallback && fallback.is_empty() && cfg.advisor.automatic {
+        fallback = lower_level_advisors(cfg, difficulty, ops, |id, m| {
+            eligible(id, m) && same_company(m)
+        });
+    }
+    if cell.entries.is_empty() && fallback.is_empty() {
         let another_enabled_model_exists = cfg.models.iter().any(|(id, m)| {
-            !same_as_caller(id, m)
-                && ops.provider_enabled(cfg, &m.provider)
-                && (!cfg.advisor.automatic || company_allows(m))
+            eligible(id, m)
+                && (cfg.advisor.who == AdvisorWho::AnyOtherModel
+                    || allow_fallback
+                    || !same_company(m))
         });
         return Err(
             if cfg.has_advisor_exclusions() && another_enabled_model_exists {
@@ -304,7 +386,58 @@ pub(crate) fn candidate_cell_with(
             },
         );
     }
-    Ok(cell)
+    let fallback_cell = (!fallback.is_empty()).then(|| Cell {
+        key: format!("advise/same-company/{caller_id}/{difficulty}"),
+        source: Default::default(),
+        stand_in: false,
+        entries: fallback,
+    });
+    Ok((cell, fallback_cell))
+}
+
+fn lower_level_advisors(
+    cfg: &Config,
+    difficulty: &str,
+    ops: &dyn AdvisorConfigOps,
+    eligible: impl Fn(&str, &ModelConfig) -> bool,
+) -> Vec<Entry> {
+    // Use the automatic advisor rules, including legacy exclusions, on one level at a time.
+    let mut lower = cfg.clone();
+    for level in ["standard", "light"] {
+        let Some(entries) = lower.levels.remove(level) else {
+            continue;
+        };
+        lower.levels.insert(ULTRAHARD_TIER.into(), entries);
+        let mut advisors = ops.advisor_entries(&lower, difficulty);
+        advisors.retain(|e| {
+            cfg.models
+                .get(&e.model)
+                .is_some_and(|m| m.model_use == ModelUse::Tasks && eligible(&e.model, m))
+        });
+        if !advisors.is_empty() {
+            for e in &mut advisors {
+                e.level = level.into();
+            }
+            return advisors;
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+pub(crate) fn candidate_cell_with(
+    cfg: &Config,
+    model: &str,
+    origin: &str,
+    difficulty: &str,
+    ops: &dyn AdvisorConfigOps,
+) -> Result<Cell, AdvisorError> {
+    let (primary, fallback) = candidates(cfg, model, origin, difficulty, ops)?;
+    if primary.entries.is_empty() {
+        fallback.ok_or(AdvisorError::NoAdvisor)
+    } else {
+        Ok(primary)
+    }
 }
 
 #[cfg(test)]
@@ -343,7 +476,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{FakeConfigOps, fake_is_agy_model_id};
     use super::*;
-    use crate::config::{ModelEntry, ModelUse};
+    use crate::config::ModelEntry;
 
     const LEGACY_YAML: &str = r#"
 providers:
@@ -413,6 +546,8 @@ kinds:
         for provider in ["codex", "antigravity"] {
             cfg.providers.get_mut(provider).unwrap().enabled = Some(false);
         }
+        assert_eq!(cell_of(&cfg, "opus", "medium").unwrap(), ["sonnet"]);
+        cfg.advisor_who_explicit = true;
         assert!(matches!(
             candidate_cell_with(&cfg, "opus", "", "medium", &FakeConfigOps),
             Err(AdvisorError::NoAdvisor)
@@ -422,6 +557,96 @@ kinds:
     fn cell_of(cfg: &Config, caller: &str, difficulty: &str) -> Result<Vec<String>, AdvisorError> {
         candidate_cell_with(cfg, caller, "", difficulty, &RealConfigOps)
             .map(|c| c.entries.into_iter().map(|e| e.model).collect())
+    }
+
+    fn only(provider: &str, advisor: &str) -> Config {
+        let yaml = format!("{}\n{advisor}\n", crate::config::DEFAULT_YAML);
+        let mut cfg = Config::from_yaml(&yaml, "test").unwrap();
+        for (name, p) in &mut cfg.providers {
+            p.enabled = Some(name == provider);
+        }
+        cfg
+    }
+
+    #[test]
+    fn automatic_fallback_uses_another_model_at_its_resolved_effort() {
+        for (provider, caller, expected) in [
+            ("claude", "claude-opus-5-6", "sonnet"),
+            ("codex", "gpt-6.3-astra", "sol"),
+            ("antigravity", "gemini-4-neon-xhigh", "helium"),
+        ] {
+            let cfg = only(provider, "");
+            let strict = only(provider, "advisor: {who: other_company}");
+            for &difficulty in DIFFICULTIES {
+                let cell =
+                    candidate_cell_with(&cfg, caller, "", difficulty, &RealConfigOps).unwrap();
+                let (want, effort) = match (provider, difficulty) {
+                    ("claude", "ultrahard") => ("fable", "xhigh"),
+                    ("antigravity", _) => ("helium", "xhigh"),
+                    _ => (expected, crate::config::difficulty_effort(difficulty)),
+                };
+                assert_eq!(cell.entries.len(), 1);
+                let e = &cell.entries[0];
+                assert_eq!(e.model, want, "{caller} {difficulty}");
+                assert_eq!(e.effort, effort);
+                assert!(matches!(
+                    cell_of(&strict, caller, difficulty),
+                    Err(AdvisorError::NoAdvisor)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_fallback_respects_exclusions_then_tries_light() {
+        let cfg = only("claude", "advisor: {premium: false}");
+        assert_eq!(cell_of(&cfg, "opus", "ultrahard").unwrap(), ["sonnet"]);
+        let cfg = only("claude", "advisor: {models: {sonnet: false}}");
+        assert_eq!(cell_of(&cfg, "opus", "medium").unwrap(), ["haiku"]);
+        let mut cfg = only("codex", "");
+        cfg.levels.remove("standard");
+        assert_eq!(cell_of(&cfg, "astra", "low").unwrap(), ["luna"]);
+    }
+
+    #[test]
+    fn neither_an_alias_of_the_caller_nor_grok_can_advise() {
+        let mut cfg = only("antigravity", "");
+        cfg.models
+            .insert("helium".into(), cfg.models["neon"].clone());
+        assert!(matches!(
+            cell_of(&cfg, "neon", "medium"),
+            Err(AdvisorError::NoAdvisor)
+        ));
+        cfg.models.remove("helium");
+        assert!(matches!(
+            cell_of(&cfg, "neon", "medium"),
+            Err(AdvisorError::NoAdvisor)
+        ));
+
+        let mut cfg = crate::providers::test_support::added(crate::config::DEFAULT_YAML, "grok");
+        for (name, p) in &mut cfg.providers {
+            p.enabled = Some(name == "grok");
+        }
+        for caller in ["grok-4.7", "opus"] {
+            assert!(matches!(
+                cell_of(&cfg, caller, "medium"),
+                Err(AdvisorError::NoAdvisor)
+            ));
+        }
+    }
+
+    #[test]
+    fn custom_lists_never_borrow_from_task_levels() {
+        let cfg = only(
+            "claude",
+            "advisor: {normal: [{model: haiku}], last_resort: [{model: fable}]}",
+        );
+        assert_eq!(cell_of(&cfg, "opus", "medium").unwrap(), ["haiku"]);
+        assert!(matches!(
+            cell_of(&cfg, "haiku", "medium"),
+            Err(AdvisorError::Switched(_))
+        ));
+        assert_eq!(cell_of(&cfg, "haiku", "ultrahard").unwrap(), ["fable"]);
     }
 
     #[test]
@@ -475,8 +700,9 @@ kinds:
         assert!(matches!(none, AdvisorError::Switched(_)), "{none}");
         assert!(none.to_string().contains("No advisor is left"), "{none}");
 
-        // Nobody left only because other providers are disabled stays `no_advisor`.
+        // A strict company rule still needs a second provider.
         let mut plain = legacy_config();
+        plain.advisor_who_explicit = true;
         for provider in ["codex", "antigravity"] {
             plain.providers.get_mut(provider).unwrap().enabled = Some(false);
         }

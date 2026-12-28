@@ -325,7 +325,7 @@ fn a_provider_choice_survives_the_agents_only_retry_and_has_its_own_cursor() {
 }
 
 #[test]
-fn an_editing_agent_uses_a_branch_and_refuses_antigravity_only_choices() {
+fn an_editing_agent_uses_a_branch_and_leaves_uncommitted_changes_alone() {
     let env = TestEnv::new(|_, spec| {
         assert_eq!(spec.access, Access::Edit);
         assert_eq!(
@@ -340,11 +340,6 @@ fn an_editing_agent_uses_a_branch_and_refuses_antigravity_only_choices() {
         edits: true,
         ..env.agent(choice)
     };
-    for choice in ["gemini", "neon"] {
-        let err = start_agent(&deps, edit(choice), Starter::default()).unwrap_err();
-        assert!(err.to_string().contains("Antigravity"), "{err}");
-    }
-    assert!(env.launched.lock().unwrap().is_empty());
     let begin = || {
         start_agent(&deps, edit("best"), Starter::default())
             .unwrap()
@@ -377,6 +372,25 @@ fn an_editing_agent_uses_a_branch_and_refuses_antigravity_only_choices() {
         std::fs::read_to_string(env.repo.join("README.md")).unwrap(),
         "mine"
     );
+}
+
+#[test]
+fn an_editing_agent_can_name_gemini_or_neon() {
+    let env = TestEnv::new(|_, _| panic!("use the fake agy program"));
+    env.read(single_provider::usage("antigravity"));
+    let mut guard = crate::runner::test_support::ProcessGuard::acquire();
+    guard.set_env("HOME", &env.state_dir);
+    let deps = single_provider::with_agy(&env);
+    for choice in ["gemini", "neon"] {
+        let request = AgentRequest {
+            edits: true,
+            ..env.agent(choice)
+        };
+        let result = single_provider::run_agent(&env, &deps, request, "antigravity");
+        if choice == "neon" {
+            assert_eq!(result.model, "neon");
+        }
+    }
 }
 
 struct CountingReader(Reading, Arc<AtomicUsize>);

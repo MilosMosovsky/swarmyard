@@ -8,11 +8,11 @@ use crate::runner::lockdown::{
     AGY_AGENT_TOOLS, agy_other_servers, agy_settings, exec_env_removals, home_dir,
 };
 use crate::runner::user_mcp::AgyRules;
-use crate::runner::{CommandSpec, Runner, RunnerError, hook_command};
+use crate::runner::{CommandSpec, Runner, RunnerError, TempDir, hook_command};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, DirBuilder, MetadataExt, OpenOptions};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Cursor, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -145,7 +145,7 @@ impl Runner {
             } else {
                 agy_other_servers(&home, &dir)?
             };
-            let setup = configure_agy(&self.binary, &dir, AGY_AGENT_TOOLS)
+            let setup = configure_agy(&self.binary, &dir, AGY_AGENT_TOOLS, Some(&dir))
                 .map_err(|e| RunnerError::Invalid(format!("configure agy worktree: {e}")))?;
             let base = tree.text(&["rev-parse", "HEAD"])?;
 
@@ -248,8 +248,88 @@ pub(crate) struct AgySetup {
     /// The project's own hooks, before ours were added.
     original_hooks: Option<Vec<u8>>,
     written: BTreeMap<String, Vec<u8>>,
+    edits: Option<Checkout>,
     /// Only those that were not there before, the innermost first.
     created_dirs: Vec<String>,
+}
+
+/// A copy of our files can turn up anywhere, even above a subfolder worker.
+/// Remember what was there so removing a copy never stages a deletion.
+#[derive(Debug)]
+struct Checkout {
+    top: PathBuf,
+    root: Dir,
+    before: HashMap<PathBuf, Option<String>>,
+}
+
+impl Checkout {
+    fn new(top: &Path, written: &BTreeMap<String, Vec<u8>>) -> Result<Self, RunnerError> {
+        let root = Dir::open_ambient_dir(top, ambient_authority())?;
+        let mut before = HashMap::new();
+        visit(&root, written, |path, source| {
+            before.insert(path, source.map(str::to_owned));
+            Ok(())
+        })?;
+        Ok(Self {
+            top: top.into(),
+            root,
+            before,
+        })
+    }
+
+    fn remove_copies(&self, written: &BTreeMap<String, Vec<u8>>) -> Result<(), RunnerError> {
+        check_dir(&self.top, &self.root)?;
+        visit(&self.root, written, |path, source| {
+            let Some(name) = source else { return Ok(()) };
+            match self.before.get(&path) {
+                None => self.root.remove_file(path)?,
+                // This project may itself ship the same skill.
+                Some(old) if old.as_deref() == Some(name) => {}
+                Some(_) => {
+                    return Err(RunnerError::Invalid(format!(
+                        "the worker replaced {} with a copy of {name}",
+                        path.display()
+                    )));
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Never follow links or open special files. Only read files of a matching size.
+fn visit(
+    root: &Dir,
+    written: &BTreeMap<String, Vec<u8>>,
+    mut found: impl FnMut(PathBuf, Option<&str>) -> Result<(), RunnerError>,
+) -> Result<(), RunnerError> {
+    let mut folders = vec![PathBuf::from(".")];
+    while let Some(folder) = folders.pop() {
+        for entry in root.read_dir(&folder)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case(std::ffi::OsStr::new(".git")) {
+                continue;
+            }
+            let path = folder.join(name);
+            let meta = entry.metadata()?;
+            if meta.is_dir() {
+                folders.push(path.clone());
+            }
+            let source = if meta.is_file() && written.values().any(|b| b.len() as u64 == meta.len())
+            {
+                let bytes = root.read(&path)?;
+                written
+                    .iter()
+                    .find(|(_, b)| **b == bytes)
+                    .map(|(name, _)| name.as_str())
+            } else {
+                None
+            };
+            found(path, source)?;
+        }
+    }
+    Ok(())
 }
 
 /// Writes the mailbox's server, hook and skill, and the hook that keeps agy from
@@ -259,6 +339,7 @@ pub(crate) fn configure_agy(
     binary: &Path,
     dir: &Path,
     refused: &str,
+    edit_top: Option<&Path>,
 ) -> Result<AgySetup, RunnerError> {
     let root = Dir::open_ambient_dir(dir, ambient_authority())?;
     let mut created_dirs = Vec::new();
@@ -323,6 +404,9 @@ pub(crate) fn configure_agy(
         written.insert(name, data);
     }
     written.insert(skill_path(), skill_content().as_bytes().to_vec());
+    let edits = edit_top
+        .map(|top| Checkout::new(top, &written))
+        .transpose()?;
 
     let mut private = DirBuilder::new();
     #[cfg(unix)]
@@ -342,6 +426,7 @@ pub(crate) fn configure_agy(
         root,
         original_hooks,
         written,
+        edits,
         created_dirs,
     })
 }
@@ -350,7 +435,7 @@ impl AgySetup {
     /// Takes out what Swarmyard wrote and nothing else. The worker must have
     /// ended. After an error, some of it may still be there.
     pub(crate) fn restore(self) -> Result<(), RunnerError> {
-        self.check_dir()?;
+        check_dir(&self.dir, &self.root)?;
         for folder in agy_dirs() {
             is_there(&self.root, &folder, Kind::Folder)?;
         }
@@ -371,6 +456,17 @@ impl AgySetup {
         }
         for folder in &self.created_dirs {
             match self.root.remove_dir(folder) {
+                Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty && folder == AGY_PLUGIN => {
+                    let Some(edits) = &self.edits else { continue };
+                    // This plugin did not exist before. Even a cache in it would
+                    // prevent the next Antigravity worker from starting.
+                    let parent = edits.top.parent().ok_or_else(|| {
+                        RunnerError::Invalid("the checkout has no parent folder".into())
+                    })?;
+                    let scratch = TempDir::new_in(parent, "agy-")?;
+                    let scratch_dir = Dir::open_ambient_dir(scratch.path(), ambient_authority())?;
+                    self.root.rename(folder, &scratch_dir, "plugin")?;
+                }
                 Err(e)
                     if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) =>
                 {
@@ -379,22 +475,8 @@ impl AgySetup {
                 _ => {}
             }
         }
-        Ok(())
-    }
-
-    /// A folder that was moved or deleted is still `root`. Another one in its
-    /// place may hold a copy of our files, which we would not find.
-    fn check_dir(&self) -> Result<(), RunnerError> {
-        let now = match Dir::open_ambient_dir(&self.dir, ambient_authority()) {
-            Ok(now) => now.dir_metadata()?,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        let before = self.root.dir_metadata()?;
-        if (now.dev(), now.ino()) != (before.dev(), before.ino()) {
-            return Err(RunnerError::Invalid(
-                "the worker put another folder in place of its own".into(),
-            ));
+        if let Some(edits) = self.edits {
+            edits.remove_copies(&self.written)?;
         }
         Ok(())
     }
@@ -420,6 +502,23 @@ impl AgySetup {
         }
         Ok(())
     }
+}
+
+/// A folder that was moved or deleted is still `root`. Another one in its
+/// place may hold a copy of our files, which we would not find.
+fn check_dir(dir: &Path, root: &Dir) -> Result<(), RunnerError> {
+    let now = match Dir::open_ambient_dir(dir, ambient_authority()) {
+        Ok(now) => now.dir_metadata()?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let before = root.dir_metadata()?;
+    if (now.dev(), now.ino()) != (before.dev(), before.ino()) {
+        return Err(RunnerError::Invalid(
+            "the worker put another folder in place of its own".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn skill_path() -> String {
@@ -549,7 +648,7 @@ mod tests {
     }
 
     fn configure(dir: &Path) -> Result<AgySetup, RunnerError> {
-        configure_agy(Path::new("/opt/bin/swarmyard"), dir, AGY_AGENT_TOOLS)
+        configure_agy(Path::new("/opt/bin/swarmyard"), dir, AGY_AGENT_TOOLS, None)
     }
 
     /// Every file, folder and link in `dir`, with what is in it.

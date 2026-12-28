@@ -17,6 +17,7 @@ mod agents;
 mod edits;
 mod proofs;
 mod shared;
+mod single_provider;
 
 fn t0() -> Timestamp {
     "2026-12-10T12:00:00Z".parse().unwrap()

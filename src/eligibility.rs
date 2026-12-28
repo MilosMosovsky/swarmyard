@@ -194,7 +194,7 @@ fn nothing_runs(cfg: &Config, kind: &str, difficulty: &str, edits: bool) -> Conf
 mod tests {
     use super::*;
     use crate::config::{DEFAULT_YAML, DIFFICULTIES};
-    use crate::providers::{PROVIDER_ORDER, test_support::added};
+    use crate::providers::test_support::{added, remote_providers};
 
     /// Saved before the design lists named every provider.
     const SAVED: &str = include_str!("../tests/fixtures/configs/v0.4.3.yaml");
@@ -213,11 +213,6 @@ mod tests {
             cfg.providers.get_mut(&name).unwrap().enabled = Some(false);
         }
         cfg
-    }
-
-    /// Local models have a test of their own: they take light work only.
-    fn remote_providers() -> impl Iterator<Item = &'static str> {
-        (PROVIDER_ORDER.iter().copied()).filter(|p| !providers::is_local(p))
     }
 
     fn models(cell: &Cell) -> Vec<&str> {

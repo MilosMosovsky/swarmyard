@@ -480,7 +480,8 @@ impl CliWorkers {
             checked: false,
             result: None,
         };
-        let setup = configure_agy(&self.binary, &spec.dir, AGY_AGENT_TOOLS)?;
+        let edit_top = (spec.access == Access::Edit).then_some(spec.top.as_path());
+        let setup = configure_agy(&self.binary, &spec.dir, AGY_AGENT_TOOLS, edit_top)?;
         Ok((args, reader, setup))
     }
 }
@@ -500,7 +501,7 @@ fn other_tools() -> Vec<String> {
         .collect()
 }
 
-fn check(spec: &WorkerSpec) -> Result<(), RunnerError> {
+pub(crate) fn check(spec: &WorkerSpec) -> Result<(), RunnerError> {
     let refuse = |why: &str| Err(RunnerError::Invalid(why.into()));
     let model = &spec.cli_model_id;
     if model.is_empty() || model.starts_with('-') {
@@ -521,7 +522,7 @@ fn check(spec: &WorkerSpec) -> Result<(), RunnerError> {
     {
         return refuse("unsupported worker effort");
     }
-    if spec.access == Access::Edit && !spec.cli.provider().can_edit {
+    if spec.access == Access::Edit && !crate::eligibility::can_edit(spec.cli.provider().name) {
         return refuse(&format!(
             "{} takes no step that edits files",
             spec.cli.product()
@@ -2418,7 +2419,6 @@ echo "fatal: no $SWARMYARD_TOKEN" >&2; exit 7"#,
         s.fake(Cli::Agy, "echo started > \"$D/started\"");
         s.fake(Cli::Grok, "echo started > \"$D/started\"");
         let claude = || s.spec(Cli::Claude);
-        let agy = || s.spec(Cli::Agy);
         for spec in [
             WorkerSpec {
                 cli_model_id: "--x".into(),
@@ -2442,11 +2442,7 @@ echo "fatal: no $SWARMYARD_TOKEN" >&2; exit 7"#,
             },
             WorkerSpec {
                 cli_model_id: "opus".into(),
-                ..agy()
-            },
-            WorkerSpec {
-                access: Access::Edit,
-                ..agy()
+                ..s.spec(Cli::Agy)
             },
             WorkerSpec {
                 effort: "max".into(),
