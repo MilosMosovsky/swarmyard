@@ -94,9 +94,12 @@ model's view.
   and how hard the task is as `difficulty`: `low` for simple work, `medium`
   (default) or `ultrahard`. Leave `model` out, or pass `auto`: Swarmyard picks
   one that fits the task and your quota. No `plan` or `agent_pick` comes first.
-- `model` also takes `cheapest`, a provider (`claude`, `codex`, `gemini` or `grok`) or
+- `model` also takes `cheapest`, a provider (`claude`, `codex`, `gemini`, `grok` or `opencode`) or
   one model. Pass the model the user names. An `on_request` model needs their word.
   Grok works only after the user adds it. Its prompts and project files go to xAI.
+- After the user adds a local chat model, OpenCode can take small, read-only jobs.
+  Ollama or LM Studio must serve it on this computer. Use `difficulty: "low"` for
+  simple jobs such as summarizing a diff. The worker can read and search files.
 - `kind` is optional and narrows the choice, such as `triage` or `review`.
 - With `edits: true` its changes come back on a local branch. Merge it only when
   the user says so.
@@ -114,7 +117,8 @@ For a large job that several models should work on in parallel, or when the user
 1. Call `plan` once with all steps and `run: true`. If the user named a model for
    this work in their own message, pass it as `model` of those steps (and `effort`,
    if named): it then goes ahead of the pace. Named for the whole job, it goes on
-   every step. If the user asks for Grok, pass `model: "grok"`.
+   every step. If the user asks for Grok, pass `model: "grok"`. If they ask for
+   OpenCode, pass `model: "opencode"` for light, read-only work only.
    Otherwise leave both out, also when you would prefer a model. If
    Swarmyard refuses their model, tell them before you go on without it. Give `project` (absolute path),
    `name` (what the work is for, in a few words) and a `title` for each step: the user
@@ -140,6 +144,10 @@ For a large job that several models should work on in parallel, or when the user
    - For `grok-wrapper`, run `swarmyard exec -- grok [--effort <effort>] [--edits]`
      from the step's worktree. Use `--edits` only for an editing step. Grok works
      only after the user adds it. xAI receives the prompt and project files.
+   - For `opencode-wrapper`, run `swarmyard exec -- opencode` with no options
+     from the folder the worker may read. The user must have added a local model
+     and asked for it or OpenCode. The worker can read and search files and use
+     the mailbox. It cannot run commands or edit files.
    - `swarmyard exec --help` lists the `[options]` each CLI takes; others are refused.
 4. For `swarmyard exec`, supply the step token on the first line of stdin and
    the full child prompt with its join header on the following lines, using a

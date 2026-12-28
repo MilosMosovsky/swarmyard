@@ -96,8 +96,7 @@ pub struct ProviderConfig {
     /// Configured Claude Code accounts (CLAUDE_CONFIG_DIR style); empty means default `~/.claude`.
     #[serde(default)]
     pub accounts: Vec<ClaudeAccount>,
-    /// The app that serves a local model, as `LocalApp::token` has it. The other
-    /// providers have none. Read it with `Config::local_app`.
+    /// Local server name. Use `Config::local_app` to resolve it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub server: String,
 }
@@ -1544,8 +1543,8 @@ impl Config {
             .is_some_and(|m| providers::is_local(&m.provider))
     }
 
-    /// A plan or agent_pick has no edit flag. Only an explicit request can
-    /// opt it into a local worker, whose wrapper always enforces read-only.
+    /// Without an edit flag, `plan` and `agent_pick` require an explicit request
+    /// for the read-only local worker.
     pub(crate) fn for_access(
         &self,
         mut cell: Cell,

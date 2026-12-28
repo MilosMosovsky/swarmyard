@@ -1,6 +1,5 @@
-//! One turn of Grok or OpenCode over ACP. The worker's Watch owns the session and
-//! its clock. Only the writes run on another thread, so a full pipe cannot stop
-//! the clock.
+//! Run one Grok or OpenCode turn over ACP. Write on a separate thread so a
+//! full pipe cannot delay the worker deadline.
 
 use super::RunnerError;
 use super::opencode;
@@ -16,7 +15,7 @@ use std::time::Duration;
 
 // Grok silently skips the server when it is called "swarmyard".
 pub(super) const SERVER: &str = "swarmyard_worker";
-// Grok ends its turn when a tool call is refused. This often it may go on without it.
+// Limit retries when Grok ends a turn after a refused tool call.
 const LONGEST_REFUSALS: u64 = 8;
 const MALFORMED: &str = "unreadable ACP message";
 
@@ -109,7 +108,6 @@ fn check_directory(dir: &Path, home: &Path, grok: &Path) -> Result<(), RunnerErr
     Ok(())
 }
 
-/// What the agents do not have in common.
 enum Agent {
     Grok {
         effort: String,
@@ -143,7 +141,6 @@ impl Agent {
     }
 }
 
-// The requests go out one at a time.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Request {
     Initialize,
@@ -396,7 +393,6 @@ impl Session {
                 }
                 match self.agent {
                     Agent::Grok { .. } => self.request(Request::Account, AUTH_INFO, json!({})),
-                    // A model on this computer has no account.
                     Agent::OpenCode => self.open(),
                 }
             }

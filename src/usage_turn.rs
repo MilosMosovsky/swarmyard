@@ -24,7 +24,7 @@ pub enum Need {
 
 impl Need {
     fn age(self, good: bool, provider: &str) -> SignedDuration {
-        // A local server costs nothing to ask, so a wrong answer must not last.
+        // Check local availability more often than subscription usage.
         if is_local(provider) {
             return SignedDuration::from_secs(15);
         }
@@ -134,9 +134,8 @@ fn wait(limited: Limited, refusals: u32) -> SignedDuration {
     }
 }
 
-/// Whether the schedule should read any of `names` now. A local server is never a
-/// reason: its reading is soon old, and the collection would ask all the others
-/// along with it. Whoever needs it calls `provider::local::refresh`.
+/// Local checks run on demand. Their shorter interval must not trigger a
+/// collection for every provider.
 pub fn due(store: &Store, names: &[String], now: Timestamp) -> Result<bool, StoreError> {
     store.view(|tx| -> Result<bool, StoreError> {
         for name in names.iter().filter(|name| !is_local(name)) {

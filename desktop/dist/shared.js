@@ -143,7 +143,7 @@ function toolName(name) {
 }
 
 const isLocal = name => providerFact(name)?.rank === 'local';
-const localUse = 'This model runs on this computer and handles only small, read-only jobs. Swarmyard tries other providers first.';
+const localUse = 'Runs on this computer for small, read-only jobs. Swarmyard tries other providers first.';
 
 function localModelName(provider, choice) {
   if (!choice.server) return choice.model;

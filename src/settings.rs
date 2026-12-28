@@ -347,7 +347,7 @@ pub const CHANGES: &[ChangeKind] = &[
     },
     ChangeKind {
         op: "add_provider",
-        does: "Add a supported backup provider and its models. When the main providers are ahead of pace or unavailable, the backup can take work. For Grok, xAI receives prompts and project files for those tasks. To add or change OpenCode, supply provider opencode, server (ollama or lmstudio) and model (the exact local ID). It runs on this computer and takes only small, read-only jobs after the other providers.",
+        does: "Add a supported backup provider and its models. When the main providers are ahead of pace or unavailable, the backup can take work. For Grok, xAI receives prompts and project files for those tasks. To add or switch a local model, set provider to opencode, server to ollama or lmstudio and model to the exact local ID. OpenCode takes only small, read-only jobs on this computer.",
         example: r#"{"op":"add_provider","provider":"grok"}"#,
     },
     ChangeKind {

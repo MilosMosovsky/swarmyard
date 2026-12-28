@@ -88,7 +88,9 @@ One provider is enough. In setup, check the apps you want under **Main** and cho
 
 **Grok is an optional backup.** Check Grok under **Also found** in setup, choose **Add** in the popup or ask your agent to add Grok with `config_change`. When Claude, Codex and Gemini are unavailable or ahead of pace at the level you need, Grok can take the task. **xAI receives the prompts and project files for Grok tasks.**
 
-Swarmyard also detects OpenCode, Cursor, Copilot and Kimi. They appear as **Found, not supported yet** in **Config → Providers** and `swarmyard status`.
+**Run small, read-only jobs locally.** Add a chat model that Ollama or LM Studio serves on this computer. OpenCode can then summarize a diff or search your files. Swarmyard uses no cloud models or API keys for these jobs and downloads nothing. [Set up a local model →](docs/install.md#local-models)
+
+Cursor, Copilot and Kimi appear as **Found, not supported yet** in **Config → Providers** and `swarmyard status`.
 
 [Every setting, and how the router decides →](docs/configuration.md)
 
@@ -160,7 +162,7 @@ Swarmyard then keeps itself up to date from signed releases. You can turn that o
 
 - **It uses the CLIs you are signed in to.** There is no Swarmyard account and no server. What an agent reads goes to its provider, as it does when you use that CLI yourself.
 - **Swarms have limits:** by default, 4 agents at a time for all swarms together, and for each swarm 20 in total, 2 hours, and 10% of each provider's week. Change these in setup or your config. Say "max 6 agents" to keep it smaller.
-- **Agents run as you set them up.** Each CLI starts with your own settings, permission mode, sandbox, MCP servers and connectors, as if you had started it yourself, so workers can use the web, install packages and call your tools. Each gets its own copy of the project, without files that look like secrets. [SECURITY.md](SECURITY.md) says what that means.
+- **Worker permissions depend on the CLI.** Claude Code, Codex and Antigravity use your settings, sandbox and tools. Grok uses its own sandbox. OpenCode can only read and search files and use the mailbox. Swarm workers get their own copies of the project, with files that look like secrets left out. [Security and permissions](SECURITY.md)
 - **It keeps a log on your Mac.** What Swarmyard chose for each call, and by default what was asked and answered, with tokens hidden. `swarmyard usage export` writes it to one file you can read and send when someone asks for feedback. Turn texts off, change how long it is kept or delete it on the app's **Activity** page. [More →](docs/configuration.md#the-local-log)
 - **Models make mistakes.** Checked findings are better than unchecked ones, not certain.
 - **It is young.** Expect rough edges, and please [open an issue](https://github.com/MilosMosovsky/swarmyard/issues) when you hit one.

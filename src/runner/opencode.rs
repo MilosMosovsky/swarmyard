@@ -1,6 +1,4 @@
-//! A model served on this computer, run by OpenCode. The session itself is in
-//! `acp`. Here is what closes OpenCode: its environment, its settings, and the
-//! look at the model server, whose end OpenCode does not report.
+//! Restrict OpenCode to one local model and monitor its server during the ACP session.
 
 use super::RunnerError;
 use super::acp::SERVER;
@@ -19,13 +17,11 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
 
-/// The one provider in the worker's settings.
 const PROVIDER: &str = "swarmyard-local";
-/// OpenCode's own tools that a worker gets.
 const TOOLS: [&str; 4] = ["read", "glob", "grep", "list"];
 pub(super) const RULES: &str = "You can only read, list and search files in your folder and use \
      the mailbox. Do not try to edit files or run commands. Say in your answer what you could not do.";
-/// All that OpenCode gets of our environment, besides `PATH`.
+/// Variables inherited from the parent alongside `PATH`.
 const ENV: [&str; 4] = ["USER", "LANG", "LC_ALL", "LC_CTYPE"];
 /// What it would otherwise load from the project or from the internet.
 const OFF: [&str; 7] = [
@@ -38,14 +34,11 @@ const OFF: [&str; 7] = [
     "OPENCODE_DISABLE_EXTERNAL_SKILLS",
 ];
 
-/// How often to look at the model server, and how long it may take to answer.
 const EVERY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 3000 });
 const LIMIT: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 3000 });
-/// A busy server can miss a look. One that misses this many in a row is gone.
+/// Allow a busy server to miss a few checks before stopping the worker.
 const MISSES: u32 = 4;
 
-/// The program that serves the model. Everything that differs between the two by
-/// name is here; what their answers mean is in `provider::local`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LocalApp {
@@ -56,7 +49,7 @@ pub enum LocalApp {
 impl LocalApp {
     pub const ALL: [Self; 2] = [Self::Ollama, Self::LmStudio];
 
-    /// The word for it in the settings.
+    /// Server name in the config file.
     pub fn token(self) -> &'static str {
         match self {
             Self::Ollama => "ollama",
@@ -68,7 +61,6 @@ impl LocalApp {
         Self::ALL.into_iter().find(|app| app.token() == token)
     }
 
-    /// Where it listens unless the user changed it.
     fn port(self) -> u16 {
         match self {
             Self::Ollama => 11434,
@@ -84,7 +76,7 @@ impl LocalApp {
     }
 }
 
-/// A model server on this computer. No other address can be in it.
+/// A loopback address for a local model server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalServer {
     app: LocalApp,
@@ -99,8 +91,7 @@ impl fmt::Display for LocalServer {
 }
 
 impl LocalServer {
-    /// Takes `http://`, a loopback IP or exactly `localhost`, and a port.
-    /// Nothing else fits, so there is no user name or path to overlook.
+    /// Accept only HTTP with a loopback IP or `localhost` and an explicit port.
     pub fn new(app: LocalApp, address: &str) -> Result<Self, String> {
         let place = address
             .strip_prefix("http://")
@@ -124,7 +115,6 @@ impl LocalServer {
         }
     }
 
-    /// The usual address of `app`.
     pub fn usual(app: LocalApp) -> Self {
         Self {
             app,
@@ -141,7 +131,6 @@ impl LocalServer {
         self.port
     }
 
-    /// One question, answered within `limit` or not at all.
     pub(crate) async fn get(&self, path: &str, limit: Duration) -> Result<String, Miss> {
         let client = client(limit).map_err(|_| Miss::Silent)?;
         let answer = (client.get(format!("{}{path}", self.url())).send().await).map_err(miss)?;
@@ -171,13 +160,12 @@ impl LocalServer {
     async fn look(&self, client: &reqwest::Client) -> Result<(), Miss> {
         match client.get(format!("{}/models", self.api())).send().await {
             Ok(answer) if answer.status().is_redirection() => Err(Miss::Redirect),
-            // Also an error is an answer. OpenCode reports those itself.
+            // An HTTP error still means the server is up. OpenCode reports chat errors.
             Ok(_) => Ok(()),
             Err(e) => Err(miss(e)),
         }
     }
 
-    /// What to tell the user about it.
     pub(crate) fn says(&self, miss: Miss) -> String {
         match miss {
             Miss::Stopped | Miss::Silent => {
@@ -197,7 +185,6 @@ fn miss(e: reqwest::Error) -> Miss {
     }
 }
 
-/// Why no worker can run a model with this name.
 pub(crate) fn refuse_model(name: &str) -> Option<&'static str> {
     // Ollama's names for models that run on its own servers.
     let cloud = |mark: &str| name.to_ascii_lowercase().ends_with(mark);
@@ -213,12 +200,12 @@ pub(crate) fn refuse_model(name: &str) -> Option<&'static str> {
     }
 }
 
-/// For our own requests: they cannot leave this computer through a redirect or a proxy.
+/// Keep server checks local by bypassing proxies and refusing redirects.
 fn client(limit: Duration) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(Policy::none())
         .no_proxy()
-        // Each look needs a connection of its own to prove anything.
+        // Check that the server still accepts new connections.
         .pool_max_idle_per_host(0)
         .timeout(limit)
         .build()
@@ -233,8 +220,8 @@ pub(crate) enum Miss {
     Refused,
 }
 
-/// Looks at the model server until it is dropped. On a thread of its own, so that
-/// a slow answer cannot stop the worker's clock.
+/// OpenCode retries silently when the server stops. Check it on a separate thread
+/// so slow responses cannot delay the worker deadline.
 pub(super) struct Pulse {
     server: LocalServer,
     gone: Arc<AtomicBool>,
@@ -242,7 +229,7 @@ pub(super) struct Pulse {
 }
 
 impl Pulse {
-    /// Returns after the first look, with an error when nobody answers.
+    /// Wait for the initial check before starting the worker.
     pub(super) fn start(server: &LocalServer) -> Result<Self, RunnerError> {
         let gone = Arc::new(AtomicBool::new(false));
         let (first, found) = mpsc::channel();
@@ -294,7 +281,6 @@ impl Pulse {
         })
     }
 
-    /// Why the worker cannot go on, once the server is gone.
     pub(super) fn gone(&self) -> Option<String> {
         (self.gone.load(Ordering::Relaxed)).then(|| {
             format!(
@@ -305,7 +291,6 @@ impl Pulse {
     }
 }
 
-/// The server of a worker that may start.
 pub(super) fn server(spec: &WorkerSpec) -> Result<&LocalServer, RunnerError> {
     let refuse = |why: &str| Err(RunnerError::Invalid(format!("OpenCode: {why}")));
     if let Some(why) = refuse_model(&spec.cli_model_id) {
@@ -326,8 +311,8 @@ pub(super) fn args() -> Vec<String> {
     ["acp", "--pure"].map(String::from).to_vec()
 }
 
-/// A project's settings would win over ours, and the user's own could add
-/// providers. So OpenCode starts with an empty home and nothing inherited.
+/// Project settings override ours and user settings can add providers.
+/// Disable project settings and give OpenCode a temporary home.
 pub(super) fn command(
     program: &Path,
     path: &OsStr,
@@ -357,7 +342,7 @@ pub(super) fn command(
 }
 
 fn settings(server: &LocalServer, model: &str) -> Value {
-    // The last rule that matches wins, so the one for everything comes first.
+    // OpenCode uses the last matching rule.
     let mut permission = Map::new();
     permission.insert("*".into(), json!("deny"));
     for name in (TOOLS.map(String::from).into_iter()).chain(MAILBOX.map(tool)) {
@@ -391,7 +376,7 @@ pub(super) fn check_model(session: &Value, model: &str) -> Result<(), &'static s
         {
             Ok(())
         }
-        _ => Err("it does not offer exactly the local model asked for, so it got no task"),
+        _ => Err("expected only the selected local model. No prompt was sent"),
     }
 }
 

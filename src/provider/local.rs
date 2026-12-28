@@ -1,9 +1,4 @@
-//! Which models Ollama and LM Studio serve on this computer. The two apps and
-//! their addresses are in `runner::opencode`. Here is what their lists mean.
-//!
-//! The questions are short and change nothing: they start no server, load no
-//! model and download nothing. A model that cannot chat, one that runs on another
-//! computer, and one whose place cannot be told are left out.
+//! Find chat models on this computer without starting a server or loading a model.
 
 use crate::BoxFuture;
 use crate::config::Config;
@@ -23,9 +18,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 const NAME: &str = providers::OPENCODE.name;
-/// For one answer of a server.
 const ANSWER: Duration = Duration::from_millis(1500);
-/// For one answer of LM Studio's own tool, which first has to start.
+/// Allow time for the LM Studio CLI to start.
 const TOOL: Duration = Duration::from_secs(4);
 
 /// A model that the user can choose.
@@ -38,7 +32,7 @@ pub struct Served {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Survey {
     pub models: Vec<Served>,
-    /// Why there is none. Empty when there is one.
+    /// Why no model is available. Empty when at least one is usable.
     pub note: String,
 }
 
@@ -58,18 +52,17 @@ impl Kind {
     fn why(self) -> &'static str {
         match self {
             Self::Usable => "",
-            Self::Embedding => "this model cannot chat",
-            Self::Cloud => "this model runs in the cloud, not on this computer",
-            Self::Linked => "this model may run on another computer",
-            Self::Unclear => "Swarmyard cannot tell whether this model runs on this computer",
+            Self::Embedding => "Embedding models cannot chat. Choose a chat model.",
+            Self::Cloud => "This model runs in the cloud. Choose one that runs on this computer.",
+            Self::Linked => "This model may run on another computer. Choose a local model.",
+            Self::Unclear => "Swarmyard cannot tell whether this model runs on this computer.",
         }
     }
 }
 
 type Models = Vec<(String, Kind)>;
 
-/// What both apps serve now, for the user to choose from. Blocks for a few
-/// seconds at most.
+/// List models from both servers for setup and provider offers.
 pub fn survey() -> Survey {
     let servers = LocalApp::ALL.map(LocalServer::usual).to_vec();
     block(async move { survey_of(&servers, lms().as_deref()).await }).unwrap_or_else(|note| {
@@ -101,7 +94,7 @@ async fn survey_of(servers: &[LocalServer], lms: Option<&Path>) -> Survey {
     }
     let note = match left_out.iter().min() {
         _ if !models.is_empty() => String::new(),
-        Some(kind) => format!("No local model can be used: {}", kind.why()),
+        Some(kind) => kind.why().into(),
         None if answered => "No local model is installed".into(),
         None => format!(
             "{} are not running",
@@ -111,8 +104,7 @@ async fn survey_of(servers: &[LocalServer], lms: Option<&Path>) -> Survey {
     Survey { models, note }
 }
 
-/// The server for a worker with `model`, asked right before the worker starts.
-/// Blocks for a few seconds at most.
+/// Check that the selected server still offers this model before starting a worker.
 pub fn server_for(cfg: &Config, model: &str) -> Result<LocalServer, String> {
     let server = cfg.local_server().ok_or(NO_APP)?;
     let model = model.to_string();
@@ -193,7 +185,7 @@ fn ollama_model(row: &Value) -> Option<(String, Kind)> {
     Some((id.into(), kind))
 }
 
-/// Whether it is on this computer is not in the answer: see `Places`.
+/// The API omits location. Check `Places` before offering any model.
 fn lm_studio_model(row: &Value) -> Option<(String, Kind)> {
     let id = row["key"].as_str().filter(|id| !id.is_empty())?;
     let kind = match row["type"].as_str() {
@@ -205,8 +197,8 @@ fn lm_studio_model(row: &Value) -> Option<(String, Kind)> {
     Some((id.into(), kind))
 }
 
-/// Where LM Studio runs its models. Its web API lists those of linked computers
-/// like its own, and can answer from either. Only its own tool tells them apart.
+/// LM Studio can serve a model from any linked computer. Only its CLI identifies
+/// the device, so every copy of a model must be local.
 enum Places {
     /// No other computer is linked.
     AllHere,
@@ -248,7 +240,7 @@ async fn ask_lms(lms: &Path, question: &[&str], server: &LocalServer) -> Option<
     let mut command = tokio::process::Command::new(lms);
     command
         .args(question)
-        // Without a port it would start LM Studio when that is not running.
+        // Without a port, lms starts LM Studio if it is offline.
         .args(["--json", "--port", &server.port().to_string()])
         .env_clear()
         .envs(["HOME", "PATH"].map(|key| (key, std::env::var_os(key).unwrap_or_default())))
@@ -262,15 +254,13 @@ async fn ask_lms(lms: &Path, question: &[&str], server: &LocalServer) -> Option<
     (output.status.success()).then(|| serde_json::from_slice(&output.stdout).ok())?
 }
 
-/// LM Studio's own tool, also when its folder is not on the search path.
 fn lms() -> Option<PathBuf> {
     let mut dirs = path_dirs();
     dirs.extend(std::env::home_dir().map(|home| home.join(".lmstudio/bin")));
     find_command(&dirs, "lms")
 }
 
-/// Waits for `work` on a thread of its own, so that the caller may be in an async
-/// runtime. Everything in here has a time limit.
+/// Use a separate thread because the caller may already be inside a runtime.
 fn block<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> Result<T, String> {
     let thread = std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
@@ -279,12 +269,12 @@ fn block<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> R
             .map(|runtime| runtime.block_on(work))
             .map_err(|e| e.to_string())
     });
-    (thread.join()).unwrap_or_else(|_| Err("the look at the local models failed".into()))
+    thread
+        .join()
+        .unwrap_or_else(|_| Err("Could not check local models".into()))
 }
 
-/// Brings the shared reading of the local server up to date and asks nobody else.
-/// For whoever is about to pick a model. Does nothing for a user without a local
-/// model. Blocks for a few seconds at most.
+/// Refresh only the local server's availability before picking a model.
 pub fn refresh(store: &Store, cfg: &Config, now: Timestamp) -> Result<(), StoreError> {
     if !cfg.enabled(NAME) {
         return Ok(());
@@ -305,7 +295,6 @@ fn refresh_from(store: &Store, reader: &LocalReader, now: Timestamp) -> Result<(
     usage_turn::finish(store, &reading, None, now)
 }
 
-/// What the user chose.
 #[derive(Debug, Clone, Default)]
 struct Choice {
     server: Option<LocalServer>,
@@ -322,7 +311,6 @@ impl Choice {
     }
 }
 
-/// It only says whether the server is there. One that is off is no failure.
 fn reading(there: Result<(), String>) -> Reading {
     Reading {
         provider: NAME.into(),

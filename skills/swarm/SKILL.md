@@ -1,6 +1,6 @@
 ---
 name: swarm
-description: Start a swarm, a background plan for Claude, Codex, Antigravity and Grok after the user adds it. Use when the user asks for a swarm, "just swarm it", "zerg it", "ultracode", "run subagents" or to parallelize work, or for a review, audit, research or large change that splits into independent parts.
+description: Start a swarm with Claude, Codex, Antigravity and optional workers the user added, including Grok and local models through OpenCode. Use when the user asks for a swarm, "just swarm it", "zerg it", "ultracode", "run subagents" or to parallelize work, or for a review, audit, research or large change that splits into independent parts.
 ---
 
 # Swarm
@@ -57,6 +57,8 @@ Result types are fixed. A `list` is items of `{key, title, detail, location}`; a
 Grok works only after the user adds it. It backs up Claude, Codex and Gemini.
 When the user asks for Grok, pass `"model": "grok"` on the steps they named. xAI receives those prompts and project files. Grok can edit files
 on steps with `edits: true` and cannot make images.
+
+OpenCode can take light, read-only steps after the user adds a chat model that Ollama or LM Studio serves on this computer. If they ask for OpenCode, pass `"model": "opencode"`. Otherwise leave the choice to Swarmyard. Use it for jobs like summarizing a diff or finding references. It cannot run commands, edit files or browse the web.
 
 "Run this in a swarm with opus" means: `"model": "opus"` on **every** step. "Let astra do the design" means: on the design steps only, and the others stay without one. Use the model's name in the config, its CLI ID, or the name the user wrote, such as "Opus 5.6". A named model goes ahead of the pace, and the step waits for it when its quota is used up.
 

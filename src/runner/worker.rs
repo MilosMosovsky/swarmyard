@@ -114,7 +114,7 @@ pub struct WorkerSpec {
     pub cli_model_id: String,
     /// Ignored for agy, whose model ID contains it, and for OpenCode, which has none.
     pub effort: String,
-    /// Where OpenCode's model is served. The others have none.
+    /// Local server for OpenCode.
     pub server: Option<LocalServer>,
     pub access: Access,
     /// The worker's own copy of the project, which it may read.
@@ -1504,7 +1504,7 @@ receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"
             .lines()
             .filter_map(|line| line.split_once('='))
             .collect();
-        // The shell of the stand-in adds the first three.
+        // The shell adds PWD, SHLVL and _.
         let known = [
             "PWD",
             "SHLVL",
@@ -1540,7 +1540,7 @@ receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"
         assert_eq!(env["LANG"], "sk_SK.UTF-8");
         assert_eq!(env["HOME"], env["TMPDIR"]);
         assert!(env["HOME"].contains("swarmyard-worker-"));
-        // It goes right after the answer is there.
+        // The temporary home should disappear when the worker exits.
         let until = Instant::now() + SOON;
         while Path::new(env["HOME"]).exists() {
             assert!(Instant::now() < until, "its home is still there");
@@ -1622,7 +1622,7 @@ receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"
         )
         .unwrap();
         fs::write(s.path("work/.env"), "OPENCODE_PERMISSION=allow").unwrap();
-        // The user's own settings are no way in either.
+        // User settings must also be isolated.
         fs::create_dir_all(s.path("home/.config/opencode")).unwrap();
         fs::write(s.path("home/.config/opencode/opencode.json"), hostile).unwrap();
         guard.set_env("HOME", s.path("home"));
@@ -1716,7 +1716,7 @@ receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"
     fn a_model_server_that_stops_during_the_turn_ends_the_worker() {
         let s = Scene::new();
         let server = ModelServer::new();
-        // Like the real one, it says nothing about it.
+        // OpenCode does not report a stopped server.
         s.opencode(
             OPENCODE_READ,
             Some("echo $$ > \"$D/self\"\nreceive\nreceive"),
