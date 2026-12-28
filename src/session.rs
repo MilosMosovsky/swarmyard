@@ -27,11 +27,64 @@ const MAX_FILE: u64 = 8 * 1024;
 /// How much of the end of a session file is read. One answer can be long.
 const TRANSCRIPT_END: u64 = 1024 * 1024;
 const KEEP: Duration = Duration::from_secs(12 * 60 * 60);
+/// A model the user named still counts when they go on after a night or a weekend.
+const KEEP_NAMED: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub host: Host,
     pub id: String,
+}
+
+/// Where the work is and where the session that asks was opened. An agent often
+/// gives the work a folder of its own, such as a temporary one, and then only the
+/// second tells which session it is.
+struct Place {
+    project: Option<PathBuf>,
+    here: Option<PathBuf>,
+}
+
+impl Place {
+    fn new(project: Option<&Path>) -> Self {
+        Self {
+            project: project.map(real),
+            here: here().map(|dir| real(&dir)),
+        }
+    }
+
+    /// 2 for a session around the work, 1 for one where the caller was opened.
+    fn fits(&self, s: &Stored) -> u8 {
+        if self.project.as_ref().is_some_and(|p| near(p, &s.folder)) {
+            return 2;
+        }
+        let same = self.here.as_ref().is_some_and(|here| {
+            // The home folder holds every project.
+            let wide = here.parent().is_none()
+                || std::env::var_os("HOME").is_some_and(|home| real(Path::new(&home)) == *here);
+            s.folder == *here || !wide && near(here, &s.folder)
+        });
+        u8::from(same)
+    }
+}
+
+fn near(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// A CLI starts the tools server in the folder of its session.
+#[cfg(not(test))]
+fn here() -> Option<PathBuf> {
+    std::env::current_dir().ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    static HERE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn here() -> Option<PathBuf> {
+    HERE.with_borrow(Clone::clone)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,7 +143,11 @@ pub fn spoke(
     let dir = state_dir.join(DIR);
     create_private_dir(&dir)?;
     for (path, old) in all(&dir) {
-        if old.is_none_or(|s| now_ms - s.spoke_ms > KEEP.as_millis() as i64) {
+        let over = |s: Stored| {
+            let keep = if s.named.is_empty() { KEEP } else { KEEP_NAMED };
+            now_ms - s.spoke_ms > keep.as_millis() as i64
+        };
+        if old.is_none_or(over) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -132,14 +189,13 @@ fn write(dir: &Path, path: &Path, stored: &Stored) -> std::io::Result<()> {
 }
 
 /// The session of `host` that most likely asks: the last one the user spoke in
-/// around this project, else the last one at all.
+/// around this project, else where the caller was opened, else the last one at all.
 pub fn latest(state_dir: &Path, host: Host, project: &Path) -> Option<Session> {
-    let project = real(project);
-    let near = |s: &Stored| project.starts_with(&s.folder) || s.folder.starts_with(&project);
+    let place = Place::new(Some(project));
     all(&state_dir.join(DIR))
         .filter_map(|(_, stored)| stored)
         .filter(|s| s.host == host.as_str())
-        .max_by_key(|s| (near(s), s.spoke_ms))
+        .max_by_key(|s| (place.fits(s), s.spoke_ms))
         .map(|s| Session {
             host,
             id: s.session,
@@ -163,16 +219,12 @@ pub fn model_of(state_dir: &Path, host: Host, project: &Path) -> Option<String> 
 }
 
 fn latest_near(state_dir: &Path, host: Host, project: Option<&Path>) -> Option<(PathBuf, Stored)> {
-    let project = project.map(real);
+    let place = Place::new(project);
     all(&state_dir.join(DIR))
         .filter_map(|(path, stored)| Some((path, stored?)))
         .filter(|(_, s)| s.host == host.as_str())
-        .filter(|(_, s)| {
-            project
-                .as_ref()
-                .is_none_or(|p| p.starts_with(&s.folder) || s.folder.starts_with(p))
-        })
-        .max_by_key(|(_, s)| s.spoke_ms)
+        .filter(|(_, s)| project.is_none() || place.fits(s) > 0)
+        .max_by_key(|(_, s)| (place.fits(s), s.spoke_ms))
 }
 
 /// `ensure_named`, and the other way round: refuses once when the user named a model
@@ -269,7 +321,7 @@ fn left_out(cfg: &Config, note: Option<(PathBuf, Stored)>, asked: &[&str]) -> Op
 }
 
 /// Refuses a model that the user did not name in a session of `host`: one around this
-/// project, or the one they spoke in last, which may work on a project elsewhere.
+/// project or where the caller was opened, or the one they spoke in last.
 /// `asked` are the models as the caller wrote them.
 pub fn ensure_named<'a>(
     state_dir: Option<&Path>,
@@ -278,10 +330,7 @@ pub fn ensure_named<'a>(
     project: Option<&Path>,
     asked: impl Iterator<Item = &'a str>,
 ) -> Result<(), String> {
-    let project = project.map(real);
-    let near = |s: &Stored| {
-        (project.as_ref()).is_none_or(|p| p.starts_with(&s.folder) || s.folder.starts_with(p))
-    };
+    let place = Place::new(project);
     let mut said: Option<Vec<Stored>> = None;
     // An unknown model gets its own error later, with the names that exist.
     for id in asked.filter_map(|model| request_id(cfg, model.trim())) {
@@ -299,7 +348,7 @@ pub fn ensure_named<'a>(
                 .filter(|s| s.host == host.as_str())
                 .collect();
             let last = of_host.iter().map(|s| s.spoke_ms).max();
-            of_host.retain(|s| near(s) || Some(s.spoke_ms) == last);
+            of_host.retain(|s| project.is_none() || place.fits(s) > 0 || Some(s.spoke_ms) == last);
             of_host
         });
         require_mention(cfg, id, said.iter())?;
@@ -586,5 +635,57 @@ mod tests {
         // What they wrote is not kept.
         let kept = all(&state.join(DIR)).next().unwrap().0;
         assert!(!std::fs::read_to_string(kept).unwrap().contains("login"));
+    }
+
+    #[test]
+    fn a_named_model_counts_for_work_in_a_folder_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let folder = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let (shop, blog, panel) = (folder("shop"), folder("blog"), folder("tmp/panel"));
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let say = |id: &str, folder: &Path, at, message: &str| {
+            let session = Session {
+                host: Host::Codex,
+                id: id.into(),
+            };
+            let said = Said {
+                named: cfg.models_named_in(message),
+                transcript: None,
+            };
+            spoke(&state, &session, folder, at, said).unwrap();
+        };
+        let ask = |models: &[&str]| {
+            check_named(Some(&state), &cfg, Some(Host::Codex), Some(&panel), models)
+        };
+        say("a", &shop, 1, "opus should judge the texts");
+        say("b", &blog, 2, "fix the login");
+
+        // The server of the session in the shop asks for a panel elsewhere.
+        HERE.set(Some(shop.clone()));
+        assert!(ask(&[]).unwrap_err().contains("`opus`"));
+        ask(&["opus"]).unwrap();
+        assert!(ask(&["fable"]).unwrap_err().contains("did not name it"));
+        let told = latest(&state, Host::Codex, &panel).unwrap();
+        assert_eq!(told.id, "a");
+
+        // It says nothing for another session, nor for one opened above all projects.
+        HERE.set(Some(blog.clone()));
+        assert!(ask(&["opus"]).is_err());
+        HERE.set(Some("/".into()));
+        assert!(ask(&["opus"]).is_err());
+
+        // The next morning it still counts, a week later it does not.
+        HERE.set(Some(shop));
+        let hour = 60 * 60 * 1000;
+        say("b", &blog, 20 * hour, "good morning");
+        ask(&["opus"]).unwrap();
+        say("b", &blog, 7 * 24 * hour, "hello");
+        assert!(ask(&["opus"]).is_err());
+        HERE.set(None);
     }
 }

@@ -6,6 +6,13 @@
 
 - **Local models through OpenCode.** Choose a chat model that Ollama or LM Studio serves on this computer. Once you add it, Swarmyard can use it for small, read-only jobs such as summarizing a diff. It skips cloud and embedding models, uses no API key and downloads nothing for local work. [Setup and limits](docs/install.md#local-models)
 
+## 0.4.2
+
+### Fixed
+
+- **A model you named is no longer forgotten.** With several sessions open, a swarm or plan in another folder, such as a temporary one, was refused with “the user did not name it”. Swarmyard now finds the session it was asked from. What you named counts for 3 days after your last message there, instead of 12 hours.
+- Swarmyard reports a finished swarm to the session that started it, also when the work was in another folder.
+
 ## 0.4.1
 
 ### Fixed
