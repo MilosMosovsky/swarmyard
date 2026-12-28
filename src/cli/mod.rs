@@ -124,6 +124,8 @@ impl CliEnv {
         readers.insert(agy.name().to_string(), agy);
         let grok = Arc::new(crate::provider::grok::GrokReader::new());
         readers.insert(grok.name().to_string(), grok);
+        let local = Arc::new(crate::provider::local::LocalReader::default());
+        readers.insert(local.name().to_string(), local);
 
         Self {
             config_path: PathBuf::new(),
@@ -480,7 +482,7 @@ const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "exec",
-        summary: "run a Claude, Codex, agy or Grok worker with mailbox access",
+        summary: "run a Claude, Codex, agy, Grok or OpenCode worker with mailbox access",
         run: exec::run,
     },
     CommandDef {

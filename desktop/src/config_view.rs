@@ -11,6 +11,7 @@ use swarmyard::config::{
 };
 use swarmyard::config_edit;
 use swarmyard::installed;
+use swarmyard::runner::opencode::LocalApp;
 use swarmyard::settings::{self, AdvisorView};
 use swarmyard::store::{Store, default_db_path};
 use swarmyard::trigger::{self, KeywordsView};
@@ -20,7 +21,7 @@ pub fn provider_script() -> String {
     let catalog: Vec<_> = swarmyard::providers::PROVIDERS
         .iter()
         .map(|p| {
-            serde_json::json!({
+            let mut fact = serde_json::json!({
                 "name": p.name,
                 "product": p.product,
                 "company": p.company,
@@ -28,7 +29,13 @@ pub fn provider_script() -> String {
                 "rank": p.rank,
                 "supported": p.supported,
                 "host": trigger::Host::parse(p.program).map(trigger::Host::display),
-            })
+            });
+            if p.rank == swarmyard::providers::Rank::Local {
+                let servers = LocalApp::ALL.map(|app| (app.token(), app.product()));
+                fact["servers"] = serde_json::json!(BTreeMap::from(servers));
+                fact["unsupported_from"] = serde_json::json!(p.unsupported_from);
+            }
+            fact
         })
         .collect();
     format!(
@@ -80,6 +87,8 @@ pub struct ProviderView {
     /// What is not installed is not shown.
     pub installed: bool,
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<LocalApp>,
     pub reserve: f64,
     pub accounts: Vec<String>,
     pub default_quotas: Vec<String>,
@@ -294,6 +303,11 @@ fn from_config(path: String, cfg: &Config) -> ConfigView {
                 name: name.clone(),
                 installed: cfg.installed(name),
                 enabled: cfg.enabled(name),
+                server: if swarmyard::providers::is_local(name) {
+                    cfg.local_app()
+                } else {
+                    None
+                },
                 reserve: p.reserve.unwrap_or(0.0),
                 accounts: p.accounts.iter().map(|a| a.name.clone()).collect(),
                 default_quotas: default_quotas_for_provider(name),

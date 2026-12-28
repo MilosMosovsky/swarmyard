@@ -176,7 +176,8 @@ function entryRow(config, slot, pick) {
   row.dataset.entry = JSON.stringify([slot, pick.model]);
   const identity = modelIdentity(model);
   if (pick.prioritize && at.page !== 'advisor') {
-    identity.querySelector('.identity').append(el('span', 'model-detail', 'First until its quota runs out'));
+    identity.querySelector('.identity').append(el('span', 'model-detail',
+      isLocal(model.provider) ? 'First for small, read-only jobs' : 'First until its quota runs out'));
   }
   const dots = svg('svg', { viewBox: '0 0 18 18', class: 'model-dots', 'aria-hidden': true });
   for (const cx of [3, 9, 15]) dots.append(svg('circle', { cx, cy: 9, r: 1.7 }));
@@ -242,7 +243,8 @@ function renderModelOptions(config) {
       update(updated);
     });
     first.setAttribute('aria-describedby', 'priority-info');
-    const info = hint('Use this model even when it’s over pace, until its quota runs out.');
+    const info = hint(isLocal(model.provider) ? 'Try this model first for small, read-only jobs.'
+      : 'Use this model even when it’s over pace, until its quota runs out.');
     info.id = 'priority-info';
     box.append(modelSetting('Use first', first), info);
   }
@@ -305,8 +307,10 @@ function renderLevel(config, tier, head) {
   if (!visible.length) return;
   const routing = group('model-routing', el('h3', '', 'Routing'));
   const efforts = visible.some(e => findModel(config, e.model)?.efforts?.length);
+  const local = visible.some(e => isLocal(findModel(config, e.model)?.provider));
   routing.append(hint('Open a model to ' + (efforts ? 'change effort or ' : '') +
-    'give it priority. A priority model goes first until its quota runs out.'));
+    (local ? 'give it priority. Local models only take small, read-only jobs.'
+      : 'give it priority. A priority model goes first until its quota runs out.')));
   if (efforts) routing.append(hint(autoHint));
   content.append(routing);
 }
@@ -394,6 +398,11 @@ function renderPicker(config, head) {
   const rows = [];
   for (const model of catalog(config, advisors).sort((a, b) => alphabet.compare(a.name || a.id, b.name || b.id))) {
     if (!advisors && model.use === 'on_request') continue;
+    if (isLocal(model.provider)) {
+      const task = config.kinds.find(t => t.kind === page.kind);
+      if (page.page === 'level' ? slot !== 'light'
+        : slot === 'ultrahard' || page.kind === 'image' || task?.min_tier !== 'light') continue;
+    }
     if (page.page !== 'level' && taken.some(p => p.model === model.id)) continue;
     const available = availableEfforts(model, entries);
     if (!available.length) continue;
@@ -473,7 +482,7 @@ function renderSuggestions(config) {
 function providerOptions(config) {
   return [...new Set([...(config.providers || []).map(p => p.name),
     ...(config.models || []).map(m => m.provider),
-    ...(config.suggested_models || []).map(m => m.provider)].filter(p => p && isHere(config, p)))];
+    ...(config.suggested_models || []).map(m => m.provider)].filter(p => p && !isLocal(p) && isHere(config, p)))];
 }
 
 function openModel(model, editing, tier = '') {
@@ -633,6 +642,7 @@ function renderAssigned(config) {
   const targets = [];
   if (model.use !== 'on_request') {
     for (const tier of tiers) {
+      if (isLocal(model.provider) && tier !== 'light') continue;
       const entries = levelEntries(config, tier).filter(e => e.model === model.id);
       const value = entries.length ? entries.map(e => effortName(e.effort)).join(', ') : 'Not assigned';
       targets.push(modelAction('level-' + tier, label(tier), () => openPage({ page: 'level', tier }), value));
@@ -650,10 +660,48 @@ function renderAssigned(config) {
   content.append(...targets);
 }
 
+function renderLocalModel(config, model) {
+  const provider = model.provider;
+  const tool = snapshot.tools?.find(t => t.name === provider);
+  const saved = config.providers.find(p => p.name === provider);
+  const current = { server: saved.server, model: model.cli_model_id };
+  const several = config.models.filter(m => m.provider === provider).length > 1;
+  content.append(group('model-setting model-current', modelIdentity(model)), hint(localUse));
+  if (tool?.note || (tool && tool.state !== 'ready')) content.append(hint(toolState(tool)));
+  const actions = group('row model-actions');
+  if (!several && tool?.local_models?.length) {
+    const models = tool.local_models;
+    const selected = localSelection(tool, at.selected === undefined ? current : at.selected);
+    const menu = localModelMenu(provider, models, selected, choice => {
+      at.selected = choice || null;
+      clearIssue('save-model');
+      render('local-model');
+    });
+    const commit = button('save-model', 'primary model-wide', saved.enabled ? 'Save' : 'Save and turn on', () => {
+      if (!selected || !unchanged(model, findModel(snapshot.config, model.id))) return;
+      save([{ op: 'add_provider', provider, ...selected }], { done: leave, text: 'Local model saved' });
+    });
+    commit.disabled = !selected || (saved.enabled && selected.model === current.model && selected.server === current.server);
+    content.append(menu);
+    actions.append(commit);
+  }
+  content.append(modelAction('assigned', 'Assigned to', () => openPage({ page: 'assigned', model: model.id }),
+    assignmentSummary(config, model)));
+  const action = several ? 'Remove model' : 'Remove ' + label(provider);
+  renderRemoval('remove-model', action, action + '?', 'This removes the model from its assignments. You can undo this change.', () => {
+    if (!unchanged(model, findModel(snapshot.config, model.id))) return;
+    const edit = several ? { op: 'remove_model', model: model.id } : { op: 'remove_provider', provider };
+    save([edit], { done: leave, text: several ? 'Model removed' : label(provider) + ' removed' });
+  });
+  actions.prepend(content.querySelector('.removal'));
+  content.append(actions);
+}
+
 function renderModel(config) {
   const { original, draft } = at;
   const model = original && findModel(config, original.id);
   if (original && !model) return content.append(hint('This model has been removed.'));
+  if (model && isLocal(model.provider)) return renderLocalModel(config, model);
   const saveButton = button('save-model', 'primary model-wide', model ? 'Save' : 'Add model', saveModel);
   const options = providerOptions(config);
   if (!draft.provider) draft.provider = options[0] || '';

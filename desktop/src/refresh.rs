@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use swarmyard::cli::{CliEnv, collect};
 use swarmyard::config::{self, Config};
+use swarmyard::providers::{Rank, rank};
 use swarmyard::store::{Store, default_db_path};
 use swarmyard::usage_turn;
 
@@ -32,7 +33,7 @@ pub fn run_if_child() -> Option<i32> {
 }
 
 /// Whether the reading that all swarms share is due. The app keeps it fresh once
-/// setup or the scheduled job has read something.
+/// setup or the scheduled job has read something. A local server does not count.
 pub fn is_due() -> bool {
     let Ok(cfg) = Config::load_or_builtin(&config::default_path()) else {
         return false;
@@ -43,7 +44,7 @@ pub fn is_due() -> bool {
 fn due(store: &Store, cfg: &Config) -> bool {
     store
         .view(|tx| tx.latest_readings())
-        .is_ok_and(|readings| !readings.is_empty())
+        .is_ok_and(|readings| readings.keys().any(|name| rank(name) != Rank::Local))
         && matches!(
             usage_turn::due(store, &collect::names(cfg), Timestamp::now()),
             Ok(true)

@@ -188,6 +188,28 @@ mod tests {
     }
 
     #[test]
+    fn opencode_exec_requires_the_assigned_model_and_its_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        let yaml = crate::providers::test_support::LOCAL.replace("server: ollama", "");
+        fs::write(&file, yaml).unwrap();
+        let dispatch = |origin, id| {
+            let (mut env, _, err) = test_cli_env("private-token\nquestion");
+            env.config_path = file.clone();
+            env.db_path = dir.path().join("test.db");
+            let code = run_with(&mut env, &["--".into(), "opencode".into()], |_, _| {
+                Ok(make_agent(origin, "toy", id))
+            });
+            assert_eq!(code, 1);
+            err.to_string_lossy()
+        };
+        assert!(dispatch("xai", "toy:7b").contains("planned provider"));
+        assert!(dispatch("local", "changed").contains("no longer in the settings"));
+        let err = dispatch("local", "toy:7b");
+        assert!(err.contains("which app serves the local model"), "{err}");
+    }
+
+    #[test]
     fn added_grok_runs_the_planned_worker_and_rechecks_the_account() {
         use crate::config_edit::{ConfigEdit, apply};
         use crate::server::{self, PlanInput};
@@ -201,6 +223,8 @@ mod tests {
             &file,
             &ConfigEdit::AddProvider {
                 provider: "grok".into(),
+                server: None,
+                model: None,
             },
         )
         .unwrap();
@@ -402,10 +426,19 @@ done
             ("codex", "codex exec"),
             ("agy", "agy"),
             ("grok", "grok"),
+            ("opencode", "opencode"),
         ] {
             assert!(help.contains(&format!("  {name}: {}\n", allowed(cli))));
         }
         assert!(help.contains("grok: --effort, --edits"));
+        assert!(help.contains("opencode: no options (read-only)"));
+        for option in [
+            "--edits", "--effort", "--model", "-m", "--config", "--server", "prompt",
+        ] {
+            let (code, said) = exec(&["--", "opencode", option]);
+            assert_eq!(code, 1);
+            assert!(said.contains("read-only"), "{said}");
+        }
         for options in [
             &["--always-approve"][..],
             &["--model", "anything"],

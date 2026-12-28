@@ -512,10 +512,27 @@ pub fn view(
         sentences.push(sentence(brand, &a, res.now, zone));
     }
     if marks.is_empty() {
-        return View {
-            marks,
-            words: "Swarmyard: no provider is switched on".to_string(),
+        let local = res
+            .providers
+            .iter()
+            .find(|p| swarmyard::providers::is_local(&p.provider));
+        let words = match local {
+            Some(p) if p.state == "unavailable" => {
+                format!("{} is unavailable.", product_name(&p.provider))
+            }
+            Some(p) if p.state == "unknown" => {
+                format!(
+                    "{} is checked before work starts.",
+                    product_name(&p.provider)
+                )
+            }
+            Some(p) => format!(
+                "{} runs on this computer without a quota.",
+                product_name(&p.provider)
+            ),
+            None => "Swarmyard: no provider is switched on".to_string(),
         };
+        return View { marks, words };
     }
     View {
         marks,
@@ -1109,6 +1126,31 @@ mod tests {
         let v = view(&Ok(status(vec![off])), &[], &zone, AppTheme::Plum);
         assert!(v.marks.is_empty());
         assert_eq!(v.words, "Swarmyard: no provider is switched on");
+    }
+
+    #[test]
+    fn local_models_never_get_an_empty_quota_mark_or_percentage() {
+        let local = provider("opencode", "no_quota", vec![]);
+        let only = view(
+            &Ok(status(vec![local.clone()])),
+            &[],
+            &TimeZone::UTC,
+            AppTheme::Plum,
+        );
+        assert!(only.marks.is_empty());
+        assert!(only.words.contains("OpenCode") && !only.words.contains('%'));
+        let unread = status(vec![provider("opencode", "unknown", vec![])]);
+        let unread = view(&Ok(unread), &[], &TimeZone::UTC, AppTheme::Plum);
+        assert!(unread.words.contains("checked before work starts"));
+        let main = provider("codex", "fresh", vec![quota("weekly", 25.0, 0.0)]);
+        let together = view(
+            &Ok(status(vec![main, local])),
+            &[],
+            &TimeZone::UTC,
+            AppTheme::Plum,
+        );
+        assert_eq!(together.marks.len(), 1);
+        assert_eq!(together.marks[0].brand, Brand::Codex);
     }
 
     #[test]

@@ -185,6 +185,7 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
             .providers
             .values()
             .any(|s| *s == pace::ProviderState::Fresh)
+        && !plan.steps().iter().any(|step| step.may_use_local(&cfg))
     {
         let warning = "no provider has a fresh usage reading; the swarm waits until one has";
         started.warnings.push(warning.into());

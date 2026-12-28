@@ -108,7 +108,7 @@ impl PlanStepSpec {
     /// The same candidates for the budget and for pacing.
     pub fn cell(&self, cfg: &Config) -> Result<Cell, ConfigError> {
         let (kind, difficulty) = (&self.kind, &self.difficulty);
-        match &self.choice {
+        let cell = match &self.choice {
             Some(ModelChoice::Cheapest) if self.effort.is_empty() => {
                 cfg.light_cell(kind, difficulty)
             }
@@ -117,7 +117,15 @@ impl PlanStepSpec {
             }
             // cell_for also refuses effort without a named model.
             _ => cfg.cell_for(kind, difficulty, self.named_model(), &self.effort),
-        }
+        }?;
+        cfg.for_access(cfg.spare_local(kind, cell), Some(self.edits))
+    }
+
+    pub(super) fn may_use_local(&self, cfg: &Config) -> bool {
+        cfg.enabled(crate::providers::OPENCODE.name)
+            && self
+                .cell(cfg)
+                .is_ok_and(|cell| cell.entries.iter().any(|e| cfg.local_model(&e.model)))
     }
 
     /// The steps it needs, each once.

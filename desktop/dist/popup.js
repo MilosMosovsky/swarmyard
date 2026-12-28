@@ -456,13 +456,16 @@ function usageInfo(together) {
   });
 }
 
-function priorityPicker(plans) {
+function priorityPicker(choices) {
   const current = snapshot.status.prioritized || null;
   const trigger = button('priority-provider', 'usage-priority', 'Priority', () => {
     usageDialog('Provider priority', 'priority', (dialog, close) => {
-      dialog.append(el('p', '', 'Send new work to this provider first until it reaches your reserve.'));
-      const choices = group('usage-choices');
-      const ids = plans.map(p => p.provider.provider);
+      const ids = choices.map(p => p.provider);
+      const hasLocal = ids.some(isLocal);
+      dialog.append(el('p', '', hasLocal
+        ? 'Send work to this provider first. Local models only take light, read-only work.'
+        : 'Send new work to this provider first until it reaches your reserve.'));
+      const list = group('usage-choices');
       ids.sort((a, b) => providers.indexOf(a) - providers.indexOf(b));
       for (const id of [null, ...ids]) {
         const name = id ? label(id) : 'Automatic';
@@ -476,17 +479,17 @@ function priorityPicker(plans) {
           option.autofocus = true;
           option.append(icon('check'));
         }
-        choices.append(option);
+        list.append(option);
       }
-      choices.addEventListener('keydown', event => {
-        const index = [...choices.children].indexOf(event.target);
-        const n = choices.childElementCount;
+      list.addEventListener('keydown', event => {
+        const index = [...list.children].indexOf(event.target);
+        const n = list.childElementCount;
         const next = { ArrowUp: (index + n - 1) % n, ArrowDown: (index + 1) % n, Home: 0, End: n - 1 }[event.key];
         if (next === undefined) return;
         event.preventDefault();
-        choices.children[next].focus();
+        list.children[next].focus();
       });
-      dialog.append(choices);
+      dialog.append(list);
     });
   });
   trigger.setAttribute('aria-haspopup', 'dialog');
@@ -845,9 +848,15 @@ function renderPace() {
     return renderActivity(usage);
   }
   const pending = p => p.state === 'unknown' && p.reason === 'no reading yet';
-  const visible = (status?.providers || []).filter(p => p.state !== 'unavailable' || p.provider === status.prioritized);
-  const plans = visible.filter(p => !pending(p)).map(usagePlan);
+  const local = (status?.providers || []).filter(p => isLocal(p.provider));
+  const metered = (status?.providers || []).filter(p => !isLocal(p.provider)
+    && (p.state !== 'unavailable' || p.provider === status.prioritized));
+  const plans = metered.filter(p => !pending(p)).map(usagePlan);
   const routable = plans.filter(plan => !plan.provider.monitor_only);
+  const choices = [...routable.map(plan => plan.provider), ...local.filter(p => p.state !== 'unavailable' || p.provider === status.prioritized)];
+  const localStatus = p => p.state === 'no_quota' ? 'Ready for light, read-only work. No quota.'
+    : pending(p) ? 'Checked before work starts.' : (p.reason || 'Unavailable')
+      + (p.provider === status.prioritized && status.priority_state === 'unavailable' ? '. Priority paused' : '');
   const detail = plans.find(p => p.provider.provider === usageDetail?.name);
   const period = plans.length && plans.every(p => p.period === plans[0].period) ? plans[0].period : '';
   const page = group('usage-page');
@@ -861,10 +870,12 @@ function renderPace() {
       const forecast = routable.filter(p => !p.stale || providerFact(p.provider.provider)?.rank !== 'backup');
       const together = forecast.length > 1 ? snapshot.together : null;
       addOutlook(page, forecast.length
-        ? weeklyOutlook(forecast, together, visible.some(p => pending(p) && providerFact(p.provider)?.rank !== 'backup'))
+        ? weeklyOutlook(forecast, together, metered.some(p => pending(p) && providerFact(p.provider)?.rank !== 'backup'))
         : detailOutlook(plans[0]));
     }
-    if (!plans.length && !error) {
+    if (!metered.length && local.length && !error) {
+      addOutlook(page, usageHero('Local model', label(local[0].provider), localStatus(local[0])));
+    } else if (!plans.length && !error) {
       const known = snapshot.config?.providers || [];
       const none = known.length && known.every(p => p.installed === false);
       const hero = usageHero('Usage', 'No readings yet', none ? 'Install a coding app to see usage.' : 'Refresh usage to check your limits.');
@@ -888,10 +899,14 @@ function renderPace() {
       credits(detail.provider), ...resetAdvice(detail.provider));
     if (extra.childElementCount) body.append(extra);
   } else if (plans.length) {
-    body.append(usageHeading(routable, snapshot.together, period), ...plans.map(plan => usageRow(plan, period)));
+    body.append(usageHeading(choices, snapshot.together, period), ...plans.map(plan => usageRow(plan, period)));
+    for (const p of local) body.append(el('p', 'usage-note', label(p.provider) + ' · ' + localStatus(p)));
+  }
+  if (!plans.length && metered.length) {
+    for (const p of local) body.append(el('p', 'usage-note', label(p.provider) + ' · ' + localStatus(p)));
   }
   if (plans.length && !detail) {
-    for (const p of visible.filter(pending)) body.append(el('p', 'usage-note', label(p.provider) + ' has no readings yet.'));
+    for (const p of metered.filter(pending)) body.append(el('p', 'usage-note', label(p.provider) + ' has no readings yet.'));
   }
   if (routable.length && !detail?.provider.monitor_only && modes) body.append(modePicker(modes));
   body.append(usageFooter(detail ? [detail] : plans, usage));
@@ -1026,9 +1041,18 @@ function order(config, picks, joiner = ', then ') {
 
 // What the prioritized models of a list do, or ''.
 function prioritized(config, picks) {
-  const names = picks.filter(p => p.prioritize && canWork(config, p))
-    .map(p => findModel(config, p.model).name || p.model);
+  const preferred = picks.filter(p => p.prioritize && canWork(config, p));
+  const names = preferred.map(p => findModel(config, p.model).name || p.model);
   if (!names.length) return '';
+  const local = preferred.filter(p => isLocal(findModel(config, p.model).provider));
+  if (local.length) {
+    const locals = local.map(p => findModel(config, p.model).name || p.model);
+    const goes = list(locals) + (locals.length === 1 ? ' goes' : ' go');
+    if (local.length === preferred.length) return goes + ' first for small, read-only jobs.';
+    // A model with a quota goes before the local one in a shared list.
+    return prioritized(config, preferred.filter(p => !local.includes(p)))
+      + ' ' + list(locals) + (locals.length === 1 ? ' takes' : ' take') + ' small, read-only jobs after that.';
+  }
   return names.length === 1 ? names[0] + ' goes first, even when it’s used too fast, until its quota is used up.'
     : list(names) + ' go first and share the work, even when used too fast, until their quota is used up.';
 }
@@ -1048,6 +1072,9 @@ function levelRule(config, tier) {
 function listRule(config, picks) {
   const active = picks.filter(p => canWork(config, p));
   if (!active.length) return 'No model in this list can work now. Turn on a provider or add another model.';
+  if (active.length === 1 && isLocal(findModel(config, active[0].model).provider)) {
+    return 'Only small, read-only jobs can use this model.';
+  }
   if (active.length === 1) return 'Only ' + entryName(config, active[0]) + ' does this, even when it’s used too fast.';
   const first = prioritized(config, active);
   if (first) return first + ' Then the others are tried in order.';
@@ -1599,11 +1626,26 @@ function renderProviders(config) {
   const installed = config.providers.filter(p => isHere(config, p.name));
   const others = otherTools(installed);
   if (!installed.length && !others.length) return content.append(el('p', 'empty', 'No providers installed.'));
-  if (installed.length) content.append(configHeading('Weekly reserves', 'Keep part of each plan for your own sessions.'));
+  const metered = installed.some(p => !isLocal(p.name));
+  if (metered) content.append(configHeading('Weekly reserves', 'Keep part of each plan for your own sessions.'));
+  const local = [];
   for (const p of installed) {
     const name = label(p.name);
     const enabled = toggle('enable-' + p.name, name, p.enabled, () =>
       save([{ op: 'set_provider_enabled', provider: p.name, enabled: !p.enabled }]));
+    if (isLocal(p.name)) {
+      const tool = snapshot.tools?.find(t => t.name === p.name);
+      const model = config.models.find(m => m.provider === p.name);
+      const row = group('row cfg-provider', providerTitle(p.name, tool), enabled, el('div', 'cfg-detail', 'No quota'));
+      const section = group('cfg-section', row);
+      if (model) {
+        const choice = { server: p.server, model: model.cli_model_id };
+        section.append(modelAction('local-' + p.name, localModelName(p.name, choice), () => openModel(model, true)));
+      }
+      section.append(hint(localUse));
+      local.push(section);
+      continue;
+    }
     const field = el('input');
     field.type = 'number';
     field.min = '0';
@@ -1627,8 +1669,9 @@ function renderProviders(config) {
     content.append(group('row cfg-provider', providerTitle(p.name, tool), enabled,
       group('cfg-reserve', field, el('span', '', '%'))));
   }
-  if (installed.length) content.append(el('p', 'cfg-note', 'Reserve up to 90% per provider.' + (config.pace_slack > 0
+  if (metered) content.append(el('p', 'cfg-note', 'Reserve up to 90% per provider.' + (config.pace_slack > 0
     ? ' Swarmyard can go ' + config.pace_slack + '% over pace before switching providers.' : '')));
+  content.append(...local);
   if (others.length) {
     const tools = group('cfg-section', el('h3', '', installed.length ? 'Also found' : 'Found on this Mac'));
     for (const tool of others) {

@@ -389,6 +389,8 @@ done
             &env.config_path,
             &ConfigEdit::AddProvider {
                 provider: "grok".into(),
+                server: None,
+                model: None,
             },
         )
         .unwrap();

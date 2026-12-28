@@ -142,17 +142,49 @@ function toolName(name) {
   return providerFact(name)?.host || label(name);
 }
 
+const isLocal = name => providerFact(name)?.rank === 'local';
+const localUse = 'Runs on this computer for small, read-only jobs. Swarmyard tries other providers first.';
+
+function localModelName(provider, choice) {
+  if (!choice.server) return choice.model;
+  const app = providerFact(provider)?.servers?.[choice.server] || choice.server;
+  return app + ' · ' + choice.model;
+}
+
+// Keep choices by server and ID. A new scan may reorder the list.
+function localSelection(tool, picked) {
+  const models = tool?.local_models || [];
+  if (picked === undefined && models.length === 1) return models[0];
+  return models.find(m => m.server === picked?.server && m.model === picked?.model);
+}
+
+function localModelMenu(provider, models, selected, change) {
+  const menu = el('select', 'local-model');
+  menu.dataset.key = 'local-model';
+  menu.setAttribute('aria-label', 'Local model');
+  menu.append(new Option('Choose a model', ''));
+  for (const [i, choice] of models.entries()) {
+    menu.append(new Option(localModelName(provider, choice), String(i), false, choice === selected));
+  }
+  menu.addEventListener('change', () => change(models[menu.value]));
+  return menu;
+}
+
 function toolState(tool) {
+  if (tool.note) return tool.note;
   const title = words(tool.label);
   if (tool.state === 'not_signed_in') return title + '. Sign in to ' + toolName(tool.name) + '.';
-  if (tool.state === 'update_needed' && tool.min_version) return title + '. Install ' + tool.min_version + ' or later.';
+  if (tool.state === 'update_needed' && tool.min_version) {
+    const limit = providerFact(tool.name)?.unsupported_from;
+    return title + '. Install ' + tool.min_version + (limit ? ' or later, below ' + limit + '.' : ' or later.');
+  }
   if (tool.state === 'name_only') return title + '. Swarmyard can’t read the quota.';
   if (tool.state === 'ready' && tool.checked == null) return title + ', missing from your settings';
   return title;
 }
 
 function providerLogo(name, tinted = false) {
-  if (!providers.includes(name)) {
+  if (!providers.includes(name) || isLocal(name)) {
     const letter = el('span', 'logo initial', label(name).slice(0, 1));
     letter.setAttribute('aria-hidden', 'true');
     return letter;

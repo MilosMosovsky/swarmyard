@@ -58,7 +58,11 @@ impl Forecast {
 /// A quota without enough data has no entry.
 pub fn forecasts(status: &StatusResult, history: &[Reading]) -> Vec<Forecast> {
     let mut out = Vec::new();
-    for p in &status.providers {
+    for p in status
+        .providers
+        .iter()
+        .filter(|p| !crate::providers::is_local(&p.provider))
+    {
         for q in &p.quotas {
             for a in &q.accounts {
                 if let Some(f) = forecast_account(status.now, &p.provider, &q.quota, a, history) {
@@ -79,6 +83,7 @@ pub(crate) fn history(store: &Store, status: &StatusResult) -> Result<Vec<Readin
     let oldest = status
         .providers
         .iter()
+        .filter(|p| !crate::providers::is_local(&p.provider))
         .filter_map(|p| p.reading_taken_at)
         .min()
         .unwrap_or(status.now);

@@ -76,8 +76,20 @@ pub fn open_config() -> Result<(), String> {
 /// Saves one change to the config. The error is a sentence for the user.
 #[tauri::command(async)]
 pub fn edit_config(app: AppHandle, edit: ConfigEdit) -> Result<(), String> {
-    if let ConfigEdit::AddProvider { provider } = edit {
-        provider_offer::apply(&[(provider, true)].into())?;
+    if let ConfigEdit::AddProvider {
+        provider,
+        server,
+        model,
+    } = edit
+    {
+        let choice = match (server, model) {
+            (Some(server), Some(model)) => {
+                provider_offer::Choice::Local(provider_offer::Selection { server, model })
+            }
+            (None, None) => provider_offer::Choice::Switch(true),
+            _ => return Err("Choose a local server and model.".into()),
+        };
+        provider_offer::apply(&[(provider, choice)].into())?;
     } else {
         config_edit::apply(&swarmyard::config::default_path(), &edit)?;
     }
@@ -190,8 +202,12 @@ pub fn focus_offer(app: AppHandle) {
 
 /// Puts the new provider or model in the config, in the places the card showed.
 #[tauri::command(async)]
-pub fn offer_accept(app: AppHandle, id: String) -> Result<(), String> {
-    model_offer::accept(&app, &id)
+pub fn offer_accept(
+    app: AppHandle,
+    id: String,
+    selected: Option<provider_offer::Selection>,
+) -> Result<(), String> {
+    model_offer::accept(&app, &id, selected)
 }
 
 /// Closes the offer. `for_good` is a no; else it comes back

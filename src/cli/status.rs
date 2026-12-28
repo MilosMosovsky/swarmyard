@@ -157,7 +157,12 @@ fn format_tools(tools: &[Tool], stdout: &mut dyn Write) -> std::io::Result<()> {
         write!(stdout, "  {}: {}", t.product, t.state.label())?;
         match (t.state, t.min_version) {
             (State::NameOnly, _) => write!(stdout, " (its quota cannot be read)")?,
-            (State::UpdateNeeded, Some(min)) => write!(stdout, " (to {min} or newer)")?,
+            (State::UpdateNeeded, Some(min)) => {
+                match crate::providers::get(t.provider).and_then(|p| p.unsupported_from) {
+                    Some(end) => write!(stdout, " (to {min} or newer, below {end})")?,
+                    None => write!(stdout, " (to {min} or newer)")?,
+                }
+            }
             _ => {}
         }
         writeln!(stdout)?;
@@ -168,7 +173,11 @@ fn format_tools(tools: &[Tool], stdout: &mut dyn Write) -> std::io::Result<()> {
 pub fn format_status(res: &StatusResult, stdout: &mut dyn Write) -> std::io::Result<()> {
     let tz = TimeZone::system();
     for p in &res.providers {
-        let mut line = format!("{}: {}", p.provider, p.state);
+        let state = match p.state.as_str() {
+            "no_quota" => "available on this computer, no quota",
+            other => other,
+        };
+        let mut line = format!("{}: {state}", p.provider);
         if res.prioritized.as_deref() == Some(&p.provider) {
             line.push_str(match res.priority_state {
                 Some(server::plan::PriorityState::Unavailable) => " (priority paused)",
@@ -390,6 +399,10 @@ mod tests {
             tool("One", State::NotSupported, None),
             tool("Two", State::NameOnly, None),
             tool("Three", State::UpdateNeeded, Some("2.0")),
+            Tool {
+                provider: "opencode",
+                ..tool("Four", State::UpdateNeeded, Some("1.19.3"))
+            },
         ];
         let mut out = Vec::new();
         format_tools(&tools, &mut out).unwrap();
@@ -397,7 +410,8 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "found tools:\n  One: found, not supported yet\n  \
              Two: works by name only (its quota cannot be read)\n  \
-             Three: update needed (to 2.0 or newer)\n"
+             Three: update needed (to 2.0 or newer)\n  \
+             Four: update needed (to 1.19.3 or newer, below 2.0)\n"
         );
 
         let status = StatusResult {

@@ -3,6 +3,7 @@
 
 use crate::modes;
 use crate::provider::{Limited, Reading, ReadingStatus};
+use crate::providers::is_local;
 use crate::store::{Store, StoreError};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,15 @@ pub enum Need {
 }
 
 impl Need {
-    fn age(self, good: bool) -> SignedDuration {
+    fn age(self, good: bool, provider: &str) -> SignedDuration {
+        // Check local availability more often than subscription usage.
+        if is_local(provider) {
+            // Asking costs nothing, and a failed worker may mean a stopped server.
+            return match self {
+                Self::AgentFailed => SignedDuration::ZERO,
+                _ => SignedDuration::from_secs(15),
+            };
+        }
         match self {
             Self::Schedule => SignedDuration::from_mins(10),
             // Somebody who has just signed in should not have to wait.
@@ -53,11 +62,11 @@ struct Turn {
 }
 
 impl Turn {
-    fn is_over(&self, need: Need, now: Timestamp) -> bool {
+    fn is_over(&self, need: Need, now: Timestamp, provider: &str) -> bool {
         // A clock that was set back must not stop the readings.
         self.at > now
             || (self.until.is_none_or(|until| until <= now)
-                && now.duration_since(self.at) >= need.age(self.good || !self.done))
+                && now.duration_since(self.at) >= need.age(self.good || !self.done, provider))
     }
 }
 
@@ -77,7 +86,10 @@ pub fn take(
         let mut mine = Vec::new();
         for name in names {
             let last: Option<Turn> = modes::read(tx, &key(name))?;
-            if last.as_ref().is_some_and(|turn| !turn.is_over(need, now)) {
+            if last
+                .as_ref()
+                .is_some_and(|turn| !turn.is_over(need, now, name))
+            {
                 continue;
             }
             let turn = Turn {
@@ -110,7 +122,8 @@ pub fn finish(
         let turn = Turn {
             at: last.map_or(now, |turn| turn.at),
             done: true,
-            good: reading.status == ReadingStatus::Ok && reading.windows.iter().any(|w| w.ok),
+            good: reading.status == ReadingStatus::Ok
+                && (reading.windows.iter().any(|w| w.ok) || is_local(&reading.provider)),
             until: limited.map(|limited| now + wait(limited, refusals)),
             refusals,
         };
@@ -120,17 +133,18 @@ pub fn finish(
 
 fn wait(limited: Limited, refusals: u32) -> SignedDuration {
     match limited.retry_after {
-        Some(asked) => asked.clamp(Need::Schedule.age(true), LONGEST_ASKED),
+        Some(asked) => asked.clamp(Need::Schedule.age(true, ""), LONGEST_ASKED),
         None => (FIRST_WAIT * 2_i32.pow(refusals.saturating_sub(1).min(2))).min(LONGEST_WAIT),
     }
 }
 
-/// Whether the schedule should read any of `names` now.
+/// Local checks run on demand. Their shorter interval must not trigger a
+/// collection for every provider.
 pub fn due(store: &Store, names: &[String], now: Timestamp) -> Result<bool, StoreError> {
     store.view(|tx| -> Result<bool, StoreError> {
-        for name in names {
+        for name in names.iter().filter(|name| !is_local(name)) {
             let last: Option<Turn> = modes::read(tx, &key(name))?;
-            if last.is_none_or(|turn| turn.is_over(Need::Schedule, now)) {
+            if last.is_none_or(|turn| turn.is_over(Need::Schedule, now, name)) {
                 return Ok(true);
             }
         }
@@ -179,6 +193,7 @@ pub fn wait_for_others(
 mod tests {
     use super::*;
     use crate::provider::{QUOTA_WEEKLY, Window};
+    use crate::providers;
 
     fn t(mins: i64) -> Timestamp {
         "2026-12-27T12:00:00Z".parse::<Timestamp>().unwrap() + SignedDuration::from_mins(mins)
@@ -259,6 +274,57 @@ mod tests {
         finish(&store, &reading(false), None, t(2)).unwrap();
         assert!(!may(&store, Need::AgentFailed, t(3)));
         assert!(may(&store, Need::Collect, t(3)));
+    }
+
+    #[test]
+    fn a_local_model_changes_no_time_of_another_provider() {
+        /// The seconds at which the app starts a collection, and at which it asks
+        /// the main provider, in 45 minutes with a look every 15 seconds.
+        fn times(names: &[&str]) -> (Vec<i64>, Vec<i64>) {
+            let (_dir, store) = store();
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let local = providers::OPENCODE.name.to_string();
+            let (mut started, mut asked) = (Vec::new(), Vec::new());
+            for secs in (0..45 * 60).step_by(15) {
+                let now = t(0) + SignedDuration::from_secs(secs);
+                let read = |mine: Vec<String>| {
+                    for provider in &mine {
+                        let provider = provider.clone();
+                        let there = Reading {
+                            windows: match is_local(&provider) {
+                                true => Vec::new(),
+                                false => reading(true).windows,
+                            },
+                            provider,
+                            ..reading(true)
+                        };
+                        finish(&store, &there, None, now).unwrap();
+                    }
+                    mine
+                };
+                // Somebody plans work and needs the local server.
+                if names.contains(&local) {
+                    let alone = std::slice::from_ref(&local);
+                    assert_eq!(
+                        read(take(&store, alone, Need::Collect, now).unwrap()),
+                        std::slice::from_ref(&local)
+                    );
+                }
+                if due(&store, &names, now).unwrap() {
+                    started.push(secs);
+                    let mine = read(take(&store, &names, Need::Collect, now).unwrap());
+                    if mine.contains(&"claude".to_string()) {
+                        asked.push(secs);
+                    }
+                }
+            }
+            (started, asked)
+        }
+        let without = times(&["claude"]);
+        assert_eq!(without.0, [0, 600, 1200, 1800, 2400]);
+        assert_eq!(without.0, without.1);
+        assert_eq!(times(&["claude", providers::OPENCODE.name]), without);
+        assert!(times(&[providers::OPENCODE.name]).0.is_empty());
     }
 
     #[test]

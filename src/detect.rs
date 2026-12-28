@@ -6,6 +6,7 @@ use crate::provider::{Reading, ReadingStatus};
 use crate::providers::{PROVIDERS, Provider, Rank};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -102,17 +103,48 @@ fn state_of(
     if !provider.supported {
         return State::NotSupported;
     }
-    let old = provider.min_version.is_some_and(|min| {
-        let found = version(path).and_then(|text| parse_version(&text));
-        found
-            .zip(parse_version(min))
-            .is_some_and(|(found, min)| older(&found, &min))
-    });
-    if old {
-        State::UpdateNeeded
-    } else {
-        account(provider.name, provider.rank, reading)
+    version_problem(provider, path, version)
+        .unwrap_or_else(|| account(provider.name, provider.rank, reading))
+}
+
+/// Why the installed version may not run. A tool without a version rule is not
+/// started to find out.
+fn version_problem(
+    provider: &Provider,
+    path: &Path,
+    version: &impl Fn(&Path) -> Option<String>,
+) -> Option<State> {
+    let local = provider.rank == Rank::Local;
+    if !local && provider.min_version.is_none() && provider.unsupported_from.is_none() {
+        return None;
     }
+    let found = version(path).and_then(|text| parse_version(&text));
+    // A local worker relies on the permissions of a known version range.
+    if local && found.is_none() {
+        return Some(State::NotSupported);
+    }
+    let before = |limit: Option<&str>| {
+        let limit = parse_version(limit?)?;
+        Some(older(found.as_ref()?, &limit))
+    };
+    if before(provider.min_version) == Some(true) {
+        Some(State::UpdateNeeded)
+    } else if before(provider.unsupported_from) == Some(false) {
+        Some(State::NotSupported)
+    } else {
+        None
+    }
+}
+
+/// Checked again before a worker starts: the tool may have changed since it was
+/// added.
+pub fn version_allows(provider: &Provider, program: &Path, search_path: &OsStr) -> bool {
+    let version = |program: &Path| {
+        let mut command = Command::new(program);
+        command.env("PATH", search_path);
+        version_from(command)
+    };
+    version_problem(provider, program, &version).is_none()
 }
 
 fn account(name: &str, rank: Rank, reading: Option<&Reading>) -> State {
@@ -148,7 +180,10 @@ fn measured(reading: &Reading) -> bool {
 }
 
 fn version_of(path: &Path) -> Option<String> {
-    let mut command = Command::new(path);
+    version_from(Command::new(path))
+}
+
+fn version_from(mut command: Command) -> Option<String> {
     command.arg("--version");
     let output = crate::git::output_within(command, &[], VERSION_LIMIT).ok()??;
     output
@@ -263,6 +298,21 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_without_a_version_rule_is_not_started() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["claude", "codex", "agy"] {
+            put(dir.path(), name, "#!/bin/sh\n");
+        }
+        let found = tools_in(
+            PROVIDERS,
+            &[dir.path().to_path_buf()],
+            &BTreeMap::new(),
+            |path| panic!("{} was started", path.display()),
+        );
+        assert_eq!(found.len(), 3);
+    }
+
+    #[test]
     fn a_supported_tool_below_its_minimum_version_needs_an_update() {
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), "grok", "#!/bin/sh\necho 'grok 0.9.1 (abc)'\n");
@@ -295,6 +345,28 @@ mod tests {
             ("no number here", State::Ready),
         ] {
             assert_eq!(state(&providers, good.clone(), says), want, "{says}");
+        }
+    }
+
+    #[test]
+    fn a_version_that_is_too_new_is_not_supported_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "opencode", "");
+        for (says, want) in [
+            ("1.19.2", State::UpdateNeeded),
+            ("1.19.3", State::Ready),
+            ("1.40.0", State::Ready),
+            ("2.0.0-beta.1", State::NotSupported),
+            ("3.1.0", State::NotSupported),
+            ("no number here", State::NotSupported),
+        ] {
+            let found = tools_in(
+                PROVIDERS,
+                &[dir.path().to_path_buf()],
+                &BTreeMap::new(),
+                |_| Some(says.to_string()),
+            );
+            assert_eq!(found[0].state, want, "{says}");
         }
     }
 

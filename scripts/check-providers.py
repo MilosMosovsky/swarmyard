@@ -51,15 +51,19 @@ def capture(page, name):
         page.screenshot(path=shots / f"{theme}-{name}.png", animations="disabled")
 
 
-def setup(context, tools, supported):
+def setup_page(context, tools):
     snap = pictures["popup"](config)
     profiles = snap["modes"]["all"][:-1]
     setup = dict(first=True, profiles=profiles, suggested="power", current=profiles[1],
                  providers=config["providers"], tools=tools, clis=[],
                  levels=dict(standard=[dict(provider="grok", name="Example backup")]))
-    page = page_for(context, "onboarding.html", {
+    return page_for(context, "onboarding.html", {
         "onboarding_snapshot": setup, "onboarding_check": {"status": "clean", "edits": []}},
         (520, 440))
+
+
+def setup(context, tools, supported):
+    page = setup_page(context, tools)
     assert page.evaluate("providers.includes('grok') && !providers.includes('cursor')")
     expect(page.get_by_role("heading", name="Main")).to_be_visible()
     expect(page.get_by_role("heading", name="Also found")).to_be_visible()
@@ -205,6 +209,177 @@ def offer(context, button):
     page.close()
 
 
+ollama = dict(server="ollama", model="studio/shared:7b")
+studio = dict(server="lmstudio", model="studio/shared:7b")
+local = dict(name="opencode", **ready, local_models=[ollama, studio])
+
+
+def local_setup(context, models, selected):
+    page = setup_page(context, [dict(local, local_models=models)])
+    tick = page.get_by_role("checkbox", name="Use OpenCode")
+    expect(tick).to_be_checked()
+    expect(page.locator("main")).to_contain_text("on this computer")
+    expect(page.locator("main")).to_contain_text("small, read-only jobs")
+    expect(page.locator("main")).not_to_contain_text("receive prompts")
+    assert not page.evaluate("sent.some(([name]) => name === 'onboarding_finish')")
+    menu = page.get_by_role("combobox", name="Local model")
+    if len(models) == 1:
+        expect(menu).to_have_count(0)
+        expect(page.get_by_text("Ollama · " + ollama["model"])).to_be_visible()
+        tick.hover()
+    else:
+        expect(menu).to_have_value("")
+        tick.press("Space")
+        expect(menu).to_be_disabled()
+        tick.press("Space")
+        tick.press("Tab")
+        expect(menu).to_be_focused()
+        if selected:
+            # Native menu type-ahead chooses LM Studio.
+            menu.press("l")
+            expect(menu).to_have_value("1")
+            page.locator("#next").press("Enter")
+            page.locator("#back").press("Enter")
+            expect(menu).to_have_value("1")
+        menu.hover()
+    capture(page, "local-setup-" + ("one" if len(models) == 1 else "many" if selected else "empty"))
+    page.locator("#next").press("Enter")
+    page.locator("#next").press("Enter")
+    if selected:
+        expect(page.locator("main")).to_contain_text(selected["model"])
+    else:
+        expect(page.locator("main")).not_to_contain_text("OpenCode")
+    page.locator("#next").press("Enter")
+    page.wait_for_function("sent.some(([name]) => name === 'onboarding_finish')")
+    answer = page.evaluate("sent.find(([name]) => name === 'onboarding_finish')[1].providers")
+    assert answer == ({"opencode": selected} if selected else {}), answer
+    page.close()
+
+
+def local_beside_cloud(context):
+    page = setup_page(context, [codex, grok, local])
+    expect(page.locator("main")).to_contain_text("Only the checked cloud providers")
+    expect(page.locator("main")).not_to_contain_text("companies behind the checked providers")
+    tick = page.get_by_role("checkbox", name="Use OpenCode")
+    tick.press("Space")
+    page.set_viewport_size(dict(width=576, height=740))
+    tick.hover()
+    capture(page, "local-skipped")
+    for _ in range(3):
+        page.locator("#next").press("Enter")
+    page.wait_for_function("sent.some(([name]) => name === 'onboarding_finish')")
+    answer = page.evaluate("sent.find(([name]) => name === 'onboarding_finish')[1].providers")
+    assert answer == {"codex": True, "grok": True, "opencode": False}, answer
+    page.close()
+
+
+def local_offer(context, models, selected):
+    card = dict(kind="provider", provider="opencode", state="ready", id="provider:opencode",
+                models=[], local_models=models)
+    page = page_for(context, "live.html", {"offer_snapshot": card,
+                    "live_snapshot": dict(now=pictures["NOW"], groups=[])}, (436, 320))
+    expect(page.get_by_text("Add OpenCode?")).to_be_visible()
+    body = page.locator(".setup")
+    for words in ["on this computer", "other providers first", "small, read-only jobs"]:
+        expect(body).to_contain_text(words)
+    for words in ["receive", "project files", "Anomaly", "quota"]:
+        expect(body).not_to_contain_text(words)
+    add = page.get_by_role("button", name="Add", exact=True)
+    menu = page.get_by_role("combobox", name="Local model")
+    if len(models) == 1:
+        expect(menu).to_have_count(0)
+        expect(body).to_contain_text("Ollama · " + ollama["model"])
+        expect(add).to_be_enabled()
+        add.hover()
+    else:
+        expect(add).to_be_disabled()
+        expect(menu).to_have_value("")
+        if selected:
+            # Native menu type-ahead chooses LM Studio.
+            menu.press("l")
+            expect(add).to_be_enabled()
+            # A background refresh must preserve the server, not the list index.
+            page.evaluate("acceptOffer({...offer, local_models: [...offer.local_models].reverse()})")
+            expect(menu).to_have_value("0")
+            expect(menu.locator("option:checked")).to_contain_text("LM Studio")
+    capture(page, "local-offer-" + ("one" if len(models) == 1 else "many" if selected else "empty"))
+    if selected and len(models) > 1:
+        page.set_viewport_size(dict(width=360, height=260))
+        add.hover()
+        capture(page, "local-offer-small")
+    assert not page.evaluate("sent.some(([name]) => name === 'offer_accept')")
+    if selected:
+        add.press("Enter")
+        expect(page.get_by_text("OpenCode added")).to_be_visible()
+        assert page.evaluate("sent.find(([name]) => name === 'offer_accept')[1]") == {
+            "id": card["id"], "selected": selected}
+    else:
+        page.get_by_role("button", name="Not now").press("Enter")
+        expect(body).to_have_count(0)
+        assert not page.evaluate("sent.some(([name]) => name === 'offer_accept')")
+    page.close()
+
+
+def local_unavailable(context, case, note):
+    tool = dict(name="opencode", state="ready", label="ready", checked=None, note=note)
+    page = setup_page(context, [tool])
+    expect(page.get_by_text(note)).to_be_visible()
+    expect(page.get_by_role("checkbox", name="Use OpenCode")).to_have_count(0)
+    expect(page.get_by_role("combobox", name="Local model")).to_have_count(0)
+    page.close()
+    snap = pictures["popup"](config)
+    snap["tools"] = [tool]
+    page = page_for(context, "index.html", {"snapshot": snap}, (408, 440))
+    page.locator("#config").press("Enter")
+    page.locator('[data-key="providers"]').press("Enter")
+    row = page.locator(".cfg-provider").filter(has_text="OpenCode")
+    expect(row).to_contain_text(note)
+    expect(row.locator("button, input, select")).to_have_count(0)
+    expect(page.locator('[data-key="choose-providers"]')).to_have_count(0)
+    row.scroll_into_view_if_needed()
+    capture(page, case)
+    page.close()
+
+
+def local_editor(context):
+    snap = pictures["popup"](config)
+    provider = dict(name="opencode", server="ollama", installed=True, enabled=True,
+                    default_quotas=[], quota_choices=[], reserve=0)
+    model = dict(id="custom", provider="opencode", cli_model_id=ollama["model"], name=ollama["model"],
+                 efforts=[], quotas=[], used_by=["level:light"], use="tasks")
+    levels = [dict(t, entries=[*t["entries"], dict(model=model["id"])]) if t["level"] == "light" else t
+              for t in config["levels"]]
+    snap["config"] = dict(config, providers=[*config["providers"], provider],
+                          models=[*config["models"], model], levels=levels)
+    snap["tools"] = [dict(local, current=ollama)]
+    page = page_for(context, "index.html", {"snapshot": snap}, (408, 440))
+    page.locator("#config").press("Enter")
+    page.locator('[data-key="providers"]').press("Enter")
+    expect(page.locator('[data-key="reserve-opencode"]')).to_have_count(0)
+    page.locator('[data-key="local-opencode"]').hover()
+    capture(page, "local-provider")
+    page.locator('[data-key="local-opencode"]').press("Enter")
+    menu = page.get_by_role("combobox", name="Local model")
+    expect(menu).to_have_value("0")
+    save = page.locator('[data-key="save-model"]')
+    expect(save).to_be_disabled()
+    menu.press("l")
+    expect(save).to_be_enabled()
+    save.hover()
+    capture(page, "local-editor")
+    save.press("Enter")
+    page.wait_for_function("sent.some(([name]) => name === 'edit_config')")
+    assert page.evaluate("sent.find(([name]) => name === 'edit_config')[1].edit") == {
+        "op": "add_provider", "provider": "opencode", **studio}
+    page.locator('[data-key="local-opencode"]').press("Enter")
+    page.locator('[data-key="remove-model"]').press("Enter")
+    page.locator("#confirm").press("Enter")
+    expect(page.locator("#save-message")).to_contain_text("OpenCode removed")
+    assert page.evaluate("sent.filter(([name]) => name === 'edit_config')[1][1].edit") == {
+        "op": "remove_provider", "provider": "opencode"}
+    page.close()
+
+
 def queued_offer(context):
     news = dict(kind="model", id="news", name="New model", company="Company", why="Now available.", changes=[])
     group = pictures["swarm"](config, 1, "running")
@@ -244,6 +419,14 @@ if __name__ == "__main__":
             setup(context, [grok], True)
             setup(context, [name_only], True)
             providers(context)
+            for models, selected in [([ollama], ollama), ([ollama, studio], None), ([ollama, studio], studio)]:
+                local_setup(context, models, selected)
+                local_offer(context, models, selected)
+            local_beside_cloud(context)
+            local_unavailable(context, "embedding", "Embedding models cannot chat. Choose a chat model.")
+            local_unavailable(context, "cloud", "This model runs in the cloud. Choose one that runs on this computer.")
+            local_unavailable(context, "off", "Ollama and LM Studio are not running")
+            local_editor(context)
             advisors(context)
             queued_offer(context)
             for button in ("Not now", "No", "Add"):

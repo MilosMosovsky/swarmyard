@@ -6,6 +6,8 @@ use crate::cli::collect::read_all_concurrent;
 use crate::config::Config;
 use crate::foreign;
 use crate::pace::{self, Assignment};
+use crate::provider::local;
+use crate::providers::is_local;
 use crate::runner::worker::{Access, Cli, RunningWorker, WorkerEnd, WorkerSpec};
 use crate::server::{self, ServerError, ToolMode, plan::assign_with_exclude, plan::plan_input};
 use crate::swarm::budget::{
@@ -168,7 +170,13 @@ impl<'a> Engine<'a> {
         engine.read_usage(Need::Collect, |p| {
             state.get(p) != Some(&pace::ProviderState::Fresh)
         })?;
-        let names: Vec<String> = engine.cfg.providers.keys().cloned().collect();
+        let names: Vec<String> = engine
+            .cfg
+            .providers
+            .keys()
+            .filter(|p| !is_local(p))
+            .cloned()
+            .collect();
         usage_turn::wait_for_others(&deps.store, &names, (deps.now)(), WAIT_FOR_OTHERS)?;
         Ok(engine)
     }
@@ -326,7 +334,12 @@ impl<'a> Engine<'a> {
     /// Asks the providers that `wanted` names, unless the shared reading will do.
     fn read_usage(&mut self, need: Need, wanted: impl Fn(&str) -> bool) -> Result<(), SwarmError> {
         let names: Vec<String> = (self.cfg.providers.keys())
-            .filter(|p| self.cfg.enabled(p) && self.deps.readers.contains_key(*p) && wanted(p))
+            .filter(|p| {
+                !is_local(p)
+                    && self.cfg.enabled(p)
+                    && self.deps.readers.contains_key(*p)
+                    && wanted(p)
+            })
             .cloned()
             .collect();
         let store = &self.deps.store;
@@ -406,6 +419,11 @@ impl<'a> Engine<'a> {
             return Ok(Turn::Full);
         }
 
+        // A server can stop between steps. Refresh only the local reading
+        // before the budget rules it in or out, outside any database lock.
+        if waiting().any(|t| self.plan.step(&t.step).may_use_local(&self.cfg)) {
+            local::refresh(&self.deps.store, &self.cfg, now)?;
+        }
         self.others = (self.deps.store).view(|tx| store::spent_by_others(tx, swarm))?;
         let input = self.input()?;
         let state = pace::assess(&input);
@@ -595,7 +613,10 @@ impl<'a> Engine<'a> {
                             return refuse(why);
                         }
                     }
-                    *spent.entry(model.provider.clone()).or_default() += estimate(&self.cfg, step);
+                    if !is_local(&model.provider) {
+                        *spent.entry(model.provider.clone()).or_default() +=
+                            estimate(&self.cfg, step);
+                    }
                     let worktree = self.worktree(task);
                     let token = store::begin_attempt(
                         tx,
@@ -672,6 +693,10 @@ impl<'a> Engine<'a> {
                 cli,
                 cli_model_id: model.cli_model_id.clone(),
                 effort: model.effort.clone(),
+                server: match cli {
+                    Cli::OpenCode => Some(local::server_for(&self.cfg, &model.cli_model_id)?),
+                    _ => None,
+                },
                 access: if step.edits {
                     Access::Edit
                 } else {
@@ -814,7 +839,9 @@ impl<'a> Engine<'a> {
             }
         }
         git::remove(&attempt.worktree);
-        if failed {
+        if failed && is_local(&attempt.provider) {
+            local::recheck(&self.deps.store, &self.cfg, (self.deps.now)())?;
+        } else if failed {
             // Perhaps its quota is used up. The reading knows, the message may not.
             self.read_usage(Need::AgentFailed, |p| p == attempt.provider)?;
         }

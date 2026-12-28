@@ -2,11 +2,16 @@
 
 providers:
   grok: {}
+  opencode: {}
 
 models:
+  # Only the key and level are fixed. The name and CLI ID come from the user's choice.
+  opencode-local: {name: OpenCode Local, provider: opencode, cli_model_id: "<selected-model>"}
   grok-4-7: {name: Grok 4.7, provider: grok, cli_model_id: grok-4.7}
 
 levels:
+  light:
+    - {model: opencode-local, effort: auto}
   standard:
     - {model: grok-4-7, effort: auto}
   frontier:
