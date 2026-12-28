@@ -1775,11 +1775,7 @@ fn a_profile_gives_design_and_images_their_models() {
     assert!(f.cfg().cells.is_empty() && !f.cfg().kinds.contains_key("image"));
     f.edit(apply).unwrap();
     for kind in ["ui", "animation", "critique"] {
-        assert_eq!(
-            names(&f.cfg(), kind),
-            ["astra", "opus", "neon", "helium"],
-            "{kind}"
-        );
+        assert_eq!(names(&f.cfg(), kind), ["astra", "opus", "neon"], "{kind}");
     }
     assert_eq!(names(&f.cfg(), "image"), ["sol", "helium"]);
     assert_eq!(f.cfg().kinds["image"], "standard");
@@ -2061,11 +2057,11 @@ fn a_provider_is_added_to_a_file_of_any_form() {
         for kind in ["ui", "animation", "critique"] {
             let list = cfg.cells.get(kind).and_then(|by| by.get("default"));
             let last = list.and_then(|l| l.last()).map(|e| (&*e.model, e.weight));
-            let expected = (text == DEFAULT_YAML).then_some(("grok-4-7", 16));
+            let expected = (text == DEFAULT_YAML).then_some(("grok-4-7", 17));
             assert_eq!(last, expected, "{kind}");
             if text == DEFAULT_YAML {
                 let shipped = Config::from_yaml(text, "default").unwrap();
-                let own = &cfg.cells[kind]["default"][..4];
+                let own = &cfg.cells[kind]["default"][..3];
                 assert_eq!(own, shipped.cells[kind]["default"], "{kind}");
                 assert!(own[0].model == "astra" && own[0].prioritize);
             }
@@ -2190,12 +2186,12 @@ fn only_a_supported_provider_can_be_added() {
     assert!(!can_undo(&f.path));
 
     // A file from a newer version has it already, and this one still cannot run it.
-    let newer = OWN_LEVELS.replace("  codex: {}\n", "  codex: {}\n  opencode: {}\n");
+    let newer = OWN_LEVELS.replace("  codex: {}\n", "  codex: {}\n  copilot: {}\n");
     let f = fixture(&newer);
     assert!(
-        f.edit(r#"{"op":"add_provider","provider":"opencode"}"#)
+        f.edit(r#"{"op":"add_provider","provider":"copilot"}"#)
             .unwrap_err()
-            .contains("cannot run OpenCode yet")
+            .contains("cannot run Copilot yet")
     );
     assert_eq!(f.text(), newer);
 
@@ -2226,4 +2222,157 @@ fn an_added_provider_is_refused_as_advisor_and_chooser() {
         assert!(err.contains(says), "{err}");
     }
     assert_eq!(f.text(), text);
+}
+
+#[test]
+fn local_provider_add_switch_and_remove_each_take_one_undo() {
+    let add = json(
+        r#"{"op":"add_provider","provider":"opencode","server":"ollama","model":"lab/toy:7b"}"#,
+    );
+    let change = json(
+        r#"{"op":"add_provider","provider":"opencode","server":"lmstudio","model":"lab/other"}"#,
+    );
+    let remove = json(r#"{"op":"remove_provider","provider":"opencode"}"#);
+    for text in [DEFAULT_YAML, OWN_LEVELS, BLOCK, FLOW, MINIMAL] {
+        let f = fixture(text);
+        let before = f.cfg();
+        let save = |edit| apply_from_chat(&f.path, edit).unwrap();
+        save(&add);
+        let added = f.text();
+        let cfg = f.cfg();
+        assert_eq!(cfg.local_app(), Some(LocalApp::Ollama));
+        let id = local_entry(&cfg, "opencode").unwrap().unwrap();
+        assert_eq!(cfg.models[id].cli_model_id, "lab/toy:7b");
+        assert_eq!(cfg.models[id].name, "lab/toy:7b");
+        assert!(cfg.models[id].quotas.is_empty());
+        assert_eq!(cfg.levels["light"].last().unwrap().model, id);
+        assert_eq!(cfg.levels["standard"], before.levels["standard"]);
+        assert_eq!(cfg.levels["frontier"], before.levels["frontier"]);
+        assert_eq!(cfg.advisor, before.advisor);
+        assert_eq!(cfg.cells, before.cells);
+        save(&add);
+        assert_eq!(f.text(), added);
+        undo(&f.path).unwrap();
+        assert_eq!(f.text(), text);
+
+        save(&add);
+        save(&change);
+        let changed = f.cfg();
+        assert_eq!(changed.local_app(), Some(LocalApp::LmStudio));
+        assert_eq!(changed.models[id].cli_model_id, "lab/other");
+        assert_eq!(changed.models.len(), cfg.models.len());
+        assert_eq!(changed.levels, cfg.levels);
+        undo(&f.path).unwrap();
+        assert_eq!(f.text(), added);
+        save(&remove);
+        let removed = f.cfg();
+        assert_eq!(removed.providers, before.providers);
+        assert_eq!(removed.models, before.models);
+        assert_eq!(removed.levels, before.levels);
+        undo(&f.path).unwrap();
+        assert_eq!(f.text(), added);
+    }
+}
+
+#[test]
+fn a_local_model_is_refused_above_the_light_level() {
+    let f = fixture(DEFAULT_YAML);
+    let add = json(
+        r#"{"op":"add_provider","provider":"opencode","server":"ollama","model":"lab/toy:7b"}"#,
+    );
+    apply_from_chat(&f.path, &add).unwrap();
+    let cfg = f.cfg();
+    let id = local_entry(&cfg, "opencode").unwrap().unwrap();
+    let before = f.text();
+    for level in ["standard", "frontier"] {
+        let edit = json(&format!(
+            r#"{{"op":"set_level","level":"{level}","entries":[{{"model":"{id}"}}]}}"#
+        ));
+        let why = apply_from_chat(&f.path, &edit).unwrap_err().to_string();
+        assert!(why.contains("light, read-only"), "{level}: {why}");
+    }
+    assert_eq!(f.text(), before);
+}
+
+#[test]
+fn local_provider_needs_a_server_and_a_safe_model_id() {
+    let f = fixture(DEFAULT_YAML);
+    for edit in [
+        r#"{"op":"add_provider","provider":"opencode"}"#,
+        r#"{"op":"add_provider","provider":"opencode","model":"test"}"#,
+        r#"{"op":"add_provider","provider":"opencode","server":"ollama"}"#,
+        r#"{"op":"add_provider","provider":"opencode","server":"https://example.com","model":"test"}"#,
+        r#"{"op":"add_provider","provider":"opencode","server":"lmstudio","model":"{file:bad}"}"#,
+        r#"{"op":"add_provider","provider":"opencode","server":"ollama","model":"test:cloud"}"#,
+        r#"{"op":"add_provider","provider":"grok","server":"ollama","model":"test"}"#,
+        r#"{"op":"remove_provider","provider":"codex"}"#,
+    ] {
+        assert!(f.edit(edit).is_err(), "{edit}");
+        assert_eq!(f.text(), DEFAULT_YAML);
+        assert!(!can_undo(&f.path));
+    }
+}
+
+#[test]
+fn local_provider_chat_reports_the_server_and_keeps_pins_when_switching() {
+    use crate::server::settings;
+    use serde_json::json;
+    let f = fixture(DEFAULT_YAML);
+    let path = &f.path;
+    let change = |edit| settings::change(path, json!({"edit":edit}).as_object().cloned()).unwrap();
+    let add = change(
+        json!({"op":"add_provider","provider":"opencode","server":"ollama","model":"lab/toy:7b"}),
+    );
+    assert!(add.applied && add.can_undo);
+    assert!(add.message.contains("Ollama") && add.message.contains("lab/toy:7b"));
+    assert!(add.message.contains("no quota") && !add.message.contains('%'));
+    let cfg = f.cfg();
+    let id = local_entry(&cfg, "opencode").unwrap().unwrap();
+    change(
+        json!({"op":"set_pins", "kind":"triage", "difficulty":"default","models":[{"model":id,"effort":"auto"}]}),
+    );
+    let before = f.cfg();
+    let switched = change(
+        json!({"op":"add_provider","provider":"opencode","server":"lmstudio","model":"lab/other"}),
+    );
+    assert!(switched.message.contains("LM Studio") && switched.message.contains("lab/other"));
+    assert_eq!(f.cfg().cells, before.cells);
+    let removed = change(json!({"op":"remove_provider","provider":"opencode"}));
+    assert!(removed.applied && removed.can_undo);
+    assert_eq!(f.cfg().cells, cfg.cells);
+    settings::undo(path).unwrap();
+    let restored = f.cfg();
+    assert_eq!(restored.local_app(), Some(LocalApp::LmStudio));
+    assert_eq!(restored.cells, before.cells);
+}
+
+#[test]
+fn a_local_model_is_pinned_only_to_light_tasks() {
+    let f = fixture(DEFAULT_YAML);
+    f.edit(r#"{"op":"add_provider","provider":"opencode","server":"ollama","model":"lab/toy:7b"}"#)
+        .unwrap();
+    let cfg = f.cfg();
+    let id = local_entry(&cfg, "opencode").unwrap().unwrap();
+    let pin = |kind: &str, difficulty: &str| {
+        f.edit(&format!(
+            r#"{{"op":"set_pins","kind":"{kind}","difficulty":"{difficulty}","models":[{{"model":"{id}","effort":"auto"}}]}}"#
+        ))
+    };
+    for (kind, difficulty) in [
+        ("research", "default"),
+        ("image", "default"),
+        ("triage", "ultrahard"),
+    ] {
+        assert!(pin(kind, difficulty).is_err(), "{kind}/{difficulty}");
+    }
+    pin("triage", "low").unwrap();
+    pin("triage", "default").unwrap();
+    let add = |tier: &str| {
+        f.edit(&format!(
+            r#"{{"op":"add_kind","kind":"k{}","description":"","tier":{tier},"models":[{{"model":"{id}","effort":"auto"}}]}}"#,
+            tier.len()
+        ))
+    };
+    assert!(add("null").is_err() && add(r#""standard""#).is_err());
+    add(r#""light""#).unwrap();
 }

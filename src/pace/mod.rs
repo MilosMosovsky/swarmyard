@@ -22,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[serde(rename_all = "snake_case")]
 pub enum ProviderState {
     Fresh,
+    /// The chosen local model is available. It has no quota windows.
+    NoQuota,
     Stale,
     Unknown,
     Unavailable,
@@ -31,6 +33,7 @@ impl ProviderState {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Fresh => "fresh",
+            Self::NoQuota => "no_quota",
             Self::Stale => "stale",
             Self::Unknown => "unknown",
             Self::Unavailable => "unavailable",
@@ -242,7 +245,10 @@ impl Assessment {
     pub fn stale_providers(&self) -> Vec<String> {
         self.providers
             .iter()
-            .filter(|(_, st)| matches!(st, ProviderState::Stale | ProviderState::Unknown))
+            .filter(|(name, st)| {
+                !crate::providers::is_local(name)
+                    && matches!(st, ProviderState::Stale | ProviderState::Unknown)
+            })
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -275,9 +281,14 @@ pub fn assess(input: &Input<'_>) -> Assessment {
             as_state
                 .providers
                 .insert(name.clone(), ProviderState::Unavailable);
-            as_state
-                .reasons
-                .insert(name.clone(), "excluded".to_string());
+            // A swarm excludes a stopped local server before it asks for a
+            // pick. Keep the reason in the assignment of the next provider.
+            let reason = reading
+                .filter(|r| {
+                    crate::providers::is_local(name) && r.status == ReadingStatus::Unavailable
+                })
+                .map_or("excluded", |r| r.err.as_str());
+            as_state.reasons.insert(name.clone(), reason.to_string());
             continue;
         }
         if !cfg.enabled(name) {
@@ -319,6 +330,19 @@ pub fn assess(input: &Input<'_>) -> Assessment {
                 as_state
                     .reasons
                     .insert(name.clone(), format!("last read failed: {}", r.err));
+                continue;
+            }
+            ReadingStatus::Ok if crate::providers::is_local(name) => {
+                if r.newer_err.is_empty() {
+                    as_state
+                        .providers
+                        .insert(name.clone(), ProviderState::NoQuota);
+                } else {
+                    as_state
+                        .providers
+                        .insert(name.clone(), ProviderState::Unavailable);
+                    as_state.reasons.insert(name.clone(), r.newer_err.clone());
+                }
                 continue;
             }
             ReadingStatus::Ok => {

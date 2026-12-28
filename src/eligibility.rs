@@ -1,7 +1,9 @@
 //! Which models may do a step at all, by the settings and by what each provider can
 //! do. Usage and pace come after this.
 
-use crate::config::{Cell, CellSource, Config, ConfigError, Entry, IMAGE_KIND, TIERS};
+use crate::config::{
+    Cell, CellSource, Config, ConfigError, Entry, IMAGE_KIND, TIERS, local_level_error,
+};
 use crate::provider::product_name;
 use crate::providers;
 
@@ -17,6 +19,13 @@ pub(crate) fn provider_can_run(cfg: &Config, provider: &str, edits: bool) -> boo
 fn runnable(cfg: &Config, mut entries: Vec<Entry>, edits: bool) -> Vec<Entry> {
     entries.retain(|e| provider_can_run(cfg, &cfg.models[&e.model].provider, edits));
     entries
+}
+
+/// A local model takes only light work, also when it is the last one left.
+fn keep_local_light(cfg: &Config, kind: &str, difficulty: &str, entries: &mut Vec<Entry>) {
+    if !cfg.light_work(kind, difficulty) {
+        entries.retain(|e| !cfg.local_model(&e.model));
+    }
 }
 
 /// The listed models whose provider is in use. When there is none, the closest level
@@ -42,7 +51,8 @@ pub(crate) fn eligible_cell(
     }
     let at = cfg.minimum_level(kind, difficulty);
     for tier in TIERS[..=at].iter().rev() {
-        let entries = runnable(cfg, cfg.tier_entries(kind, tier, difficulty), edits);
+        let mut entries = runnable(cfg, cfg.tier_entries(kind, tier, difficulty), edits);
+        keep_local_light(cfg, kind, difficulty, &mut entries);
         if !entries.is_empty() {
             return Ok(Cell {
                 key: listed.key,
@@ -52,7 +62,7 @@ pub(crate) fn eligible_cell(
             });
         }
     }
-    Err(nothing_runs(cfg, kind, edits))
+    Err(nothing_runs(cfg, kind, difficulty, edits))
 }
 
 /// The models of the lightest level that has one in use.
@@ -65,6 +75,7 @@ pub(crate) fn cheapest_cell(
     let listed = cfg.listed_cell(kind, difficulty)?;
     for tier in TIERS {
         let mut entries = runnable(cfg, cfg.level_entries(kind, &[tier], difficulty), edits);
+        keep_local_light(cfg, kind, difficulty, &mut entries);
         if kind == IMAGE_KIND {
             // The image list says which models can do the work. Keep the level's effort.
             entries.retain(|e| listed.entries.iter().any(|image| image.model == e.model));
@@ -82,7 +93,7 @@ pub(crate) fn cheapest_cell(
         // An image model need not be in a level.
         return eligible_cell(cfg, kind, difficulty, edits);
     }
-    Err(nothing_runs(cfg, kind, edits))
+    Err(nothing_runs(cfg, kind, difficulty, edits))
 }
 
 /// The models of one provider that the user asked for.
@@ -96,6 +107,9 @@ pub(crate) fn provider_cell(
     let mut cell = cfg.listed_cell(kind, difficulty)?;
     if let Some(why) = cfg.provider_problem(provider) {
         return Err(ConfigError::Message(why));
+    }
+    if providers::is_local(provider) && !cfg.light_work(kind, difficulty) {
+        return Err(local_level_error(kind, difficulty));
     }
     let name = product_name(provider);
     if edits && !can_edit(provider) {
@@ -155,8 +169,15 @@ fn no_image_model(cfg: &Config, listed: &[Entry], edits: bool) -> ConfigError {
     })
 }
 
-fn nothing_runs(cfg: &Config, kind: &str, edits: bool) -> ConfigError {
+fn nothing_runs(cfg: &Config, kind: &str, difficulty: &str, edits: bool) -> ConfigError {
     let configured = || cfg.providers.keys().map(String::as_str);
+    let mut enabled = configured().filter(|p| cfg.enabled(p)).peekable();
+    if enabled.peek().is_some()
+        && enabled.all(providers::is_local)
+        && !cfg.light_work(kind, difficulty)
+    {
+        return local_level_error(kind, difficulty);
+    }
     let in_use = products(configured().filter(|p| cfg.enabled(p)));
     let able = products(configured().filter(|p| provider_can_run(cfg, p, edits)));
     let why = if in_use.is_empty() {
@@ -194,6 +215,11 @@ mod tests {
         cfg
     }
 
+    /// Local models have a test of their own: they take light work only.
+    fn remote_providers() -> impl Iterator<Item = &'static str> {
+        (PROVIDER_ORDER.iter().copied()).filter(|p| !providers::is_local(p))
+    }
+
     fn models(cell: &Cell) -> Vec<&str> {
         cell.entries.iter().map(|e| e.model.as_str()).collect()
     }
@@ -202,7 +228,7 @@ mod tests {
     fn one_provider_does_every_kind_of_task_but_images() {
         for (yaml, saved) in [(DEFAULT_YAML, false), (SAVED, true)] {
             let all = added(yaml, "grok");
-            for &provider in PROVIDER_ORDER {
+            for provider in remote_providers() {
                 let missing = only(&all, &[provider], false);
                 let off = only(&all, &[provider], true);
                 for kind in all.kind_names().iter().filter(|k| *k != IMAGE_KIND) {
@@ -376,12 +402,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_local_model_alone_takes_light_reading_and_nothing_else() {
+        use crate::providers::test_support::LOCAL;
+        let cfg = Config::from_yaml(LOCAL, "local").unwrap();
+        for cell in [Config::cell, Config::light_cell] {
+            assert_eq!(models(&cell(&cfg, "triage", "low").unwrap()), ["toy"]);
+            for (kind, difficulty) in [
+                ("research", "low"),
+                ("review", "medium"),
+                ("triage", "ultrahard"),
+            ] {
+                let err = cell(&cfg, kind, difficulty).unwrap_err().to_string();
+                assert!(err.contains("only takes light, read-only"), "{err}");
+            }
+        }
+        for found in [
+            cfg.cell_for_edits("mechanical", "low", true),
+            cfg.light_cell_for_edits("mechanical", "low", true),
+            provider_cell(&cfg, "mechanical", "low", "opencode", true),
+        ] {
+            let err = found.unwrap_err().to_string();
+            assert!(err.contains("OpenCode") && err.contains("edit"), "{err}");
+        }
+    }
+
     /// Follows the provider facts, so it holds for whichever provider cannot edit.
     #[test]
     fn steps_that_edit_need_a_provider_that_can() {
         assert!(!can_edit("opencode") && !can_edit("unknown"));
         let all = added(DEFAULT_YAML, "grok");
-        for &provider in PROVIDER_ORDER {
+        for provider in remote_providers() {
             let able = providers::get(provider).unwrap().can_edit;
             assert_eq!(can_edit(provider), able);
             let cfg = only(&all, &[provider], true);

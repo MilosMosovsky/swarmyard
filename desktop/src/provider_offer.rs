@@ -2,14 +2,14 @@
 
 use crate::swarm_view;
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use swarmyard::config::{self, Config};
 use swarmyard::config_edit::{self, ConfigEdit};
 use swarmyard::detect::{self, State, Tool};
-use swarmyard::provider::Reading;
-use swarmyard::providers::Rank;
+use swarmyard::provider::{Reading, local};
+use swarmyard::providers::{self, Rank};
 use swarmyard::store::{Store, default_db_path};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -20,6 +20,12 @@ pub struct Found {
     min_version: Option<&'static str>,
     /// None means this is an informational row, not a choice.
     checked: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    local_models: Vec<Selection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<Selection>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    note: String,
 }
 
 impl Found {
@@ -33,10 +39,38 @@ pub struct Offer {
     pub id: String,
     pub provider: &'static str,
     models: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    local_models: Vec<Selection>,
     state: State,
 }
 
-pub type Choices = BTreeMap<String, bool>;
+/// Model IDs are unique only within one server.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    pub server: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Choice {
+    Switch(bool),
+    Local(Selection),
+}
+
+pub type Choices = BTreeMap<String, Choice>;
+
+impl Offer {
+    pub fn accept(&self, selected: Option<Selection>) -> Result<(), String> {
+        let choice = match selected {
+            Some(m) if self.local_models.contains(&m) => Choice::Local(m),
+            None if self.local_models.is_empty() => Choice::Switch(true),
+            _ => return Err("Choose a model from the list.".into()),
+        };
+        apply(&[(self.provider.into(), choice)].into())
+    }
+}
 
 /// No version in this key. An update must not ask again after a No.
 fn key(name: &str) -> String {
@@ -118,11 +152,49 @@ fn setup_reading(
 }
 
 fn describe(cfg: &Config, tools: &[Tool], store: &Store) -> Vec<Found> {
+    describe_with(cfg, tools, store, local::survey)
+}
+
+fn describe_with(
+    cfg: &Config,
+    tools: &[Tool],
+    store: &Store,
+    survey: impl Fn() -> local::Survey,
+) -> Vec<Found> {
     tools
         .iter()
         .map(|tool| {
             let name = tool.provider;
-            let checked = if !matches!(tool.state, State::Ready | State::NameOnly) {
+            let mut local_models = Vec::new();
+            let mut note = String::new();
+            let mut current = None;
+            if tool.rank == Rank::Local && tool.state == State::Ready {
+                let found = survey();
+                note = found.note;
+                local_models = found
+                    .models
+                    .into_iter()
+                    .map(|m| Selection {
+                        server: m.app.token().into(),
+                        model: m.id,
+                    })
+                    .collect();
+                if let Some(app) = cfg.local_app()
+                    && let Some(m) = cfg.models.values().find(|m| m.provider == name)
+                {
+                    let saved = Selection {
+                        server: app.token().into(),
+                        model: m.cli_model_id.clone(),
+                    };
+                    if !local_models.is_empty() && !local_models.contains(&saved) {
+                        note = format!("{} no longer serves {}", app.product(), m.cli_model_id);
+                    }
+                    current = Some(saved);
+                }
+            }
+            let checked = if !matches!(tool.state, State::Ready | State::NameOnly)
+                || (tool.rank == Rank::Local && local_models.is_empty())
+            {
                 None
             } else if cfg.providers.contains_key(name) {
                 Some(cfg.enabled(name))
@@ -138,6 +210,9 @@ fn describe(cfg: &Config, tools: &[Tool], store: &Store) -> Vec<Found> {
                 label: tool.state.label(),
                 min_version: tool.min_version,
                 checked,
+                local_models,
+                current,
+                note,
             }
         })
         .collect()
@@ -153,13 +228,14 @@ pub fn first(cfg: &Config, tools: &[Found], later: &BTreeSet<String>) -> Option<
     let models = config::more_providers()
         .models
         .values()
-        .filter(|m| m.provider == tool.name)
+        .filter(|m| m.provider == tool.name && !providers::is_local(tool.name))
         .map(|m| m.name.as_str())
         .collect();
     Some(Offer {
         id: key(tool.name),
         provider: tool.name,
         models,
+        local_models: tool.local_models.clone(),
         state: tool.state,
     })
 }
@@ -188,7 +264,12 @@ pub fn apply(choices: &Choices) -> Result<(), String> {
     let readings = store
         .view(|tx| tx.latest_readings())
         .map_err(|e| e.to_string())?;
-    let (tools, fresh) = scan(&cfg, &readings, &store);
+    // A local choice needs another look at the servers, never an account check.
+    let (tools, fresh) = if choices.keys().all(|name| providers::is_local(name)) {
+        (found(&cfg, &readings, &store), Vec::new())
+    } else {
+        scan(&cfg, &readings, &store)
+    };
     apply_in(
         &cfg,
         &tools,
@@ -213,18 +294,44 @@ fn apply_in(
     save: impl Fn(&ConfigEdit) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut edits = Vec::new();
-    for (name, &on) in choices {
-        if !tools.iter().any(|t| t.offers(name)) {
+    for (name, choice) in choices {
+        let Some(tool) = tools.iter().find(|t| t.offers(name)) else {
             return Err(format!(
                 "{name} is no longer available. Check your providers again."
             ));
-        }
+        };
+        let provider = name.clone();
+        let on = match choice {
+            Choice::Local(selected) => {
+                if !tool.local_models.contains(selected) {
+                    return Err(
+                        "That local model is no longer available. Check your providers again."
+                            .into(),
+                    );
+                }
+                if !cfg.enabled(name) || tool.current.as_ref() != Some(selected) {
+                    edits.push(ConfigEdit::AddProvider {
+                        provider,
+                        server: Some(selected.server.clone()),
+                        model: Some(selected.model.clone()),
+                    });
+                }
+                continue;
+            }
+            Choice::Switch(true) if providers::is_local(name) => {
+                return Err("Choose a local model.".into());
+            }
+            Choice::Switch(on) => *on,
+        };
         if on == cfg.enabled(name) {
             continue;
         }
-        let provider = name.clone();
         if on && !cfg.providers.contains_key(name) {
-            edits.push(ConfigEdit::AddProvider { provider });
+            edits.push(ConfigEdit::AddProvider {
+                provider,
+                server: None,
+                model: None,
+            });
         } else {
             edits.push(ConfigEdit::SetProviderEnabled {
                 provider,
@@ -234,20 +341,20 @@ fn apply_in(
     }
     // A Homebrew upgrade can block setup. Check all additions before writing.
     for edit in &edits {
-        if let ConfigEdit::AddProvider { provider } = edit {
+        if let ConfigEdit::AddProvider { provider, .. } = edit {
             ensure(provider)?;
         }
     }
     for edit in &edits {
-        if let ConfigEdit::AddProvider { provider } = edit
+        if let ConfigEdit::AddProvider { provider, .. } = edit
             && let Some(reading) = fresh.iter().find(|r| r.provider == *provider)
         {
             store.save_reading(reading).map_err(|e| e.to_string())?;
         }
         save(edit)?;
     }
-    for (name, &on) in choices {
-        if !on || !cfg.providers.contains_key(name) {
+    for (name, choice) in choices {
+        if matches!(choice, Choice::Switch(false)) || !cfg.providers.contains_key(name) {
             remember(store, name)?;
         }
     }
@@ -348,6 +455,130 @@ mod tests {
         }
     }
 
+    fn local_tools(f: &Fixture, version: &str) -> Vec<Tool> {
+        detect::tools_in(
+            PROVIDERS,
+            std::slice::from_ref(&f.dir),
+            &BTreeMap::new(),
+            |_| Some(version.into()),
+        )
+        .into_iter()
+        .filter(|t| t.rank == Rank::Local)
+        .collect()
+    }
+
+    #[test]
+    fn only_a_supported_local_tool_asks_for_models_and_an_empty_list_explains_why() {
+        let f = Fixture::new();
+        let look = |v| {
+            describe_with(&f.cfg, &local_tools(&f, v), &f.store, || {
+                panic!("no survey")
+            })
+        };
+        assert!(look("1.19.3").is_empty());
+        program(&f.dir.join("opencode"), "exit 1");
+        for version in ["1.19.2", "2.0.0", "unknown"] {
+            let tools = look(version);
+            assert!(!tools[0].offers("opencode"));
+            assert!(first(&f.cfg, &tools, &BTreeSet::new()).is_none());
+        }
+        let tools = local_tools(&f, "1.19.3");
+        for note in ["cannot chat", "runs in the cloud", "not running"] {
+            let found = describe_with(&f.cfg, &tools, &f.store, || local::Survey {
+                models: vec![],
+                note: note.into(),
+            });
+            assert_eq!(found[0].note, note);
+            assert_eq!(found[0].checked, None);
+            assert!(first(&f.cfg, &found, &BTreeSet::new()).is_none());
+        }
+    }
+
+    #[test]
+    fn local_offers_require_the_exact_server_and_model_at_the_time_of_the_click() {
+        use swarmyard::runner::opencode::LocalApp;
+        let f = Fixture::new();
+        program(&f.dir.join("opencode"), "exit 1");
+        let tools = local_tools(&f, "1.19.3");
+        let look = |count| {
+            describe_with(&f.cfg, &tools, &f.store, || local::Survey {
+                models: LocalApp::ALL
+                    .into_iter()
+                    .take(count)
+                    .map(|app| local::Served {
+                        app,
+                        id: "shared:7b".into(),
+                    })
+                    .collect(),
+                note: String::new(),
+            })
+        };
+        let path = f.dir.join("config.yaml");
+        let one = look(1);
+        let several = look(2);
+        let empty = BTreeSet::new();
+        assert_eq!(first(&f.cfg, &one, &empty).unwrap().local_models.len(), 1);
+        let offer = first(&f.cfg, &several, &empty).unwrap();
+        assert_eq!(offer.local_models.len(), 2);
+        assert!(offer.models.is_empty());
+        assert!(first(&f.cfg, &several, &BTreeSet::from([offer.id.clone()])).is_none());
+        assert!(offer.accept(None).is_err());
+        let pick: Choices =
+            serde_json::from_str(r#"{"opencode":{"server":"lmstudio","model":"shared:7b"}}"#)
+                .unwrap();
+        let switch = [("opencode".into(), Choice::Switch(true))].into();
+        for (offered, choices) in [(&one, &pick), (&several, &switch)] {
+            assert!(
+                apply_in(
+                    &f.cfg,
+                    offered,
+                    choices,
+                    &f.store,
+                    &[],
+                    |_| panic!("no upgrade"),
+                    |_| panic!("no write")
+                )
+                .is_err()
+            );
+        }
+        assert!(!path.exists());
+        assert!(!f.store.is_claimed(&offer.id).unwrap());
+        let steps = RefCell::new(Vec::new());
+        apply_in(
+            &f.cfg,
+            &several,
+            &pick,
+            &f.store,
+            &[],
+            |provider| {
+                assert_eq!(provider, "opencode");
+                steps.borrow_mut().push("check");
+                Ok(())
+            },
+            |edit| {
+                steps.borrow_mut().push("save");
+                config_edit::apply(&path, edit)
+            },
+        )
+        .unwrap();
+        assert_eq!(steps.into_inner(), ["check", "save"]);
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.local_app(), Some(LocalApp::LmStudio));
+        assert!(
+            cfg.models
+                .values()
+                .any(|m| m.provider == "opencode" && m.cli_model_id == "shared:7b")
+        );
+        config_edit::undo(&path).unwrap();
+        assert!(
+            !Config::load(&path)
+                .unwrap()
+                .providers
+                .contains_key("opencode")
+        );
+        assert!(first(&f.cfg, &look(2), &empty).is_none());
+    }
+
     #[test]
     fn setup_and_finish_share_one_check_and_respect_newer_failures() {
         let mut cfg = Config::from_yaml(config::DEFAULT_YAML, "test").unwrap();
@@ -409,7 +640,7 @@ mod tests {
                 apply_in(
                     &f.cfg,
                     &found,
-                    &[("grok".into(), true)].into(),
+                    &[("grok".into(), Choice::Switch(true))].into(),
                     &f.store,
                     &[],
                     |_| panic!("no command"),
@@ -439,7 +670,7 @@ mod tests {
             apply_in(
                 &f.cfg,
                 &f.found(),
-                &[(name.into(), false)].into(),
+                &[(name.into(), Choice::Switch(false))].into(),
                 &f.store,
                 &[Fixture::reading()],
                 |_| panic!("nothing to add"),
@@ -501,7 +732,7 @@ echo '{"tools":[{"provider":"grok","state":"name_only"}]}'"#;
             let found = f.found();
             let choices = found
                 .iter()
-                .map(|t| (t.name.into(), t.checked.unwrap()))
+                .map(|t| (t.name.into(), Choice::Switch(t.checked.unwrap())))
                 .collect();
             let steps = RefCell::new(Vec::new());
             apply_in(
@@ -521,7 +752,9 @@ echo '{"tools":[{"provider":"grok","state":"name_only"}]}'"#;
                     assert_eq!(
                         edit,
                         &ConfigEdit::AddProvider {
-                            provider: "grok".into()
+                            provider: "grok".into(),
+                            server: None,
+                            model: None
                         }
                     );
                     steps.borrow_mut().push("add");
@@ -542,7 +775,11 @@ echo '{"tools":[{"provider":"grok","state":"name_only"}]}'"#;
         let f = Fixture::new();
         program(&f.dir.join("codex"), "exit 1");
         let bin = f.dir.join("swarmyard");
-        let choices = [("codex".into(), false), ("grok".into(), true)].into();
+        let choices = [
+            ("codex".into(), Choice::Switch(false)),
+            ("grok".into(), Choice::Switch(true)),
+        ]
+        .into();
         let attempt = || {
             apply_in(
                 &f.cfg,

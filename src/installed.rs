@@ -145,7 +145,8 @@ mod tests {
             BTreeSet::from([
                 "antigravity".to_string(),
                 "claude".to_string(),
-                "grok".to_string()
+                "grok".to_string(),
+                "opencode".to_string()
             ])
         );
         std::fs::remove_file(tmp.path().join("codex")).unwrap();

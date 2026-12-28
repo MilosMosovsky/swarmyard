@@ -103,19 +103,16 @@ cells:
       - {model: astra, effort: auto, prioritize: true}
       - {model: opus, effort: auto}
       - {model: neon, effort: high}
-      - {model: helium, effort: high}
   animation:
     default:
       - {model: astra, effort: auto, prioritize: true}
       - {model: opus, effort: auto}
       - {model: neon, effort: high}
-      - {model: helium, effort: high}
   critique:
     default:
       - {model: astra, effort: auto, prioritize: true}
       - {model: opus, effort: auto}
       - {model: neon, effort: high}
-      - {model: helium, effort: high}
   image:
     default: [{model: sol, effort: medium}, {model: helium, effort: high}]
 

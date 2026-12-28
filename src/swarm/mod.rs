@@ -170,6 +170,11 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
         started.swarm_id = Some(id);
         return Ok(started);
     }
+    // Nobody asks a local server before there is work for it, so ask now. Otherwise
+    // the check below would refuse a model that is ready.
+    if plan.steps().iter().any(|step| step.may_use_local(&cfg)) {
+        crate::provider::local::refresh(&deps.store, &cfg, now)?;
+    }
     let input = pace::Input {
         config: &cfg,
         now,
@@ -207,6 +212,7 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
             .providers
             .values()
             .any(|s| *s == pace::ProviderState::Fresh)
+        && !plan.steps().iter().any(|step| step.may_use_local(&cfg))
     {
         let warning = "no provider has a fresh usage reading; the swarm waits until one has";
         started.warnings.push(warning.into());

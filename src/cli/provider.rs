@@ -3,7 +3,7 @@
 use crate::cli::{CliEnv, parse_common_flags};
 use crate::config::Config;
 use crate::config_edit::{ConfigEdit, apply};
-use crate::providers::{PROVIDERS, get};
+use crate::providers::{PROVIDERS, get, is_local};
 use std::io::Write;
 
 pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
@@ -21,6 +21,8 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     let before = std::fs::read(&path).ok();
     let edit = ConfigEdit::AddProvider {
         provider: provider.clone(),
+        server: None,
+        model: None,
     };
     if let Err(why) = apply(&path, &edit) {
         let _ = writeln!(env.stderr, "{why}");
@@ -52,7 +54,8 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
 
 fn usage(env: &mut CliEnv) -> i32 {
     let names: Vec<&str> = (PROVIDERS.iter())
-        .filter(|p| p.supported)
+        // A local model needs its server and model, which the app asks for.
+        .filter(|p| p.supported && !is_local(p.name))
         .map(|p| p.name)
         .collect();
     let _ = writeln!(
@@ -121,7 +124,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config.yaml");
         for (name, why) in [
-            ("opencode", "cannot run OpenCode yet"),
+            ("opencode", "Choose a local server"),
             ("nobody", "knows no provider"),
         ] {
             let (code, out, err) = provider(&file, &["add", name]);

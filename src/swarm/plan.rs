@@ -112,21 +112,27 @@ impl PlanStepSpec {
         let model = self.named_model();
         if !model.is_empty() || !self.effort.is_empty() {
             // cell_for also refuses effort without a named model.
-            return cfg.cell_for(kind, difficulty, model, &self.effort);
+            let cell = cfg.cell_for(kind, difficulty, model, &self.effort)?;
+            return cfg.for_access(cell, Some(self.edits));
         }
-        match &self.choice {
-            Some(ModelChoice::Cheapest) if self.edits => {
-                cfg.light_cell_for_edits(kind, difficulty, true)
-            }
-            Some(ModelChoice::Cheapest) => cfg.light_cell(kind, difficulty),
+        let cell = match &self.choice {
+            Some(ModelChoice::Cheapest) => cfg.light_cell_for_edits(kind, difficulty, self.edits),
             Some(ModelChoice::Provider(provider)) => cfg.provider_cell(kind, difficulty, provider),
             _ => cfg.cell_for_edits(kind, difficulty, self.edits),
-        }
+        }?;
+        cfg.for_access(cfg.spare_local(kind, cell), Some(self.edits))
     }
 
     pub(super) fn edit_problem(&self, provider: &str) -> Option<String> {
         (self.edits && !crate::eligibility::can_edit(provider))
             .then(|| format!("{} cannot edit files", product_name(provider)))
+    }
+
+    pub(super) fn may_use_local(&self, cfg: &Config) -> bool {
+        cfg.enabled(crate::providers::OPENCODE.name)
+            && self
+                .cell(cfg)
+                .is_ok_and(|cell| cell.entries.iter().any(|e| cfg.local_model(&e.model)))
     }
 
     /// The steps it needs, each once.

@@ -52,7 +52,10 @@ pub(crate) type Usage = BTreeMap<String, Vec<Window>>;
 pub(crate) fn note_first_use(usage: &mut Usage, readings: &BTreeMap<String, Reading>) -> bool {
     let before = usage.len();
     for (provider, reading) in readings {
-        if reading.status == ReadingStatus::Ok && !usage.contains_key(provider) {
+        if !crate::providers::is_local(provider)
+            && reading.status == ReadingStatus::Ok
+            && !usage.contains_key(provider)
+        {
             let windows = long_windows(reading).filter(|w| w.ok).cloned();
             usage.insert(provider.clone(), windows.collect());
         }
@@ -169,7 +172,9 @@ impl Budget<'_> {
         if Cli::from_provider(provider).is_none() {
             return Standing::Out(format!("{name} is not used for this step"));
         }
-        if !crate::providers::is_main(provider)
+        let local = crate::providers::is_local(provider);
+        if !local
+            && !crate::providers::is_main(provider)
             && let Some(r) = self.input.readings.get(provider)
         {
             if r.status == ReadingStatus::Unavailable {
@@ -182,11 +187,8 @@ impl Budget<'_> {
         let unread = (cell.entries.iter())
             .filter(|e| cfg.models[&e.model].provider == provider)
             .find_map(|e| pace::select::unread_backup(self.state, cfg, &e.model));
-        if cell.source != CellSource::Named
-            && cell.entries.iter().any(|e| {
-                let p = &cfg.models[&e.model].provider;
-                crate::providers::is_main(p) && cfg.enabled(p)
-            })
+        if (local || cell.source != CellSource::Named)
+            && !pace::select::may_run_unread(cfg, &self.input.readings, provider)
             && let Some(why) = unread
         {
             return Standing::Unread(why);
@@ -198,6 +200,14 @@ impl Budget<'_> {
     fn by_use(&self, step: &PlanStepSpec, provider: &str, cell: &Cell, unread: bool) -> Standing {
         let cfg = self.input.config;
         let name = product_name(provider);
+        if crate::providers::is_local(provider) {
+            return if cell.entries.iter().any(|e| cfg.local_model(&e.model)) {
+                // unread_backup already checked that this server has the model.
+                Standing::Free
+            } else {
+                Standing::Out(format!("{name} has no model for this step"))
+            };
+        }
         let share = self.limits.weekly_share;
         let spent = self.spent.get(provider).copied().unwrap_or_default();
         if spent + estimate(cfg, step) > share + 1e-9 {

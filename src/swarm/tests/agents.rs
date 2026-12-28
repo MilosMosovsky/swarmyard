@@ -417,3 +417,173 @@ fn swarms_that_run_together_share_one_reading() {
     });
     assert_eq!(asked.load(SeqCst), 1);
 }
+
+#[test]
+fn local_triage_and_agent_run_start_without_a_quota() {
+    use crate::providers::test_support::with_local_server;
+    let (mut cfg, server) = with_local_server();
+    cfg.swarm.weekly_share = 0.01;
+    let env = TestEnv::new(|_, spec| {
+        assert_eq!(spec.cli, Cli::OpenCode);
+        assert_eq!(spec.access, Access::Read);
+        assert_eq!(spec.cli_model_id, "toy:7b");
+        assert!(spec.effort.is_empty());
+        end("classified")
+    });
+    *env.config.lock().unwrap() = cfg;
+    let deps = env.deps();
+    let triage = PlanStepSpec {
+        kind: "triage".into(),
+        ..step("read")
+    };
+    let request = env.request(vec![triage.clone()]);
+    let started = start(&deps, request, Starter::default()).unwrap();
+    assert!(
+        !started.warnings.iter().any(|w| w.contains("usage reading")),
+        "{:?}",
+        started.warnings
+    );
+    let agent = AgentRequest {
+        kind: "triage".into(),
+        difficulty: "low".into(),
+        ..env.agent("auto")
+    };
+    let id = started.swarm_id.unwrap();
+    let done = run_engine(&deps, id).unwrap();
+    assert_eq!(done.state, SwarmState::Done, "{}", done.why);
+    let saved = env.store.view(|tx| store::swarm(tx, id)).unwrap().unwrap();
+    assert!(!saved.spent.contains_key("opencode"));
+    assert!(!saved.usage.contains_key("opencode"));
+    let id = start_agent(&deps, agent.clone(), Starter::default())
+        .unwrap()
+        .swarm_id
+        .unwrap();
+    let done = run_engine(&deps, id).unwrap();
+    assert_eq!(done.state, SwarmState::Done, "{}", done.why);
+    let workers = env.started();
+    assert_eq!(workers.len(), 2);
+    for worker in workers {
+        assert_eq!(worker.server, Some(server.local()));
+    }
+
+    let mut research = triage.clone();
+    research.kind = "research".into();
+    let why = start(&deps, env.request(vec![research]), Starter::default())
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("research") && why.contains("light"), "{why}");
+    for name in ["toy", "toy:7b", "opencode"] {
+        let edit = PlanStepSpec {
+            edits: true,
+            model: name.into(),
+            ..triage.clone()
+        };
+        let why = start(&deps, env.request(vec![edit]), Starter::default())
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("cannot edit"), "{why}");
+        let choice = env.config.lock().unwrap().model_choice(name);
+        let edit = AgentRequest {
+            edits: true,
+            choice,
+            ..agent.clone()
+        };
+        let why = start_agent(&deps, edit, Starter::default())
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("cannot edit"), "{why}");
+    }
+
+    drop(server);
+    env.later(SignedDuration::from_secs(16));
+    let refused = start_agent(&deps, agent, Starter::default()).unwrap_err();
+    assert!(refused.to_string().contains("does not answer"), "{refused}");
+    assert_eq!(env.started().len(), 2);
+}
+
+#[test]
+fn local_routing_follows_pace_and_edit_access_for_swarms_and_agents() {
+    use crate::providers::test_support::with_local_server;
+    let (mut cfg, server) = with_local_server();
+    let env = TestEnv::new(|_, _| end("ok"));
+    let online = Config::from_yaml(
+        r#"
+providers: {claude: {}, grok: {}}
+models:
+  main: {provider: claude, cli_model_id: main}
+  spare: {provider: grok, cli_model_id: spare}
+levels:
+  light: [{model: main}, {model: spare}]
+kinds: {triage: light}
+"#,
+        "online",
+    )
+    .unwrap();
+    cfg.providers.extend(online.providers);
+    cfg.models.extend(online.models);
+    cfg.levels
+        .get_mut("light")
+        .unwrap()
+        .extend_from_slice(&online.levels["light"]);
+    *env.config.lock().unwrap() = cfg;
+    let deps = env.deps();
+    let run_job = |one_shot: bool, edits: bool, expected: Cli| {
+        let task = PlanStepSpec {
+            kind: "triage".into(),
+            edits,
+            ..step("classify")
+        };
+        let started = if one_shot {
+            let agent = AgentRequest {
+                kind: task.kind,
+                difficulty: task.difficulty,
+                edits,
+                ..env.agent("auto")
+            };
+            start_agent(&deps, agent, Starter::default())
+        } else {
+            start(&deps, env.request(vec![task]), Starter::default())
+        }
+        .unwrap();
+        let done = run_engine(&deps, started.swarm_id.unwrap()).unwrap();
+        assert_eq!(done.state, SwarmState::Done, "{}", done.why);
+        let workers = env.started();
+        let spec = workers.last().unwrap();
+        assert_eq!(spec.cli, expected);
+        assert_eq!(spec.access == Access::Edit, edits);
+        assert_eq!(spec.server.is_some(), expected == Cli::OpenCode);
+    };
+    env.store
+        .save_reading(&fresh("grok", t0(), 10., 10.))
+        .unwrap();
+    run_job(false, false, Cli::Claude);
+    env.read(fresh("claude", t0(), 10., 85.));
+    run_job(false, false, Cli::Grok);
+    env.store
+        .save_reading(&fresh("grok", t0(), 10., 85.))
+        .unwrap();
+    for agent in [false, true] {
+        run_job(agent, false, Cli::OpenCode);
+        run_job(agent, true, Cli::Claude);
+    }
+
+    drop(server);
+    env.later(SignedDuration::from_secs(16));
+    run_job(false, false, Cli::Claude);
+    // With only the stopped server left, the start says so and leaves no swarm.
+    for provider in ["claude", "grok"] {
+        env.config
+            .lock()
+            .unwrap()
+            .providers
+            .get_mut(provider)
+            .unwrap()
+            .enabled = Some(false);
+    }
+    let task = PlanStepSpec {
+        kind: "triage".into(),
+        ..step("offline")
+    };
+    let refused = start(&deps, env.request(vec![task]), Starter::default()).unwrap_err();
+    assert!(refused.to_string().contains("does not answer"), "{refused}");
+}

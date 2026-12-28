@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+### Added
+
+- **Local models through OpenCode.** Choose a chat model that Ollama or LM Studio serves on this computer. Once you add it, Swarmyard can use it for small, read-only jobs such as summarizing a diff. It skips cloud and embedding models, uses no API key and downloads no model. [Setup and limits](docs/install.md#local-models)
+
 ## 0.5.0
 
 ### Added

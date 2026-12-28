@@ -213,7 +213,6 @@ None of these stops the work.
 
 - Which Grok models go in which level? Start with Grok 4.7 at standard and at frontier with its highest effort. Add a light model only if the scores support it. The maintainer confirms the table in the pull request.
 - Does Grok need the project folder trusted before a headless ACP session? U3 finds out. If so, setup tells the user once and never trusts a folder by itself.
-- Does OpenCode download a package on the first use of a local server? U8 finds out, and the popup says so if it does.
 
 ### Measured with Grok 1.0.116
 
@@ -226,6 +225,19 @@ Small jobs in throwaway folders on macOS, 2026-12-27. Where these differ from a 
 - **Private tool server (U3):** a server named `swarmyard` was not started, with Claude's and Cursor's servers switched off. The same one named `swarmyard_worker` was started, and two jobs called its tool and finished, one read-only and one editing. The cause of the name problem is not known, so the name must stay different and a test must fix it.
 - **An error seen once:** a job ended with "403 permission-denied" from the Grok API and code -32603. The same call worked twice later. A worker must report it as failed with that reason.
 - **Other servers (KTD10):** with Claude's and Cursor's servers off, Grok still set up about eight others, seemingly from plugins. Switch those off too.
+
+### Measured with OpenCode 1.19.3
+
+Real tool, no internet access, a stand-in model server on `127.0.0.1`. These facts win over the units.
+
+- **No download:** `@ai-sdk/openai-compatible` is built in. A session on a local server needs no package.
+- **Project settings win over `OPENCODE_CONFIG_CONTENT`.** A project's `opencode.json` and `.opencode/agent/build.md` gave the worker commands, edits, files outside the folder, a tool server and another prompt, also with an empty home folder. Its paid provider was not asked.
+- **What closes it:** a `HOME` of the worker's own, no `XDG_*` and no other `OPENCODE_*` from the parent, `--pure`, `OPENCODE_DISABLE_PROJECT_CONFIG=1`, and settings with `enabled_providers` of our one provider and `permission` `{"*":"deny", read, glob, grep, list and the mailbox tools: "allow"}`. Then the model is offered only these tools, and a read outside the folder is refused. The session lists exactly one model, which the worker checks before the prompt.
+- **Also off:** `OPENCODE_DISABLE_AUTOUPDATE`, `_MODELS_FETCH`, `_LSP_DOWNLOAD`, `_DEFAULT_PLUGINS`, `_CLAUDE_CODE` and `_EXTERNAL_SKILLS`.
+- **Refused tools** end as a failed tool call, and the turn goes on. No permission request came.
+- **Mailbox:** a session server named `swarmyard_worker` is offered as `swarmyard_worker_join`, with one underscore.
+- **A stopped model server** gives no error at all: OpenCode retries silently. The worker has to look at the server before the start and during the turn.
+- **Not measured:** a job on a real model. The test Mac has only an embedding model in Ollama and none in LM Studio.
 
 ### Sources & Research
 
