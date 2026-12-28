@@ -56,7 +56,7 @@ jobs:
     needs: [version, checks]
     # On macOS, for the app and for Apple's frameworks. zig and cargo-zigbuild
     # build the static Linux programs.
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     permissions:
       contents: write
     env:
