@@ -97,20 +97,11 @@ impl Runner {
         agent: &Agent,
         args: &[String],
     ) -> Result<(), RunnerError> {
-        let mut allow = mailbox_rules(&self.hub_tools);
-
-        // Also grant read_file for each directory passed with --add-dir
-        // (agy headless denies reading them otherwise).
         let mut resolved_args = args.to_vec();
         let mut i = 0;
         while i < resolved_args.len() {
             if resolved_args[i] == "--add-dir" && i + 1 < resolved_args.len() {
-                let resolved = resolve_add_dir(&resolved_args[i + 1]);
-                resolved_args[i + 1] = resolved.clone();
-                let rule = format!("read_file({resolved})");
-                if !allow.contains(&rule) {
-                    allow.push(rule);
-                }
+                resolved_args[i + 1] = resolve_add_dir(&resolved_args[i + 1]);
                 i += 2;
                 continue;
             }
@@ -138,20 +129,19 @@ impl Runner {
         let mut keep = false;
         let result = (|| -> Result<(), RunnerError> {
             let home = home_dir()?;
-            let user = AgyRules::of_user(&home)?;
-            let mut deny = user.deny;
-            if self.user_mcp {
-                allow.extend(user.allow);
-            } else {
-                deny.extend(agy_other_servers(&home, &dir)?);
+            let mut rules = AgyRules::of_user(&home)?;
+            if !self.user_mcp {
+                rules.allow.clear();
+                rules.deny.extend(agy_other_servers(&home, &dir)?);
             }
+            rules.allow.extend(mailbox_rules(&self.hub_tools));
             let setup = configure_agy(&self.binary, &dir, AGY_AGENT_TOOLS, Some(&dir))
                 .map_err(|e| RunnerError::Invalid(format!("configure agy worktree: {e}")))?;
             let base = tree.text(&["rev-parse", "HEAD"])?;
 
             let mut child_args = resolved_args;
             child_args.push("--settings".into());
-            child_args.push(agy_settings(&allow, &deny).to_string());
+            child_args.push(agy_settings(&rules).to_string());
 
             self.add_instructions(&dir)?;
             let child_err = self.agy_child(token, &dir, &child_args);

@@ -1266,7 +1266,7 @@ mod tests {
     }
 
     #[test]
-    fn test_agy_add_dir_grants_read_file_permissions() {
+    fn agy_gets_every_added_folder_as_an_absolute_path() {
         let mut guard = ProcessGuard::acquire();
         let (mut r, _tmp, _out, _diag) = test_runner();
         let repo = test_repo(&mut guard);
@@ -1317,18 +1317,15 @@ mod tests {
 
         assert!(allow.contains(&"mcp(swarmyard_swarmyard/join)".to_string()));
         assert!(allow.contains(&"mcp(swarmyard/join)".to_string()));
-        assert!(allow.contains(&"read_file(/tmp/ref-a)".to_string()));
-        assert!(allow.contains(&"read_file(/tmp/ref-b)".to_string()));
-        let expected_rel = format!(
-            "read_file({})",
-            std::env::current_dir()
-                .unwrap()
-                .join("extra-docs")
-                .display()
-        );
-        assert!(
-            allow.contains(&expected_rel),
-            "expected {expected_rel} in {allow:?}"
+        assert!(allow.contains(&"read_file(*)".to_string()));
+        let dirs: Vec<&str> = (args.windows(2))
+            .filter(|pair| pair[0] == "--add-dir")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        let relative = std::env::current_dir().unwrap().join("extra-docs");
+        assert_eq!(
+            dirs,
+            ["/tmp/ref-a", "/tmp/ref-b", relative.to_str().unwrap()]
         );
     }
 

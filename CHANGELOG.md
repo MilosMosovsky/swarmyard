@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Gemini workers have their tools back.** Since 0.8.0 Swarmyard kept Antigravity workers in a fence: no files outside their folder, no network for commands, no command outside the sandbox. One refused call ended the whole worker with “gave no answer after it was refused”. They now run with your own agy mode, sandbox and rules, as Claude and Codex workers do, and can read any file and open any website without a question nobody would answer.
+
+### Security
+
+- **This takes back the fence of 0.8.0.** In agy’s `auto` mode a worker can again add files outside its folder and edit other repositories. If you want it fenced in, add `deny` rules in agy. They always reach the worker. See [SECURITY.md](SECURITY.md).
+
 ## 0.8.2
 
 ### Changed
