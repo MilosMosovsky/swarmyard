@@ -322,7 +322,6 @@ mod tests {
 
     #[test]
     fn grok_is_read_once_as_a_worker_or_optionally_as_a_monitor() {
-        use std::os::unix::fs::PermissionsExt;
         let mut guard = crate::runner::test_support::ProcessGuard::acquire();
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("grok");
@@ -344,7 +343,7 @@ while IFS= read -r line; do
 done
 "#.replace("START", &start.to_string()).replace("END", &reset.to_string());
         std::fs::write(&cli, script).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::runner::test_support::make_runnable(&cli);
         guard.prepend_path(dir.path());
         let mut env = CliEnv::with_io(
             Box::new(std::io::empty()),

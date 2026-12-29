@@ -2204,8 +2204,7 @@ mod tests {
         for cli in ["claude", "codex", "agy", "swarmyard"] {
             let p = bins.join(cli);
             std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
-            #[cfg(unix)]
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::runner::test_support::make_runnable(&p);
         }
 
         // 1. Out-of-date fresh setup across all three CLIs.

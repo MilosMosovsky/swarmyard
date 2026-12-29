@@ -618,7 +618,7 @@ fn text(bytes: Vec<u8>) -> String {
 mod tests {
     use super::*;
     use crate::runner::test_support::ProcessGuard;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     /// A repository, a worktree a worker had, and a program that must not run.
     struct Scene {
@@ -641,7 +641,7 @@ mod tests {
                 ),
             )
             .unwrap();
-            fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::runner::test_support::make_runnable(&evil);
             let repo = Git::init(&main).unwrap();
             fs::write(main.join("a.txt"), "one\n").unwrap();
             repo.run(&["add", "-A"]).unwrap();

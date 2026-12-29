@@ -843,7 +843,7 @@ fn the_users_checkout_is_the_same_before_and_after() {
         "#!/bin/sh\ntouch \"$(dirname \"$0\")/../HOOK-RAN\"\n",
     )
     .unwrap();
-    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    crate::runner::test_support::make_runnable(&hook);
     git(
         repo,
         &[

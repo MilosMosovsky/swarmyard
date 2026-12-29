@@ -303,8 +303,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_supervisor_stops_provider_after_worker_crash() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let ready = tmp.path().join("ready");
         let child_pid_file = tmp.path().join("provider.pid");
@@ -325,7 +323,7 @@ mod tests {
             ready.display()
         );
         std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::runner::test_support::make_runnable(&script);
 
         let mut cmd = Command::new(&script);
         let outcome = supervise_advisor_with(

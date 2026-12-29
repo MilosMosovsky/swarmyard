@@ -114,7 +114,7 @@ fn changes_reach_a_local_branch_and_the_users_checkout_stays_the_same() {
     ] {
         let hook = hooks.join(hook);
         fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::runner::test_support::make_runnable(&hook);
     }
     git(repo, &["config", "commit.gpgSign", "true"]);
     git(repo, &["config", "gpg.program", "/usr/bin/false"]);

@@ -220,11 +220,10 @@ mod tests {
     use super::*;
     use crate::provider::{QUOTA_WEEKLY, Window};
     use jiff::{SignedDuration, Timestamp};
-    use std::os::unix::fs::PermissionsExt;
 
     fn put(dir: &Path, name: &str, script: &str) {
         std::fs::write(dir.join(name), script).unwrap();
-        std::fs::set_permissions(dir.join(name), PermissionsExt::from_mode(0o755)).unwrap();
+        crate::runner::test_support::make_runnable(&dir.join(name));
     }
 
     /// The shipped list with a runner for Grok, and a minimum version on request.
