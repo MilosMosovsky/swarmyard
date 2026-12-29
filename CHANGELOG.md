@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.2
+
+### Changed
+
+- **Releases are built in parallel,** so fixes reach you sooner. The app and the command work as in 0.8.1.
+
 ## 0.8.1
 
 ### Added
