@@ -753,17 +753,22 @@ pub(crate) fn add_tasks(tx: &Tx<'_>, id: i64, new: &[NewTask]) -> Result<(), Sto
     Ok(())
 }
 
-/// Saves an attempt before its worker starts, with what it will cost, and
-/// returns the token of the worker.
+/// Who works on an attempt.
+pub(crate) struct Worker {
+    pub agent: i64,
+    pub token: String,
+}
+
+/// Saves an attempt before its worker starts, with what it will cost.
 pub(crate) fn begin_attempt(
     tx: &Tx<'_>,
     id: i64,
     task: &Task,
-    agent: &str,
+    name: &str,
     chosen: &Assignment,
     worktree: &str,
     spent: &BTreeMap<String, f64>,
-) -> Result<String, HubError> {
+) -> Result<Worker, HubError> {
     let worker = Participant {
         cli_model_id: chosen.cli_model_id.clone(),
         model: chosen.model.clone(),
@@ -771,19 +776,19 @@ pub(crate) fn begin_attempt(
             .unwrap_or_default()
             .into(),
     };
-    let (agent_id, token) = match task.agent_id {
+    let (agent, token) = match task.agent_id {
         Some(agent_id) => (agent_id, hub::retoken_agent_tx(tx, agent_id, &worker)?),
-        None => hub::add_worker_tx(tx, id, agent, &worker)?,
+        None => hub::add_worker_tx(tx, id, name, &worker)?,
     };
     tx.conn()
         .execute(
             "UPDATE swarm_tasks SET state = 'running', agent_id = ?1, attempt = attempt + 1, \
                                     worktree = ?2, process_json = NULL, error = '' \
              WHERE id = ?3",
-            params![agent_id, worktree, task.id],
+            params![agent, worktree, task.id],
         )
         .map_err(StoreError::from)?;
-    crate::live::began(tx, agent_id, &chosen.effort)?;
+    crate::live::began(tx, agent, &chosen.effort)?;
     update(
         tx,
         id,
@@ -791,7 +796,7 @@ pub(crate) fn begin_attempt(
         "1",
         &[&to_json(spent)?],
     )?;
-    Ok(token)
+    Ok(Worker { agent, token })
 }
 
 /// Takes back an attempt whose worker never started: the task waits as before,

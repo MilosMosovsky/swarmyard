@@ -3,6 +3,8 @@
 //! Only the user's wish to stop is written without the lock.
 
 use crate::foreign;
+use crate::stats::Outcome;
+use crate::stats::record::{self, OpenRows};
 use crate::swarm::git::{Merge, Snapshot};
 use crate::swarm::plan::Plan;
 use crate::swarm::store::{self, Swarm, SwarmState, Task, TaskState};
@@ -105,7 +107,14 @@ impl<'a> Held<'a> {
     /// Ends the workers of a dead engine. Their tasks wait for another try.
     fn put_back(&self) -> Result<(), SwarmError> {
         let interrupted = self.end_workers()?;
+        let now = (self.deps.now)();
         self.deps.store.write_tx(|tx| {
+            record::end_open(
+                tx,
+                OpenRows::Swarm { run: self.id },
+                Outcome::Interrupted,
+                now,
+            );
             for t in &interrupted {
                 let state = match may_try_again(t.attempt, t.conflicts) {
                     true => TaskState::Waiting,
@@ -173,6 +182,13 @@ impl<'a> Held<'a> {
                 store::count_conflict(tx, t.id)?;
             }
             store::end_task(tx, self.id, t.id, state, &text)?;
+            if let Some(agent) = t.agent_id {
+                let outcome = match state {
+                    TaskState::Done => Outcome::Done,
+                    _ => Outcome::Failed,
+                };
+                record::end_open(tx, OpenRows::Worker { agent }, outcome, now);
+            }
             Ok(store::note_progress(tx, self.id, now)?)
         })
     }
@@ -233,7 +249,13 @@ impl<'a> Held<'a> {
     pub fn finish(&self, state: SwarmState, why: &str) -> Result<(), SwarmError> {
         let cut_off = self.end_workers()?;
         let (_, tasks) = self.load()?;
+        let now = (self.deps.now)();
         self.deps.store.write_tx(|tx| {
+            let outcome = match state {
+                SwarmState::Stopped => Outcome::Stopped,
+                _ => Outcome::Interrupted,
+            };
+            record::end_open(tx, OpenRows::Swarm { run: self.id }, outcome, now);
             // The user may resume a stopped swarm, so its open tasks wait. One
             // that was cut off did not fail, however often it was tried.
             let (open, to, why) = match state {

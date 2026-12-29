@@ -182,14 +182,20 @@ impl Budget<'_> {
         }
     }
 
-    /// The providers that cannot start a step now, each with its reason. One that
-    /// failed to start or that the swarm avoids is not among them.
-    pub fn passed_over(&self, step: &PlanStepSpec) -> Vec<PassedOver> {
+    /// The providers that cannot start a step now, each with its reason; first
+    /// those in `not_starting`. One that the swarm avoids is not among them.
+    pub fn passed_over(&self, step: &PlanStepSpec, not_starting: &NotStarting) -> Vec<PassedOver> {
         let cfg = self.input.config;
         let Ok(cell) = step.cell(cfg) else {
             return Vec::new();
         };
         let mut found = Why::default();
+        for e in &cell.entries {
+            let provider = &cfg.models[&e.model].provider;
+            if not_starting.contains_key(provider) {
+                found.pass_over(provider, Reason::DidNotStart);
+            }
+        }
         // The cell holds only providers that can do the step, so it does not name
         // one that is in use but cannot edit.
         if cell.source != CellSource::Named
@@ -932,7 +938,7 @@ mod tests {
                     reason,
                 })
                 .collect();
-            assert_eq!(budget.passed_over(&step), expected);
+            assert_eq!(budget.passed_over(&step, &NotStarting::new()), expected);
             let Options::Start(free) = budget.options(&step) else {
                 panic!("others are free");
             };
@@ -987,7 +993,7 @@ mod tests {
                 edits,
                 ..Default::default()
             };
-            let found = budget.passed_over(&step);
+            let found = budget.passed_over(&step, &NotStarting::new());
             assert_eq!(found.len(), 1, "{found:?}");
             assert_eq!(found[0].provider, "opencode");
             assert_eq!(found[0].reason, reason);

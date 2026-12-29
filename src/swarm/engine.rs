@@ -5,12 +5,16 @@
 use crate::cli::collect::read_all_concurrent;
 use crate::config::Config;
 use crate::foreign;
-use crate::pace::why::PassedOver;
+use crate::pace::why::{PassedOver, Reason, Why};
 use crate::pace::{self, Assignment};
 use crate::provider::local;
 use crate::providers::is_local;
+use crate::runner::tokens::Tokens;
 use crate::runner::worker::{Access, Cli, RunningWorker, WorkerEnd, WorkerSpec};
 use crate::server::{self, ServerError, ToolMode, plan::assign_with_exclude, plan::plan_input};
+use crate::stats::Outcome;
+use crate::stats::record::{self, AttemptId, NewAttempt, Owner};
+use crate::store::{StoreError, Tx};
 use crate::swarm::budget::{
     Blocked, Budget, NotStarting, Options, Standing, SwarmLimits, Usage, estimate, note_first_use,
 };
@@ -22,7 +26,7 @@ use crate::swarm::store::{self, Swarm, SwarmState, SwarmView, Task, TaskState};
 use crate::swarm::{SwarmDeps, SwarmError, answer, checks, prompt, report};
 use crate::usage_turn::{self, Need};
 use jiff::{SignedDuration, Timestamp};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,6 +48,9 @@ const LOOK_AGAIN: SignedDuration = SignedDuration::from_mins(30);
 const CHOOSE_AGAIN: Duration = Duration::from_secs(30);
 /// How often a swarm that waits for an agent looks what it could start.
 const QUEUE_AGAIN: Duration = Duration::from_secs(3);
+/// How often the token counts of running workers are saved. Every `agent_run`
+/// has an engine of its own, and all of them write to one database.
+const COUNT_AGAIN: Duration = Duration::from_secs(5);
 
 enum Turn {
     /// Something changed, so look again.
@@ -60,12 +67,22 @@ enum Refusal {
     Because(String),
 }
 
+/// What a task was given.
+struct Chosen {
+    model: Assignment,
+    worker: store::Worker,
+    /// None when it is not recorded.
+    record: Option<AttemptId>,
+}
+
 /// One worker for one task.
 struct Attempt {
     /// As it was before this attempt.
     task: Task,
     provider: String,
+    agent: i64,
     token: String,
+    record: Option<AttemptId>,
     worktree: PathBuf,
     /// Set once its files are there.
     place: Option<git::Place>,
@@ -75,6 +92,8 @@ struct Active {
     attempt: Attempt,
     worker: Box<dyn RunningWorker>,
     process_saved: bool,
+    /// What it had used when that was last noted.
+    counted: Tokens,
     /// On the clock that stands still while this Mac sleeps.
     overdue_at: i64,
 }
@@ -96,6 +115,9 @@ struct Engine<'a> {
     /// After a refusal, so that the chooser is not asked at every turn.
     choose_again: Instant,
     queue_again: Instant,
+    count_again: Instant,
+    /// Noted, and not in the database yet.
+    unsaved: HashMap<AttemptId, Tokens>,
     usage: Usage,
     others: BTreeMap<String, f64>,
     usage_read_at: Timestamp,
@@ -119,6 +141,7 @@ pub fn run_engine(deps: &SwarmDeps, id: i64) -> Result<SwarmView, SwarmError> {
         let run = Engine::new(&held).and_then(|mut engine| {
             let end = engine.run();
             engine.active.iter_mut().for_each(|a| a.worker.stop());
+            engine.save_last_counts();
             end
         });
         if let Err(e) = run {
@@ -136,6 +159,22 @@ pub fn run_engine(deps: &SwarmDeps, id: i64) -> Result<SwarmView, SwarmError> {
         }
     }
     super::show_stored(deps, id)
+}
+
+/// Takes over what these workers have used since the last time.
+fn note_counts<'a>(
+    unsaved: &mut HashMap<AttemptId, Tokens>,
+    workers: impl IntoIterator<Item = &'a mut Active>,
+) {
+    for a in workers {
+        let tokens = a.worker.tokens();
+        if let Some(id) = a.attempt.record
+            && tokens != a.counted
+        {
+            unsaved.insert(id, tokens.clone());
+            a.counted = tokens;
+        }
+    }
 }
 
 /// Only for text whose hidden characters are gone: they could split the token.
@@ -220,6 +259,8 @@ impl<'a> Engine<'a> {
             timed_out: BTreeSet::new(),
             choose_again: Instant::now(),
             queue_again: Instant::now(),
+            count_again: Instant::now(),
+            unsaved: HashMap::new(),
             others: BTreeMap::new(),
             usage: swarm.usage,
             usage_read_at: (deps.now)(),
@@ -493,7 +534,7 @@ impl<'a> Engine<'a> {
                 Options::Never(why) => cut.push((task, why)),
                 Options::Wait(reasons) => blocked.extend(reasons),
                 Options::Start(free) => {
-                    let uses = self.preferred(tasks, task, free);
+                    let (uses, avoided) = self.preferred(tasks, task, free);
                     if group.is_empty() {
                         group_uses.clone_from(&uses);
                     }
@@ -503,7 +544,13 @@ impl<'a> Engine<'a> {
                     extra -= usize::from(!planned(task));
                     could_start += 1;
                     if uses == group_uses && group.len() < places {
-                        passed_over.insert(task.id, budget.passed_over(self.plan.step(&task.step)));
+                        // What the swarm itself decided explains more than a quota.
+                        let mut why = avoided;
+                        let step = self.plan.step(&task.step);
+                        for p in budget.passed_over(step, &self.not_starting) {
+                            why.pass_over(&p.provider, p.reason);
+                        }
+                        passed_over.insert(task.id, why.passed_over);
                         group.push(task);
                     }
                 }
@@ -528,8 +575,8 @@ impl<'a> Engine<'a> {
         }
         match chosen {
             Ok(chosen) => {
-                for (task, (model, token)) in group.into_iter().zip(chosen) {
-                    self.start_worker(tasks, task, &model, token)?;
+                for (task, chosen) in group.into_iter().zip(chosen) {
+                    self.start_worker(tasks, task, chosen)?;
                 }
                 Ok(Turn::Again)
             }
@@ -561,12 +608,13 @@ impl<'a> Engine<'a> {
     /// Where another provider is free, a second try does not go to the one that
     /// failed, and nobody judges what the same provider found. Running out of time
     /// says nothing against the provider the user put first, so it keeps the task.
+    /// Also returns whom that ruled out, and why.
     fn preferred(
         &self,
         tasks: &[Task],
         task: &Task,
         mut free: BTreeSet<String>,
-    ) -> BTreeSet<String> {
+    ) -> (BTreeSet<String>, Why) {
         let step = self.plan.step(&task.step);
         let found_by = step
             .for_each
@@ -582,15 +630,15 @@ impl<'a> Engine<'a> {
             && (step.cell(&self.cfg))
                 .is_ok_and(|cell| crate::priority::provider(&self.cfg, &cell) == Some(provider));
         let failed = (task.attempt > 0 && task.conflicts == 0 && !keeps).then_some(provider);
-        for avoid in failed
-            .into_iter()
-            .chain(finder.map(|t| t.provider.as_str()))
-        {
-            if free.len() > 1 {
-                free.remove(avoid);
+        let failed = failed.map(|p| (p, Reason::FailedBefore));
+        let finder = finder.map(|t| (t.provider.as_str(), Reason::FoundIt));
+        let mut avoided = Why::default();
+        for (avoid, reason) in failed.into_iter().chain(finder) {
+            if free.len() > 1 && free.remove(avoid) {
+                avoided.pass_over(avoid, reason);
             }
         }
-        free
+        (free, avoided)
     }
 
     /// Chooses a model for each task from the providers in `uses` and saves the
@@ -603,7 +651,7 @@ impl<'a> Engine<'a> {
         uses: &BTreeSet<String>,
         passed_over: &BTreeMap<i64, Vec<PassedOver>>,
         could_start: usize,
-    ) -> Result<Vec<(Assignment, String)>, Refusal> {
+    ) -> Result<Vec<Chosen>, Refusal> {
         let mut steps = Vec::with_capacity(tasks.len());
         let mut cells = Vec::with_capacity(tasks.len());
         for task in tasks {
@@ -682,7 +730,7 @@ impl<'a> Engine<'a> {
                             estimate(&self.cfg, step);
                     }
                     let worktree = self.worktree(task);
-                    let token = store::begin_attempt(
+                    let worker = store::begin_attempt(
                         tx,
                         swarm.id,
                         task,
@@ -691,7 +739,21 @@ impl<'a> Engine<'a> {
                         &worktree.to_string_lossy(),
                         &spent,
                     )?;
-                    chosen.push((model, token));
+                    let new = NewAttempt {
+                        owner: Owner::Swarm {
+                            run: swarm.id,
+                            agent: worker.agent,
+                        },
+                        number: task.attempt + 1,
+                        chosen: &model,
+                        at: now,
+                    };
+                    let record = record::create(tx, &self.cfg.usage, &new);
+                    chosen.push(Chosen {
+                        model,
+                        worker,
+                        record,
+                    });
                 }
                 Ok(())
             },
@@ -722,14 +784,16 @@ impl<'a> Engine<'a> {
         &mut self,
         tasks: &[Task],
         task: &Task,
-        model: &Assignment,
-        token: String,
+        chosen: Chosen,
     ) -> Result<(), SwarmError> {
         let step = self.plan.step(&task.step);
+        let model = &chosen.model;
         let mut attempt = Attempt {
             task: task.clone(),
             provider: model.provider.clone(),
-            token,
+            agent: chosen.worker.agent,
+            token: chosen.worker.token,
+            record: chosen.record,
             worktree: self.worktree(task),
             place: None,
         };
@@ -790,6 +854,7 @@ impl<'a> Engine<'a> {
                     attempt,
                     worker,
                     process_saved: false,
+                    counted: Tokens::default(),
                     overdue_at: (self.deps.awake_ms)()
                         + self.limits.worker_deadline_ms as i64
                         + BACKSTOP_MS,
@@ -813,7 +878,13 @@ impl<'a> Engine<'a> {
         if let Some(used) = spent.get_mut(&attempt.provider) {
             *used = (*used - estimate(&self.cfg, self.plan.step(&task.step))).max(0.0);
         }
-        (self.deps.store).write_tx(|tx| store::drop_attempt(tx, self.held.id, task, &spent))?;
+        let now = (self.deps.now)();
+        (self.deps.store).write_tx(|tx| {
+            if let Some(id) = attempt.record {
+                record::end(tx, id, Outcome::Refused, now);
+            }
+            store::drop_attempt(tx, self.held.id, task, &spent)
+        })?;
         git::remove(&attempt.worktree);
         let why = reason_to_store(why, &attempt.token);
         self.not_starting.entry(attempt.provider).or_insert(why);
@@ -823,8 +894,13 @@ impl<'a> Engine<'a> {
     fn save_processes(&mut self) -> Result<(), SwarmError> {
         for a in self.active.iter_mut().filter(|a| !a.process_saved) {
             if let Some(process) = a.worker.process() {
-                let task = a.attempt.task.id;
-                (self.deps.store).write_tx(|tx| store::set_process(tx, task, &process))?;
+                let now = (self.deps.now)();
+                (self.deps.store).write_tx(|tx| {
+                    if let Some(id) = a.attempt.record {
+                        record::start(tx, id, now);
+                    }
+                    store::set_process(tx, a.attempt.task.id, &process)
+                })?;
                 a.process_saved = true;
             }
         }
@@ -834,6 +910,7 @@ impl<'a> Engine<'a> {
     fn look_at_workers(&mut self) -> Result<(), SwarmError> {
         self.save_processes()?;
         let slice = TURN / self.active.len() as u32;
+        let mut ended = Vec::new();
         let mut i = 0;
         while i < self.active.len() {
             let a = &mut self.active[i];
@@ -846,23 +923,66 @@ impl<'a> Engine<'a> {
             }
             match end {
                 None => i += 1,
-                Some(end) => {
-                    let ended = self.active.swap_remove(i);
-                    self.end_attempt(ended.attempt, end)?;
-                }
+                Some(end) => ended.push((self.active.swap_remove(i), end)),
             }
         }
+        // One write for all of them, so that a turn waits for it only once.
+        note_counts(&mut self.unsaved, ended.iter_mut().map(|(a, _)| a));
+        let due = Instant::now() >= self.count_again;
+        if due {
+            self.count_again = Instant::now() + COUNT_AGAIN;
+            note_counts(&mut self.unsaved, &mut self.active);
+        }
+        if due || !ended.is_empty() {
+            self.save_counts();
+        }
+        for (a, end) in ended {
+            self.end_attempt(a.attempt, end)?;
+        }
         Ok(())
+    }
+
+    /// When the database is busy, they wait for the next time.
+    fn save_counts(&mut self) {
+        let saved = self.unsaved.is_empty()
+            || record::briefly(&self.deps.store, |tx| self.write_counts(tx)).is_some();
+        if saved {
+            self.unsaved.clear();
+        }
+    }
+
+    /// There is no next time, so this waits like any other write.
+    fn save_last_counts(&mut self) {
+        note_counts(&mut self.unsaved, &mut self.active);
+        if !self.unsaved.is_empty() {
+            let _ = (self.deps.store).write_tx(|tx| {
+                self.write_counts(tx);
+                Ok::<_, StoreError>(())
+            });
+        }
+    }
+
+    fn write_counts(&self, tx: &Tx<'_>) {
+        let now = (self.deps.now)();
+        for (id, tokens) in &self.unsaved {
+            record::save_tokens(tx, *id, tokens, now);
+        }
     }
 
     /// A worker that had finished when the stop came keeps its result.
     fn stop_workers(&mut self) -> Result<(), SwarmError> {
         self.active.iter_mut().for_each(|a| a.worker.stop());
         let until = Instant::now() + STOP_GRACE;
+        let mut ended = Vec::new();
         for mut a in std::mem::take(&mut self.active) {
-            let end = a
-                .worker
-                .wait(until.saturating_duration_since(Instant::now()));
+            let left = until.saturating_duration_since(Instant::now());
+            let end = a.worker.wait(left);
+            ended.push((a, end));
+        }
+        // Also of those that were cut off, or that do not even end now.
+        note_counts(&mut self.unsaved, ended.iter_mut().map(|(a, _)| a));
+        self.save_counts();
+        for (a, end) in ended {
             if let Some(end @ WorkerEnd::Done { .. }) = end {
                 self.end_attempt(a.attempt, end)?;
             }
@@ -876,6 +996,12 @@ impl<'a> Engine<'a> {
         let step = self.plan.step(&task.step);
         let minutes = self.limits.worker_deadline_ms / 60_000;
         let late = matches!(end, WorkerEnd::TimedOut);
+        let outcome = match end {
+            WorkerEnd::TimedOut => Outcome::TimedOut,
+            WorkerEnd::Stopped => Outcome::Stopped,
+            // An answer can still have the wrong form.
+            WorkerEnd::Done { .. } | WorkerEnd::Failed { .. } => Outcome::Failed,
+        };
         let result = match end {
             WorkerEnd::Done { text, structured } => {
                 (answer::check(step.returns, &text, structured.as_ref()))
@@ -902,11 +1028,13 @@ impl<'a> Engine<'a> {
                 let change = change.unwrap_or_default();
                 let left_out: Vec<String> = change.left_out.iter().map(|f| hide(f)).collect();
                 let ended = Task {
+                    agent_id: Some(attempt.agent),
                     commit: change.commit.unwrap_or_default(),
                     output,
                     ..task.clone()
                 };
                 self.deps.store.write_tx(|tx| {
+                    self.write_counts(tx);
                     store::set_change(tx, task.id, &ended.commit, &left_out, &ended.output)
                 })?;
                 self.held.merge(&self.snapshot, &ended)?;
@@ -919,6 +1047,10 @@ impl<'a> Engine<'a> {
                 let now = (self.deps.now)();
                 self.deps.store.write_tx(|tx| {
                     let why = reason_to_store(&why, &attempt.token);
+                    self.write_counts(tx);
+                    if let Some(id) = attempt.record {
+                        record::end(tx, id, outcome, now);
+                    }
                     if late {
                         store::note_timeout(tx, task.id)?;
                     }
@@ -927,6 +1059,8 @@ impl<'a> Engine<'a> {
                 })?;
             }
         }
+        // Whatever could not be saved at once went with the task.
+        self.unsaved.clear();
         git::remove(&attempt.worktree);
         if failed && is_local(&attempt.provider) {
             local::recheck(&self.deps.store, &self.cfg, (self.deps.now)())?;
