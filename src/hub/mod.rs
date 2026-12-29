@@ -573,12 +573,7 @@ impl Hub {
                     params![agent.id, cli, native_session, native_agent],
                 )
                 .map_err(StoreError::from)?;
-            tx.conn()
-                .execute(
-                    "UPDATE agents SET last_seen = ?1 WHERE id = ?2",
-                    params![now, agent.id],
-                )
-                .map_err(StoreError::from)?;
+            saw(tx, agent.id, now)?;
             live::joined(tx, agent.id)?;
             Ok(())
         })
@@ -615,6 +610,8 @@ impl Hub {
             live::resumed(tx, agent.id)?;
             if let Some(row) = row(tx) {
                 record::start(tx, row.id, now);
+                // Otherwise the next look finds it forgotten again.
+                saw(tx, agent.id, now.as_millisecond())?;
             }
             Ok(())
         })
@@ -755,12 +752,7 @@ impl Hub {
                     )
                     .map_err(StoreError::from)?;
             }
-            tx.conn()
-                .execute(
-                    "UPDATE agents SET last_seen = ?1 WHERE id = ?2",
-                    params![now, agent.id],
-                )
-                .map_err(StoreError::from)?;
+            saw(tx, agent.id, now)?;
             Ok(())
         })
     }
@@ -816,6 +808,13 @@ impl Hub {
     pub fn show(&self, id: i64) -> Result<RunAudit, HubError> {
         self.view(|tx| audit::show_tx(tx, id))
     }
+}
+
+/// The last sign of life of an agent.
+fn saw(tx: &Tx<'_>, agent_id: i64, at_ms: i64) -> Result<(), StoreError> {
+    let sql = "UPDATE agents SET last_seen = ?1 WHERE id = ?2";
+    tx.conn().execute(sql, params![at_ms, agent_id])?;
+    Ok(())
 }
 
 fn is_swarm_run(tx: &Tx<'_>, run_id: i64) -> Result<bool, StoreError> {
@@ -1339,6 +1338,8 @@ mod tests {
             "it ended when it last did something"
         );
         h.mark_resumed(&agents[0], StartedBy::Session).unwrap();
+        assert_eq!(rows(&h, zero)[0], is("native", Some(0), None, ""));
+        h.expire().unwrap();
         assert_eq!(rows(&h, zero)[0], is("native", Some(0), None, ""));
         h.mark_done(&agents[0], StartedBy::Session).unwrap();
         assert_eq!(

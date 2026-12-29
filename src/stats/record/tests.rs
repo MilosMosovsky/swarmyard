@@ -280,11 +280,14 @@ fn a_model_id_that_could_be_a_path_or_a_text_is_not_stored() {
         write(&store, |tx| save_tokens(tx, row, &tokens, at(1)));
         assert_eq!(
             counted(&store, row),
-            [("claude-opus-5-6[1m]".into(), 3), ("opus".into(), 2)]
+            [("claude-opus-5-6[1m]".into(), 3), (UNNAMED.into(), 2)]
         );
     }
-    let sql = "SELECT COUNT(*) FROM attempts WHERE cli_model_id = 'opus'";
+    let sql = "SELECT COUNT(*) FROM attempts WHERE cli_model_id = 'unnamed'";
     assert_eq!(one::<i64>(&store, sql), 3);
+    // The name in the config would be the ID of a model with a price.
+    let priced = |id| crate::stats::prices::all().of_cli_model(id).is_some();
+    assert!(priced("opus") && !priced(UNNAMED));
 
     // IDs that end up under one name add up, and a local ID is never kept.
     let local = chosen(crate::providers::OPENCODE.name, "small", "qwen3:8b");
@@ -293,7 +296,7 @@ fn a_model_id_that_could_be_a_path_or_a_text_is_not_stored() {
     write(&store, |tx| save_tokens(tx, row, &tokens, at(1)));
     assert_eq!(counted(&store, row), [("small".into(), 5)]);
 
-    // Not even the name in the config can be stored.
+    // The name in the config cannot be stored either.
     let row = add_with(&store, SWARM, &chosen("claude", "a/b", "c/d")).unwrap();
     write(&store, |tx| {
         save_tokens(tx, row, &Tokens::partial(models(&[("c/d", 1)])), at(1));
@@ -546,11 +549,11 @@ fn a_largest_prompt_is_saved_and_one_that_is_not_known_is_null() {
     let id = add(&store, SWARM);
     let known = |list: &[(&str, u64)]| list.iter().map(|(m, n)| (m.to_string(), *n)).collect();
     let largest = |prompts: &[(&str, u64)]| {
-        // Both IDs with a space get the name of the model.
+        // Both IDs with a space cannot be stored, so they are one.
         let tokens = Tokens::partial(models(&[("a", 9), ("b c", 5), ("c d", 7)]));
         let tokens = tokens.with_largest_prompts(known(prompts));
         write(&store, |tx| save_tokens(tx, id, &tokens, at(1)));
-        ["a", "opus"].map(|model| {
+        ["a", UNNAMED].map(|model| {
             let sql =
                 format!("SELECT largest_prompt FROM attempt_tokens WHERE model_id = '{model}'");
             one::<Option<i64>>(&store, &sql)
@@ -559,4 +562,39 @@ fn a_largest_prompt_is_saved_and_one_that_is_not_known_is_null() {
     assert_eq!(largest(&[]), [None, None]);
     assert_eq!(largest(&[("a", 4), ("b c", 3)]), [Some(4), None]);
     assert_eq!(largest(&[("b c", 3), ("c d", 6)]), [None, Some(6)]);
+}
+
+#[test]
+fn when_sqlite_ends_the_transaction_nothing_of_the_caller_is_saved() {
+    let store = Store::open_memory().unwrap();
+    let id = add(&store, SWARM);
+    let note = |tx: &Tx<'_>, key: &str| modes::write(tx, key, &1);
+    write(&store, |tx| {
+        let broken = "CREATE TRIGGER broken BEFORE UPDATE ON attempts \
+                      BEGIN SELECT RAISE(ROLLBACK, 'disk full'); END";
+        tx.conn().execute_batch(broken).unwrap();
+    });
+    let work = |tx: &Tx<'_>| {
+        note(tx, "before")?;
+        end(tx, id, Outcome::Done, at(1));
+        note(tx, "after")?;
+        // Again, now in the transaction that took its place.
+        end(tx, id, Outcome::Done, at(1));
+        note(tx, "last")
+    };
+    assert!(matches!(store.write_tx(work), Err(StoreError::Lost)));
+    let within = store.write_tx_within(Duration::from_secs(5), work);
+    assert!(matches!(within, Err(StoreError::Lost)));
+    let kept = "SELECT COUNT(*) FROM app_state WHERE key IN ('before', 'after', 'last')";
+    assert_eq!(one::<i64>(&store, kept), 0);
+    assert_eq!(state(&store, id), is("swarm", None, None, None));
+
+    // The connection is as good as before.
+    write(&store, |tx| {
+        tx.conn().execute_batch("DROP TRIGGER broken").unwrap();
+        note(tx, "after").unwrap();
+        end(tx, id, Outcome::Done, at(1));
+    });
+    assert_eq!(one::<i64>(&store, kept), 1);
+    assert_eq!(state(&store, id).3.as_deref(), Some("done"));
 }

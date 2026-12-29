@@ -1,7 +1,8 @@
 //! The only writer of `attempts`, `attempt_tokens` and the comparison model.
 //!
 //! Recording never stops work: whatever goes wrong here, the caller goes on, and
-//! its transaction keeps everything else. A row or table that is not there, as
+//! its transaction keeps everything else. Only when SQLite ends that transaction,
+//! as on a full disk, it fails like after any other write. A row or table that is not there, as
 //! after a clear or in an older database, makes a call do nothing.
 //!
 //! Each way of running owns its rows. Hooks fire inside other workers too, so
@@ -17,13 +18,13 @@ use crate::store::{Store, StoreError, Tx};
 use crate::usage::WRITE_PATIENCE;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// The model that Stats compares with, in `app_state`.
 const COMPARISON_KEY: &str = "stats_comparison";
 /// Characters of a stored model ID.
 const LONGEST_ID: usize = 80;
-/// Stands for a model whose ID and name both cannot be stored.
+/// Stands for a model whose ID cannot be stored. It has no price.
 const UNNAMED: &str = "unnamed";
 
 /// A row of `attempts`.
@@ -282,6 +283,27 @@ pub fn newest_native(tx: &Tx<'_>, agent: i64) -> Option<Native> {
     row.ok()
 }
 
+/// The agents of a swarm whose last try failed by itself. One that was cut off, or
+/// whose end is not known, is not among them. A refused start is no try.
+pub fn failed_last(tx: &Tx<'_>, run: i64) -> HashSet<i64> {
+    let read = || -> rusqlite::Result<HashSet<i64>> {
+        let mut stmt = tx.conn().prepare_cached(
+            "SELECT agent_id FROM attempts WHERE outcome IN (?4, ?5) AND id IN \
+             (SELECT MAX(id) FROM attempts WHERE run_id = ?1 AND source = ?2 \
+              AND outcome IS NOT ?3 GROUP BY agent_id)",
+        )?;
+        let words = params![
+            run,
+            Source::Swarm.as_str(),
+            Outcome::Refused.as_str(),
+            Outcome::Failed.as_str(),
+            Outcome::TimedOut.as_str(),
+        ];
+        stmt.query_map(words, |r| r.get(0))?.collect()
+    };
+    read().unwrap_or_default()
+}
+
 /// The row of a job of the advisor, by its row in `advise_jobs`.
 pub fn of_advice(tx: &Tx<'_>, job: i64) -> Option<AttemptId> {
     let sql = "SELECT id FROM attempts WHERE advice_id = ?1";
@@ -315,7 +337,7 @@ pub fn save_tokens(tx: &Tx<'_>, id: AttemptId, tokens: &Tokens, at: Timestamp) {
         if saved == Coverage::Complete.as_str() && tokens.coverage() == Coverage::Partial {
             return Ok(());
         }
-        // Two IDs that cannot be stored get the same name.
+        // Two IDs that cannot be stored are one here.
         let mut by_model: BTreeMap<&str, (Counts, Option<u64>)> = BTreeMap::new();
         for (model, counts) in tokens.by_model() {
             let largest = tokens.largest_prompt(model);
@@ -399,7 +421,8 @@ pub fn set_comparison_model(tx: &Tx<'_>, model: &str) -> Result<(), StoreError> 
     modes::write(tx, COMPARISON_KEY, &model)
 }
 
-/// Runs `f` so that a failure takes back only what `f` did.
+/// Runs `f` so that a failure takes back only what `f` did. When SQLite took back
+/// everything, the caller's transaction fails as a whole.
 fn apart<T: Default>(tx: &Tx<'_>, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> T {
     let conn = tx.conn();
     let done = conn.execute_batch("SAVEPOINT stats").and_then(|()| {
@@ -409,7 +432,10 @@ fn apart<T: Default>(tx: &Tx<'_>, f: impl FnOnce(&Connection) -> rusqlite::Resul
         }
         done
     });
-    done.unwrap_or_default()
+    done.unwrap_or_else(|_| {
+        tx.passed_over_a_failure();
+        T::default()
+    })
 }
 
 /// A model ID as it is, if it is short and has no character of a path or a text.
@@ -418,12 +444,14 @@ fn storable(id: &str) -> Option<&str> {
     (!id.is_empty() && id.len() <= LONGEST_ID && id.chars().all(plain)).then_some(id)
 }
 
-/// What to store for a model ID: `name`, the model's name in the config, for a
-/// local model, whose ID can be a path, and for an ID that cannot be stored.
+/// What to store for a model ID: for a local model, whose ID can be a path, its
+/// `name` in the config. Any other ID that cannot be stored gets no name, because
+/// that could be the ID of a model with a price.
 fn model_id<'a>(provider: &str, id: &'a str, name: &'a str) -> &'a str {
-    storable(id)
-        .filter(|_| !crate::providers::is_local(provider))
-        .unwrap_or(name)
+    if crate::providers::is_local(provider) {
+        return name;
+    }
+    storable(id).unwrap_or(UNNAMED)
 }
 
 #[cfg(test)]

@@ -67,11 +67,12 @@ pub enum Cause {
     Unrecorded,
     /// The user put this provider first until they switch that off.
     Priority,
-    /// The settings name this model first for this work.
+    /// The settings name no model before this one for this work, and those level
+    /// with it, if any, could not take it.
     FirstChoice,
     /// No other candidate could run.
     OnlyOption,
-    /// Those that the settings put before it, or level with it, could not take the work.
+    /// Those that the settings put before it could not take the work.
     NextChoice,
     /// It has the most unused quota for the time until its reset.
     MostUnused,
@@ -79,7 +80,8 @@ pub enum Cause {
     Rotation,
     /// The chooser model picked it from equal candidates.
     Chooser,
-    /// All are ahead of pace, and this one the least.
+    /// All are ahead of pace, and this one has the most unused quota for the time
+    /// until its reset.
     AllAheadOfPace,
     /// No usage could be read, so the first in the list was taken.
     UsageUnknown,
@@ -194,6 +196,8 @@ pub enum Reason {
     // By comparison with the one that got it.
     /// It stands behind in the settings, and a better one was free.
     LowerChoice,
+    /// It was free, but the user put another one first.
+    NotPrioritized,
     /// It has less unused quota for the time until its reset.
     LessUnused {
         speed: f64,
@@ -207,6 +211,8 @@ pub enum Reason {
     FoundIt,
     /// It failed the try before.
     FailedBefore,
+    /// It had the try before, which was cut off or whose end is not known.
+    UsedLastTime,
     DidNotStart,
 
     // For advice.
