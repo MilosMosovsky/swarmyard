@@ -325,7 +325,7 @@ fn tokens(tx: &Tx<'_>, from: i64) -> Result<BTreeMap<i64, Vec<Value>>, StoreErro
     let mut tokens: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
     let mut stmt = tx.conn().prepare(&format!(
         "SELECT t.attempt_id, t.model_id, t.input, t.cache_read, t.cache_write, \
-         t.cache_write_long, t.output FROM attempt_tokens t \
+         t.cache_write_long, t.output, t.largest_prompt FROM attempt_tokens t \
          JOIN attempts a ON a.id = t.attempt_id WHERE {PERIOD_TIME} >= ?1 \
          ORDER BY t.attempt_id, t.model_id"
     ))?;
@@ -334,7 +334,8 @@ fn tokens(tx: &Tx<'_>, from: i64) -> Result<BTreeMap<i64, Vec<Value>>, StoreErro
             r.get::<_, i64>(0)?,
             json!({"model_id": r.get::<_, String>(1)?, "input": r.get::<_, i64>(2)?,
                    "cache_read": r.get::<_, i64>(3)?, "cache_write": r.get::<_, i64>(4)?,
-                   "cache_write_long": r.get::<_, i64>(5)?, "output": r.get::<_, i64>(6)?}),
+                   "cache_write_long": r.get::<_, i64>(5)?, "output": r.get::<_, i64>(6)?,
+                   "largest_prompt": r.get::<_, Option<i64>>(7)?}),
         ))
     })? {
         let (id, counts) = row?;

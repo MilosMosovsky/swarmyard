@@ -307,19 +307,24 @@ pub fn save_tokens(tx: &Tx<'_>, id: AttemptId, tokens: &Tokens, at: Timestamp) {
             return Ok(());
         }
         // Two IDs that cannot be stored get the same name.
-        let mut by_model: BTreeMap<&str, Counts> = BTreeMap::new();
+        let mut by_model: BTreeMap<&str, (Counts, Option<u64>)> = BTreeMap::new();
         for (model, counts) in tokens.by_model() {
-            *by_model
+            let largest = tokens.largest_prompt(model);
+            by_model
                 .entry(model_id(&provider, model, &name))
-                .or_default() += *counts;
+                .and_modify(|(sum, of_all)| {
+                    *sum += *counts;
+                    *of_all = of_all.zip(largest).map(|(a, b)| a.max(b));
+                })
+                .or_insert((*counts, largest));
         }
         conn.execute("DELETE FROM attempt_tokens WHERE attempt_id = ?1", [id.0])?;
         let mut insert = conn.prepare_cached(
             "INSERT INTO attempt_tokens(attempt_id, model_id, input, cache_read, cache_write, \
-             cache_write_long, output) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             cache_write_long, output, largest_prompt) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
-        for (model, c) in by_model {
+        for (model, (c, largest)) in by_model {
             insert.execute(params![
                 id.0,
                 model,
@@ -328,6 +333,7 @@ pub fn save_tokens(tx: &Tx<'_>, id: AttemptId, tokens: &Tokens, at: Timestamp) {
                 count(c.cache_write),
                 count(c.cache_write_long),
                 count(c.output),
+                largest.map(count),
             ])?;
         }
         conn.execute(

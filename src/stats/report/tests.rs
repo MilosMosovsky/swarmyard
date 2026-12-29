@@ -647,7 +647,12 @@ fn example() -> Data {
         ),
         ("claude-haiku-5-5".to_string(), counts(5_200, 0, 0, 310)),
     ]);
-    finish(id, Outcome::Done, Tokens::complete(both), 1110);
+    let largest = BTreeMap::from([
+        ("claude-opus-5-6".to_string(), 128_000),
+        ("claude-haiku-5-5".to_string(), 5_200),
+    ]);
+    let both = Tokens::complete(both).with_largest_prompts(largest);
+    finish(id, Outcome::Done, both, 1110);
     let why = because(
         Cause::OnlyOption,
         &[
@@ -719,4 +724,24 @@ fn the_example_for_the_app_is_what_the_code_gives() {
     for money in ["usd", "dollar", "currency", "price", "cost", "$", "€"] {
         assert!(!words.contains(money), "{money}");
     }
+}
+
+#[test]
+fn a_known_largest_prompt_reaches_the_comparison() {
+    let data = Data::new();
+    data.swarm(1, "Audit", "running", "{}");
+    let id = "claude-haiku-5-5";
+    for largest in [100_000, 100_001] {
+        let used = complete(id, counts(1_000, 1_000_000, 0, 2_000));
+        let used = used.with_largest_prompts(BTreeMap::from([(id.to_string(), largest)]));
+        let run = data.started("haiku", 5);
+        data.save(run, &used, 4);
+        data.end(run, Outcome::Done, 4);
+    }
+    let estimate = data.report(Period::Hour).work.unwrap().comparison.estimate;
+    let estimate = estimate.unwrap();
+    assert_eq!(
+        (estimate.saved, estimate.maybe_higher),
+        (58_225 + 47_125, 0)
+    );
 }

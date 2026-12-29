@@ -34,6 +34,11 @@ impl Counts {
         .fold(0, u64::saturating_add)
     }
 
+    /// Everything that was sent to the model.
+    pub fn prompt(&self) -> u64 {
+        self.total() - self.output
+    }
+
     fn is_zero(&self) -> bool {
         *self == Self::default()
     }
@@ -67,6 +72,8 @@ crate::stats::words! {
 pub struct Tokens {
     coverage: Coverage,
     by_model: BTreeMap<String, Counts>,
+    /// Only the models for which it is known.
+    largest_prompts: BTreeMap<String, u64>,
 }
 
 impl Tokens {
@@ -86,7 +93,18 @@ impl Tokens {
         if by_model.is_empty() {
             return Self::default();
         }
-        Self { coverage, by_model }
+        Self {
+            coverage,
+            by_model,
+            largest_prompts: BTreeMap::new(),
+        }
+    }
+
+    /// Adds the largest prompt of each model whose requests were reported one by one.
+    pub(crate) fn with_largest_prompts(mut self, mut largest: BTreeMap<String, u64>) -> Self {
+        largest.retain(|model, _| self.by_model.contains_key(model));
+        self.largest_prompts = largest;
+        self
     }
 
     pub fn coverage(&self) -> Coverage {
@@ -96,6 +114,33 @@ impl Tokens {
     /// By model ID as the CLI names it. Empty only when the coverage is unknown.
     pub fn by_model(&self) -> &BTreeMap<String, Counts> {
         &self.by_model
+    }
+
+    /// The most that one request sent to this model, cached tokens included: some
+    /// models cost more from a certain length on. `None` when the CLI did not tell.
+    pub fn largest_prompt(&self, model: &str) -> Option<u64> {
+        self.largest_prompts.get(model).copied()
+    }
+}
+
+/// The prompts of the requests that a CLI reported one by one.
+#[derive(Debug, Clone, Copy, Default)]
+struct Prompts {
+    sum: u64,
+    largest: u64,
+}
+
+impl Prompts {
+    fn add(&mut self, request: &Counts) {
+        self.sum = self.sum.saturating_add(request.prompt());
+        self.largest = self.largest.max(request.prompt());
+    }
+
+    /// The largest prompt of a run with this total. A total can hold requests that
+    /// were not reported; together they must be too small to hide a larger one.
+    fn largest_of(&self, total: &Counts) -> Option<u64> {
+        let unseen = total.prompt().checked_sub(self.sum)?;
+        (self.largest > 0 && unseen <= self.largest).then_some(self.largest)
     }
 }
 
@@ -122,6 +167,7 @@ enum Seen {
     },
     Agy {
         steps: Counts,
+        prompts: Prompts,
         total: Option<Counts>,
     },
     Grok {
@@ -148,6 +194,7 @@ impl Meter {
             Cli::Codex => Seen::Codex { total: None },
             Cli::Agy => Seen::Agy {
                 steps: Counts::default(),
+                prompts: Prompts::default(),
                 total: None,
             },
             Cli::Grok => Seen::Grok {
@@ -188,12 +235,20 @@ impl Meter {
                 }
                 *total = Some(codex_turn(&event["usage"])?);
             }
-            Seen::Agy { steps, total } => match event["event"].as_str()? {
+            Seen::Agy {
+                steps,
+                prompts,
+                total,
+            } => match event["event"].as_str()? {
                 "init" => {
                     self.model = event["init"]["model"].as_str()?.into();
                     return None;
                 }
-                "step_update" => *steps += agy_usage(&event["step_update"]["usage"])?,
+                "step_update" => {
+                    let step = agy_usage(&event["step_update"]["usage"])?;
+                    *steps += step;
+                    prompts.add(&step);
+                }
                 // Also a result with an error status covers the whole run.
                 "result" => {
                     let counts = agy_usage(&event["result"]["usage"])?;
@@ -229,21 +284,43 @@ impl Meter {
     pub(crate) fn tokens(&self) -> Tokens {
         let one = |counts: Counts| ByModel::from([(self.model.clone(), counts)]);
         match &self.seen {
-            Seen::Claude {
-                total: Some(total), ..
-            } => Tokens::complete(total.clone()),
-            Seen::Claude { messages, .. } => {
+            Seen::Claude { messages, total } => {
                 let mut sum = ByModel::new();
+                let mut prompts: HashMap<&str, Prompts> = HashMap::new();
                 for (model, counts) in messages.values() {
                     *sum.entry(model.clone()).or_default() += *counts;
+                    prompts.entry(plain(model)).or_default().add(counts);
                 }
-                Tokens::partial(sum)
+                let tokens = match total {
+                    Some(total) => Tokens::complete(total.clone()),
+                    None => Tokens::partial(sum),
+                };
+                let largest = (tokens.by_model.iter())
+                    .filter_map(|(model, counts)| {
+                        let largest = prompts.get(plain(model))?.largest_of(counts)?;
+                        Some((model.clone(), largest))
+                    })
+                    .collect();
+                tokens.with_largest_prompts(largest)
             }
             Seen::Codex { total } => total.map(one).map(Tokens::complete).unwrap_or_default(),
             Seen::Agy {
-                total: Some(total), ..
-            } => Tokens::complete(one(*total)),
-            Seen::Agy { steps, .. } => Tokens::partial(one(*steps)),
+                steps,
+                prompts,
+                total,
+            } => {
+                let tokens = match total {
+                    Some(total) => Tokens::complete(one(*total)),
+                    None => Tokens::partial(one(*steps)),
+                };
+                let largest = prompts.largest_of(&total.unwrap_or(*steps));
+                tokens.with_largest_prompts(
+                    largest
+                        .map(|n| (self.model.clone(), n))
+                        .into_iter()
+                        .collect(),
+                )
+            }
             Seen::Grok {
                 prompts,
                 whole: true,
@@ -253,6 +330,12 @@ impl Meter {
             Seen::OpenCode { prompts } => Tokens::partial(one(*prompts)),
         }
     }
+}
+
+/// Claude's result can mark a model that takes long prompts, as in `opus[1m]`, where
+/// its messages do not.
+fn plain(model: &str) -> &str {
+    model.strip_suffix("[1m]").unwrap_or(model)
 }
 
 fn count(usage: &Value, field: &str) -> Option<u64> {
@@ -443,6 +526,12 @@ mod tests {
         (list.iter().map(|(id, c)| (id.to_string(), counts(*c)))).collect()
     }
 
+    /// `tokens` of one model, whose largest prompt is known.
+    fn largest(tokens: Tokens, prompt: u64) -> Tokens {
+        let models: Vec<String> = tokens.by_model().keys().cloned().collect();
+        tokens.with_largest_prompts(models.into_iter().map(|m| (m, prompt)).collect())
+    }
+
     #[test]
     fn each_recorded_run_gives_its_counts() {
         let agy = "gemini-helium-medium";
@@ -450,12 +539,18 @@ mod tests {
             (
                 Cli::Claude,
                 samples::CLAUDE_FINISHED,
-                Tokens::complete(rows(&[(HAIKU, [10, 387_985, 0, 97_601, 901])])),
+                largest(
+                    Tokens::complete(rows(&[(HAIKU, [10, 387_985, 0, 97_601, 901])])),
+                    97_603,
+                ),
             ),
             (
                 Cli::Claude,
                 samples::CLAUDE_STOPPED,
-                Tokens::partial(rows(&[(HAIKU, [14, 590_435, 0, 102_273, 70])])),
+                largest(
+                    Tokens::partial(rows(&[(HAIKU, [14, 590_435, 0, 102_273, 70])])),
+                    102_275,
+                ),
             ),
             (
                 Cli::Codex,
@@ -466,12 +561,18 @@ mod tests {
             (
                 Cli::Agy,
                 samples::AGY_FINISHED,
-                Tokens::complete(rows(&[(agy, [37_143, 83_805, 0, 0, 569])])),
+                largest(
+                    Tokens::complete(rows(&[(agy, [37_143, 83_805, 0, 0, 569])])),
+                    30_488,
+                ),
             ),
             (
                 Cli::Agy,
                 samples::AGY_STOPPED,
-                Tokens::complete(rows(&[(agy, [52_727, 268_165, 0, 0, 4_835])])),
+                largest(
+                    Tokens::complete(rows(&[(agy, [52_727, 268_165, 0, 0, 4_835])])),
+                    34_703,
+                ),
             ),
         ] {
             assert_eq!(sample(cli, lines), want, "{cli:?}");
@@ -501,13 +602,40 @@ mod tests {
         let tokens = meter(Cli::Claude, &events).tokens();
         assert_eq!(
             tokens,
-            Tokens::partial(rows(&[(HAIKU, [4, 60, 20, 80, 10])]))
+            largest(Tokens::partial(rows(&[(HAIKU, [4, 60, 20, 80, 10])])), 82)
         );
         let tokens = meter(Cli::Claude, &[message("a", 1), message("a", 9)]).tokens();
         assert_eq!(
             tokens,
-            Tokens::partial(rows(&[(HAIKU, [2, 30, 10, 40, 9])]))
+            largest(Tokens::partial(rows(&[(HAIKU, [2, 30, 10, 40, 9])])), 82)
         );
+    }
+
+    #[test]
+    fn a_largest_prompt_is_known_only_when_no_unseen_request_can_be_larger() {
+        let result = |model: &str, input: u64| {
+            json!({"type":"result","modelUsage":{model:{"inputTokens":input,"outputTokens":7,
+                "cacheReadInputTokens":0,"cacheCreationInputTokens":0}}})
+        };
+        let found = |events: &[Value], model: &str| {
+            let tokens = meter(Cli::Claude, events).tokens();
+            assert_eq!(tokens.coverage(), Coverage::Complete);
+            tokens.largest_prompt(model)
+        };
+        // Two requests of 82 tokens each.
+        let of_two = |model: &str, input| {
+            let events = [message("a", 1), message("b", 1), result(model, input)];
+            found(&events, model)
+        };
+        assert_eq!(of_two(HAIKU, 164), Some(82));
+        assert_eq!(of_two(HAIKU, 246), Some(82));
+        assert_eq!(of_two(HAIKU, 247), None);
+        assert_eq!(of_two(HAIKU, 100), None);
+        assert_eq!(of_two("claude-haiku-5-5[1m]", 164), Some(82));
+        assert_eq!(of_two("claude-opus-5-6", 164), None);
+        assert_eq!(found(&[result(HAIKU, 50)], HAIKU), None);
+        let codex = sample(Cli::Codex, samples::CODEX_FINISHED);
+        assert_eq!(codex.largest_prompt("asked"), None);
     }
 
     #[test]
@@ -567,7 +695,10 @@ mod tests {
         ] {
             let result = json!({"event":"result","result":{"usage":usage}});
             let tokens = meter(Cli::Agy, &[step.clone(), result]).tokens();
-            assert_eq!(tokens, Tokens::partial(rows(&[("asked", [4, 0, 0, 0, 1])])));
+            assert_eq!(
+                tokens,
+                largest(Tokens::partial(rows(&[("asked", [4, 0, 0, 0, 1])])), 4)
+            );
         }
         for usage in [json!({"input_tokens":4,"output_tokens":1}), Value::Null] {
             let turn = json!({"type":"turn.completed","usage":usage});

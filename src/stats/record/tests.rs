@@ -513,3 +513,24 @@ fn a_repeated_exec_without_an_earlier_row_has_no_recorded_reason() {
     let id = write(&store, |tx| create_again(tx, &log, &AGAIN)).unwrap();
     assert_eq!(choice(&store, id), unknown());
 }
+
+#[test]
+fn a_largest_prompt_is_saved_and_one_that_is_not_known_is_null() {
+    let store = Store::open_memory().unwrap();
+    let id = add(&store, SWARM);
+    let known = |list: &[(&str, u64)]| list.iter().map(|(m, n)| (m.to_string(), *n)).collect();
+    let largest = |prompts: &[(&str, u64)]| {
+        // Both IDs with a space get the name of the model.
+        let tokens = Tokens::partial(models(&[("a", 9), ("b c", 5), ("c d", 7)]));
+        let tokens = tokens.with_largest_prompts(known(prompts));
+        write(&store, |tx| save_tokens(tx, id, &tokens, at(1)));
+        ["a", "opus"].map(|model| {
+            let sql =
+                format!("SELECT largest_prompt FROM attempt_tokens WHERE model_id = '{model}'");
+            one::<Option<i64>>(&store, &sql)
+        })
+    };
+    assert_eq!(largest(&[]), [None, None]);
+    assert_eq!(largest(&[("a", 4), ("b c", 3)]), [Some(4), None]);
+    assert_eq!(largest(&[("b c", 3), ("c d", 6)]), [None, Some(6)]);
+}

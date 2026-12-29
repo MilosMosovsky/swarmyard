@@ -38,5 +38,6 @@ CREATE TABLE IF NOT EXISTS attempt_tokens (
   cache_write      INTEGER NOT NULL, -- kept for less than one hour
   cache_write_long INTEGER NOT NULL, -- kept for one hour or more
   output           INTEGER NOT NULL, -- with reasoning
+  largest_prompt   INTEGER,          -- of one request, cached tokens included; NULL when not known
   PRIMARY KEY (attempt_id, model_id)
 );

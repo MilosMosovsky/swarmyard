@@ -642,7 +642,7 @@ fn attempts_follow_the_retention_the_clear_and_the_export() {
     assert_eq!(
         run["tokens"],
         json!([{"model_id": "gpt-6.2-sol", "input": 5, "cache_read": 0, "cache_write": 0,
-                "cache_write_long": 0, "output": 2}])
+                "cache_write_long": 0, "output": 2, "largest_prompt": null}])
     );
     assert_eq!(
         (&lines[2]["started_at"], &lines[2]["source"]),

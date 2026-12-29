@@ -1,5 +1,5 @@
 //! What the providers charge for tokens, from `config/prices.json`: US dollars per
-//! million tokens at the base rate, as read from their pages on one day.
+//! million tokens, as read from their pages on one day.
 //!
 //! Only the comparison uses them, and only against each other. No price leaves this
 //! module in anything the app receives, so none of its types can be serialized.
@@ -31,6 +31,22 @@ pub struct Model {
     pub name: String,
     /// Every ID that a CLI reports for it. No other ID gets its price.
     cli_model_ids: Vec<String>,
+    prices: Rates,
+    /// Some models cost more for a request with a long prompt.
+    long_prompt: Option<LongPrompt>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LongPrompt {
+    /// A prompt with more tokens than this, cached ones included, has these prices.
+    over: u64,
+    prices: Rates,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rates {
     input: Rate,
     cache_read: Rate,
     /// Without one, a write counts as ordinary input.
@@ -56,9 +72,8 @@ impl<'de> Deserialize<'de> for Rate {
     }
 }
 
-impl Model {
-    /// What `counts` are worth at its prices, in units of a [`Rate`].
-    pub(super) fn worth(&self, counts: &Counts) -> i128 {
+impl Rates {
+    fn worth(&self, counts: &Counts) -> i128 {
         [
             (counts.input, self.input),
             (counts.cache_read, self.cache_read),
@@ -73,11 +88,43 @@ impl Model {
         .map(|(tokens, rate)| i128::from(tokens) * i128::from(rate.0))
         .sum()
     }
+}
 
-    /// How many of its input tokens are worth `worth`.
-    pub(super) fn input_tokens(&self, worth: i128) -> i64 {
-        let rate = i128::from(self.input.0);
-        i64::try_from((worth + rate / 2) / rate).unwrap_or(i64::MAX)
+/// What the tokens of one run are worth at the prices of one model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Worth {
+    /// In units of a [`Rate`].
+    pub amount: i128,
+    /// It can be more: nobody knows whether a prompt was long.
+    pub maybe_more: bool,
+}
+
+impl Model {
+    /// One long prompt gives all of `counts` its higher prices, because nobody knows
+    /// which of them belong to it. That can overstate what the model costs.
+    pub(super) fn worth(&self, counts: &Counts, largest_prompt: Option<u64>) -> Worth {
+        let base = |maybe_more| Worth {
+            amount: self.prices.worth(counts),
+            maybe_more,
+        };
+        let Some(long) = &self.long_prompt else {
+            return base(false);
+        };
+        match largest_prompt {
+            Some(largest) if largest > long.over => Worth {
+                amount: long.prices.worth(counts),
+                maybe_more: false,
+            },
+            Some(_) => base(false),
+            // No prompt is longer than all of them together.
+            None => base(counts.prompt() > long.over),
+        }
+    }
+
+    /// How many of its input tokens, at its base price, are worth `amount`.
+    pub(super) fn input_tokens(&self, amount: i128) -> i64 {
+        let rate = i128::from(self.prices.input.0);
+        i64::try_from((amount + rate / 2) / rate).unwrap_or(i64::MAX)
     }
 }
 
@@ -122,6 +169,9 @@ pub fn all() -> &'static Prices {
 mod tests {
     use super::*;
     use crate::config::{Config, DEFAULT_YAML};
+    use crate::runner::tokens::Meter;
+    use crate::runner::worker::Cli;
+    use serde_json::Value;
     use std::collections::BTreeSet;
 
     #[test]
@@ -167,27 +217,54 @@ mod tests {
         assert_eq!(all().comparison(Some("sol")).id, "sol");
     }
 
-    /// The totals that Claude Code gave for a captured run, and its own cost of it.
+    /// Totals and largest prompt of a captured run, and what Claude Code says it cost.
     #[test]
     fn a_captured_run_costs_what_claude_reported() {
         let output = include_str!("../../tests/fixtures/runner/usage/claude-finished.jsonl");
-        let result: serde_json::Value =
-            serde_json::from_str(output.lines().last().unwrap()).unwrap();
-        let (id, used) = (result["modelUsage"].as_object().unwrap().iter())
-            .next()
-            .unwrap();
-        let count = |key: &str| used[key].as_u64().unwrap();
-        let counts = Counts {
-            input: count("inputTokens"),
-            cache_read: count("cacheReadInputTokens"),
-            cache_write: count("cacheCreationEphemeral5mInputTokens"),
-            cache_write_long: count("cacheCreationEphemeral1hInputTokens"),
-            output: count("outputTokens"),
-        };
-        let worth = all().of_cli_model(id).unwrap().worth(&counts);
-        let dollars = worth as f64 / 1000.0 / 1e6;
-        let reported = result["total_cost_usd"].as_f64().unwrap();
+        let mut meter = Meter::new(Cli::Claude, "haiku");
+        let mut last = Value::Null;
+        for line in output.lines() {
+            last = serde_json::from_str(line).unwrap();
+            meter.read(&last);
+        }
+        let tokens = meter.tokens();
+        let (id, counts) = tokens.by_model().iter().next().unwrap();
+        assert_eq!(tokens.largest_prompt(id), Some(97_603));
+        let model = all().of_cli_model(id).unwrap();
+        let worth = model.worth(counts, tokens.largest_prompt(id));
+        let dollars = worth.amount as f64 / 1000.0 / 1e6;
+        let reported = last["total_cost_usd"].as_f64().unwrap();
         assert!((dollars - reported).abs() < 1e-12, "{dollars} {reported}");
+    }
+
+    #[test]
+    fn a_long_prompt_has_its_own_prices_and_an_unknown_one_may() {
+        let counts = Counts {
+            input: 1_000,
+            cache_read: 299_000,
+            output: 100,
+            ..Counts::default()
+        };
+        let worth = |id: &str, largest| all().of_cli_model(id).unwrap().worth(&counts, largest);
+        let is = |amount, maybe_more| Worth { amount, maybe_more };
+        for (id, limit, base, long) in [
+            ("claude-haiku-5-5", 100_000, 3_140_000, 15_700_000),
+            ("gpt-6.2-sol", 272_000, 32_900_000, 65_300_000),
+            // Its page says "from 200,000".
+            ("grok-4.7", 199_999, 152_100_000, 304_200_000),
+        ] {
+            assert_eq!(worth(id, Some(limit)), is(base, false), "{id}");
+            assert_eq!(worth(id, Some(limit + 1)), is(long, false), "{id}");
+            assert_eq!(worth(id, None), is(base, true), "{id}");
+        }
+        assert!(!worth("claude-opus-5-6", None).maybe_more);
+        // All of it together fits into a short prompt.
+        let few = Counts {
+            cache_read: 99_000,
+            ..counts
+        };
+        let haiku = all().of_cli_model("claude-haiku-5-5").unwrap();
+        assert!(!haiku.worth(&few, None).maybe_more);
     }
 
     #[test]
@@ -202,6 +279,6 @@ mod tests {
             cache_write_long: 200,
             ..Counts::default()
         };
-        assert_eq!(neon.worth(&writes), neon.worth(&input));
+        assert_eq!(neon.worth(&writes, None), neon.worth(&input, None));
     }
 }

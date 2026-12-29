@@ -488,6 +488,13 @@ fn was_reset(before: &Window, now: &Window) -> bool {
     moved && (now.read_at >= before.resets_at || now.used_pct < before.used_pct)
 }
 
+/// A row of `attempt_tokens`.
+struct ModelRow {
+    cli_model_id: String,
+    counts: Counts,
+    largest_prompt: Option<u64>,
+}
+
 /// What the sums need of a run.
 struct Tally {
     provider: String,
@@ -496,7 +503,7 @@ struct Tally {
     open: bool,
     outcome: Option<Outcome>,
     coverage: Coverage,
-    models: Vec<(String, Counts)>,
+    models: Vec<ModelRow>,
 }
 
 fn work(
@@ -510,7 +517,7 @@ fn work(
     let mut started = vec![Started::default(); span.buckets.len()];
     for run in &runs {
         if let Some(bucket) = span.bucket(run.at) {
-            let used = run.models.iter().map(|(_, counts)| counts.total());
+            let used = run.models.iter().map(|m| m.counts.total());
             started[bucket].runs += 1;
             started[bucket].tokens = used.fold(started[bucket].tokens, u64::saturating_add);
         }
@@ -529,16 +536,24 @@ fn tallies(tx: &Tx<'_>, span: &Covered) -> Result<Vec<Tally>, StoreError> {
         span.records_from().as_millisecond(),
         span.now.as_millisecond()
     ];
-    let mut tokens: HashMap<i64, Vec<(String, Counts)>> = HashMap::new();
+    let mut tokens: HashMap<i64, Vec<ModelRow>> = HashMap::new();
     let mut stmt = tx.conn().prepare(&format!(
         "SELECT a.id, t.model_id, t.input, t.cache_read, t.cache_write, t.cache_write_long, \
-                t.output \
+                t.output, t.largest_prompt \
          FROM attempts a JOIN attempt_tokens t ON t.attempt_id = a.id \
          WHERE {PERIOD_TIME} BETWEEN ?1 AND ?2 ORDER BY t.model_id"
     ))?;
-    for row in stmt.query_map(period, |r| Ok((r.get(0)?, r.get(1)?, counts_at(r, 2)?)))? {
-        let (id, model, counts) = row?;
-        tokens.entry(id).or_default().push((model, counts));
+    let rows = stmt.query_map(period, |r| {
+        let row = ModelRow {
+            cli_model_id: r.get(1)?,
+            counts: counts_at(r, 2)?,
+            largest_prompt: (r.get::<_, Option<i64>>(7)?).and_then(|n| u64::try_from(n).ok()),
+        };
+        Ok((r.get(0)?, row))
+    })?;
+    for row in rows {
+        let (id, model) = row?;
+        tokens.entry(id).or_default().push(model);
     }
     let mut stmt = tx.conn().prepare(&format!(
         "SELECT a.id, a.provider, {PERIOD_TIME}, a.started_at IS NOT NULL, a.outcome, a.tokens, \
@@ -572,12 +587,13 @@ fn by_provider(runs: &[Tally], prices: &Prices) -> Vec<ProviderUse> {
             Coverage::Unknown if run.started => sum.uncounted += 1,
             Coverage::Unknown | Coverage::Complete => {}
         }
-        for (id, counts) in &run.models {
+        for used in &run.models {
+            let id = &used.cli_model_id;
             let known = (!providers::is_local(&run.provider))
                 .then(|| prices.of_cli_model(id))
                 .flatten();
             let name = known.map_or_else(|| prices::without_effort(id), |m| &m.name);
-            *models.entry(name).or_default() += *counts;
+            *models.entry(name).or_default() += used.counts;
         }
     }
     let mut out: Vec<ProviderUse> = out
@@ -605,10 +621,11 @@ fn comparison(runs: &[Tally], with: &Model, prices: &Prices) -> Comparison {
         .map(|run| {
             run.models
                 .iter()
-                .map(|(id, counts)| ModelUse {
-                    cli_model_id: id,
+                .map(|m| ModelUse {
+                    cli_model_id: &m.cli_model_id,
                     local: providers::is_local(&run.provider),
-                    counts: *counts,
+                    counts: m.counts,
+                    largest_prompt: m.largest_prompt,
                 })
                 .collect()
         })

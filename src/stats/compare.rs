@@ -1,8 +1,8 @@
 //! What the runs of a period would have used on one model of the user's choice.
 //!
 //! The unit is input tokens of that model, so what one run adds never depends on
-//! the others. It is an estimate at base prices: totals of a run do not show which
-//! of its requests passed the prompt length from which some models cost more.
+//! the others. It is an estimate: some models cost more for a request with a long
+//! prompt, and the totals of a run do not show how much of them was in such a one.
 
 use super::Outcome;
 use super::prices::{Model, Prices};
@@ -27,6 +27,8 @@ pub struct ModelUse<'a> {
     /// It runs on this computer, so nobody charges for it.
     pub local: bool,
     pub counts: Counts,
+    /// Of one request; `None` when it is not known.
+    pub largest_prompt: Option<u64>,
 }
 
 /// Tokens of the comparison model. One run can save with one of its models and
@@ -39,6 +41,9 @@ pub struct Estimate {
     pub net: i64,
     /// How many runs it covers.
     pub runs: usize,
+    /// Of `runs`: nobody knows whether one of their prompts was so long that it costs
+    /// more, so they count as if none was.
+    pub maybe_higher: usize,
 }
 
 /// The runs that the estimate does not cover.
@@ -60,6 +65,7 @@ pub fn compare<'a>(
     prices: &Prices,
 ) -> (Option<Estimate>, LeftOut) {
     let (mut saved, mut extra, mut compared) = (0_i128, 0_i128, 0);
+    let mut maybe_higher = 0;
     let mut left_out = LeftOut::default();
     for run in runs {
         let price = |m: &ModelUse<'a>| {
@@ -70,12 +76,20 @@ pub fn compare<'a>(
         let finished = run.outcome == Some(Outcome::Done) && run.coverage == Coverage::Complete;
         if finished && run.models.iter().all(|m| price(m).is_some()) {
             compared += 1;
+            let mut unsure = false;
             for used in run.models {
                 let Some(ran) = price(used) else { continue };
-                let difference = with.worth(&used.counts) - ran.worth(&used.counts);
+                // Whatever its prompts were, that makes no difference.
+                if ran.id == with.id {
+                    continue;
+                }
+                let [there, here] = [with, ran].map(|m| m.worth(&used.counts, used.largest_prompt));
+                unsure |= there.maybe_more || here.maybe_more;
+                let difference = there.amount - here.amount;
                 saved += difference.max(0);
                 extra += (-difference).max(0);
             }
+            maybe_higher += usize::from(unsure);
             continue;
         }
         left_out.runs += 1;
@@ -93,6 +107,7 @@ pub fn compare<'a>(
         extra,
         net: saved - extra,
         runs: compared,
+        maybe_higher,
     });
     (estimate, left_out)
 }
@@ -116,6 +131,7 @@ mod tests {
             cli_model_id,
             local: false,
             counts,
+            largest_prompt: Some(1),
         };
         models.iter().map(model).collect()
     }
@@ -139,6 +155,7 @@ mod tests {
             extra,
             net: saved - extra,
             runs,
+            maybe_higher: 0,
         })
     }
 
@@ -235,5 +252,53 @@ mod tests {
             left_out.unknown_models,
             BTreeSet::from(["opus".to_string()])
         );
+    }
+
+    /// One accepted run of `model` against `with`.
+    fn one(model: &str, used: Counts, largest_prompt: Option<u64>, with: &str) -> Estimate {
+        let mut models = uses(&[(model, used)]);
+        models[0].largest_prompt = largest_prompt;
+        let prices = prices::all();
+        let found = compare([done(&models)], prices.comparison(Some(with)), prices);
+        found.0.unwrap()
+    }
+
+    #[test]
+    fn a_haiku_run_with_one_long_prompt_saves_less() {
+        let haiku = |largest| {
+            let used = counts(1_000, 1_000_000, 2_000);
+            let found = one("claude-haiku-5-5", used, largest, "opus");
+            (found.saved, found.extra, found.maybe_higher)
+        };
+        // In dollars: Opus 0.244 instead of 0.0111, or instead of 0.0555.
+        assert_eq!(haiku(Some(100_000)), (58_225, 0, 0));
+        assert_eq!(haiku(Some(100_001)), (47_125, 0, 0));
+        // Not known, so it counts as short and is named.
+        assert_eq!(haiku(None), (58_225, 0, 1));
+    }
+
+    #[test]
+    fn a_codex_run_may_cost_more_when_its_whole_input_passes_the_limit() {
+        let sol = |cache_read, with| {
+            let found = one("gpt-6.2-sol", counts(0, cache_read, 0), None, with);
+            found.maybe_higher
+        };
+        assert_eq!(sol(272_000, "opus"), 0);
+        assert_eq!(sol(272_001, "opus"), 1);
+        // The limit of the comparison model is another one.
+        assert_eq!(sol(272_000, "haiku"), 1);
+        assert_eq!(sol(100_000, "haiku"), 0);
+        assert_eq!(sol(900_000, "sol"), 0);
+    }
+
+    #[test]
+    fn the_comparison_model_has_long_prompts_too() {
+        let opus = |largest| {
+            let used = counts(100_000, 0, 0);
+            one("claude-opus-5-6", used, Some(largest), "haiku").extra
+        };
+        // In dollars: 0.4 instead of 0.01, or instead of 0.05.
+        assert_eq!(opus(100_000), 3_900_000);
+        assert_eq!(opus(100_001), 3_500_000);
     }
 }

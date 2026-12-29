@@ -106,7 +106,7 @@ Swarmyard starts hundreds of agents a day over several subscriptions. The app sh
 - KTD9. **`src/stats/record.rs` is the only writer, and it never returns an error to routing or running code.** Live saves and hook writes wait at most 250 ms for a lock. The chosen comparison model is saved in `app_state` through the same file.
 - KTD10. **The agents graph reads only `swarm_pressure`, and the limits graph takes used share and pace line of one account from the same reading with the pace functions of `src/pace/mod.rs`.** A second way to count agents or measure pace would give a second truth. Accounts are not pooled in the graph, because a pooled reading has no single used share. A bucket whose readings all failed, readings missing for longer than the provider's stale time, or a known login change breaks the line. A failed reading beside a good one in the same bucket does not, because many readings fail and the next one works. A bucket longer than a minute shows the peak of running and of waiting agents, with its highest slot limit.
 - KTD11. **The comparison divides price differences by the input price of the comparison model.** A rate per run can flip the sign of the net. A blended rate per period lets unrelated runs change the result.
-- KTD12. **Prices live in `config/prices.json` with one date and are matched by exact model ID, after the effort suffix of an `agy` model is removed.** The file lists the full IDs that the CLIs report, not only aliases. An unknown ID is named as "no price". Cache writes without a listed price count as ordinary input.
+- KTD12. **Prices live in `config/prices.json` with one date and are matched by exact model ID, after the effort suffix of an `agy` model is removed.** The file lists the full IDs that the CLIs report, not only aliases. An unknown ID is named as "no price". Cache writes without a listed price count as ordinary input. Models that cost more from a prompt length on list that length and the higher prices. If the largest prompt of a run is over it, the higher prices apply to all tokens of that model in the run. This can overstate what the model cost, but never what a smaller model saved. The comparison model follows the same rule with its own limit. That can overstate a saving, but only against a model that has such a limit, which Opus does not. If the largest prompt is unknown and the whole input is over the limit, base prices apply and the report counts the run as one that may cost more.
 - KTD13. **A report reads everything inside one read transaction, through a new reader in `src/store/mod.rs` that always rolls back.** `Store::view` starts none, so sections could disagree. A hand-written `BEGIN` could return an open transaction to the pool.
 - KTD14. **Every stored model ID is bounded in length and characters.** A local model's ID can be a file path, so it is replaced by the model's name in the config.
 - KTD15. **Each way of running owns the life of its own rows.** The engine owns swarm rows, `exec` owns its row by ID from the spawn to the exit, advisor jobs own theirs, and hooks touch only native rows. Hooks also fire inside workers that Swarmyard started, and would end or reopen the wrong row.
@@ -163,6 +163,7 @@ stateDiagram-v2
 | `attempt_id`, `model_id` | Key; cascades with the attempt |
 | `input` | Uncached input only |
 | `cache_read`, `cache_write`, `cache_write_long`, `output` | Output includes reasoning; long writes are kept for one hour or more |
+| `largest_prompt` | The most input of one request: uncached, cache reads and all cache writes. Empty when unknown, never 0 |
 
 Indexes cover the period time of KTD5, `agent_id` and `run_id`. The tables carry no `CHECK` lists, because an existing table would refuse a word that a later version adds.
 
@@ -176,17 +177,19 @@ Indexes cover the period time of KTD5, `agent_id` and `run_id`. The tables carry
 | Grok | None | `_meta.usage` if sent; the flat fields of the recorded runs are partial, so such runs are not compared |
 | OpenCode | None | Last step only; always partial, all zeros are unknown |
 
+The largest prompt comes from the message usage of Claude and the step usage of `agy`. It is known only if the requests that the result holds beyond those are together not larger. Codex, Grok and OpenCode do not report single requests, so it stays empty.
+
 **Measured on 29 December 2026** with Claude Code 2.1.358, Codex 0.180.0 and `agy` 1.6.5, one finished and one stopped run each:
 
 - Claude repeats a message's usage. Its result covers the whole run, and the listed prices reproduce its reported cost exactly.
 - Codex input includes cached tokens. A stopped run reports nothing.
 - `agy` steps add up to the result, and output includes thinking.
 
-**Comparison:** for a token row, `v(x)` is its five counts times the five prices of model `x`. Saved is the sum of the positive differences `v(comparison) - v(ran)`, divided by the input price of the comparison model. Extra is the same the other way round, and net is saved minus extra.
+**Comparison:** for a token row, `v(x)` is its five counts times the five prices of model `x`, the higher ones after a long prompt (KTD12). Saved is the sum of the positive differences `v(comparison) - v(ran)`, divided by the base input price of the comparison model. Extra is the same the other way round, and net is saved minus extra.
 
 ### Assumptions
 
-- Whole-run totals cannot show which requests passed a long-prompt price limit. Base prices are used, and the info text says so.
+- Whole-run totals cannot show which tokens belong to a request over a long-prompt limit, so one such request prices the whole row higher. For runs that do not tell their largest prompt, the info text says for how many a higher price may apply.
 - Pace lines in the past use today's reserve, because older settings were not saved.
 - Prices were read from the providers' pages on 29 December 2026.
 
@@ -338,6 +341,10 @@ Indexes cover the period time of KTD5, `agent_id` and `run_id`. The tables carry
   - A run with one priced and one unpriced model is left out once, as a whole.
   - `gemini-helium-medium` uses the price of `gemini-helium`.
   - The captured Haiku run costs what Claude reported.
+  - A Haiku run whose largest prompt is 100,000 tokens has base prices, and one token more gives the higher ones.
+  - A Codex run whose whole input is over the limit has base prices and is counted as one that may cost more.
+  - An unknown largest prompt with a whole input under the limit is not counted so.
+  - A Claude result with unseen requests that could hold a larger prompt leaves the largest prompt unknown.
   - Only the comparison model ran: saved, extra and net are 0.
   - Nothing comparable gives no result, not 0.
   - An unknown model ID is left out and named.
