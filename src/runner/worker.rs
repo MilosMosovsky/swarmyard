@@ -16,6 +16,7 @@ use crate::runner::lockdown::{
     exec_env_removals, home_dir,
 };
 use crate::runner::opencode::{self, LocalServer, Pulse};
+use crate::runner::tokens::{Meter, Tokens};
 use crate::runner::user_mcp::AgyRules;
 use crate::runner::{RunnerError, TempDir};
 use crate::server::{AGENT_TOOL_NAMES, hub_tool_names};
@@ -178,6 +179,11 @@ pub trait RunningWorker: Send {
     /// Ends the worker and everything it started, and returns when they are gone
     /// or when they cannot be ended.
     fn stop(&mut self);
+    /// What it has used so far. Once [`wait`](Self::wait) returned an end, of
+    /// whatever kind, nothing is added any more.
+    fn tokens(&self) -> Tokens {
+        Tokens::default()
+    }
 }
 
 /// Whether a plan may have this check: one program with plain arguments.
@@ -343,6 +349,11 @@ impl CliWorkers {
             output: read_output(&mut child),
             child,
             group,
+            lines: Lines {
+                line: Vec::new(),
+                meter: Meter::new(spec.cli, &spec.cli_model_id),
+                shared: Arc::clone(&shared),
+            },
             reader,
             pulse,
             schema: spec.schema.is_some(),
@@ -545,6 +556,8 @@ fn find_program(cli: Cli, path: &OsString) -> Result<PathBuf, RunnerError> {
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
+    /// Final before `end` is set.
+    tokens: Mutex<Tokens>,
     end: Mutex<Option<WorkerEnd>>,
     ended: Condvar,
 }
@@ -552,6 +565,10 @@ struct Shared {
 impl Shared {
     fn end(&self) -> MutexGuard<'_, Option<WorkerEnd>> {
         self.end.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn tokens(&self) -> MutexGuard<'_, Tokens> {
+        self.tokens.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -577,6 +594,10 @@ impl RunningWorker for CliWorker {
     fn stop(&mut self) {
         self.stop_within(STOP_LIMIT);
     }
+
+    fn tokens(&self) -> Tokens {
+        self.shared.tokens().clone()
+    }
 }
 
 impl CliWorker {
@@ -597,6 +618,7 @@ struct Watch {
     group: Group,
     child: Child,
     output: Receiver<Chunk>,
+    lines: Lines,
     reader: Reader,
     /// Watches the server of a local model.
     pulse: Option<Pulse>,
@@ -623,7 +645,6 @@ impl Drop for Watch {
 
 impl Watch {
     fn run(mut self) {
-        let mut lines = Lines::default();
         let mut stderr = Vec::new();
         let mut followed = Instant::now();
         // Why we end the worker, when it does not end by itself.
@@ -649,7 +670,9 @@ impl Watch {
             }
             match self.output.recv_timeout(TICK) {
                 Ok(chunk) => {
-                    if let Err(reason) = take(chunk, &mut lines, &mut stderr, &mut self.reader) {
+                    if let Err(reason) =
+                        take(chunk, &mut self.lines, &mut stderr, Some(&mut self.reader))
+                    {
                         cut.get_or_insert(WorkerEnd::Failed { reason });
                     }
                 }
@@ -660,17 +683,15 @@ impl Watch {
         }
 
         let status = self.group.end(Some(&mut self.child));
+        // What comes after a cut or the answer still counts as use.
         drain(&self.output, |chunk| {
-            if cut.is_none()
-                && !self.reader.finished()
-                && let Err(reason) = take(chunk, &mut lines, &mut stderr, &mut self.reader)
-            {
+            let reader = (cut.is_none() && !self.reader.finished()).then_some(&mut self.reader);
+            if let Err(reason) = take(chunk, &mut self.lines, &mut stderr, reader) {
                 cut = Some(WorkerEnd::Failed { reason });
             }
         });
-        if cut.is_none()
-            && let Err(reason) = lines.finish(&mut self.reader)
-        {
+        let reader = (cut.is_none() && !self.reader.finished()).then_some(&mut self.reader);
+        if let Err(reason) = self.lines.finish(reader) {
             cut = Some(WorkerEnd::Failed { reason });
         }
 
@@ -700,14 +721,16 @@ impl Watch {
     }
 }
 
+/// Without a `reader`, only the token counts matter, and nothing is an error.
 fn take(
     chunk: Chunk,
     lines: &mut Lines,
     stderr: &mut Vec<u8>,
-    reader: &mut Reader,
+    reader: Option<&mut Reader>,
 ) -> Result<(), String> {
     match chunk {
         Chunk::Out(bytes) => lines.add(&bytes, reader),
+        Chunk::Err(_) if reader.is_none() => Ok(()),
         Chunk::Err(bytes) => {
             stderr.extend(bytes);
             if stderr.len() > STDERR_TAIL {
@@ -721,43 +744,54 @@ fn take(
     }
 }
 
-/// Cuts the output into events, so that only what matters is kept.
-#[derive(Default)]
-struct Lines(Vec<u8>);
+/// Cuts the output into events, so that only what matters is kept, and publishes
+/// the token counts in them.
+struct Lines {
+    line: Vec<u8>,
+    meter: Meter,
+    shared: Arc<Shared>,
+}
 
 impl Lines {
-    fn add(&mut self, bytes: &[u8], reader: &mut Reader) -> Result<(), String> {
-        if let Reader::Acp(session) = reader {
-            session.count_output(bytes.len())?;
-        }
+    /// Returns the first error. The rest is then only counted.
+    fn add(&mut self, bytes: &[u8], mut reader: Option<&mut Reader>) -> Result<(), String> {
+        let mut heard = match &mut reader {
+            Some(Reader::Acp(session)) => session.count_output(bytes.len()),
+            _ => Ok(()),
+        };
         for part in bytes.split_inclusive(|&b| b == b'\n') {
-            self.0.extend_from_slice(part);
-            if self.0.len() > LONGEST_EVENT {
-                let product = reader.cli().product();
-                return Err(format!("{product}: its output is too long"));
-            }
-            if part.ends_with(b"\n") {
-                self.finish(reader)?;
-                if reader.finished() {
-                    break;
-                }
-            }
+            self.line.extend_from_slice(part);
+            let reader = (reader.as_deref_mut()).filter(|r| heard.is_ok() && !r.finished());
+            let now = if self.line.len() > LONGEST_EVENT {
+                self.line.clear();
+                reader.map_or(Ok(()), |r| {
+                    Err(format!("{}: its output is too long", r.cli().product()))
+                })
+            } else if part.ends_with(b"\n") {
+                self.finish(reader)
+            } else {
+                Ok(())
+            };
+            heard = heard.and(now);
         }
-        Ok(())
+        heard
     }
 
-    fn finish(&mut self, reader: &mut Reader) -> Result<(), String> {
-        if self.0.is_empty() {
+    fn finish(&mut self, reader: Option<&mut Reader>) -> Result<(), String> {
+        if self.line.is_empty() {
             return Ok(());
         }
-        let line = std::mem::take(&mut self.0);
-        match serde_json::from_slice::<Value>(&line) {
-            Ok(event) => reader.event(event),
-            Err(_) => match reader {
-                Reader::Acp(session) => Err(session.malformed()),
-                // The CLIs also print notes for people.
-                _ => Ok(()),
-            },
+        let event = serde_json::from_slice::<Value>(&std::mem::take(&mut self.line));
+        if let Ok(event) = &event
+            && self.meter.read(event)
+        {
+            *self.shared.tokens() = self.meter.tokens();
+        }
+        match (event, reader) {
+            (Ok(event), Some(reader)) => reader.event(event),
+            (Err(_), Some(Reader::Acp(session))) => Err(session.malformed()),
+            // The CLIs also print notes for people.
+            _ => Ok(()),
         }
     }
 }
@@ -987,6 +1021,7 @@ mod tests {
     use crate::runner::opencode::LocalApp;
     use crate::runner::opencode::tests::ModelServer;
     use crate::runner::test_support::ProcessGuard;
+    use crate::runner::tokens::{Coverage, samples};
     use crate::supervise::tests::{assert_gone, lives, read_pid};
 
     const TOKEN: &str = "tok-3n_secret";
@@ -2349,6 +2384,172 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"x"}}'"#;
                 assert!(!lives(pid), "{name}: {pid} still runs");
             }
         }
+    }
+
+    fn say(lines: &str) -> String {
+        format!("cat <<'EOF'\n{}\nEOF\n", lines.trim_end())
+    }
+
+    /// Says `before`, and `after` only when it is told to end. The last line has
+    /// no newline, so it is still in the buffer.
+    fn told_to_end(before: &str, after: &str) -> String {
+        format!(
+            "last() {{ printf '%s' '{}'; exit 0; }}\ntrap last TERM\n{}touch \"$D/ready\"\n\
+             while :; do /bin/sleep 0.05; done",
+            after.trim_end(),
+            say(before),
+        )
+    }
+
+    fn all_but_last(lines: &str) -> (&str, &str) {
+        lines.trim_end().rsplit_once('\n').unwrap()
+    }
+
+    /// Waits for the worker's counts to become `coverage` while it runs.
+    fn live(worker: &mut Box<dyn RunningWorker>, coverage: Coverage) -> Tokens {
+        let until = Instant::now() + SOON;
+        loop {
+            let tokens = worker.tokens();
+            if tokens.coverage() == coverage {
+                return tokens;
+            }
+            assert!(Instant::now() < until, "no {coverage:?} counts");
+            assert_eq!(worker.wait(TICK), None);
+        }
+    }
+
+    #[test]
+    fn counts_come_with_an_answer_and_with_a_failure() {
+        let (steps, _) = all_but_last(samples::CLAUDE_FINISHED);
+        for (script, done, coverage, output) in [
+            (say(samples::CLAUDE_FINISHED), true, Coverage::Complete, 901),
+            (
+                say(&samples::CLAUDE_FINISHED.replace("\"success\"", "\"error_max_turns\"")),
+                false,
+                Coverage::Complete,
+                901,
+            ),
+            (say(steps) + "exit 1", false, Coverage::Partial, 45),
+        ] {
+            let s = Scene::new();
+            s.fake(Cli::Claude, &script);
+            let mut worker = s.workers.start(s.spec(Cli::Claude)).unwrap();
+            let end = worker.wait(SOON).unwrap();
+            assert_eq!(matches!(end, WorkerEnd::Done { .. }), done, "{end:?}");
+            let tokens = worker.tokens();
+            assert_eq!(tokens.coverage(), coverage);
+            assert_eq!(tokens.by_model()["claude-haiku-5-5"].output, output);
+        }
+    }
+
+    #[test]
+    fn counts_that_come_after_a_cut_are_there_with_the_end() {
+        for stop in [true, false] {
+            let s = Scene::new();
+            let (steps, result) = all_but_last(samples::AGY_STOPPED);
+            s.fake(Cli::Agy, &told_to_end(steps, result));
+            let mut spec = s.spec(Cli::Agy);
+            if !stop {
+                spec.deadline = Duration::from_secs(3);
+            }
+            let mut worker = s.workers.start(spec).unwrap();
+            let want = if stop {
+                live(&mut worker, Coverage::Partial);
+                worker.stop();
+                WorkerEnd::Stopped
+            } else {
+                WorkerEnd::TimedOut
+            };
+            assert_eq!(worker.wait(SOON), Some(want));
+            assert!(
+                s.path("ready").exists(),
+                "it was cut before it could say anything"
+            );
+            let tokens = worker.tokens();
+            assert_eq!(tokens.coverage(), Coverage::Complete);
+            assert_eq!(tokens.by_model()["gemini-helium-medium"].output, 4_835);
+        }
+    }
+
+    #[test]
+    fn a_claude_worker_that_is_cut_keeps_what_its_messages_said() {
+        let s = Scene::new();
+        let lines: Vec<&str> = samples::CLAUDE_STOPPED.lines().collect();
+        // One message before the stop, and one after it.
+        s.fake(Cli::Claude, &told_to_end(&lines[..3].join("\n"), lines[3]));
+        let mut worker = s.workers.start(s.spec(Cli::Claude)).unwrap();
+        let early = live(&mut worker, Coverage::Partial);
+        assert_eq!(early.by_model()["claude-haiku-5-5"].input, 2);
+        worker.stop();
+        assert_eq!(worker.wait(SOON), Some(WorkerEnd::Stopped));
+        let tokens = worker.tokens();
+        assert_eq!(tokens.coverage(), Coverage::Partial);
+        let counts = tokens.by_model()["claude-haiku-5-5"];
+        assert_eq!((counts.input, counts.cache_write_long), (4, 97_145));
+    }
+
+    #[test]
+    fn a_stopped_codex_worker_has_no_counts() {
+        let s = Scene::new();
+        // Its second line is an error, which must not hide that it was stopped.
+        let agent = r#"{"type":"item.started","item":{"type":"collab_tool_call"}}"#;
+        s.fake(Cli::Codex, &told_to_end(samples::CODEX_STOPPED, agent));
+        let mut worker = s.workers.start(s.spec(Cli::Codex)).unwrap();
+        let until = Instant::now() + SOON;
+        while !s.path("ready").exists() {
+            assert!(Instant::now() < until);
+            assert_eq!(worker.wait(TICK), None);
+        }
+        worker.stop();
+        assert_eq!(worker.wait(SOON), Some(WorkerEnd::Stopped));
+        assert_eq!(worker.tokens(), Tokens::default());
+    }
+
+    fn grok_turn(id: u64, reason: &str) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":reason,"_meta":{"modelId":"grok",
+            "usage":{"inputTokens":100,"outputTokens":5,"cachedReadTokens":60}}}})
+    }
+
+    #[test]
+    fn a_grok_worker_adds_both_prompts_and_what_comes_after_a_stop() {
+        let ask = emit(
+            &json!({"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{
+                "sessionId":SESSION, "toolCall":{"kind":"execute","rawInput":{"command":"rm a"}},
+                "options":[{"optionId":"no","kind":"reject_once"}]}}),
+        );
+        let refused = format!(
+            "{ask}receive\n{}receive\n",
+            emit(&grok_turn(6, "cancelled"))
+        );
+        let answer = update(
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}),
+        );
+        let s = Scene::new();
+        // What follows the answer is no part of the session.
+        let last = format!("{answer}{}printf half", emit(&grok_turn(7, "end_turn")));
+        s.grok(GROK_READ, Some(&format!("{refused}{last}")));
+        let mut worker = s.workers.start(s.spec(Cli::Grok)).unwrap();
+        let end = worker.wait(SOON);
+        assert!(matches!(end, Some(WorkerEnd::Done { .. })), "{end:?}");
+        let tokens = worker.tokens();
+        assert_eq!(tokens.coverage(), Coverage::Complete);
+        let counts = tokens.by_model()["grok"];
+        assert_eq!(
+            (counts.input, counts.cache_read, counts.output),
+            (80, 120, 10)
+        );
+
+        // It asks once more after the cancel. Nobody may answer it then.
+        let late = format!(
+            "trap '' TERM\nreceive\n{ask}{}",
+            emit(&grok_turn(7, "cancelled"))
+        );
+        s.grok(GROK_READ, Some(&format!("{refused}{late}")));
+        let mut worker = s.workers.start(s.spec(Cli::Grok)).unwrap();
+        live(&mut worker, Coverage::Partial);
+        worker.stop();
+        assert_eq!(worker.wait(SOON), Some(WorkerEnd::Stopped));
+        assert_eq!(worker.tokens().by_model()["grok"].output, 10);
     }
 
     /// Nobody may wait for ever for a worker whose thread hangs.
