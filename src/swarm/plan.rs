@@ -2,6 +2,7 @@
 
 use crate::config::{Cell, Config, ConfigError, ModelChoice};
 use crate::pace::Step;
+use crate::pace::why::{Scope, Why};
 use crate::provider::product_name;
 use crate::runner::worker::check_command;
 use serde::{Deserialize, Serialize};
@@ -103,6 +104,13 @@ impl PlanStepSpec {
             difficulty: self.difficulty.clone(),
             model: self.named_model().into(),
             effort: self.effort.clone(),
+            why: Why {
+                scope: match self.choice {
+                    Some(ModelChoice::Cheapest) => Scope::Cheapest,
+                    _ => Scope::Any,
+                },
+                ..Why::default()
+            },
         }
     }
 
@@ -567,5 +575,40 @@ mod tests {
         assert!(Plan::check(on(dir.path().into(), "a\nb"), &cfg, 20).is_err());
         assert!(Plan::check(on("relative".into(), "cargo test"), &cfg, 20).is_err());
         assert!(Plan::check(on(dir.path().join("gone"), "cargo test"), &cfg, 20).is_err());
+    }
+
+    #[test]
+    fn the_reason_says_what_was_asked_for() {
+        use crate::pace::{self, why::Cause};
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let input = pace::Input {
+            config: &cfg,
+            now: "2026-12-10T12:00:00Z".parse().unwrap(),
+            readings: Default::default(),
+            pending: Vec::new(),
+            cursors: Default::default(),
+            prefer: Vec::new(),
+            exclude: Default::default(),
+        };
+        for (asked, scope) in [
+            ("best", Scope::Any),
+            ("cheapest", Scope::Cheapest),
+            ("codex", Scope::Provider),
+            ("sol", Scope::Model),
+        ] {
+            let choice = cfg.model_choice(asked);
+            let step = PlanStepSpec::agent("docs".into(), "low".into(), choice, String::new());
+            let cell = step.cell(&cfg).unwrap();
+            let out = pace::plan_cells(&input, &[step.pace_step()], &[cell]).unwrap();
+            let a = &out.assignments[0];
+            assert_eq!(a.why.scope, scope, "{asked}");
+            if matches!(scope, Scope::Provider | Scope::Model) {
+                assert_eq!(a.provider, "codex");
+                assert!(a.why.passed_over.is_empty(), "{:?}", a.why);
+            }
+            if scope == Scope::Model {
+                assert_eq!(a.why.cause, Cause::OnlyOption);
+            }
+        }
     }
 }

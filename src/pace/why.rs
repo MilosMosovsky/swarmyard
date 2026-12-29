@@ -71,6 +71,8 @@ pub enum Cause {
     FirstChoice,
     /// No other candidate could run.
     OnlyOption,
+    /// Those that the settings put before it, or level with it, could not take the work.
+    NextChoice,
     /// It has the most unused quota for the time until its reset.
     MostUnused,
     /// Several have about as much unused quota, and it was this one's turn.

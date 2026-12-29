@@ -1,7 +1,7 @@
 //! Routing cell resolution and step-by-step model selection.
 
 use crate::config::{Cell, CellSource, Config, ConfigError, Entry, PRIORITY_WEIGHT};
-use crate::pace::why::Why;
+use crate::pace::why::{Cause, Pace, PassedOver, Reason, Scope, Why};
 use crate::pace::{Assessment, Choice, Input, ProviderState, Use, assess};
 use crate::priority;
 use crate::provider::{Reading, grok, product_name};
@@ -20,14 +20,22 @@ pub enum PaceError {
         "nothing can run {cell} without paid usage: {why}. Do not run this step on any of these \
          models; tell the user, and plan the other steps without it"
     )]
-    AtLimit { cell: String, why: String },
+    AtLimit {
+        cell: String,
+        why: String,
+        passed_over: Vec<PassedOver>,
+    },
     #[error("no model for {cell} can run now: {why}")]
-    NoneLeft { cell: String, why: String },
+    NoneLeft {
+        cell: String,
+        why: String,
+        passed_over: Vec<PassedOver>,
+    },
     #[error("{0}")]
     Invalid(String),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Step {
     #[schemars(description = "task kind, a cell in the routing config")]
     pub kind: String,
@@ -41,6 +49,10 @@ pub struct Step {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(description = "only with model, when the user also named the effort")]
     pub effort: String,
+    /// What is known of the reason before the choice: a scope other than a named
+    /// model or provider, and who was ruled out. The assignment's reason goes on from it.
+    #[serde(skip)]
+    pub why: Why,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -121,6 +133,10 @@ struct ModelState {
 }
 
 impl ModelState {
+    fn known(&self) -> bool {
+        matches!(self.state, ProviderState::Fresh | ProviderState::NoQuota)
+    }
+
     /// A prioritized model need not keep to the pace, only to its quota.
     fn eligible(&self, entry: &Entry) -> bool {
         let ahead = if entry.prioritize {
@@ -128,9 +144,7 @@ impl ModelState {
         } else {
             self.depleted
         };
-        matches!(self.state, ProviderState::Fresh | ProviderState::NoQuota)
-            && !ahead
-            && self.limit.is_none()
+        self.known() && !ahead && self.limit.is_none()
     }
 
     fn pace_note(&self) -> String {
@@ -269,9 +283,16 @@ pub fn cells(cfg: &Config, steps: &[Step]) -> Result<Vec<Cell>, PaceError> {
     Ok(out)
 }
 
-pub(crate) fn priority_hold(state: &Assessment, cfg: &Config, id: &str) -> Option<Timestamp> {
+/// Until when a model of the prioritized provider gets no work, and why.
+pub(crate) fn priority_hold(
+    state: &Assessment,
+    cfg: &Config,
+    id: &str,
+) -> Option<(Timestamp, Reason)> {
     let st = eval_model(state, cfg, id);
-    st.limit.or(st.reserve_until)
+    let at_limit = |until| (until, Reason::AtLimit { until: Some(until) });
+    let in_reserve = |until| (until, Reason::OnlyReserveLeft { until: Some(until) });
+    (st.limit.map(at_limit)).or(st.reserve_until.map(in_reserve))
 }
 
 pub(crate) fn unread_backup(state: &Assessment, cfg: &Config, id: &str) -> Option<String> {
@@ -307,6 +328,19 @@ fn unread_cause(state: &Assessment, provider: &str, st: &ModelState) -> Option<S
     } else {
         st.why.clone()
     })
+}
+
+/// The typed reason of a provider that [`unread_backup`] or an unknown usage holds back.
+pub(crate) fn unread_reason(readings: &BTreeMap<String, Reading>, provider: &str) -> Reason {
+    if crate::providers::is_local(provider) {
+        Reason::Unavailable
+    } else if provider == crate::provider::GROK
+        && readings.get(provider).is_some_and(|r| !grok::signed_in(r))
+    {
+        Reason::SignInUnconfirmed
+    } else {
+        Reason::UsageUnread
+    }
 }
 
 fn needs_name(provider: &str, why: &str) -> String {
@@ -357,7 +391,7 @@ pub fn plan_cells(input: &Input<'_>, steps: &[Step], cells: &[Cell]) -> Result<O
         }
         let pref = input.prefer.get(i).cloned().unwrap_or_default();
         let (entry, mut a, step_opts) =
-            pick(cfg, &input.readings, &as_state, cell, &cursors, &pref)?;
+            pick(input, &as_state, cell, &cursors, &pref, asked(cfg, s, cell))?;
         out.options.push(step_opts);
         let m = &cfg.models[&entry.model];
         a.kind = s.kind.clone();
@@ -404,6 +438,153 @@ pub fn plan_cells(input: &Input<'_>, steps: &[Step], cells: &[Cell]) -> Result<O
     }
 
     Ok(out)
+}
+
+/// The reason as far as the request and the settings give it.
+fn asked(cfg: &Config, step: &Step, cell: &Cell) -> Why {
+    let mut why = step.why.clone();
+    why.mode = cfg.mode;
+    if cell.source == CellSource::Named {
+        let model = !step.model.is_empty() && cfg.backup_called(&step.model).is_none();
+        why.scope = if model { Scope::Model } else { Scope::Provider };
+        return why;
+    }
+    // The cell holds only providers in use, so it no longer names these.
+    if let Ok(listed) = cfg.listed_cell(&step.kind, &step.difficulty) {
+        for e in &listed.entries {
+            let provider = &cfg.models[&e.model].provider;
+            if let Some(reason) = cfg.out_of_use(provider) {
+                why.pass_over(provider, reason);
+            }
+        }
+    }
+    why
+}
+
+/// What a choice was made from, to say why it fell as it did.
+struct Field<'a> {
+    input: &'a Input<'a>,
+    cell: &'a Cell,
+    /// The models that were not ruled out before they were compared.
+    avail: &'a [&'a Entry],
+    states: &'a HashMap<String, ModelState>,
+    /// With the providers that were ruled out before.
+    asked: &'a Why,
+}
+
+impl Field<'_> {
+    fn provider(&self, e: &Entry) -> &str {
+        &self.input.config.models[&e.model].provider
+    }
+
+    fn eligible(&self, e: &Entry) -> bool {
+        self.states[&e.model].eligible(e)
+    }
+
+    /// `by_chooser` when the chooser model had more than one option and picked this one.
+    fn why(&self, chosen: &Entry, by_chooser: bool) -> Why {
+        let mut why = self.asked.clone();
+        why.cause = self.cause(chosen, by_chooser);
+        let st = &self.states[&chosen.model];
+        if st.state == ProviderState::Fresh {
+            why.pace = Pace::new(st.speed, st.ahead);
+        }
+        for e in self.avail {
+            let provider = self.provider(e);
+            why.pass_over(provider, self.lost(provider, chosen, why.cause));
+        }
+        let got_it = self.provider(chosen);
+        why.passed_over.retain(|p| p.provider != got_it);
+        why
+    }
+
+    fn cause(&self, chosen: &Entry, by_chooser: bool) -> Cause {
+        let other = |e: &&Entry| e.model != chosen.model;
+        // The chooser then only decides between models of that provider.
+        if priority::raised(chosen) {
+            return Cause::Priority;
+        }
+        if by_chooser {
+            return Cause::Chooser;
+        }
+        if !self.cell.entries.iter().any(|e| other(&e)) {
+            return Cause::OnlyOption;
+        }
+        let known = |e: &&Entry| self.states[&e.model].known();
+        if !known(&chosen) {
+            let more = self.avail.iter().copied().any(|e| other(&e));
+            return if more {
+                Cause::UsageUnknown
+            } else {
+                Cause::OnlyOption
+            };
+        }
+        if !self.eligible(chosen) {
+            let more = self.avail.iter().copied().filter(known).any(|e| other(&e));
+            return if more {
+                Cause::AllAheadOfPace
+            } else {
+                Cause::OnlyOption
+            };
+        }
+        // It would have got the work whatever the others had left.
+        if (self.cell.entries.iter()).all(|e| !other(&e) || e.weight < chosen.weight) {
+            return Cause::FirstChoice;
+        }
+        let could = || (self.avail.iter().copied()).filter(|e| other(e) && self.eligible(e));
+        let mut level = could().filter(|e| e.weight == chosen.weight).peekable();
+        if could().next().is_none() {
+            Cause::OnlyOption
+        } else if level.peek().is_none() {
+            Cause::NextChoice
+        } else if level.any(|e| self.in_tie(e)) {
+            Cause::Rotation
+        } else {
+            Cause::MostUnused
+        }
+    }
+
+    /// Whether an eligible model is level with the best ones of its weight.
+    fn in_tie(&self, e: &Entry) -> bool {
+        let band = with_weight(self.avail, e.weight);
+        max_speed(&band, self.states)
+            .is_some_and(|max| in_speed_tie(self.states[&e.model].speed, max))
+    }
+
+    /// Why a provider with available models did not get the work. What counts is
+    /// the model that came closest, of those that did not stand behind the chosen one.
+    fn lost(&self, provider: &str, chosen: &Entry, cause: Cause) -> Reason {
+        let theirs = || (self.avail.iter().copied()).filter(|e| self.provider(e) == provider);
+        let competed = theirs().any(|e| e.weight >= chosen.weight);
+        theirs()
+            .filter(|e| !competed || e.weight >= chosen.weight)
+            .map(|e| self.lost_by(e, chosen, cause))
+            .min_by_key(|&(distance, _)| distance)
+            .map_or(Reason::Unknown, |(_, reason)| reason)
+    }
+
+    /// With the distance to the chosen one: 0 is the closest.
+    fn lost_by(&self, e: &Entry, chosen: &Entry, cause: Cause) -> (u8, Reason) {
+        let st = &self.states[&e.model];
+        if !st.known() {
+            let reason = unread_reason(&self.input.readings, self.provider(e));
+            (4, reason)
+        } else if !self.eligible(e) {
+            let reason = match st.reserve_until {
+                Some(at) => Reason::OnlyReserveLeft { until: Some(at) },
+                None => Reason::AheadOfPace { points: st.ahead },
+            };
+            (3, reason)
+        } else if e.weight < chosen.weight {
+            (2, Reason::LowerChoice)
+        } else if !self.in_tie(e) {
+            (1, Reason::LessUnused { speed: st.speed })
+        } else if cause == Cause::Chooser {
+            (0, Reason::ChooserPickedOther)
+        } else {
+            (0, Reason::NotItsTurn)
+        }
+    }
 }
 
 fn options(
@@ -474,19 +655,21 @@ fn empty_assignment() -> Assignment {
 }
 
 fn pick(
-    cfg: &Config,
-    readings: &BTreeMap<String, Reading>,
+    input: &Input<'_>,
     as_state: &Assessment,
     cell: &Cell,
     cursors: &HashMap<String, String>,
     pref: &Choice,
+    mut asked: Why,
 ) -> Result<(Entry, Assignment, Vec<ModelOption>), PaceError> {
+    let (cfg, readings) = (input.config, &input.readings);
     let mut states: HashMap<String, ModelState> = HashMap::new();
     let mut avail: Vec<&Entry> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut noted: HashSet<String> = HashSet::new();
     let mut stopped = false;
     let mut alone = false;
+    let mut ruled_out: Vec<(&str, Reason)> = Vec::new();
     let priority = priority::provider(cfg, cell);
 
     let skip = |noted: &mut HashSet<String>,
@@ -507,6 +690,7 @@ fn pick(
         if provider == crate::provider::GROK
             && let Some(why) = readings.get(provider).and_then(grok::cannot_run)
         {
+            ruled_out.push((provider, Reason::Unavailable));
             let why = format!("{why}. Then run `{} collect`", crate::APP_NAME);
             if noted.insert(why.clone()) {
                 notes.push(why);
@@ -519,13 +703,17 @@ fn pick(
         if let Some(why) = &unread
             && !may_run_unread(cfg, readings, provider)
         {
+            ruled_out.push((provider, unread_reason(readings, provider)));
             let why = needs_name(provider, why);
             if noted.insert(why.clone()) {
                 notes.push(why);
             }
             continue;
         }
-        if priority == Some(provider.as_str()) && st.reserve_until.is_some() {
+        if priority == Some(provider.as_str())
+            && let Some(at) = st.reserve_until
+        {
+            ruled_out.push((provider, Reason::OnlyReserveLeft { until: Some(at) }));
             let reason = format!("only the reserve is left for {provider}");
             if noted.insert(reason.clone()) {
                 notes.push(reason);
@@ -534,10 +722,13 @@ fn pick(
             continue;
         }
         if st.state == ProviderState::Unavailable {
+            let reason = cfg.out_of_use(provider).unwrap_or(Reason::Unavailable);
+            ruled_out.push((provider, reason));
             skip(&mut noted, &mut notes, e, "unavailable", &st);
             continue;
         }
         if st.limit.is_some() {
+            ruled_out.push((provider, Reason::AtLimit { until: st.limit }));
             skip(&mut noted, &mut notes, e, "at its limit", &st);
             stopped = true;
             continue;
@@ -570,6 +761,21 @@ fn pick(
         }
     };
 
+    for (provider, reason) in ruled_out {
+        let compared = (avail.iter()).any(|e| cfg.models[&e.model].provider == provider);
+        // Who excluded a provider also says why, in `asked`.
+        if !compared && !input.exclude.contains(provider) {
+            asked.pass_over(provider, reason);
+        }
+    }
+    let field = Field {
+        input,
+        cell,
+        avail: &avail,
+        states: &states,
+        asked: &asked,
+    };
+
     let step_opts = options(cfg, &avail, &states);
     if !pref.model.is_empty()
         && !pref.rejected
@@ -590,6 +796,7 @@ fn pick(
                 states[&e.model].pace_note()
             ),
         );
+        a.why = field.why(e, step_opts.len() > 1);
         return Ok((e.clone(), a, step_opts));
     }
     if !pref.model.is_empty() {
@@ -601,10 +808,19 @@ fn pick(
 
     if avail.is_empty() {
         let (cell, why) = (cell.key.clone(), notes.join("; "));
+        let passed_over = asked.passed_over;
         return Err(if stopped {
-            PaceError::AtLimit { cell, why }
+            PaceError::AtLimit {
+                cell,
+                why,
+                passed_over,
+            }
         } else {
-            PaceError::NoneLeft { cell, why }
+            PaceError::NoneLeft {
+                cell,
+                why,
+                passed_over,
+            }
         });
     }
 
@@ -612,7 +828,7 @@ fn pick(
     let mut known: Vec<&Entry> = Vec::new();
     for &e in &avail {
         let st = &states[&e.model];
-        if matches!(st.state, ProviderState::Fresh | ProviderState::NoQuota) {
+        if st.known() {
             known.push(e);
         } else if !alone {
             // A backup that is alone is taken, not skipped, and its note says why.
@@ -628,7 +844,9 @@ fn pick(
             "pacing skipped: no model in the cell has a known usage; first-listed top-band model"
                 .to_string(),
         );
-        return Ok((first_with_weight(&avail, top).clone(), a, step_opts));
+        let first = first_with_weight(&avail, top);
+        a.why = field.why(first, false);
+        return Ok((first.clone(), a, step_opts));
     }
 
     let cursor = cursors.get(&cell.key).map(String::as_str).unwrap_or("");
@@ -650,6 +868,7 @@ fn pick(
             }
             let mut a = empty_assignment();
             a.reason = note(&notes, reason);
+            a.why = field.why(chosen, false);
             return Ok((chosen.clone(), a, step_opts));
         }
     }
@@ -682,6 +901,7 @@ fn pick(
         st.ahead,
         format_rfc3339_utc(st.free_at)
     );
+    a.why = field.why(best, false);
     Ok((best.clone(), a, step_opts))
 }
 
@@ -694,16 +914,20 @@ fn format_rfc3339_utc(ts: Option<Timestamp>) -> String {
     }
 }
 
+/// The highest needed speed among the models that may run.
+fn max_speed(band: &[&Entry], states: &HashMap<String, ModelState>) -> Option<f64> {
+    (band.iter())
+        .filter(|e| states[&e.model].eligible(e))
+        .map(|e| states[&e.model].speed)
+        .reduce(f64::max)
+}
+
 fn next_eligible<'a>(
     band: &[&'a Entry],
     states: &HashMap<String, ModelState>,
     cursor: &str,
 ) -> Option<&'a Entry> {
-    let max_speed = band
-        .iter()
-        .filter(|e| states[&e.model].eligible(e))
-        .map(|e| states[&e.model].speed)
-        .reduce(f64::max)?;
+    let max_speed = max_speed(band, states)?;
     let mut start = 0;
     for (i, e) in band.iter().enumerate() {
         if e.model == cursor {
@@ -740,6 +964,7 @@ fn weights_desc(entries: &[&Entry]) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pace::why::Mode;
     use crate::provider::{Reading, ReadingStatus, Window};
     use jiff::SignedDuration;
     use std::collections::BTreeMap;
@@ -2388,5 +2613,212 @@ kinds: {review: frontier}
         step[0].model = GROK.into();
         let err = plan(&use_of(&cfg, 10.0, Some(96.0)), &step).unwrap_err();
         assert!(matches!(err, PaceError::AtLimit { .. }));
+    }
+
+    /// The first reason, checked for what holds for all of them.
+    fn why_of(input: &Input<'_>, step: &Step) -> Why {
+        let mut out = plan(input, std::slice::from_ref(step)).unwrap();
+        let a = out.assignments.remove(0);
+        let names: BTreeSet<&str> = (a.why.passed_over.iter())
+            .map(|p| p.provider.as_str())
+            .collect();
+        assert_eq!(names.len(), a.why.passed_over.len(), "{:?}", a.why);
+        assert!(!names.contains(a.provider.as_str()), "{:?}", a.why);
+        assert_ne!(a.why.cause, Cause::Unrecorded);
+        a.why
+    }
+
+    fn lost(why: &Why, provider: &str) -> Option<Reason> {
+        (why.passed_over.iter())
+            .find(|p| p.provider == provider)
+            .map(|p| p.reason)
+    }
+
+    fn weekly(prov: &str, used: f64) -> Reading {
+        ok_reading(prov, vec![win("weekly", "", used, 0.5)])
+    }
+
+    #[test]
+    fn only_a_win_of_the_users_provider_has_priority_as_its_cause() {
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let cfg = priority::applied(&cfg, "claude");
+        let step = &steps("ui", "low", 1)[0];
+        let why = |used| {
+            let mut input = world(&cfg, vec![weekly("claude", used)]);
+            // The chooser has nothing to decide.
+            input.prefer.push(Choice {
+                model: "opus".into(),
+                by: "chooser".into(),
+                ..Choice::default()
+            });
+            why_of(&input, step)
+        };
+        let won = why(80.0);
+        assert_eq!(won.cause, Cause::Priority);
+        assert_eq!(lost(&won, "codex"), Some(Reason::LowerChoice));
+        assert!((won.pace.unwrap().ahead() - 35.0).abs() < 1e-6);
+        for (used, reserve) in [(90.0, true), (100.0, false)] {
+            let next = why(used);
+            assert_ne!(next.cause, Cause::Priority);
+            match lost(&next, "claude").unwrap() {
+                Reason::OnlyReserveLeft { until: Some(_) } => assert!(reserve),
+                Reason::AtLimit { until: Some(_) } => assert!(!reserve),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_choice_by_the_settings_differs_from_the_next_and_the_only_one() {
+        let cfg = load_cfg();
+        let first = &steps("solfirst", "medium", 1)[0];
+        let why = why_of(&world(&cfg, vec![]), first);
+        assert_eq!(why.cause, Cause::FirstChoice);
+        assert_eq!(lost(&why, "claude"), Some(Reason::LowerChoice));
+
+        let fast = weekly("codex", 70.0);
+        let why = why_of(&world(&cfg, vec![fast.clone()]), first);
+        assert_eq!(why.cause, Cause::OnlyOption);
+        assert!(matches!(
+            lost(&why, "codex"),
+            Some(Reason::AheadOfPace { points }) if (points - 20.0).abs() < 1e-6
+        ));
+
+        // `neon` was level with `sol`, and `sonnet` stands behind both.
+        let why = why_of(
+            &world(&cfg, vec![fast]),
+            &steps("implementation", "low", 1)[0],
+        );
+        assert_eq!(why.cause, Cause::NextChoice);
+        assert_eq!(lost(&why, "claude"), Some(Reason::LowerChoice));
+
+        // A star in the settings is not the user's priority.
+        let mut starred = load_cfg();
+        let list = starred.cells.get_mut("equal").unwrap();
+        list.get_mut("default").unwrap()[2].prioritize = true;
+        let why = why_of(&world(&starred, vec![]), &steps("equal", "low", 1)[0]);
+        assert_eq!(why.cause, Cause::FirstChoice);
+    }
+
+    #[test]
+    fn a_tie_rotates_and_a_clear_lead_does_not() {
+        let cfg = load_cfg();
+        let out = plan(&world(&cfg, vec![]), &steps("implementation", "low", 2)).unwrap();
+        for (a, other) in out.assignments.iter().zip(["gemini", "codex"]) {
+            assert_ne!(a.provider, other);
+            assert_eq!(a.why.cause, Cause::Rotation);
+            assert_eq!(lost(&a.why, other), Some(Reason::NotItsTurn));
+        }
+        let input = world(&cfg, vec![weekly("gemini", 40.0)]);
+        let why = why_of(&input, &steps("implementation", "low", 1)[0]);
+        assert_eq!(why.cause, Cause::MostUnused);
+        assert!(matches!(
+            lost(&why, "gemini"),
+            Some(Reason::LessUnused { speed }) if (speed - 1.2).abs() < 1e-6
+        ));
+    }
+
+    #[test]
+    fn the_chooser_is_named_only_where_it_had_a_choice() {
+        let cfg = load_cfg();
+        let step = &steps("implementation", "low", 1)[0];
+        let why = |gemini: f64, model: &str| {
+            let mut input = world(&cfg, vec![weekly("gemini", gemini)]);
+            input.prefer.push(Choice {
+                model: model.into(),
+                by: "chooser".into(),
+                ..Choice::default()
+            });
+            why_of(&input, step)
+        };
+        let picked = why(10.0, "neon");
+        assert_eq!(picked.cause, Cause::Chooser);
+        assert_eq!(lost(&picked, "codex"), Some(Reason::ChooserPickedOther));
+        assert_eq!(lost(&picked, "claude"), Some(Reason::LowerChoice));
+        // By the time of the choice only `sol` is left in the tie.
+        assert_eq!(why(40.0, "sol").cause, Cause::MostUnused);
+        // Its pick no longer counts.
+        assert_eq!(why(40.0, "neon").cause, Cause::MostUnused);
+    }
+
+    #[test]
+    fn limits_unread_usage_and_pace_each_have_their_reason() {
+        let cfg = load_cfg();
+        let step = &steps("equal", "low", 1)[0];
+        let mut input = world(&cfg, vec![weekly("codex", 96.0)]);
+        input.readings.remove("claude");
+        let why = why_of(&input, step);
+        assert_eq!(why.cause, Cause::OnlyOption);
+        assert!(matches!(
+            lost(&why, "codex"),
+            Some(Reason::AtLimit { until: Some(at) }) if at > now()
+        ));
+        assert_eq!(lost(&why, "claude"), Some(Reason::UsageUnread));
+
+        let all = ["codex", "gemini", "claude"];
+        let input = world(&cfg, all.map(|p| weekly(p, 70.0)).into());
+        let why = why_of(&input, step);
+        assert_eq!(why.cause, Cause::AllAheadOfPace);
+        assert_eq!(why.passed_over.len(), 2);
+        for p in &why.passed_over {
+            assert!(matches!(p.reason, Reason::AheadOfPace { .. }), "{p:?}");
+        }
+
+        let mut unread = world(&cfg, vec![]);
+        unread.readings.clear();
+        let why = why_of(&unread, step);
+        assert_eq!((why.cause, why.pace), (Cause::UsageUnknown, None));
+        assert_eq!(lost(&why, "claude"), Some(Reason::UsageUnread));
+    }
+
+    #[test]
+    fn a_provider_at_the_limit_of_one_model_lost_by_its_other_one() {
+        let mut cfg = load_cfg();
+        let list = cfg.cells["review"]["ultrahard"].clone();
+        let sol = cfg.cells["solfirst"]["default"][0].clone();
+        let own = BTreeMap::from([("default".to_string(), [vec![sol], list].concat())]);
+        cfg.cells.insert("own".into(), own);
+        let claude = vec![win("weekly", "1", 10.0, 0.5), win("fable", "1", 97.0, 0.5)];
+        let input = world(&cfg, vec![ok_reading("claude", claude)]);
+        let why = why_of(&input, &steps("own", "low", 1)[0]);
+        assert_eq!(lost(&why, "claude"), Some(Reason::LowerChoice));
+    }
+
+    #[test]
+    fn who_excludes_a_provider_also_says_why() {
+        let cfg = load_cfg();
+        let mut input = world(&cfg, vec![]);
+        input.exclude.insert("codex".into());
+        let mut step = steps("implementation", "low", 1).remove(0);
+        assert_eq!(lost(&why_of(&input, &step), "codex"), None);
+        step.why.pass_over("codex", Reason::FoundIt);
+        let why = why_of(&input, &step);
+        assert_eq!(lost(&why, "codex"), Some(Reason::FoundIt));
+        assert_eq!(why.cause, Cause::NextChoice);
+
+        input.exclude.extend(["gemini".into(), "claude".into()]);
+        let err = plan(&input, &[step]).unwrap_err();
+        let PaceError::NoneLeft { passed_over, .. } = err else {
+            panic!("{err}");
+        };
+        assert_eq!(passed_over.len(), 1);
+    }
+
+    #[test]
+    fn a_provider_out_of_use_and_a_mode_are_named() {
+        let mut cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default")
+            .unwrap()
+            .with_missing(["antigravity".into()].into());
+        cfg.providers.get_mut("codex").unwrap().enabled = Some(false);
+        let step = &steps("ui", "low", 1)[0];
+        let why = why_of(&world(&cfg, vec![]), step);
+        assert_eq!(lost(&why, "antigravity"), Some(Reason::NotInstalled));
+        assert_eq!(lost(&why, "codex"), Some(Reason::SwitchedOff));
+        assert_eq!(why.mode, None);
+        // The mode that the settings are like changes nothing.
+        for (id, mode) in [("power", None), ("burn", Some(Mode::Burn))] {
+            let cfg = crate::modes::applied(&cfg, id);
+            assert_eq!(why_of(&world(&cfg, vec![]), step).mode, mode);
+        }
     }
 }

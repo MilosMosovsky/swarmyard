@@ -5,6 +5,7 @@
 use crate::cli::collect::read_all_concurrent;
 use crate::config::Config;
 use crate::foreign;
+use crate::pace::why::PassedOver;
 use crate::pace::{self, Assignment};
 use crate::provider::local;
 use crate::providers::is_local;
@@ -486,6 +487,7 @@ impl<'a> Engine<'a> {
         let mut group: Vec<&Task> = Vec::new();
         let mut group_uses = BTreeSet::new();
         let mut could_start = 0;
+        let mut passed_over = BTreeMap::new();
         for task in waiting() {
             match budget.options_without(self.plan.step(&task.step), &self.not_starting) {
                 Options::Never(why) => cut.push((task, why)),
@@ -501,6 +503,7 @@ impl<'a> Engine<'a> {
                     extra -= usize::from(!planned(task));
                     could_start += 1;
                     if uses == group_uses && group.len() < places {
+                        passed_over.insert(task.id, budget.passed_over(self.plan.step(&task.step)));
                         group.push(task);
                     }
                 }
@@ -517,11 +520,11 @@ impl<'a> Engine<'a> {
                 _ => Turn::Full,
             });
         }
-        let mut chosen = self.assign(swarm, &group, &group_uses, could_start);
+        let mut chosen = self.assign(swarm, &group, &group_uses, &passed_over, could_start);
         if matches!(chosen, Err(Refusal::Because(_))) && group.len() > 1 {
             // Together they may cost more than is left.
             group.truncate(1);
-            chosen = self.assign(swarm, &group, &group_uses, could_start);
+            chosen = self.assign(swarm, &group, &group_uses, &passed_over, could_start);
         }
         match chosen {
             Ok(chosen) => {
@@ -598,6 +601,7 @@ impl<'a> Engine<'a> {
         swarm: &Swarm,
         tasks: &[&Task],
         uses: &BTreeSet<String>,
+        passed_over: &BTreeMap<i64, Vec<PassedOver>>,
         could_start: usize,
     ) -> Result<Vec<(Assignment, String)>, Refusal> {
         let mut steps = Vec::with_capacity(tasks.len());
@@ -608,7 +612,9 @@ impl<'a> Engine<'a> {
                 .cell(&self.cfg)
                 .map_err(|e| Refusal::Because(e.to_string()))?;
             cells.push(cell);
-            steps.push(step.pace_step());
+            let mut step = step.pace_step();
+            step.why.passed_over.clone_from(&passed_over[&task.id]);
+            steps.push(step);
         }
         let exclude = self
             .cfg
@@ -659,16 +665,16 @@ impl<'a> Engine<'a> {
                         Standing::Free => {
                             return refuse(format!("no model is free for {}", step.id));
                         }
-                        Standing::Later(_, why)
-                        | Standing::Used(why)
-                        | Standing::Out(why)
-                        | Standing::Unread(why) => {
+                        Standing::Later(_, no)
+                        | Standing::Used(no)
+                        | Standing::Out(no)
+                        | Standing::Unread(no) => {
                             // A provider that was free before the choice is now blocked.
                             // Roll back the pick and check all providers again.
                             if self.plan.request.one_shot && !model.unavailable {
                                 refusal = Some(Refusal::Recheck);
                             }
-                            return refuse(why);
+                            return refuse(no.why);
                         }
                     }
                     if !is_local(&model.provider) {

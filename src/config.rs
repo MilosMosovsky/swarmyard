@@ -2,6 +2,7 @@
 
 use crate::eligibility;
 use crate::outdated::{RESTART, is_outdated};
+use crate::pace::why::{Mode, Reason};
 use crate::provider::QUOTA_WEEKLY;
 use crate::providers::{self, PROVIDERS, Provider, Rank};
 pub use crate::providers::{
@@ -660,6 +661,9 @@ pub struct Config {
     think_less: bool,
     #[serde(skip)]
     pub(crate) prioritized: Option<String>,
+    /// The mode that changed these settings.
+    #[serde(skip)]
+    pub(crate) mode: Option<Mode>,
     #[serde(skip)]
     ignored: IgnoredSettings,
     /// Tests use an ephemeral loopback port, never the user's running server.
@@ -1437,6 +1441,7 @@ impl Config {
             missing: BTreeSet::new(),
             think_less: false,
             prioritized: None,
+            mode: None,
             ignored,
             #[cfg(test)]
             test_server: None,
@@ -1516,21 +1521,30 @@ impl Config {
         }
     }
 
-    pub(crate) fn provider_problem(&self, provider: &str) -> Option<String> {
-        let name = crate::provider::product_name(provider);
-        if !self.providers.contains_key(provider) && provider == providers::GROK.name {
-            Some(format!(
-                "{name} is not in the settings. The user must add it in setup, in the popup, with config_change or with `swarmyard provider add grok` before it can take work"
-            ))
-        } else if !self.providers.contains_key(provider) {
-            Some(format!("{name} is not in the settings"))
+    /// Why a provider gets no work at all, whatever its usage.
+    pub(crate) fn out_of_use(&self, provider: &str) -> Option<Reason> {
+        if !self.providers.contains_key(provider) {
+            Some(Reason::NotInSettings)
         } else if !self.installed(provider) {
-            Some(format!("the CLI of {name} is not installed on this Mac"))
+            Some(Reason::NotInstalled)
         } else if !self.enabled(provider) {
-            Some(format!("{name} is switched off in the user's settings"))
+            Some(Reason::SwitchedOff)
         } else {
             None
         }
+    }
+
+    /// The same as a sentence.
+    pub(crate) fn provider_problem(&self, provider: &str) -> Option<String> {
+        let name = crate::provider::product_name(provider);
+        Some(match self.out_of_use(provider)? {
+            Reason::NotInSettings if provider == providers::GROK.name => format!(
+                "{name} is not in the settings. The user must add it in setup, in the popup, with config_change or with `swarmyard provider add grok` before it can take work"
+            ),
+            Reason::NotInSettings => format!("{name} is not in the settings"),
+            Reason::NotInstalled => format!("the CLI of {name} is not installed on this Mac"),
+            _ => format!("{name} is switched off in the user's settings"),
+        })
     }
 
     /// The models for a step. One the user named is the only one, also when it is

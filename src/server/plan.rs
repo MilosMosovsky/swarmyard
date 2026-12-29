@@ -712,12 +712,12 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                             || pace::select::unread_backup(&as_p, &cfg, id).is_none()
                             || pace::select::may_run_unread(&cfg, &in_p.readings, name)
                     })
-                    .map(|(id, _)| pace::select::priority_hold(&as_p, &cfg, id))
+                    .map(|(id, _)| pace::select::priority_hold(&as_p, &cfg, id).is_some())
                     .min();
                 match hold {
                     None => PriorityState::Unavailable,
-                    Some(None) => PriorityState::Active,
-                    Some(Some(_)) => PriorityState::Spent,
+                    Some(false) => PriorityState::Active,
+                    Some(true) => PriorityState::Spent,
                 }
             }),
             prioritized: cfg.prioritized.clone(),
