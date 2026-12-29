@@ -344,7 +344,7 @@ fn paint(icon: &TrayIcon, view: &View) -> tauri::Result<()> {
     let words = view.words.clone();
     if view.marks.is_empty() {
         // The template mark takes the menu bar's colour by itself.
-        icon.set_icon_with_as_template(Some(Image::from_bytes(MARK_PNG)?), true)?;
+        icon.set_icon_templated(Some(Image::from_bytes(MARK_PNG)?))?;
         icon.with_inner_tray_icon(move |inner| menubar::label(inner.ns_status_item(), &words))?;
     } else {
         let marks = view.marks.clone();
@@ -677,8 +677,7 @@ fn on_icon_event(tray: &TrayIcon, event: TrayIconEvent) {
 
 pub fn start(app: &AppHandle) -> tauri::Result<()> {
     let icon = TrayIconBuilder::with_id("swarmyard-tray")
-        .icon(Image::from_bytes(MARK_PNG)?)
-        .icon_as_template(cfg!(target_os = "macos"))
+        .icon_templated(Image::from_bytes(MARK_PNG)?)
         .on_tray_icon_event(on_icon_event)
         .build(app)?;
 
