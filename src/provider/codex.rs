@@ -5,7 +5,8 @@ use crate::BoxFuture;
 use crate::provider::claude::{FIVE_HOURS, QUOTA_FIVE_HOUR};
 use crate::provider::fallback::{self, CliFailure, RawError};
 use crate::provider::{
-    Credit, KillGroup, Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, login_hash,
+    Credit, KillGroup, Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window,
+    login_hash,
 };
 use crate::runner::lockdown::exec_env_removals;
 use base64::Engine as _;
@@ -1500,7 +1501,10 @@ done
         assert_eq!(login("team", "a"), one);
         assert_ne!(login("team", "b"), one);
         assert_ne!(login("other", "a"), one);
-        write_auth(dir.path(), &serde_json::json!({"OPENAI_API_KEY": "invented"}));
+        write_auth(
+            dir.path(),
+            &serde_json::json!({"OPENAI_API_KEY": "invented"}),
+        );
         assert_eq!(login_of(&path), None);
     }
 }

@@ -5,7 +5,8 @@ use crate::BoxFuture;
 use crate::config::ClaudeAccount;
 use crate::provider::fallback::{self, CliFailure, FallbackError, RawError};
 use crate::provider::{
-    KillGroup, login_hash, Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, plan_size,
+    KillGroup, Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, login_hash,
+    plan_size,
 };
 use crate::runner::lockdown::exec_env_removals;
 use jiff::{SignedDuration, Timestamp};
@@ -2209,7 +2210,7 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         );
         let r = reader.read_usage().await;
         assert_eq!(r.status, ReadingStatus::Ok, "{}", r.err);
-        assert_eq!(r.login, hash("rel-user/org"));
+        assert_eq!(r.login, login_hash("rel-user/org"));
         assert_eq!(r.windows[0].used_pct, 22.0);
     }
 
@@ -2254,7 +2255,7 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
             );
             let r = reader.read_usage().await;
             assert_eq!(r.status, ReadingStatus::Ok, "{alias}: {}", r.err);
-            assert_eq!(r.login, hash("real-default-user/org"), "{alias}");
+            assert_eq!(r.login, login_hash("real-default-user/org"), "{alias}");
             assert_eq!(*client.asked_dirs.lock().unwrap(), [None], "{alias}");
             assert!(r.windows.iter().all(|w| w.active), "{alias}");
         }
@@ -2316,7 +2317,7 @@ echo '{"type":"control_response","response":{"subtype":"success","request_id":"u
         );
         let r = reader.read_usage().await;
         assert_eq!(r.status, ReadingStatus::Ok, "{}", r.err);
-        assert_eq!(r.login, hash("alt-user/org"));
+        assert_eq!(r.login, login_hash("alt-user/org"));
         assert_eq!(r.plan, "default_claude_max_5x");
         assert_eq!(r.windows[0].used_pct, 33.0);
         assert!(r.windows[0].active);
@@ -2363,7 +2364,7 @@ echo '{"type":"control_response","response":{"subtype":"success","request_id":"u
         let req = server.await.unwrap();
         assert_eq!(r.status, ReadingStatus::Ok, "{}", r.err);
         assert!(limits.is_empty());
-        assert_eq!(r.login, hash("alt-user/org"));
+        assert_eq!(r.login, login_hash("alt-user/org"));
         assert_eq!(
             *failing_cli.asked_dirs.lock().unwrap(),
             [Some(alt_dir.clone())]
@@ -2412,7 +2413,7 @@ echo '{"type":"control_response","response":{"subtype":"success","request_id":"u
         assert_eq!(acct.dir, resolved_alt);
         let r = reader.read_usage().await;
         assert_eq!(r.status, ReadingStatus::Ok, "{}", r.err);
-        assert_eq!(r.login, hash("alt-user/org"));
+        assert_eq!(r.login, login_hash("alt-user/org"));
     }
 
     #[tokio::test]
