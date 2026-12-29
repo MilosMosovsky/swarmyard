@@ -18,6 +18,7 @@ mod pressure;
 mod provider_offer;
 mod refresh;
 mod single;
+mod stats_view;
 mod summary;
 mod swarm_view;
 mod tray;
@@ -60,6 +61,9 @@ fn main() {
             commands::open_result,
             commands::clear_usage,
             commands::export_usage,
+            commands::stats_report,
+            commands::stats_earlier,
+            commands::stats_compare_with,
             commands::live_snapshot,
             commands::live_resize,
             commands::live_hide,

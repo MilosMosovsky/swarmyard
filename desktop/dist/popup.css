@@ -24,7 +24,7 @@ nav button {
   color: var(--secondary);
   font-weight: 530;
   height: 30px;
-  padding: 0 12px;
+  padding: 0 10px;
 }
 nav button[aria-pressed="true"], nav button[aria-pressed="true"]:hover {
   color: var(--ink);
