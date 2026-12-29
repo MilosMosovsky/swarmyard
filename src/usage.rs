@@ -560,7 +560,7 @@ pub fn db_bytes(store: &Store) -> u64 {
 }
 
 /// A database that was never given the table has no records.
-fn or_empty<T: Default>(result: Result<T, StoreError>) -> Result<T, StoreError> {
+pub(crate) fn or_empty<T: Default>(result: Result<T, StoreError>) -> Result<T, StoreError> {
     match result {
         Err(StoreError::Sql(rusqlite::Error::SqliteFailure(_, Some(msg))))
             if msg.contains("no such table") =>
@@ -571,7 +571,8 @@ fn or_empty<T: Default>(result: Result<T, StoreError>) -> Result<T, StoreError> 
     }
 }
 
-fn since(now: Timestamp, days: u32) -> i64 {
+/// The start of the last `days` days, in unix ms: how far back the log is kept.
+pub(crate) fn since(now: Timestamp, days: u32) -> i64 {
     (now - SignedDuration::from_hours(24 * i64::from(days))).as_millisecond()
 }
 

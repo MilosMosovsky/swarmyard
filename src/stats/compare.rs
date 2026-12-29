@@ -47,8 +47,8 @@ pub struct LeftOut {
     pub runs: usize,
     /// Those of their tokens that are known, of all kinds together.
     pub tokens: u64,
-    /// Models without a known price in runs that could be compared otherwise.
-    pub unpriced: BTreeSet<String>,
+    /// Models that have no known price, in runs that could be compared otherwise.
+    pub unknown_models: BTreeSet<String>,
 }
 
 /// Compares each run that was accepted, whose counts are complete and whose every
@@ -83,7 +83,7 @@ pub fn compare<'a>(
             left_out.tokens = left_out.tokens.saturating_add(used.counts.total());
             if finished && price(used).is_none() {
                 let id = super::prices::without_effort(used.cli_model_id);
-                left_out.unpriced.insert(id.to_string());
+                left_out.unknown_models.insert(id.to_string());
             }
         }
     }
@@ -181,7 +181,7 @@ mod tests {
         assert_eq!(found, None);
         assert_eq!((left_out.runs, left_out.tokens), (1, 66));
         assert_eq!(
-            left_out.unpriced,
+            left_out.unknown_models,
             BTreeSet::from(["claude-opus-5-6-20261201".to_string()])
         );
     }
@@ -220,7 +220,7 @@ mod tests {
         let all = LeftOut {
             runs: 4,
             tokens: 180,
-            unpriced: BTreeSet::new(),
+            unknown_models: BTreeSet::new(),
         };
         assert_eq!(left_out, all);
     }
@@ -231,6 +231,9 @@ mod tests {
         local[0].local = true;
         let (found, left_out) = against_opus(&[done(&local)]);
         assert_eq!(found, None);
-        assert_eq!(left_out.unpriced, BTreeSet::from(["opus".to_string()]));
+        assert_eq!(
+            left_out.unknown_models,
+            BTreeSet::from(["opus".to_string()])
+        );
     }
 }

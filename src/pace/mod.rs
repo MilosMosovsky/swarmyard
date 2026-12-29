@@ -503,7 +503,8 @@ pub fn assess(input: &Input<'_>) -> Assessment {
     as_state
 }
 
-fn measure(w: &Window, target: f64, now: Timestamp) -> AccountPace {
+/// Use and pace line of one account at `now`, from one reading of it.
+pub(crate) fn measure(w: &Window, target: f64, now: Timestamp) -> AccountPace {
     let mut ap = AccountPace {
         account: w.account.clone(),
         used: w.used_pct,
