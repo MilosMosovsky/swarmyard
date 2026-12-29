@@ -357,7 +357,7 @@ The largest prompt comes from the message usage of Claude and the step usage of 
 - **Requirements:** R1 to R9, R15
 - **Dependencies:** U2, U7
 - **Files:** `src/stats/report.rs`, `src/pace/mod.rs`, `src/swarm/pressure.rs`, `src/store/mod.rs`
-- **Approach:** Follow KTD5, KTD10 and KTD13. Read readings, windows and logins with one joined query. Return runs in pages by period time and ID, with an optional provider. Take swarm, job and step names from their own tables when reading.
+- **Approach:** Follow KTD5, KTD10 and KTD13. Read readings, windows and logins with one joined query for each provider. Return the newest runs by period time and ID, as many pages as are open, in the same snapshot as the report and with an optional provider. Take swarm, job and step names from their own tables when reading.
 - **Test scenarios:**
   - Days of 23 and 25 hours give one bucket each.
   - A minute without a sample is a gap, and a sampled 0 is 0.
