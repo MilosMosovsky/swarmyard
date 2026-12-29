@@ -1,0 +1,5 @@
+{"type": "thread.started"}
+{"type": "turn.started"}
+{"type": "item.completed", "item": {"type": "agent_message", "text": "answer"}}
+{"type": "item.completed", "item": {"type": "agent_message", "text": "answer"}}
+{"type": "turn.completed", "usage": {"input_tokens": 75403, "cached_input_tokens": 61326, "cache_write_input_tokens": 0, "output_tokens": 129, "reasoning_output_tokens": 0}}
