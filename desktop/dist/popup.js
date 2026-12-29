@@ -2277,7 +2277,7 @@ function showIssue() {
   const issue = editPage().issue;
   if (!issue) return;
   const control = controlFor(issue.key);
-  const target = control?.closest('.task-field, .model-setting, .task-row, .ai-switch, .choice, .cfg-row, .row, .subhead') || control;
+  const target = control?.closest('.task-field, .model-setting, .task-row, .ai-switch, .choice, .cfg-row, .row, .subhead, .stats-head') || control;
   const error = fieldError(issue.message);
   error.classList.add('edit-error');
   error.id = 'edit-error';

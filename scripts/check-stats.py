@@ -88,6 +88,14 @@ def example():
     return deepcopy(EXAMPLE)
 
 
+def old_account():
+    """The only reading of one account is from before the period."""
+    report = example()
+    report["limits"][0]["lines"][1]["points"] = []
+    report["limits"][1]["lines"][0]["points"] = []
+    return report
+
+
 def nothing():
     report = example()
     report.update(agents=[None] * 24, work=None)
@@ -302,7 +310,33 @@ def check_pictures(context, theme):
     page.close()
 
 
+def check_failures(context, theme):
+    page = open_stats(context, many(), theme=theme[0])
+    page.set_viewport_size({"width": 408, "height": 670})
+    name = f"{theme[0]}-{theme[1]}"
+    page.evaluate("window.failing = 'stats_compare_with'")
+    page.locator('[data-key="stats-model"]').select_option("sol")
+    expect(page.locator(".stats-head + .edit-error")).to_be_visible()
+    shoot(page, "failed-model", name)
+    page.evaluate("window.failing = 'stats_earlier'")
+    page.locator('[data-key="stats-earlier"]').press("Enter")
+    expect(page.locator(".edit-error")).to_be_visible()
+    page.locator(".edit-error").scroll_into_view_if_needed()
+    shoot(page, "failed-earlier", name)
+    page.evaluate("window.failing = 'stats_report'")
+    page.locator('[data-key="stats-week"]').click()
+    expect(page.locator('[data-key="stats-retry"]')).to_be_visible()
+    shoot(page, "failed", name)
+    page.close()
+
+
 def check_states(context):
+    page = open_stats(context, old_account())
+    limits = page.locator(".stats-provider")
+    expect(limits.nth(0).locator(".stats-plot .stats-account-1")).to_have_count(0)
+    expect(limits.nth(1)).to_contain_text("No readings")
+    page.close()
+
     page = open_stats(context, nothing())
     body = page.locator(".stats-page")
     expect(body).to_contain_text("No runs recorded yet")
@@ -539,10 +573,12 @@ def check_reasons(context):
 
 def plum(context, mode):
     check_pictures(context, ("plum", mode))
+    check_failures(context, ("plum", mode))
 
 
 def blue(context, mode):
     check_pictures(context, ("blue", mode))
+    check_failures(context, ("blue", mode))
 
 
 def behaviour(context, mode):

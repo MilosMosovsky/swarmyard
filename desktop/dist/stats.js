@@ -343,11 +343,13 @@ function statsAgents() {
     group('', statsKey('stats-solid', 'Running'), values[0]),
     group('', statsKey('stats-dash', 'Waiting'), values[1]),
     group('', statsKey('stats-thin', 'Slots'), values[2])),
-  el('p', 'stats-note', 'Sampled once a minute. Second opinions and your coding app’s own agents are not included.'));
+  el('p', 'stats-note', 'Sampled once a minute. Planned steps, second opinions and your coding app’s own agents are not included.'));
   return section;
 }
 
-function statsLimit({ provider, lines, five_hour_peak: peak }) {
+function statsLimit({ provider, lines: all, five_hour_peak: peak }) {
+  // An account can have readings that are all older than the period.
+  const lines = all.filter(line => line.points.length);
   const box = group('stats-provider');
   const plan = snapshot.status?.providers?.find(p => p.provider === provider);
   const name = providerName(provider, 'h3');
@@ -371,8 +373,8 @@ function statsLimit({ provider, lines, five_hour_peak: peak }) {
     paths.push(['stats-dashed ' + kind, path('pace')], ['stats-line ' + kind, path('used')]);
     placed.forEach((p, i) => {
       if (p.reset) paths.unshift(['stats-reset', 'M' + p.x.toFixed(3) + ' 0V100']);
-      // A line needs two points. The last one shows whose line it is.
-      if (i === placed.length - 1 || (!placed[i + 1].joined && !(p.joined && i))) dots.push([kind, p.x, Math.min(100, p.used)]);
+      // A line needs two points. Where one of several ends, it shows whose it is.
+      if (i === placed.length - 1 || (!placed[i + 1].joined && (several || !p.joined || !i))) dots.push([kind, p.x, Math.min(100, p.used)]);
     });
     const used = el('strong');
     const pace = el('strong');
@@ -520,6 +522,7 @@ function statsTokens() {
 // icon, colour and words, as for the steps of a swarm. A run that is done needs none.
 function statsOutcome(run) {
   if (run.open) return ['run', 'good', 'Running'];
+  if (!run.outcome) return ['you', 'quiet', 'Ended, result unknown'];
   return {
     failed: ['cross', 'bad', run.started_at ? 'Failed' : 'Failed before start'],
     timed_out: ['wait', 'bad', 'Timed out'],
@@ -543,7 +546,7 @@ function statsRun(run) {
   const ended = Date.parse(run.ended_at);
   const title = run.step || run.job || taskName(run.kind) || label(run.provider);
   const outcome = statsOutcome(run);
-  const result = outcome?.[2] || (run.outcome === 'done' ? 'Done' : 'Ended, result unknown');
+  const result = outcome?.[2] || 'Done';
   const reason = shortReason(run);
   const row = button(key, 'stats-run', '', () => {
     statsPage.open = expanded ? null : run.id;
