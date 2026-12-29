@@ -8,7 +8,7 @@
 use crate::advisor::jobs::still_working;
 use crate::config::origin_provider;
 use crate::store::{Store, StoreError, Tx};
-use crate::swarm::{self, Checking, SwarmState, TaskState};
+use crate::swarm::{self, Checking, SwarmState, SwarmView, TaskState};
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,9 @@ const FORGET_MS: i64 = 3 * 3_600_000;
 /// The same when none of its agents is at work.
 const IDLE_MS: i64 = 10 * 60_000;
 const LIMIT: usize = 5;
+/// An agent that starts later than this after the others of its group ended is the
+/// start of another job of the same name.
+const NEW_JOB_MS: i64 = 10 * 60_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Live {
@@ -46,8 +49,14 @@ pub struct Group {
     pub project: String,
     /// The folder name of the project; empty when it is not known.
     pub project_name: String,
+    /// In how many folders its agents work. `project` is the first of them.
+    pub folders: usize,
     /// What the swarm or run is for; empty when its starter did not say.
     pub name: String,
+    /// Agents that a session started one by one, and no swarm.
+    pub solo: bool,
+    /// The starter said which job they belong to, so more of them can join.
+    pub grouped: bool,
     pub state: SwarmState,
     pub started_at: Timestamp,
     pub finished_at: Option<Timestamp>,
@@ -95,6 +104,8 @@ pub struct Advice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LiveAgent {
     pub id: i64,
+    /// The swarm or run it belongs to. A group can hold several.
+    pub run_id: i64,
     pub title: String,
     /// Provider name. Empty while nobody is chosen.
     pub provider: String,
@@ -164,6 +175,37 @@ pub(crate) fn name_run(
         params![run_id, project.to_string_lossy(), name],
     )?;
     Ok(())
+}
+
+/// The job that an agent belongs to, together with others of the same session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentGroup {
+    /// Told apart by the tools server, which every session has for itself. Which
+    /// session it is can only be guessed, and two of them must never be mixed.
+    pub starter: String,
+    pub name: String,
+}
+
+pub(crate) fn group_run(tx: &Tx<'_>, run_id: i64, group: &AgentGroup) -> Result<(), StoreError> {
+    tx.conn().execute(
+        "INSERT INTO agent_groups(run_id, starter, name) VALUES (?1, ?2, ?3)",
+        params![run_id, group.starter, group.name],
+    )?;
+    Ok(())
+}
+
+fn group_of(tx: &Tx<'_>, run_id: i64) -> Result<Option<AgentGroup>, StoreError> {
+    if !has_table(tx, "agent_groups")? {
+        return Ok(None);
+    }
+    let sql = "SELECT starter, name FROM agent_groups WHERE run_id = ?1";
+    let read = |r: &rusqlite::Row<'_>| {
+        Ok(AgentGroup {
+            starter: r.get(0)?,
+            name: r.get(1)?,
+        })
+    };
+    Ok(tx.conn().query_row(sql, [run_id], read).optional()?)
 }
 
 /// A reader changes nothing, so it can see a database from before a table.
@@ -262,7 +304,12 @@ fn now_ms() -> i64 {
 /// Everything at work now, and what ended within the last minute. `home` is not
 /// a project: a run started there has no title.
 pub fn load(store: &Store, home: Option<&Path>, now: Timestamp) -> Result<Live, StoreError> {
-    load_since(store, home, now, started_up())
+    load_since(store, home, now, started_up(), true)
+}
+
+/// The same with every run on its own, for those who write to one or stop one.
+pub(crate) fn load_runs(store: &Store, now: Timestamp) -> Result<Live, StoreError> {
+    load_since(store, None, now, started_up(), false)
 }
 
 /// When this computer started. No agent from before that can still be at work.
@@ -301,9 +348,10 @@ fn load_since(
     home: Option<&Path>,
     now: Timestamp,
     started_up: Option<Timestamp>,
+    join_jobs: bool,
 ) -> Result<Live, StoreError> {
     store.view(|tx| {
-        let mut groups = swarm_groups(tx, now)?;
+        let mut groups = swarm_groups(tx, now, join_jobs)?;
         groups.extend(run_groups(tx, home, now, started_up)?);
         groups.sort_by_key(|g| std::cmp::Reverse((g.started_at, g.id)));
         let mut groups = in_place(groups);
@@ -322,8 +370,14 @@ fn load_since(
 fn in_place(groups: Vec<Group>) -> Vec<Group> {
     let mut out: Vec<Group> = Vec::new();
     for mut old in groups {
-        let same =
-            |g: &&mut Group| (g.kind, &g.project, &g.name) == (old.kind, &old.project, &old.name);
+        // Its runs are already together, and others of that name are other jobs.
+        if old.grouped {
+            out.push(old);
+            continue;
+        }
+        let same = |g: &&mut Group| {
+            !g.grouped && (g.kind, &g.project, &g.name) == (old.kind, &old.project, &old.name)
+        };
         let Some(new) = out.iter_mut().find(same) else {
             out.push(old);
             continue;
@@ -475,64 +529,253 @@ fn recent(ended: Option<Timestamp>, now: Timestamp) -> bool {
     ended.is_none_or(|at| now.as_millisecond() - at.as_millisecond() < TELL_END_MS)
 }
 
-fn swarm_groups(tx: &Tx<'_>, now: Timestamp) -> Result<Vec<Group>, StoreError> {
+fn swarm_groups(tx: &Tx<'_>, now: Timestamp, join_jobs: bool) -> Result<Vec<Group>, StoreError> {
     let mut out = Vec::new();
-    for view in swarm::desktop_views_tx(tx, LIMIT, now)? {
+    let mut jobs: Vec<AgentGroup> = Vec::new();
+    let views = swarm::views_since_tx(tx, now.as_millisecond() - TELL_END_MS, now)?;
+    for view in &views {
         if !recent(view.finished_at, now) {
             continue;
         }
-        let mut agents = Vec::new();
-        for (index, task) in view.tasks.iter().enumerate() {
-            let work = match task.agent_id {
-                Some(id) => work_of(tx, id)?,
-                None => Work::default(),
-            };
-            let state = match task.state {
-                TaskState::Waiting => AgentState::Waiting,
-                TaskState::Running => AgentState::Running,
-                TaskState::Done => AgentState::Done,
-                TaskState::Failed | TaskState::Conflict => AgentState::Failed,
-                // It never ran, so it is no agent.
-                TaskState::Skipped => continue,
-            };
-            agents.push(LiveAgent {
-                // Waiting tasks have no agent yet; their place in the list is as stable.
-                id: task.agent_id.unwrap_or(-(index as i64) - 1),
-                title: match (readable(&task.step), task.item.trim()) {
-                    (step, "") => step,
-                    (step, item) => format!("{step}: {item}"),
-                },
-                provider: task.provider.clone(),
-                model: task.model.clone(),
-                effort: work.effort,
-                level: None,
-                state,
-                confirmed: task.state == TaskState::Done,
-                started_at: work.began,
-                finished_at: work.ended,
-            });
+        let job = if join_jobs {
+            group_of(tx, view.id)?
+        } else {
+            None
+        };
+        match job {
+            Some(job) if jobs.contains(&job) => {}
+            Some(job) => {
+                out.extend(job_group(tx, &job, &views)?);
+                jobs.push(job);
+            }
+            None => out.push(swarm_group(tx, view)?),
         }
-        out.push(Group {
-            id: view.id,
-            kind: GroupKind::Swarm,
-            project_name: project_name(&view.project, None),
-            project: view.project,
-            name: name_of(tx, view.id)?.map(|n| n.1).unwrap_or(view.goal),
-            state: view.state,
-            started_at: view.started_at,
-            finished_at: view.finished_at,
-            planned: agents.len(),
-            queued: view.queued,
-            checking: match view.finished_at {
-                None if has_table(tx, "swarm_checks")? => swarm::checking(tx, view.id)?,
-                _ => None,
-            },
-            agents,
-            chat: None,
-            advising: Vec::new(),
-        });
     }
     Ok(out)
+}
+
+/// The runs of a job, oldest first: those since the last long pause.
+fn runs_of(tx: &Tx<'_>, job: &AgentGroup) -> Result<Vec<i64>, StoreError> {
+    let sql = "SELECT s.run_id, s.started_at, s.finished_at \
+               FROM agent_groups g JOIN swarms s ON s.run_id = g.run_id \
+               WHERE g.starter = ?1 AND g.name = ?2 ORDER BY s.started_at, s.run_id";
+    let mut stmt = tx.conn().prepare(sql)?;
+    let rows = stmt.query_map([&job.starter, &job.name], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?))
+    })?;
+    let mut runs = Vec::new();
+    let mut busy_until = i64::MIN;
+    for row in rows {
+        let (id, started, ended): (i64, i64, _) = row?;
+        if started > busy_until.saturating_add(NEW_JOB_MS) {
+            runs.clear();
+        }
+        busy_until = busy_until.max(ended.unwrap_or(i64::MAX));
+        runs.push(id);
+    }
+    Ok(runs)
+}
+
+/// All agents of a job as one group. Those that ended stay until the job is over.
+fn job_group(
+    tx: &Tx<'_>,
+    job: &AgentGroup,
+    loaded: &[SwarmView],
+) -> Result<Option<Group>, StoreError> {
+    let mut runs: Vec<Attempt> = Vec::new();
+    for id in runs_of(tx, job)? {
+        // Only the loaded ones know how many steps wait for a slot.
+        let run = match loaded.iter().find(|v| v.id == id) {
+            Some(view) => agent_group(tx, view)?,
+            None => match swarm::view_tx(tx, id)? {
+                Some(view) => agent_group(tx, &view)?,
+                None => continue,
+            },
+        };
+        runs.push(Attempt {
+            run,
+            prompt: prompt_of(tx, id)?,
+        });
+    }
+    Ok(together(job, runs))
+}
+
+/// One agent of a job and what it was told to do.
+struct Attempt {
+    run: Group,
+    prompt: Option<String>,
+}
+
+impl Attempt {
+    /// Whether this does again what `old` did not finish. Two agents can share a name,
+    /// and a failure may only go when the same work was really tried again.
+    fn repeats(&self, old: &Self) -> bool {
+        let (new, before) = (&self.run, &old.run);
+        matches!(before.state, SwarmState::Failed | SwarmState::Stopped)
+            && new.state != SwarmState::Stopped
+            && self.prompt.is_some()
+            && self.prompt == old.prompt
+            && (&before.project, &before.name) == (&new.project, &new.name)
+            && (before.finished_at).is_some_and(|ended| ended <= new.started_at)
+    }
+}
+
+/// What the only step of an `agent_run` says. Compared, never shown.
+fn prompt_of(tx: &Tx<'_>, id: i64) -> Result<Option<String>, StoreError> {
+    let sql = "SELECT json_extract(plan_json, '$.steps[0].prompt') FROM swarms WHERE run_id = ?1";
+    Ok(tx.conn().query_row(sql, [id], |r| r.get(0))?)
+}
+
+/// One agent of a job, under its own name.
+fn agent_group(tx: &Tx<'_>, view: &SwarmView) -> Result<Group, StoreError> {
+    let mut group = swarm_group(tx, view)?;
+    if group.state == SwarmState::Stopped {
+        // Its task waits in case the user resumes it, but nobody will do it now.
+        group.agents.retain(|a| a.state != AgentState::Waiting);
+        group.planned = group.agents.len();
+    }
+    if group.agents.is_empty() {
+        let state = match group.state {
+            SwarmState::Running | SwarmState::Paused => Some(AgentState::Waiting),
+            SwarmState::Failed => Some(AgentState::Failed),
+            SwarmState::Done | SwarmState::Stopped => None,
+        };
+        group.agents.extend(state.map(|state| LiveAgent {
+            id: 0,
+            run_id: view.id,
+            title: String::new(),
+            provider: String::new(),
+            model: String::new(),
+            effort: None,
+            level: None,
+            state,
+            confirmed: false,
+            started_at: None,
+            finished_at: None,
+        }));
+        group.planned = group.agents.len();
+    }
+    for agent in &mut group.agents {
+        agent.title.clone_from(&group.name);
+        // Without an agent there is only the place in its own run, and all have that.
+        if agent.id <= 0 {
+            agent.id = -view.id;
+        }
+    }
+    Ok(group)
+}
+
+/// `runs` are the agents of one job, oldest first. The first one gives the group its
+/// number, so that it stays the same when another agent joins or one is started again.
+fn together(job: &AgentGroup, runs: Vec<Attempt>) -> Option<Group> {
+    use SwarmState::{Done, Failed, Paused, Running, Stopped};
+    let id = runs.first()?.run.id;
+    let shown: Vec<bool> = (runs.iter().enumerate())
+        .map(|(i, old)| !runs[i + 1..].iter().any(|new| new.repeats(old)))
+        .collect();
+    let runs = runs
+        .into_iter()
+        .zip(shown)
+        .filter(|(_, s)| *s)
+        .map(|(a, _)| a.run);
+    let runs: Vec<Group> = runs.collect();
+    let states: Vec<SwarmState> = runs.iter().map(|r| r.state).collect();
+    let folders: HashSet<String> = (runs.iter())
+        .filter(|r| !r.agents.is_empty())
+        .map(|r| r.project.clone())
+        .collect();
+    // One that was stopped has nobody to show.
+    let first = runs.iter().position(|r| !r.agents.is_empty()).unwrap_or(0);
+    let place = (
+        runs[first].project.clone(),
+        runs[first].project_name.clone(),
+    );
+    let mut runs = runs.into_iter();
+    let mut group = runs.next()?;
+    (group.project, group.project_name) = place;
+    for run in runs {
+        group.finished_at = (group.finished_at.zip(run.finished_at)).map(|(a, b)| a.max(b));
+        group.planned += run.planned;
+        group.queued = match (group.queued, run.queued) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        };
+        group.checking = group.checking.or(run.checking);
+        group.agents.extend(run.agents);
+    }
+    group.state = [Running, Paused, Failed, Stopped]
+        .into_iter()
+        .find(|state| states.contains(state))
+        .unwrap_or(Done);
+    group.id = id;
+    group.name.clone_from(&job.name);
+    group.folders = folders.len().max(1);
+    group.grouped = true;
+    Some(group)
+}
+
+/// Whether `agent_run` started it.
+fn is_one_shot(tx: &Tx<'_>, id: i64) -> Result<bool, StoreError> {
+    let sql = "SELECT COALESCE(json_extract(plan_json, '$.one_shot'), 0) \
+               FROM swarms WHERE run_id = ?1";
+    Ok(tx.conn().query_row(sql, [id], |r| r.get(0))?)
+}
+
+fn swarm_group(tx: &Tx<'_>, view: &SwarmView) -> Result<Group, StoreError> {
+    let mut agents = Vec::new();
+    for (index, task) in view.tasks.iter().enumerate() {
+        let work = match task.agent_id {
+            Some(id) => work_of(tx, id)?,
+            None => Work::default(),
+        };
+        let state = match task.state {
+            TaskState::Waiting => AgentState::Waiting,
+            TaskState::Running => AgentState::Running,
+            TaskState::Done => AgentState::Done,
+            TaskState::Failed | TaskState::Conflict => AgentState::Failed,
+            // It never ran, so it is no agent.
+            TaskState::Skipped => continue,
+        };
+        agents.push(LiveAgent {
+            // Waiting tasks have no agent yet; their place in the list is as stable.
+            id: task.agent_id.unwrap_or(-(index as i64) - 1),
+            run_id: view.id,
+            title: match (readable(&task.step), task.item.trim()) {
+                (step, "") => step,
+                (step, item) => format!("{step}: {item}"),
+            },
+            provider: task.provider.clone(),
+            model: task.model.clone(),
+            effort: work.effort,
+            level: None,
+            state,
+            confirmed: task.state == TaskState::Done,
+            started_at: work.began,
+            finished_at: work.ended,
+        });
+    }
+    Ok(Group {
+        id: view.id,
+        kind: GroupKind::Swarm,
+        project_name: project_name(&view.project, None),
+        project: view.project.clone(),
+        folders: 1,
+        name: (name_of(tx, view.id)?).map_or_else(|| view.goal.clone(), |n| n.1),
+        solo: is_one_shot(tx, view.id)?,
+        grouped: false,
+        state: view.state,
+        started_at: view.started_at,
+        finished_at: view.finished_at,
+        planned: agents.len(),
+        queued: view.queued,
+        checking: match view.finished_at {
+            None if has_table(tx, "swarm_checks")? => swarm::checking(tx, view.id)?,
+            _ => None,
+        },
+        agents,
+        chat: None,
+        advising: Vec::new(),
+    })
 }
 
 #[derive(Default)]
@@ -630,7 +873,10 @@ fn run_groups(
             kind: GroupKind::Run,
             project_name: project_name(&project, home),
             project,
+            folders: 1,
             name,
+            solo: false,
+            grouped: false,
             state: match over {
                 None => SwarmState::Running,
                 Some(_) if failed => SwarmState::Failed,
@@ -685,6 +931,7 @@ fn run_agents(
         };
         Ok(LiveAgent {
             id: r.get(0)?,
+            run_id,
             title: if title.is_empty() {
                 format!("Step {step}")
             } else {
@@ -776,7 +1023,7 @@ mod tests {
         let one = agent(&store, run.run_id, "1");
         write(&store, |tx| joined(tx, one));
         write(&store, |tx| ended(tx, one, true));
-        let groups = |at| load_since(&store, None, at, None).unwrap().groups;
+        let groups = |at| load_since(&store, None, at, None, true).unwrap().groups;
         assert_eq!(groups(later(60))[0].agents[0].state, AgentState::Done);
         assert!(groups(later(11 * 60)).is_empty(), "the second never came");
         resumed(&store, one).unwrap();
@@ -792,7 +1039,7 @@ mod tests {
         let one = agent(&store, run.run_id, "1");
         write(&store, |tx| joined(tx, one));
         let shown = |start| {
-            let live = load_since(&store, None, later(20), start).unwrap();
+            let live = load_since(&store, None, later(20), start, true).unwrap();
             live.groups.len()
         };
         assert_eq!(shown(Some(later(10))), 0);
@@ -863,7 +1110,10 @@ mod tests {
             kind: GroupKind::Swarm,
             project: "/code/shop".into(),
             project_name: "shop".into(),
+            folders: 1,
             name: "Audit".into(),
+            solo: false,
+            grouped: false,
             state: finished_at.map_or(SwarmState::Running, |_| SwarmState::Done),
             started_at: at,
             finished_at,
@@ -877,6 +1127,255 @@ mod tests {
         let shown = |groups| -> Vec<i64> { in_place(groups).iter().map(|g| g.id).collect() };
         assert_eq!(shown(vec![swarm(2, None), swarm(1, None)]), [2, 1]);
         assert_eq!(shown(vec![swarm(2, None), swarm(1, Some(at))]), [2]);
+    }
+
+    /// An agent of `agent_run`, started and maybe ended so many seconds from now.
+    fn solo(
+        store: &Store,
+        (starter, group): (&str, &str),
+        (folder, name): (&str, &str),
+        state: SwarmState,
+        (from, to): (i64, Option<i64>),
+    ) -> i64 {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, ids) = at_work(store, dir.path(), 1);
+        let (state, task) = match state {
+            SwarmState::Running => ("running", "running"),
+            SwarmState::Paused => ("paused", "waiting"),
+            SwarmState::Done => ("done", "done"),
+            SwarmState::Failed => ("failed", "failed"),
+            SwarmState::Stopped => ("stopped", "waiting"),
+        };
+        let at = |secs| later(secs).as_millisecond();
+        // "Name: work" is an agent of that name with another assignment.
+        let plan = serde_json::json!({"one_shot": true, "steps": [{"prompt": name}]}).to_string();
+        let name = name.split(": ").next().unwrap();
+        write(store, |tx| {
+            name_run(tx, run.run_id, Path::new(folder), name)?;
+            if !group.is_empty() {
+                let (starter, name) = (starter.into(), group.into());
+                group_run(tx, run.run_id, &AgentGroup { starter, name })?;
+            }
+            tx.conn().execute(
+                "INSERT INTO swarms(run_id, goal, project, plan_json, weekly_share, state, \
+                     progress_at, started_at, finished_at) \
+                 VALUES (?1, ?2, ?3, ?7, 1.0, ?4, ?5, ?5, ?6)",
+                params![run.run_id, name, folder, state, at(from), to.map(at), plan],
+            )?;
+            tx.conn().execute(
+                "INSERT INTO swarm_tasks(run_id, step, round, agent_id, state) \
+                 VALUES (?1, 'agent', 1, ?2, ?3)",
+                params![run.run_id, ids[0], task],
+            )?;
+            Ok(())
+        });
+        run.run_id
+    }
+
+    fn names(group: &Group) -> Vec<&str> {
+        group.agents.iter().map(|a| a.title.as_str()).collect()
+    }
+
+    #[test]
+    fn agents_of_one_job_are_one_group_in_any_folder_and_of_one_session_only() {
+        use SwarmState::{Done, Running};
+        let store = Store::open_memory().unwrap();
+        let job = ("one", "Checkout research");
+        let first = solo(
+            &store,
+            job,
+            ("/tmp/a", "Providers"),
+            Done,
+            (-3000, Some(-2000)),
+        );
+        solo(&store, job, ("/tmp/b", "Reasons"), Running, (-2900, None));
+        let last = solo(&store, job, ("/tmp/b", "Examples"), Running, (-10, None));
+        // The same name from another session, another job, and an agent without one.
+        let theirs = ("two", "Checkout research");
+        solo(&store, theirs, ("/tmp/a", "Prices"), Running, (-9, None));
+        let next = ("one", "Login review");
+        solo(&store, next, ("/tmp/a", "Sessions"), Running, (-8, None));
+        solo(
+            &store,
+            ("one", ""),
+            ("/tmp/a", "Alone"),
+            Running,
+            (-7, None),
+        );
+
+        let groups = load(&store, None, later(0)).unwrap().groups;
+        assert_eq!(groups.len(), 4);
+        assert!(groups.iter().all(|g| g.solo));
+        let job = groups.iter().find(|g| g.id == first).unwrap();
+        // The one that ended long ago stays while others work.
+        assert_eq!(names(job), ["Providers", "Reasons", "Examples"]);
+        assert_eq!(
+            (job.name.as_str(), job.grouped),
+            ("Checkout research", true)
+        );
+        assert_eq!((job.project.as_str(), job.folders), ("/tmp/a", 2));
+        assert_eq!(
+            (job.state, job.planned, job.finished_at),
+            (Running, 3, None)
+        );
+        assert_eq!(job.agents[2].run_id, last);
+        let rest = groups.iter().filter(|g| g.id != first);
+        let mut rest: Vec<_> = rest
+            .map(|g| (g.name.as_str(), names(g), g.grouped))
+            .collect();
+        rest.sort();
+        assert_eq!(
+            rest,
+            [
+                ("Alone", vec!["Agent"], false),
+                ("Checkout research", vec!["Prices"], true),
+                ("Login review", vec!["Sessions"], true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_group_ends_with_its_last_agent_and_a_long_pause_starts_a_new_one() {
+        use SwarmState::{Done, Failed, Running, Stopped};
+        let store = Store::open_memory().unwrap();
+        let job = ("one", "Research");
+        let folder = "/tmp/a";
+        solo(
+            &store,
+            job,
+            (folder, "Yesterday"),
+            Done,
+            (-9000, Some(-8000)),
+        );
+        solo(&store, job, (folder, "Again"), Failed, (-500, Some(-450)));
+        solo(&store, job, (folder, "Broken"), Failed, (-400, Some(-300)));
+        solo(&store, job, (folder, "Again"), Done, (-200, Some(-20)));
+        let g = only_group(&store);
+        // What was started again counts once; what stayed failed is told.
+        assert_eq!(names(&g), ["Broken", "Again"]);
+        assert_eq!((g.state, g.finished_at.is_some()), (Failed, true));
+        assert!(load(&store, None, later(120)).unwrap().groups.is_empty());
+
+        assert_eq!(g.id, 2, "the first one, also when it was started again");
+
+        solo(&store, job, (folder, "Quit"), Stopped, (-100, Some(-90)));
+        solo(&store, job, (folder, "More"), Running, (-5, None));
+        let g = only_group(&store);
+        assert_eq!(names(&g), ["Broken", "Again", "More"]);
+        assert_eq!((g.state, g.planned), (Running, 3));
+
+        let store2 = Store::open_memory().unwrap();
+        solo(&store2, job, ("/tmp/b", "Quit"), Stopped, (-100, Some(-50)));
+        solo(&store2, job, (folder, "Fine"), Done, (-90, Some(-60)));
+        let g = only_group(&store2);
+        assert_eq!((names(&g), g.state, g.folders), (vec!["Fine"], Stopped, 1));
+        assert_eq!(g.project, folder);
+        write(&store, |tx| {
+            Ok(tx.conn().execute_batch("DROP TABLE agent_groups")?)
+        });
+        let old = load(&store, None, later(0)).unwrap().groups;
+        assert!(!old.is_empty() && old.iter().all(|g| !g.grouped));
+    }
+
+    #[test]
+    fn nobody_gets_lost_while_another_agent_of_the_job_still_works() {
+        use SwarmState::{Done, Failed, Running};
+        let store = Store::open_memory().unwrap();
+        let job = ("one", "Research");
+        // The first works all the time, so the pause between the others is none.
+        solo(&store, job, ("/tmp/a", "Long"), Running, (-5000, None));
+        solo(&store, job, ("/tmp/a", "Early"), Done, (-4900, Some(-4800)));
+        solo(&store, job, ("/tmp/a", "Late"), Done, (-100, Some(-90)));
+        // One name for two agents that have nothing to do with each other.
+        solo(&store, job, ("/tmp/a", "Review"), Failed, (-80, Some(-10)));
+        solo(&store, job, ("/tmp/b", "Review"), Done, (-70, Some(-5)));
+        assert_eq!(
+            names(&only_group(&store)),
+            ["Long", "Early", "Late", "Review", "Review"]
+        );
+    }
+
+    #[test]
+    fn a_failure_goes_only_when_the_same_work_was_tried_again() {
+        use SwarmState::{Done, Failed, Running, Stopped};
+        let shown = |second: &str, state| {
+            let store = Store::open_memory().unwrap();
+            let job = ("one", "Research");
+            let ended = (state != Running).then_some(-10);
+            solo(
+                &store,
+                job,
+                ("/tmp/a", "Review: login"),
+                Failed,
+                (-90, Some(-80)),
+            );
+            solo(&store, job, ("/tmp/a", second), state, (-70, ended));
+            let g = only_group(&store);
+            let states: Vec<_> = g.agents.iter().map(|a| a.state).collect();
+            (g.state, states)
+        };
+        use AgentState as A;
+        // The same name for other work.
+        assert_eq!(
+            shown("Review: billing", Done),
+            (Failed, vec![A::Failed, A::Done])
+        );
+        assert_eq!(shown("Review: login", Done), (Done, vec![A::Done]));
+        assert_eq!(shown("Review: login", Running), (Running, vec![A::Running]));
+        // Nobody did the work, so the failure is still the last word.
+        assert_eq!(shown("Review: login", Stopped), (Failed, vec![A::Failed]));
+    }
+
+    #[test]
+    fn a_large_group_hides_no_other_work_that_just_ended() {
+        let store = Store::open_memory().unwrap();
+        let ended = (-60, Some(-5));
+        solo(
+            &store,
+            ("one", "Other"),
+            ("/tmp/b", "Old"),
+            SwarmState::Done,
+            ended,
+        );
+        for i in 0..8 {
+            let name = format!("Part {i}");
+            solo(
+                &store,
+                ("one", "Job"),
+                ("/tmp/a", &name),
+                SwarmState::Done,
+                ended,
+            );
+        }
+        let groups = load(&store, None, later(0)).unwrap().groups;
+        let mut sizes: Vec<_> = groups
+            .iter()
+            .map(|g| (g.name.as_str(), g.planned))
+            .collect();
+        sizes.sort();
+        assert_eq!(sizes, [("Job", 8), ("Other", 1)]);
+    }
+
+    #[test]
+    fn agents_that_did_not_start_yet_can_be_told_apart() {
+        let store = Store::open_memory().unwrap();
+        let job = ("one", "Research");
+        for name in ["First", "Second"] {
+            solo(
+                &store,
+                job,
+                ("/tmp/a", name),
+                SwarmState::Running,
+                (-5, None),
+            );
+        }
+        write(&store, |tx| {
+            Ok(tx.conn().execute_batch("DELETE FROM swarm_tasks")?)
+        });
+        let g = only_group(&store);
+        assert_eq!((names(&g), g.planned), (vec!["First", "Second"], 2));
+        assert!(g.agents.iter().all(|a| a.state == AgentState::Waiting));
+        assert_ne!(g.agents[0].id, g.agents[1].id);
     }
 
     #[test]

@@ -153,12 +153,18 @@ mod tests {
     fn the_one_agent_section_is_short_and_stands_on_its_own() {
         let text = one_agent_section();
         assert!(text.starts_with("`agent_run` hands one question"));
-        for word in ["`difficulty`", "`auto`", "`agent_result`", "`edits: true`"] {
+        for word in [
+            "`difficulty`",
+            "`auto`",
+            "`agent_result`",
+            "`edits: true`",
+            "`group`",
+        ] {
             assert!(text.contains(word), "{word}");
         }
         assert!(!text.contains("\n## "));
         // Every session of every CLI reads it.
-        assert!(text.len() < 1600, "{}", text.len());
+        assert!(text.len() < 2200, "{}", text.len());
     }
 
     #[test]

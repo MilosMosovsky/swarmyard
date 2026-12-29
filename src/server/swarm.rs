@@ -366,7 +366,7 @@ pub struct SwarmListResult {
 }
 
 pub(crate) fn handle_swarm_list(deps: &SwarmDeps) -> Result<SwarmListResult, ServerError> {
-    let live = live::load(&deps.store, None, (deps.now)()).map_err(SwarmError::from)?;
+    let live = live::load_runs(&deps.store, (deps.now)()).map_err(SwarmError::from)?;
     let mut work = Vec::new();
     for group in live.groups {
         let steps = live::steps(&deps.store, group.id).map_err(SwarmError::from)?;

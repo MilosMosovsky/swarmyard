@@ -250,10 +250,10 @@ def check_threshold(context, view, card, output):
     expect(expanded).to_have_count(0)
     expect(page.locator(".group-toggle .agent-face")).to_have_count(4)
     expect(page.locator(".project-phase.running")).to_have_text(["1 working"] * 4)
-    title = page.locator(".session-title").last
+    title = page.locator(".project-title").last
     assert title.evaluate("""node => node.scrollWidth <= node.clientWidth
         && node.clientHeight > parseFloat(getComputedStyle(node).lineHeight)""")
-    expect(page.locator(".project-folder")).to_have_count(0)
+    expect(page.locator(".project-folder")).to_have_text(["shop-api"] * 4)
     expect(page.locator(".group-toggle > .glyph:first-child")).to_have_count(4)
     screenshot(page, output / "four.png")
     toggles = page.locator(".group-toggle")
@@ -357,7 +357,9 @@ def check_list(context, view, card, output, reduced):
     group["agents"][2].update(state="done", confirmed=True, finished_at=pictures["NOW"])
     send(page, live)
     assert mounted.evaluate("node => node.isConnected && node.getAttribute('aria-expanded') === 'true'")
-    assert row.evaluate("node => node.isConnected && node.matches(':hover')")
+    # The list is centred, so its new height moves the rows and the pointer can be on the next one.
+    assert row.evaluate("node => node.isConnected")
+    expect(page.locator(".agent:hover")).to_have_count(1)
     assert page.locator(".dock-bubble").count() == 0
     expect(page.locator(".agent.inspecting")).to_have_count(1)
     expect(page.locator(".dock-highlight")).to_be_visible()
@@ -774,7 +776,7 @@ def check_seeding(context, view, card):
     expect(page.locator(".project-phase.running")).to_have_count(0)
     for work, count in zip(page.locator(".work").all(), [3, 6], strict=True):
         expect(work.locator(".agent")).to_have_count(count)
-    page.get_by_role("button", name="Close tools").click()
+    page.get_by_role("button", name="Close Audit the login in tools").click()
     expect(page.locator(".work")).to_have_count(1)
     expect(page.locator(".project-total")).to_have_text("3 agents working")
     page.keyboard.press("Escape")
@@ -880,6 +882,128 @@ def check_feed(context, view, card):
     page.close()
 
 
+def check_groups(context, view, card, output):
+    """Agents that a session started one by one: some for one job, one on its own."""
+    now = pictures["NOW"]
+    job = pictures["swarm"](view, 3, "running")
+    job.update(id=31, name="Checkout research", solo=True, grouped=True, folders=3,
+               project="/tmp/checkout-research-20261229-025839-people",
+               project_name="checkout-research-20261229-025839-people")
+    titles = ["Compare payment providers", "Find drop-off reasons", "Collect examples"]
+    for i, (agent, title) in enumerate(zip(job["agents"], titles, strict=True)):
+        agent.update(title=title, run_id=31 + i)
+    # Another session does a job of the same name in the same folder.
+    other = dict(job, id=41, planned=1, agents=[dict(job["agents"][0], id=9, run_id=41, title="Check the prices")])
+    alone = pictures["swarm"](view, 1, "running")
+    alone.update(id=51, name="Find the slow query", solo=True, grouped=False, folders=1)
+    alone["agents"][0]["id"] = 12
+    team = dict(pictures["swarm"](view, 2, "running"), solo=False, grouped=False, folders=1)
+    live = dict(now=now, groups=[job, other], card=card)
+    page = live_page(context, live)
+    page.locator(".dock-handle").click()
+    page.locator(".pin").click()
+    works = page.locator(".work")
+    heading = page.locator(".project-bar strong")
+    expect(works).to_have_count(2)
+    expect(page.locator(".project-title")).to_have_text(["Checkout research"] * 2)
+    expect(page.locator(".project-folder").first).to_have_text(job["project_name"] + " and 2 more")
+    expect(works.first.locator(".task")).to_have_text(titles)
+    expect(works.last.locator(".task")).to_have_text(["Check the prices"])
+    expect(heading).to_have_text("4 agents")
+    expect(page.locator(".project-total")).to_have_count(0)
+    screenshot(page, output / "groups.png")
+
+    # Without a chosen agent the popup lists all of them.
+    first = works.first
+    first.get_by_role("button", name="View all").click()
+    assert latest(page, "live_open") == dict(kind="swarm", id=None)
+    first.locator(".agent").nth(1).click()
+    first.get_by_role("button", name="View run").click()
+    assert latest(page, "live_open") == dict(kind="swarm", id=32)
+
+    # The next agent brings its own target, also straight after another one.
+    first.locator(".agent").nth(2).click()
+    first.get_by_role("button", name="View run").click()
+    assert latest(page, "live_open") == dict(kind="swarm", id=33)
+
+    # A hidden job stays hidden when the order changes, and the other one stays.
+    works.last.get_by_role("button", name="Close Checkout research").click()
+    expect(works).to_have_count(1)
+    live["groups"] = [other, job]
+    send(page, live)
+    expect(works).to_have_count(1)
+    expect(works.locator(".task")).to_have_text(titles)
+
+    live["groups"] = [job, alone, team]
+    send(page, live)
+    expect(heading).to_have_text("1 swarm, 4 agents")
+    assert page.locator(".sheet").evaluate("node => node.scrollWidth <= node.clientWidth")
+    live["groups"] = [alone]
+    send(page, live)
+    expect(heading).to_have_text("1 agent")
+    expect(page.locator(".project-title")).to_have_text("Find the slow query")
+    live["groups"] = [dict(alone, planned=0, agents=[])]
+    send(page, live)
+    expect(heading).to_have_text("1 agent")
+    live["groups"] = [dict(alone, name="")]
+    send(page, live)
+    expect(page.locator(".project-title")).to_have_text("shop-api")
+    page.close()
+
+    # The bubble card opens the run of the agent that was clicked.
+    live = dict(now=now, groups=[job], card=dict(card, card_style="bubble"))
+    page = pictures["page_for"](context, "live.html", {"live_snapshot": live, "live_pointed": True})
+    page.evaluate("""() => { const host = __TAURI__.core, send = host.invoke; window.calls = [];
+      host.invoke = (name, args) => { calls.push({name, args}); return send(name, args); }; }""")
+    page.locator(".pill").click()
+    expect(page.locator(".task-name")).to_have_text("Checkout research")
+    page.locator(".agent").nth(2).click()
+    assert latest(page, "live_open") == dict(kind="swarm", id=33)
+    job.update(state="done", finished_at=now)
+    for agent in job["agents"]:
+        agent.update(state="done", confirmed=True, finished_at=now)
+    page.evaluate("data => accept(data)", live)
+    page.locator(".foot").get_by_role("button", name="View all").click()
+    assert latest(page, "live_open") == dict(kind="swarm", id=None)
+
+    # The card lets go of a finished job and shows it again when its next agent starts.
+    page.evaluate("() => { for (const entry of entries.values()) entry.closed = true; refresh(); }")
+    expect(page.locator(".pill, .sheet")).to_have_count(0)
+    job.update(state="running", finished_at=None, planned=4)
+    job["agents"].append(dict(job["agents"][0], id=77, run_id=77, state="running", finished_at=None, title="Sum up"))
+    page.evaluate("data => accept(data)", live)
+    expect(page.locator(".task-name")).to_have_text("Checkout research")
+
+    # The next agent fails before the card saw it at work: that must not go unseen.
+    def end(state):
+        job.update(state=state, finished_at=now)
+        for agent in job["agents"]:
+            if agent["state"] == "running":
+                agent.update(state=state, confirmed=state == "done", finished_at=now)
+        page.evaluate("data => accept(data)", live)
+
+    close = "() => { for (const entry of entries.values()) entry.closed = true; refresh(); }"
+    end("done")
+    page.evaluate(close)
+    expect(page.locator(".pill, .sheet")).to_have_count(0)
+    page.evaluate("data => accept(data)", live)
+    expect(page.locator(".pill, .sheet")).to_have_count(0)
+    job["agents"].append(dict(job["agents"][0], id=78, run_id=78, state="running", finished_at=None, title="Check it"))
+    end("failed")
+    expect(page.locator(".sheet")).to_contain_text("1 failed")
+    page.evaluate(close)
+    page.evaluate("data => accept(data)", live)
+    expect(page.locator(".pill, .sheet")).to_have_count(0)
+    job["agents"].append(dict(job["agents"][0], id=79, run_id=79, state="running", finished_at=None, title="Go on"))
+    job.update(state="running", finished_at=None)
+
+    # Another session's job in the same folder is a section of its own.
+    live["groups"] = [job, other]
+    page.evaluate("data => accept(data)", live)
+    expect(page.locator(".sheet section .task-name")).to_have_text(["Checkout research"] * 2)
+    page.close()
+
+
 def check_card_actions(context, view, card, output):
     group = pictures["swarm"](view, 2, "running")
     live = dict(now=pictures["NOW"], groups=[group], card=card)
@@ -957,6 +1081,7 @@ if __name__ == "__main__":
         check_dock(context, config, preferences)
         check_capacity(context, config, preferences)
         check_threshold(context, config, preferences, output)
+        check_groups(context, config, preferences, output)
         check_seeding(context, config, preferences)
         check_feed(context, config, preferences)
         check_card_actions(context, config, preferences, output)

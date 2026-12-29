@@ -33,7 +33,7 @@ Tool visibility depends on process environment variables:
 
 Call `agent_run` directly for one question or one bounded job, such as classifying, extracting or summarizing. Say how hard the task is with `difficulty` and leave the model to Swarmyard; no `plan` or `agent_pick` comes first. It shares the swarm worker pool and its quota and time limits. It waits for a free worker and may retry a failed worker once. If no fitting model can run, it fails with a reason. When the worker of a provider other than a local model does not start, that costs no try, and another provider can take the step. If a worker failed and the retry was blocked, `why` explains both.
 
-For a subagent you start yourself, `agent_pick` returns the model, CLI model ID, effort and wrapper, and counts as a `plan` call. If you omit `project`, Swarmyard checks model requests and reminders against the session where the user last spoke in that CLI. For several agents, call `plan` once with all steps or start a swarm.
+For a subagent you start yourself, `agent_pick` returns the model, CLI model ID, effort and wrapper, and counts as a `plan` call. If you omit `project`, Swarmyard checks model requests and reminders against the session where the user last spoke in that CLI. For several subagents, call `plan` once with all steps or start a swarm.
 
 If `agent_pick` returns Grok or OpenCode, call `plan` with `run: true` to get a step token. Use the assignment from that plan when you [dispatch the step](#planning-your-own-subagents).
 
@@ -46,7 +46,7 @@ Both `agent_pick` and `agent_run` take these optional fields:
 | `difficulty` | `low`, `medium` (default) or `ultrahard`. Defaults to `low` with `cheapest`. |
 | `effort` | Only when `model` names one model. |
 
-`agent_run` needs `project` (absolute path of an existing folder), `name` (a short label) and a self-contained `prompt`. By default the agent reads a copy of the project's tracked files as they are now. Outside a git repository it starts in an empty folder. Set `include_untracked: true` only when the user asks to include new files.
+`agent_run` needs `project` (absolute path of an existing folder), `name` (what this agent does, in up to 60 characters) and a self-contained `prompt`. When you start several agents for one job, give each the same `group` (up to 60 characters), such as "Checkout research". The live card then shows them as one entry with the agents inside, even when they work in different folders. Agents of different sessions are never put together. A pause of more than 10 minutes after the last one ended starts a new entry. By default the agent reads a copy of the project's tracked files as they are now. Outside a git repository it starts in an empty folder. Set `include_untracked: true` only when the user asks to include new files.
 
 With `edits: true`, the agent needs a git repository with a commit and returns changes on a local `branch`. It starts from the last commit. Tracked files must be clean unless `ignore_uncommitted: true`. `include_untracked` cannot be used with edits. OpenCode cannot run editing jobs. Merge the branch only when the user says so.
 

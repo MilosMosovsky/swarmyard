@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.5
+
+### Added
+
+- **Agents of one job are one entry in the live card.** `agent_run` takes an optional `group`, such as “Checkout research”. Agents that a session starts with the same group show together, each under its own name, also when they work in different folders. The Swarmyard skill explains when to use one agent, a group or a swarm.
+
+### Changed
+
+- **The dock shows what the work is about first** and the folder small below it. It counts single agents apart from swarms.
+
 ## 0.8.4
 
 ### Changed

@@ -205,6 +205,17 @@ fn first_look(
 
 /// Checks the plan and, unless it is a dry run, starts it.
 pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Started, SwarmError> {
+    start_grouped(deps, request, by, None)
+}
+
+/// The group is not part of the request: a stored plan has to stay readable for the
+/// versions that open sessions still run.
+fn start_grouped(
+    deps: &SwarmDeps,
+    request: StartRequest,
+    by: Starter,
+    group: Option<&crate::live::AgentGroup>,
+) -> Result<Started, SwarmError> {
     let cfg = (deps.config)()?;
     let limits = SwarmLimits::new(&cfg.swarm, request.max_workers);
     let plan = Plan::check(request, &cfg, limits.max_total_workers).map_err(SwarmError::Invalid)?;
@@ -223,6 +234,7 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
         |tx: &crate::store::Tx<'_>| store::running_with(tx, &request.workspace, &plan_json);
     // Recover a dead engine before deciding whether there is still an agent
     // to join. Its checkout may differ from the user's current one.
+    // The agent stays in the group it was started for: another session may ask the same.
     if request.one_shot
         && let Some(id) = deps.store.view(running)?
         && revive_one(deps, id, now)?
@@ -303,6 +315,9 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
         };
         store::insert(tx, run.run_id, &new, now)?;
         crate::live::name_run(tx, run.run_id, &request.workspace, &request.name)?;
+        if let Some(group) = group {
+            crate::live::group_run(tx, run.run_id, group)?;
+        }
         // Held before anybody else can see it: it has no files yet.
         let held = Held::claim(deps, run.run_id, Duration::ZERO)?
             .ok_or(SwarmError::AlreadyRunning(run.run_id))?;
@@ -477,15 +492,22 @@ pub fn views(store: &Store, limit: usize) -> Result<Vec<SwarmView>, SwarmError> 
 
 /// All open swarms plus recent history, so a busy project cannot hide live work.
 pub fn desktop_views(store: &Store, history: usize) -> Result<Vec<SwarmView>, SwarmError> {
-    Ok(store.view(|tx| desktop_views_tx(tx, history, jiff::Timestamp::now()))?)
+    Ok(store.view(|tx| store::desktop_views(tx, history, jiff::Timestamp::now()))?)
 }
 
-pub(crate) fn desktop_views_tx(
+pub(crate) fn views_since_tx(
     tx: &crate::store::Tx<'_>,
-    limit: usize,
+    since: i64,
     now: jiff::Timestamp,
 ) -> Result<Vec<SwarmView>, crate::store::StoreError> {
-    store::desktop_views(tx, limit, now)
+    store::views_since(tx, since, now)
+}
+
+pub(crate) fn view_tx(
+    tx: &crate::store::Tx<'_>,
+    id: i64,
+) -> Result<Option<SwarmView>, crate::store::StoreError> {
+    store::view(tx, id)
 }
 
 /// One swarm as stored, without waking engines or writing to the database.

@@ -272,6 +272,47 @@ async fn an_agent_runs_on_each_kind_of_choice() {
 }
 
 #[tokio::test]
+async fn agents_with_the_same_group_show_as_one() {
+    let rig = Rig::new();
+    let named = |name: &str, group: &str| AgentRunInput {
+        name: name.into(),
+        group: group.into(),
+        wait_seconds: 0.0,
+        ..job(&rig, "best")
+    };
+    start(&rig, named("Compare providers", "Checkout research"))
+        .await
+        .unwrap();
+    start(&rig, named("Find reasons", " Checkout  research "))
+        .await
+        .unwrap();
+    start(&rig, named("Read the log", "")).await.unwrap();
+    let live = crate::live::load(&rig.store, None, rig.now).unwrap();
+    let mut shown: Vec<_> = (live.groups.iter())
+        .map(|g| (g.name.as_str(), g.agents.len(), g.grouped, g.solo))
+        .collect();
+    shown.sort();
+    assert_eq!(shown[0], ("Checkout research", 2, true, true));
+    assert_eq!(
+        (shown[1].0, shown[1].2, shown[1].3),
+        ("Read the log", false, true)
+    );
+
+    // Whoever writes to an agent or stops it needs its own number.
+    let list = crate::server::swarm::handle_swarm_list(&rig.deps())
+        .unwrap()
+        .work;
+    let mut names: Vec<_> = list.iter().map(|w| w.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["Compare providers", "Find reasons", "Read the log"]);
+
+    let long = start(&rig, named("Look", &"x".repeat(61)))
+        .await
+        .unwrap_err();
+    assert!(long.to_string().contains("group"), "{long}");
+}
+
+#[tokio::test]
 async fn a_receipt_says_how_to_get_the_answer() {
     let rig = Rig::new();
     let receipt = start(&rig, job(&rig, "best")).await.unwrap();

@@ -1,6 +1,6 @@
 Swarmyard picks the model, provider and effort for work you hand to other agents. Start no other provider's CLI yourself, and no subagent or workflow of your own before `plan` or `agent_pick` has answered.
 
-- **One question or one small job:** `agent_run` with its `difficulty`. Nothing comes before it.
+- **One question or one small job:** `agent_run` with its `difficulty`. Nothing comes before it. Several for one job: one call each, with the same `group`.
 - **A second opinion:** `advise`, before a step that is hard to undo, when evidence conflicts, or when the same fix failed twice. Not for what a lookup or a test can settle. Only the user can give permission; the advisor cannot.
 - **A few steps you run yourself:** load the `swarmyard` skill, then call `plan` once with all steps.
 - **Many steps:** a swarm. Start one (`swarm_start`) only when the user asked for it in their own message, and load the `swarm` skill first. If one would help, offer it in one sentence.

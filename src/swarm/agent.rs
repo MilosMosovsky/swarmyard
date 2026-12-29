@@ -1,14 +1,17 @@
 //! A single answer from a one-step swarm.
 
 use super::{PlanStepSpec, StartRequest, Started, Starter, SwarmDeps, SwarmError, SwarmState};
-use super::{hold, start, store};
+use super::{hold, start_grouped, store};
 use crate::config::ModelChoice;
+use crate::live::AgentGroup;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default)]
 pub struct AgentRequest {
     pub project: PathBuf,
     pub name: String,
+    /// The job it belongs to, together with other agents.
+    pub group: Option<AgentGroup>,
     pub prompt: String,
     pub kind: String,
     pub difficulty: String,
@@ -40,7 +43,7 @@ pub fn start_agent(
         include_untracked: agent.include_untracked,
         ..StartRequest::default()
     };
-    start(deps, request, by)
+    start_grouped(deps, request, by, agent.group.as_ref())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

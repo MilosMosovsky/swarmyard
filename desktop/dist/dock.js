@@ -467,9 +467,9 @@ function observeActivity({ card, now }, seed) {
         if (previous) continue;
         attempts.set(key, 'running');
         if (time >= start && time - start <= 30000) {
-          const name = projectText(item, item.name) || item.project_name?.split('/').pop() || label(item.kind);
+          const name = projectText(item, item.name) || folderName(item);
           events.push({ ...target, type: 'joined', key: 'join' + key, at: start, row,
-            joins: [{ run, name, agent }] });
+            joins: [{ run, name, agent, solo: item.solo }] });
         }
       } else if (agent.state === 'done' && previous === 'running') {
         // Confirmation may arrive one snapshot after the inferred end.
@@ -493,7 +493,7 @@ function observeActivity({ card, now }, seed) {
         const at = Date.parse(chat.last_at);
         // A merged group can fall back to an older run's chat, which is not news.
         if (at >= since) {
-          events.push({ ...target, type: 'chat', key: 'chat' + chat.run_id, at,
+          events.push({ ...target, id: item.grouped ? chat.run_id : item.id, type: 'chat', key: 'chat' + chat.run_id, at,
             agent, reply, messages: chat.messages });
         }
       }
@@ -582,12 +582,13 @@ function renderJoin(button, kind, joins) {
     const swarms = new Set(joins.map(join => join.run)).size;
     logo = agentPile(agents);
     title = agents.map(modelName).join(', ');
-    line.append(el('strong', '', agents.length + ' agents'), ' joined ' + swarms + ' swarms');
+    line.append(el('strong', '', agents.length + ' agents'),
+      joins.some(join => join.solo) ? ' started' : ' joined ' + swarms + ' swarms');
   } else {
     logo = group('event-logo', providerLogo(agent.provider, true), eventSymbol('joined'));
     line.append(el('strong', '', modelName(agent)));
     if (agent.effort) line.append(' ', el('em', '', label(agent.effort)));
-    line.append(' joined the ' + kind);
+    line.append(joins[0].solo ? ' started' : ' joined the ' + kind);
   }
   const text = group('event-label join-text', el('span', 'swarm-name', title), line);
   button.replaceChildren(logo, text, icon('next'));

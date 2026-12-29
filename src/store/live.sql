@@ -17,3 +17,11 @@ CREATE TABLE IF NOT EXISTS run_task (
   project    TEXT    NOT NULL,            -- absolute path of the project folder
   name       TEXT    NOT NULL
 );
+
+-- Agents that were started one by one for the same job, which the card shows as one.
+CREATE TABLE IF NOT EXISTS agent_groups (
+  run_id     INTEGER PRIMARY KEY REFERENCES runs(id),
+  starter    TEXT    NOT NULL,            -- the tools server of the session that started it
+  name       TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_groups_job ON agent_groups(starter, name);

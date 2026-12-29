@@ -2,6 +2,7 @@
 
 use crate::advice::Advice;
 use crate::config::{Cell, Config, ModelChoice};
+use crate::live::{AgentGroup, checked_name};
 use crate::pace::Assignment;
 use crate::server::hub::validate_wait;
 use crate::server::plan::{PlanStep, advice_for, assign, session_note};
@@ -18,10 +19,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 pub const AGENT_TOOL_NAMES: &[&str] = &["agent_pick", "agent_run", "agent_result"];
 
 const ANSWER_LIMIT: usize = 32 * 1024;
+
+/// Every session starts a tools server for itself, so this tells sessions apart.
+static SERVER: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
 
 /// The kind of a task whose caller only said how hard it is. Simple work goes to the
 /// light models. Without that kind in the config, any answer is research.
@@ -126,9 +131,14 @@ pub struct AgentRunInput {
     #[schemars(description = "Absolute path of the project folder.")]
     pub project: String,
     #[schemars(
-        description = "What the agent is for, in a few words, such as \"Find the slow query\". The user sees it while the agent works."
+        description = "What this agent does, in a few words, such as \"Find the slow query\". The user sees it while the agent works. No date, time or folder name."
     )]
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schemars(
+        description = "Give it when you start several agents for one job: what the job is, in a few words, the same for each of them, such as \"Checkout research\". The user then sees them as one entry, each under its own name. Leave it out for a single agent."
+    )]
+    pub group: String,
     #[schemars(
         description = "Self-contained instructions: the agent gets a copy of the project and this text, and nothing of your conversation."
     )]
@@ -340,10 +350,18 @@ pub(crate) async fn handle_agent_run<C: Future<Output = ()>>(
     let project = project_folder(&input.project)?;
     let (step, _) = input.choice.step(&cfg, input.edits)?;
     ensure_allowed(Some(&deps.state_dir), &cfg, caller, Some(&project), &step)?;
+    let group = match input.group.trim() {
+        "" => None,
+        group => Some(AgentGroup {
+            starter: SERVER.clone(),
+            name: checked_name("group", group).map_err(ServerError::Message)?,
+        }),
+    };
     let by = starter(deps, caller, &project);
     let request = AgentRequest {
         project,
         name: input.name,
+        group,
         prompt: input.prompt,
         kind: step.kind,
         difficulty: step.difficulty,
