@@ -1,5 +1,7 @@
 //! Reads Grok subscription usage with the billing queries of `grok agent stdio` (ACP).
 //! It only asks: no session, no prompt, and no credential of Grok is opened here.
+//! CLI-only: xAI documents no raw subscription usage endpoint, and public sources do not
+//! confirm the `auth.json` token layout, required headers, response shape, or team/API-key check.
 
 use crate::BoxFuture;
 use crate::provider::{ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window};
