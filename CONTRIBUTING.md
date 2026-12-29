@@ -29,8 +29,8 @@ The skill [`update-models`](.claude/skills/update-models/SKILL.md) looks for new
 
 1. Set the version in the workspace's `Cargo.toml`, and give it a section in `CHANGELOG.md`, which becomes the release notes.
 2. If `config/default.yaml` changed, copy it to `tests/fixtures/configs/v<version>.yaml`. Never change or remove the older ones: the tests load the config of every release, because users have those files.
-3. Push it to main. The release workflow sees a version that is not published yet, runs all checks, builds, signs, checks the signatures, publishes and creates the tag `vX.Y.Z`. Installed copies update themselves from it.
+3. Push it to main. The release workflow runs the tests on every push to main. When `Cargo.toml` holds a version that is not published yet, it also builds all four targets in parallel, joins and bundles the macOS app, packages and signs the release files, checks the signatures, publishes the release, and creates the tag `vX.Y.Z`. Installed copies update themselves from it.
 
-A push that keeps the version publishes nothing. If a release fails, push the fix: the version is still unpublished, so it tries again.
+A push that keeps an already-published version runs the tests and publishes nothing. If a single job fails because of a runner or network issue, choose **Re-run failed jobs** on the workflow run: GitHub keeps the finished artifacts from the other jobs and repeats only what failed. If a release fails because of a code or config bug, push the fix: the version is still unpublished, so the next push tries again.
 
-Start the workflow by hand to build and sign everything without publishing.
+Start the workflow by hand to run the checks, builds, signing, and signature check on its own queue and upload the release files and notes as a downloadable artifact without publishing a release or creating a tag.

@@ -11,7 +11,7 @@ Ask once in Claude Code, Codex or Antigravity. Agents share findings, review cod
   <img alt="A floating bubble and dock badge track two agents reviewing a CSV export. Usage shows a banked Codex reset and five-hour and weekly reset timelines." src="assets/readme/hero-light.webp" width="900">
 </picture>
 
-[![CI](https://github.com/MilosMosovsky/swarmyard/actions/workflows/ci.yml/badge.svg)](https://github.com/MilosMosovsky/swarmyard/actions/workflows/ci.yml)
+[![CI](https://github.com/MilosMosovsky/swarmyard/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/MilosMosovsky/swarmyard/actions/workflows/release.yml?query=branch%3Amain)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2F55B7)](LICENSE)
 
 [Install](#install) · [Router](#the-right-model-for-every-task) · [Swarms](docs/swarms.md) · [Configuration](docs/configuration.md) · [Reference](docs/reference.md) · [Security](SECURITY.md)
