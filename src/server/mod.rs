@@ -1865,6 +1865,7 @@ pub(crate) mod test_support {
                     warning: String::new(),
                     fallback: false,
                     unavailable: true,
+                    why: Default::default(),
                 });
                 options_all.push(Vec::new());
                 continue;
@@ -2055,6 +2056,7 @@ pub(crate) mod test_support {
                 warning: String::new(),
                 fallback: false,
                 unavailable: false,
+                why: Default::default(),
             });
             options_all.push(opts);
         }

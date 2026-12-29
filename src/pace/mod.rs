@@ -1,6 +1,7 @@
 //! Measures each quota against its straight-line pace to reset and picks a model per step.
 
 pub mod select;
+pub mod why;
 
 pub use select::{
     Assignment, ModelOption, Output, PaceError, Planned, Step, cells, plan, plan_cells,

@@ -9,6 +9,7 @@ pub mod codex;
 pub(crate) mod instructions;
 pub(crate) mod lockdown;
 pub mod opencode;
+pub mod tokens;
 mod user_mcp;
 pub mod worker;
 

@@ -1,6 +1,7 @@
 //! Routing cell resolution and step-by-step model selection.
 
 use crate::config::{Cell, CellSource, Config, ConfigError, Entry, PRIORITY_WEIGHT};
+use crate::pace::why::Why;
 use crate::pace::{Assessment, Choice, Input, ProviderState, Use, assess};
 use crate::priority;
 use crate::provider::{Reading, grok, product_name};
@@ -59,6 +60,9 @@ pub struct Assignment {
     pub fallback: bool,
     #[serde(skip)]
     pub unavailable: bool,
+    /// For the record of the run. No answer of a tool shows it.
+    #[serde(skip)]
+    pub why: Why,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -465,6 +469,7 @@ fn empty_assignment() -> Assignment {
         warning: String::new(),
         fallback: false,
         unavailable: false,
+        why: Why::default(),
     }
 }
 

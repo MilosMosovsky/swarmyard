@@ -2,12 +2,13 @@
 //!
 //! The first line is `{"type":"meta", ...}`: the version, the period, whether
 //! texts are in, the task kinds of the config and an optional note. Then one
-//! line per tool call (`call`), question to the advisor (`advice`) and swarm
-//! (`swarm`), oldest first. The home folder reads as `~` everywhere. Without
+//! line per tool call (`call`), question to the advisor (`advice`), swarm
+//! (`swarm`) and attempt to run an agent (`attempt`), oldest first of each type. The home folder reads as `~` everywhere. Without
 //! texts, a line holds what was chosen and how it ended, never what was asked
 //! or answered.
 
 use super::{or_empty, scrub, since};
+use crate::stats::PERIOD_TIME;
 use crate::store::{Store, StoreError, Tx};
 use jiff::Timestamp;
 use rusqlite::params;
@@ -34,6 +35,7 @@ pub struct Exported {
     pub calls: usize,
     pub advice: usize,
     pub swarms: usize,
+    pub attempts: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -318,6 +320,60 @@ fn swarms(tx: &Tx<'_>, from: i64, texts: bool) -> Result<Vec<Value>, StoreError>
     Ok(out)
 }
 
+/// The token counts of each attempt, one entry per model.
+fn tokens(tx: &Tx<'_>, from: i64) -> Result<BTreeMap<i64, Vec<Value>>, StoreError> {
+    let mut tokens: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
+    let mut stmt = tx.conn().prepare(&format!(
+        "SELECT t.attempt_id, t.model_id, t.input, t.cache_read, t.cache_write, \
+         t.cache_write_long, t.output FROM attempt_tokens t \
+         JOIN attempts a ON a.id = t.attempt_id WHERE {PERIOD_TIME} >= ?1 \
+         ORDER BY t.attempt_id, t.model_id"
+    ))?;
+    for row in stmt.query_map(params![from], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            json!({"model_id": r.get::<_, String>(1)?, "input": r.get::<_, i64>(2)?,
+                   "cache_read": r.get::<_, i64>(3)?, "cache_write": r.get::<_, i64>(4)?,
+                   "cache_write_long": r.get::<_, i64>(5)?, "output": r.get::<_, i64>(6)?}),
+        ))
+    })? {
+        let (id, counts) = row?;
+        tokens.entry(id).or_default().push(counts);
+    }
+    Ok(tokens)
+}
+
+fn attempts(tx: &Tx<'_>, from: i64) -> Result<Vec<Value>, StoreError> {
+    let mut tokens = tokens(tx, from)?;
+    let mut stmt = tx.conn().prepare(&format!(
+        "SELECT id, chosen_at, started_at, ended_at, source, run_id, number, kind, difficulty, \
+         provider, model, cli_model_id, effort, outcome, why_json, tokens \
+         FROM attempts WHERE {PERIOD_TIME} >= ?1 ORDER BY {PERIOD_TIME}, id"
+    ))?;
+    let rows = stmt.query_map(params![from], |r| {
+        Ok(json!({
+            "type": "attempt",
+            "at": iso(r.get(1)?),
+            "started_at": iso(r.get(2)?),
+            "ended_at": iso(r.get(3)?),
+            "source": r.get::<_, String>(4)?,
+            "run_id": r.get::<_, Option<i64>>(5)?,
+            "number": r.get::<_, i64>(6)?,
+            "kind": r.get::<_, String>(7)?,
+            "difficulty": r.get::<_, String>(8)?,
+            "provider": r.get::<_, String>(9)?,
+            "model": r.get::<_, String>(10)?,
+            "cli_model_id": r.get::<_, String>(11)?,
+            "effort": r.get::<_, String>(12)?,
+            "outcome": r.get::<_, Option<String>>(13)?,
+            "why": parsed(&r.get::<_, String>(14)?),
+            "counted": r.get::<_, String>(15)?,
+            "tokens": tokens.remove(&r.get(0)?).unwrap_or_default(),
+        }))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Writes the log of the last `days` days. Tables a database does not have yet
 /// count as empty.
 pub fn export(
@@ -327,13 +383,15 @@ pub fn export(
 ) -> Result<Exported, ExportError> {
     let from = since(opts.now, opts.days);
     let texts = opts.texts;
-    let (calls, advice, swarms) = store.view(|tx: &Tx<'_>| -> Result<_, StoreError> {
-        Ok((
-            or_empty(calls(tx, from, texts))?,
-            or_empty(advice(tx, from, texts))?,
-            or_empty(swarms(tx, from, texts))?,
-        ))
-    })?;
+    let (calls, advice, swarms, attempts) =
+        store.read_tx(|tx: &Tx<'_>| -> Result<_, StoreError> {
+            Ok((
+                or_empty(calls(tx, from, texts))?,
+                or_empty(advice(tx, from, texts))?,
+                or_empty(swarms(tx, from, texts))?,
+                or_empty(attempts(tx, from))?,
+            ))
+        })?;
     let mut meta = Map::new();
     meta.insert("type".into(), json!("meta"));
     meta.insert("format".into(), json!(1));
@@ -349,11 +407,13 @@ pub fn export(
         calls: calls.len(),
         advice: advice.len(),
         swarms: swarms.len(),
+        attempts: attempts.len(),
     };
     let lines = std::iter::once(Value::Object(meta))
         .chain(calls)
         .chain(advice)
-        .chain(swarms);
+        .chain(swarms)
+        .chain(attempts);
     for line in lines {
         serde_json::to_writer(&mut *out, &clean(line)).map_err(std::io::Error::from)?;
         out.write_all(b"\n")?;

@@ -188,6 +188,7 @@ pub(crate) fn claim_job_tx(
                         warning: String::new(),
                         fallback: false,
                         unavailable: false,
+                        why: Default::default(),
                     },
                     question: row.get("question")?,
                     rationale: row.get("rationale")?,
@@ -592,6 +593,7 @@ mod tests {
             warning: String::new(),
             fallback: false,
             unavailable: false,
+            why: Default::default(),
         };
         (p, a)
     }

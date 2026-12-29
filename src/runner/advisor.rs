@@ -526,6 +526,7 @@ mod tests {
             warning: String::new(),
             fallback: false,
             unavailable: false,
+            why: Default::default(),
         }
     }
 

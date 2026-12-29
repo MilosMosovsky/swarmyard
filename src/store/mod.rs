@@ -2,14 +2,16 @@
 
 use crate::provider::{Credit, Reading, ReadingStatus, Window};
 use jiff::{SignedDuration, Timestamp};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub const SCHEMA_VERSION: i32 = 1;
@@ -18,9 +20,12 @@ pub const SWARM_SCHEMA_SQL: &str = include_str!("swarm.sql");
 pub const USAGE_SCHEMA_SQL: &str = include_str!("usage.sql");
 pub const LIVE_SCHEMA_SQL: &str = include_str!("live.sql");
 pub const STATE_SCHEMA_SQL: &str = include_str!("state.sql");
+pub const STATS_SCHEMA_SQL: &str = include_str!("stats.sql");
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(10_000);
 const MAX_READER_POOL: usize = 8;
+/// How often `write_tx_within` looks whether another thread is done.
+const WRITER_TURN: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -288,6 +293,56 @@ impl Store {
         Ok(res)
     }
 
+    /// Like `write_tx`, but gives up when it cannot begin within `wait`, whether
+    /// another process or another thread holds it up.
+    pub fn write_tx_within<F, T, E>(&self, wait: Duration, f: F) -> Result<T, E>
+    where
+        F: FnOnce(&Tx<'_>) -> Result<T, E>,
+        E: From<StoreError>,
+    {
+        let deadline = Instant::now() + wait;
+        let conn = loop {
+            match self.inner.writer.try_lock() {
+                Ok(conn) => break conn,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(WRITER_TURN);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(StoreError::Invalid("another write takes too long".into()).into());
+                }
+            }
+        };
+        let usual = self.inner.busy_timeout;
+        let left = deadline.saturating_duration_since(Instant::now());
+        conn.busy_timeout(left.min(usual))
+            .map_err(StoreError::from)?;
+        // Only the beginning waits for others.
+        let begun = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate);
+        conn.busy_timeout(usual).map_err(StoreError::from)?;
+        let tx = begun.map_err(StoreError::from)?;
+        let res = f(&Tx::new(&tx))?;
+        tx.commit().map_err(StoreError::from)?;
+        Ok(res)
+    }
+
+    /// Run read-only `f` on one state of the database, however many statements it
+    /// has. Nothing it does stays, also when it fails or panics.
+    pub fn read_tx<F, T, E>(&self, f: F) -> Result<T, E>
+    where
+        F: FnOnce(&Tx<'_>) -> Result<T, E>,
+        E: From<StoreError>,
+    {
+        self.view(|tx| {
+            // Rolls back when it is dropped.
+            let snapshot = tx
+                .conn()
+                .unchecked_transaction()
+                .map_err(StoreError::from)?;
+            f(&Tx::new(&snapshot))
+        })
+    }
+
     /// Run read-only `f` without taking the write lock.
     pub fn view<F, T, E>(&self, f: F) -> Result<T, E>
     where
@@ -354,7 +409,8 @@ struct ReaderGuard<'a> {
 
 impl Drop for ReaderGuard<'_> {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
+        // One that is still inside a transaction would show the next reader old data.
+        if let Some(conn) = self.conn.take().filter(Connection::is_autocommit) {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             if pool.len() < MAX_READER_POOL {
                 pool.push(conn);
@@ -638,11 +694,12 @@ fn check_version(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-const ADDED_SQL: [&str; 4] = [
+const ADDED_SQL: [&str; 5] = [
     SWARM_SCHEMA_SQL,
     USAGE_SCHEMA_SQL,
     LIVE_SCHEMA_SQL,
     STATE_SCHEMA_SQL,
+    STATS_SCHEMA_SQL,
 ];
 
 /// The tables a script creates, so that no list of them can fall behind.
@@ -895,6 +952,67 @@ mod tests {
             started.elapsed()
         );
         holder.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn a_short_write_gives_up_on_a_lock_of_another_process_or_thread() {
+        let (dir, s) = open_temp();
+        let wait = Duration::from_millis(250);
+        let write = || s.write_tx_within::<_, _, StoreError>(wait, |tx| tx.set_cursor("c", "m"));
+        let gives_up = || {
+            let started = Instant::now();
+            assert!(write().is_err());
+            // Far below the usual 10 seconds, with room for a busy computer.
+            assert!(started.elapsed() < Duration::from_secs(4));
+        };
+        let holder = Connection::open(dir.path().join("swarmyard.db")).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        gives_up();
+        holder.execute_batch("ROLLBACK").unwrap();
+        let writer = s.inner.writer.lock().unwrap();
+        gives_up();
+        drop(writer);
+        write().unwrap();
+        // Other writes wait as long as before.
+        let usual: i64 = (s.inner.writer.lock().unwrap())
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(usual as u128, BUSY_TIMEOUT.as_millis());
+    }
+
+    #[test]
+    fn a_read_transaction_sees_one_state_and_leaves_the_reader_usable() {
+        let (_dir, s) = open_temp();
+        for s in [&s, &Store::open_memory().unwrap()] {
+            let set = |v: &str| s.write_tx::<_, _, StoreError>(|tx| tx.set_cursor("c", v));
+            set("1").unwrap();
+            let failed = s.read_tx::<_, (), StoreError>(|tx| {
+                tx.cursor("c")?;
+                Err(StoreError::Invalid("a section failed".into()))
+            });
+            assert!(failed.is_err());
+            set("2").unwrap();
+            let seen = s.read_tx::<_, _, StoreError>(|tx| tx.cursor("c")).unwrap();
+            assert_eq!(seen.as_deref(), Some("2"));
+        }
+        s.read_tx::<_, _, StoreError>(|tx| {
+            assert_eq!(tx.cursor("c")?.as_deref(), Some("2"));
+            s.write_tx::<_, _, StoreError>(|tx| tx.set_cursor("c", "3"))?;
+            assert_eq!(tx.cursor("c")?.as_deref(), Some("2"));
+            Ok(())
+        })
+        .unwrap();
+        // A transaction that somebody left open never reaches the next reader.
+        s.view::<_, _, StoreError>(|tx| {
+            tx.conn().execute_batch("BEGIN")?;
+            tx.cursor("c")?;
+            Ok(())
+        })
+        .unwrap();
+        s.write_tx::<_, _, StoreError>(|tx| tx.set_cursor("c", "4"))
+            .unwrap();
+        let seen = s.view::<_, _, StoreError>(|tx| tx.cursor("c")).unwrap();
+        assert_eq!(seen.as_deref(), Some("4"));
     }
 
     #[test]

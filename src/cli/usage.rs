@@ -175,10 +175,11 @@ fn run_export(env: &mut CliEnv, args: &[String]) -> i32 {
             let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
             let _ = writeln!(
                 env.stdout,
-                "Wrote {} tool calls, {} questions to the advisor and {} swarms of the last {days} days to {} ({}).",
+                "Wrote {} tool calls, {} questions to the advisor, {} swarms and {} attempts to run an agent of the last {days} days to {} ({}).",
                 counts.calls,
                 counts.advice,
                 counts.swarms,
+                counts.attempts,
                 out.display(),
                 usage::size_text(size),
             );

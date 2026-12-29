@@ -1,0 +1,325 @@
+//! The only writer of `attempts`, `attempt_tokens` and the comparison model.
+//!
+//! Recording never stops work: whatever goes wrong here, the caller goes on, and
+//! its transaction keeps everything else. A row or table that is not there, as
+//! after a clear or in an older database, makes a call do nothing.
+//!
+//! Each way of running owns its rows. Hooks fire inside other workers too, so
+//! they get an ID only from [`start_planned`] and [`newest_native`].
+
+use super::{Outcome, Source};
+use crate::config::UsageConfig;
+use crate::modes;
+use crate::pace::Assignment;
+use crate::runner::tokens::{Counts, Coverage, Tokens};
+use crate::store::{Store, StoreError, Tx};
+use crate::usage::WRITE_PATIENCE;
+use jiff::Timestamp;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
+
+/// The model that Stats compares with, in `app_state`.
+const COMPARISON_KEY: &str = "stats_comparison";
+/// Characters of a stored model ID.
+const LONGEST_ID: usize = 80;
+/// Stands for a model whose ID and name both cannot be stored.
+const UNNAMED: &str = "unnamed";
+
+/// A row of `attempts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AttemptId(i64);
+
+/// Whose attempt it is. A native run always begins as a planned one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    Plan {
+        run: i64,
+        agent: i64,
+    },
+    Swarm {
+        run: i64,
+        agent: i64,
+    },
+    Exec {
+        run: i64,
+        agent: i64,
+    },
+    /// `job` is the row in `advise_jobs`; `asker` is the agent that asked.
+    Advice {
+        job: i64,
+        run: Option<i64>,
+        asker: Option<i64>,
+    },
+}
+
+/// A choice that is about to be tried.
+#[derive(Debug, Clone, Copy)]
+pub struct NewAttempt<'a> {
+    pub owner: Owner,
+    /// From 1.
+    pub number: u32,
+    /// With its reason in `why`.
+    pub chosen: &'a Assignment,
+    pub at: Timestamp,
+}
+
+/// What can start a planned step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Starter {
+    Exec,
+    Native,
+}
+
+/// The last native row of an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Native {
+    pub id: AttemptId,
+    pub ended: bool,
+}
+
+/// The rows of one run that one owner may end together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenRows {
+    Swarm { run: i64 },
+    Native { run: i64 },
+}
+
+/// Runs `f` in a short transaction of its own, for live counts and hooks. `None`
+/// means that nothing was saved, because the database was busy for 250 ms.
+pub fn briefly<T>(store: &Store, f: impl FnOnce(&Tx<'_>) -> T) -> Option<T> {
+    store
+        .write_tx_within(WRITE_PATIENCE, |tx| Ok::<_, StoreError>(f(tx)))
+        .ok()
+}
+
+/// Adds a row with its reason inside the caller's transaction. `None` means that
+/// recording is off or failed. Changes `last_insert_rowid`.
+pub fn create(tx: &Tx<'_>, log: &UsageConfig, new: &NewAttempt<'_>) -> Option<AttemptId> {
+    if !log.enabled {
+        return None;
+    }
+    let (source, run, agent, advice) = match new.owner {
+        Owner::Plan { run, agent } => (Source::Plan, Some(run), Some(agent), None),
+        Owner::Swarm { run, agent } => (Source::Swarm, Some(run), Some(agent), None),
+        Owner::Exec { run, agent } => (Source::Exec, Some(run), Some(agent), None),
+        Owner::Advice { job, run, asker } => (Source::Advice, run, asker, Some(job)),
+    };
+    let chosen = new.chosen;
+    let why = serde_json::to_string(&chosen.why).ok()?;
+    let model = storable(&chosen.model).unwrap_or(UNNAMED);
+    apart(tx, |conn| {
+        conn.execute(
+            "INSERT INTO attempts(source, run_id, agent_id, advice_id, number, kind, difficulty, \
+             provider, model, cli_model_id, effort, why_json, chosen_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                source.as_str(),
+                run,
+                agent,
+                advice,
+                new.number,
+                chosen.kind,
+                chosen.difficulty,
+                chosen.provider,
+                model,
+                model_id(&chosen.provider, &chosen.cli_model_id, model),
+                chosen.effort,
+                why,
+                new.at.as_millisecond(),
+            ],
+        )?;
+        Ok(Some(AttemptId(conn.last_insert_rowid())))
+    })
+}
+
+/// Notes that the worker started. Again changes nothing, except that a native
+/// agent that had ended is at work again.
+pub fn start(tx: &Tx<'_>, id: AttemptId, at: Timestamp) {
+    apart(tx, |conn| {
+        conn.execute(
+            "UPDATE attempts SET started_at = COALESCE(started_at, ?2), ended_at = NULL, \
+             outcome = NULL WHERE id = ?1 AND source != ?3 \
+             AND (started_at IS NULL AND outcome IS NULL OR source = ?4)",
+            params![
+                id.0,
+                at.as_millisecond(),
+                Source::Plan.as_str(),
+                Source::Native.as_str()
+            ],
+        )?;
+        Ok(())
+    });
+}
+
+/// Starts the planned row of an agent, which then belongs to `by`. `None` means
+/// that there is none, or that it was started before.
+pub fn start_planned(tx: &Tx<'_>, agent: i64, by: Starter, at: Timestamp) -> Option<AttemptId> {
+    let source = match by {
+        Starter::Exec => Source::Exec,
+        Starter::Native => Source::Native,
+    };
+    apart(tx, |conn| {
+        conn.query_row(
+            "UPDATE attempts SET source = ?2, started_at = ?3 WHERE id = \
+             (SELECT MAX(id) FROM attempts WHERE agent_id = ?1 AND source = ?4 \
+              AND outcome IS NULL) RETURNING id",
+            params![
+                agent,
+                source.as_str(),
+                at.as_millisecond(),
+                Source::Plan.as_str()
+            ],
+            |r| r.get(0).map(AttemptId),
+        )
+        .optional()
+    })
+}
+
+/// The last native row of an agent, for its hooks.
+pub fn newest_native(tx: &Tx<'_>, agent: i64) -> Option<Native> {
+    let row = tx.conn().query_row(
+        "SELECT id, outcome IS NOT NULL FROM attempts WHERE agent_id = ?1 AND source = ?2 \
+         ORDER BY id DESC LIMIT 1",
+        params![agent, Source::Native.as_str()],
+        |r| {
+            Ok(Native {
+                id: AttemptId(r.get(0)?),
+                ended: r.get(1)?,
+            })
+        },
+    );
+    row.ok()
+}
+
+/// The row of a job of the advisor, by its row in `advise_jobs`.
+pub fn of_advice(tx: &Tx<'_>, job: i64) -> Option<AttemptId> {
+    let sql = "SELECT id FROM attempts WHERE advice_id = ?1";
+    let row = tx.conn().query_row(sql, [job], |r| r.get(0));
+    row.ok().map(AttemptId)
+}
+
+/// Replaces all token counts of an attempt, open or ended. Unknown counts change
+/// nothing, and partial ones never replace complete ones.
+pub fn save_tokens(tx: &Tx<'_>, id: AttemptId, tokens: &Tokens, at: Timestamp) {
+    if tokens.coverage() == Coverage::Unknown {
+        return;
+    }
+    apart(tx, |conn| {
+        let row = conn
+            .query_row(
+                "SELECT provider, model, tokens FROM attempts WHERE id = ?1",
+                [id.0],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((provider, name, saved)) = row else {
+            return Ok(());
+        };
+        if saved == Coverage::Complete.as_str() && tokens.coverage() == Coverage::Partial {
+            return Ok(());
+        }
+        // Two IDs that cannot be stored get the same name.
+        let mut by_model: BTreeMap<&str, Counts> = BTreeMap::new();
+        for (model, counts) in tokens.by_model() {
+            *by_model
+                .entry(model_id(&provider, model, &name))
+                .or_default() += *counts;
+        }
+        conn.execute("DELETE FROM attempt_tokens WHERE attempt_id = ?1", [id.0])?;
+        let mut insert = conn.prepare_cached(
+            "INSERT INTO attempt_tokens(attempt_id, model_id, input, cache_read, cache_write, \
+             cache_write_long, output) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        for (model, c) in by_model {
+            insert.execute(params![
+                id.0,
+                model,
+                count(c.input),
+                count(c.cache_read),
+                count(c.cache_write),
+                count(c.cache_write_long),
+                count(c.output),
+            ])?;
+        }
+        conn.execute(
+            "UPDATE attempts SET tokens = ?2, tokens_at = ?3 WHERE id = ?1",
+            params![id.0, tokens.coverage().as_str(), at.as_millisecond()],
+        )?;
+        Ok(())
+    });
+}
+
+/// Ends an open attempt, also while recording is off. The first outcome stays.
+pub fn end(tx: &Tx<'_>, id: AttemptId, outcome: Outcome, at: Timestamp) {
+    apart(tx, |conn| {
+        conn.execute(
+            "UPDATE attempts SET outcome = ?2, ended_at = ?3 WHERE id = ?1 AND outcome IS NULL",
+            params![id.0, outcome.as_str(), at.as_millisecond()],
+        )?;
+        Ok(())
+    });
+}
+
+/// Ends every open row of a swarm, or every open native row of a run.
+pub fn end_open(tx: &Tx<'_>, rows: OpenRows, outcome: Outcome, at: Timestamp) {
+    let (source, run) = match rows {
+        OpenRows::Swarm { run } => (Source::Swarm, run),
+        OpenRows::Native { run } => (Source::Native, run),
+    };
+    apart(tx, |conn| {
+        conn.execute(
+            "UPDATE attempts SET outcome = ?3, ended_at = ?4 \
+             WHERE run_id = ?1 AND source = ?2 AND outcome IS NULL",
+            params![run, source.as_str(), outcome.as_str(), at.as_millisecond()],
+        )?;
+        Ok(())
+    });
+}
+
+/// The model that the user compares with; `None` until they pick one.
+pub fn comparison_model(tx: &Tx<'_>) -> Option<String> {
+    modes::read(tx, COMPARISON_KEY).ok().flatten()
+}
+
+/// Saves the user's pick. Unlike the rest it can fail, so that the app can say so.
+pub fn set_comparison_model(tx: &Tx<'_>, model: &str) -> Result<(), StoreError> {
+    let model = storable(model).ok_or_else(|| StoreError::Invalid("not a model ID".into()))?;
+    modes::write(tx, COMPARISON_KEY, &model)
+}
+
+/// Runs `f` so that a failure takes back only what `f` did.
+fn apart<T: Default>(tx: &Tx<'_>, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> T {
+    let conn = tx.conn();
+    let done = conn.execute_batch("SAVEPOINT stats").and_then(|()| {
+        let done = f(conn).and_then(|v| conn.execute_batch("RELEASE stats").map(|()| v));
+        if done.is_err() {
+            let _ = conn.execute_batch("ROLLBACK TO stats; RELEASE stats");
+        }
+        done
+    });
+    done.unwrap_or_default()
+}
+
+/// A model ID as it is, if it is short and has no character of a path or a text.
+fn storable(id: &str) -> Option<&str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-._:@[]".contains(c);
+    (!id.is_empty() && id.len() <= LONGEST_ID && id.chars().all(plain)).then_some(id)
+}
+
+/// What to store for a model ID: `name`, the model's name in the config, for a
+/// local model, whose ID can be a path, and for an ID that cannot be stored.
+fn model_id<'a>(provider: &str, id: &'a str, name: &'a str) -> &'a str {
+    storable(id)
+        .filter(|_| !crate::providers::is_local(provider))
+        .unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests;

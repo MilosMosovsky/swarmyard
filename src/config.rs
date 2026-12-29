@@ -500,8 +500,9 @@ impl Default for AdvisorConfig {
     }
 }
 
-/// The local log (`usage:`): which tools were called and what they chose, and
-/// while `text` is on, what was asked and answered. It stays on this Mac.
+/// The local log (`usage:`): which tools were called and what they chose, which
+/// agents ran and the tokens they used, and while `text` is on, what was asked
+/// and answered. It stays on this Mac.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageConfig {
     #[serde(default = "yes")]
