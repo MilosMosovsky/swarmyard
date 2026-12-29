@@ -1,5 +1,6 @@
 //! Why a run went to its provider, as closed enums, numbers and times. Never a
-//! sentence: what a user, a model or a provider said stays out.
+//! sentence: what a user, a model or a provider said stays out. A word that a
+//! later version wrote reads as `Unknown`, and the rest of the reason stays.
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,8 @@ pub enum Scope {
     OtherModel,
     /// Advice: the company of the model that asks, because no other one could answer.
     SameCompany,
+    #[serde(other)]
+    Unknown,
 }
 
 /// What decided between the candidates.
@@ -78,6 +81,8 @@ pub enum Cause {
     AllAheadOfPace,
     /// No usage could be read, so the first in the list was taken.
     UsageUnknown,
+    #[serde(other)]
+    Unknown,
 }
 
 /// A mode that can be on over the user's own settings; see [`crate::modes`].
@@ -88,6 +93,8 @@ pub enum Mode {
     Power,
     Ultra,
     Burn,
+    #[serde(other)]
+    Unknown,
 }
 
 impl Mode {
@@ -209,6 +216,9 @@ pub enum Reason {
     NoAdvisor,
     /// It cannot answer without tools here.
     CannotAdvise,
+
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg(test)]
@@ -243,5 +253,17 @@ mod tests {
         let bare = serde_json::to_string(&Why::default()).unwrap();
         assert_eq!(bare, r#"{"scope":"any","cause":"unrecorded"}"#);
         assert_eq!(Pace::new(f64::INFINITY, 0.0), None);
+    }
+
+    #[test]
+    fn a_word_of_a_later_version_costs_only_itself() {
+        let later = r#"{"scope":"new","cause":"new","mode":"new","extra":1,"passed_over":[
+            {"provider":"claude","reason":{"is":"new","points":3}},
+            {"provider":"codex","reason":{"is":"cannot_edit"}}]}"#;
+        let why: Why = serde_json::from_str(later).unwrap();
+        assert_eq!((why.scope, why.cause), (Scope::Unknown, Cause::Unknown));
+        assert_eq!(why.mode, Some(Mode::Unknown));
+        assert_eq!(why.passed_over[0].reason, Reason::Unknown);
+        assert_eq!(why.passed_over[1].reason, Reason::CannotEdit);
     }
 }
