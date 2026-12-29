@@ -8,6 +8,7 @@ pub mod args;
 pub mod codex;
 pub(crate) mod instructions;
 pub(crate) mod lockdown;
+mod metered;
 pub mod opencode;
 pub mod tokens;
 mod user_mcp;
@@ -20,8 +21,10 @@ use crate::config::{Config, ConfigError};
 use crate::hub::Agent;
 use crate::pace::Assignment;
 use crate::provider::codex::CodexError;
+use metered::Metered;
 use regex::Regex;
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -31,6 +34,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 use thiserror::Error;
+use tokens::{Meter, Tokens};
 use uuid::Uuid;
 
 pub const ADVISOR_ENV: &str = crate::ADVISOR_ENV;
@@ -51,8 +55,35 @@ pub enum RunnerError {
     },
     #[error(transparent)]
     Git(#[from] crate::git::GitError),
+    #[error("{0} timed out")]
+    TimedOut(&'static str),
+    #[error("{0} stopped")]
+    Stopped(&'static str),
     #[error("{0}")]
     Invalid(String),
+}
+
+/// Called once the process of a worker or an advisor runs, and never when it
+/// could not be started.
+#[derive(Clone, Default)]
+pub struct OnStart(Option<Arc<dyn Fn() + Send + Sync>>);
+
+impl OnStart {
+    pub fn new(f: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(f)))
+    }
+
+    fn call(&self) {
+        if let Some(f) = &self.0 {
+            f();
+        }
+    }
+}
+
+impl fmt::Debug for OnStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OnStart({})", self.0.is_some())
+    }
 }
 
 /// Variables that make a provider CLI bill an API account instead of the subscription.
@@ -83,6 +114,7 @@ pub struct CommandSpec {
     pub env_removals: Vec<String>,
     pub set_pgid: bool,
     pub wait_delay: Option<Duration>,
+    pub on_start: OnStart,
 }
 
 pub type CommandExec = Arc<
@@ -108,6 +140,9 @@ pub struct Runner {
     pub stdout: Box<dyn Write + Send>,
     pub stderr: Box<dyn Write + Send>,
     pub exec: CommandExec,
+    pub on_start: OnStart,
+    /// What the last worker or advisor used, however it ended.
+    pub tokens: Tokens,
 }
 
 enum PipeChunk {
@@ -203,6 +238,7 @@ impl Runner {
             let waiter = thread::spawn(move || {
                 let _ = tx.send(PipeChunk::Exited(child.wait()));
             });
+            spec.on_start.call();
 
             let mut status = None;
             let mut deadline: Option<std::time::Instant> = None;
@@ -271,6 +307,7 @@ impl Runner {
         dir: Option<PathBuf>,
         cli: &str,
         args: &[String],
+        meter: Option<Meter>,
     ) -> Result<(), RunnerError> {
         let spec = CommandSpec {
             program: cli.to_string(),
@@ -287,8 +324,12 @@ impl Runner {
             env_removals: lockdown::exec_env_removals(),
             set_pgid: false,
             wait_delay: None,
+            on_start: self.on_start.clone(),
         };
-        let status = (self.exec)(spec, &mut *self.stdin, &mut *self.stdout, &mut *self.stderr)?;
+        let mut out = Metered::new(&mut *self.stdout, meter);
+        let status = (self.exec)(spec, &mut *self.stdin, &mut out, &mut *self.stderr);
+        self.tokens = out.tokens();
+        let status = status?;
         if !status.success() {
             return Err(RunnerError::Exit {
                 cli: cli.to_string(),
@@ -364,8 +405,11 @@ impl Runner {
     ) -> Result<(), RunnerError> {
         // A CLI that is not here fails at its start.
         let mut worker = self.check(agent, cli, args, &BTreeSet::new())?;
+        self.tokens = Tokens::default();
+        let model = args::last_value(&worker, &["-m", "--model"]).unwrap_or_default();
         match cli {
             "claude" => {
+                let meter = Meter::new(worker::Cli::Claude, model);
                 worker.push("--allowedTools".into());
                 worker.push("mcp__swarmyard".into());
                 for tool in lockdown::CLAUDE_AGENT_TOOLS {
@@ -376,9 +420,12 @@ impl Runner {
                     worker.push(lockdown::CLAUDE_ONLY_OURS.into());
                 }
                 self.add_instructions(Path::new("."))?;
-                self.child(token, None, cli, &worker)
+                self.child(token, None, cli, &worker, Some(meter))
             }
             "codex" => {
+                // Without this option the output is the answer, whatever it looks like.
+                let meter = (worker.iter().any(|a| a == "--json"))
+                    .then(|| Meter::new(worker::Cli::Codex, model));
                 // The user's own hooks stay, as in a session they start themselves.
                 let overrides = self.codex_overrides(&[])?;
                 let dir = args::last_value(&worker, &["-C", "--cd"]).unwrap_or(".");
@@ -388,7 +435,7 @@ impl Runner {
                 }
                 worker.extend(overrides);
                 worker.push("-".into());
-                self.child(token, None, cli, &worker)
+                self.child(token, None, cli, &worker, meter)
             }
             "agy" => self.agy(token, agent, &worker),
             "grok" => self.run_acp(worker::Cli::Grok, token, agent, &worker),
@@ -459,15 +506,14 @@ impl Runner {
                 deadline: WORKER_DEADLINE,
             })
             .map_err(RunnerError::Invalid)?;
-        match worker.wait(WORKER_DEADLINE) {
+        self.on_start.call();
+        let end = worker.wait(WORKER_DEADLINE);
+        self.tokens = worker.tokens();
+        match end {
             Some(WorkerEnd::Done { text, .. }) => Ok(writeln!(self.stdout, "{text}")?),
             Some(WorkerEnd::Failed { reason }) => Err(RunnerError::Invalid(reason)),
-            Some(WorkerEnd::Stopped) => {
-                Err(RunnerError::Invalid(format!("{} stopped", cli.product())))
-            }
-            Some(WorkerEnd::TimedOut) | None => {
-                Err(RunnerError::Invalid(format!("{} timed out", cli.product())))
-            }
+            Some(WorkerEnd::Stopped) => Err(RunnerError::Stopped(cli.product())),
+            Some(WorkerEnd::TimedOut) | None => Err(RunnerError::TimedOut(cli.product())),
         }
     }
 
@@ -764,6 +810,7 @@ mod tests {
             env_removals: Vec::new(),
             set_pgid: false,
             wait_delay: Some(Duration::from_millis(300)),
+            on_start: OnStart::default(),
         };
         let mut out = Vec::new();
         let started = std::time::Instant::now();
@@ -818,6 +865,8 @@ mod tests {
             stdout: Box::new(out.clone()),
             stderr: Box::new(diag.clone()),
             exec: Arc::new(|_, _, _, _| Ok(ok_status())),
+            on_start: OnStart::default(),
+            tokens: Tokens::default(),
         };
         (r, tmp, out, diag)
     }
@@ -1257,6 +1306,29 @@ mod tests {
             let list = git(&["worktree", "list", "--porcelain"]);
             let base = checkout.file_name().unwrap().to_string_lossy().into_owned();
             assert_eq!(list.contains(&base), !success, "worktree list = {list}");
+        }
+    }
+
+    #[test]
+    fn an_agy_worker_is_counted_and_its_output_stays_the_result_alone() {
+        use tokens::{Coverage, samples};
+        let mut guard = ProcessGuard::acquire();
+        let _repo = test_repo(&mut guard);
+        for (sample, works) in [(samples::AGY_FINISHED, true), (samples::AGY_STOPPED, false)] {
+            let (mut r, _tmp, out, _diag) = test_runner();
+            r.exec = Arc::new(move |_, _, stdout, _| {
+                stdout.write_all(sample.as_bytes())?;
+                Ok(ok_status())
+            });
+            let agent = worker_agent(1, "1", "google", "x", "gemini-x");
+            assert_eq!(r.run("worker-token", &agent, "agy", &[]).is_ok(), works);
+            let last = sample.lines().last().unwrap();
+            let result = last
+                .strip_prefix(r#"{"event": "result", "result": "#)
+                .unwrap();
+            let result = result.strip_suffix('}').unwrap();
+            assert_eq!(out.to_string_lossy(), format!("{result}\n"));
+            assert_eq!(r.tokens.coverage(), Coverage::Complete);
         }
     }
 

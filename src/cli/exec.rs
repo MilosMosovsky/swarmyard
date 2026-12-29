@@ -1,13 +1,77 @@
 //! `swarmyard exec` and `swarmyard install-codex-trust` commands.
 
 use crate::cli::{CliEnv, Flag, parse_common_flags, parse_flags};
-use crate::hub::{Agent, Hub};
-use crate::runner::RunnerError;
+use crate::config::{Config, UsageConfig, origin_provider};
+use crate::hub::{Agent, Hub, HubError, StartedBy};
+use crate::live;
 use crate::runner::args::{allowed, check_options};
-use crate::store::Store;
+use crate::runner::tokens::Tokens;
+use crate::runner::{OnStart, RunnerError};
+use crate::stats::Outcome;
+use crate::stats::record::{self, AttemptId, ExecAgain, Starter};
+use crate::store::{Store, Tx};
+use jiff::Timestamp;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// What the live card and Stats know of the worker that this process runs. Its
+/// row in Stats is nobody else's from the spawn to the exit.
+struct Noted {
+    hub: Hub,
+    log: UsageConfig,
+    agent: Agent,
+    /// When the process started, and its row if that could be saved.
+    started: OnceLock<(Timestamp, Option<AttemptId>)>,
+}
+
+impl Noted {
+    fn started(&self) {
+        let at = self.hub.now();
+        let row = record::briefly(self.hub.store(), |tx| self.open_row(tx, at)).flatten();
+        let _ = self.started.set((at, row));
+    }
+
+    /// The row of the planned step, or another one when the step ran before.
+    fn open_row(&self, tx: &Tx<'_>, at: Timestamp) -> Option<AttemptId> {
+        let agent = &self.agent;
+        record::start_planned(tx, agent.id, Starter::Exec, at).or_else(|| {
+            let effort = live::effort_of(tx, agent.id).ok().flatten();
+            let again = ExecAgain {
+                run: agent.run_id,
+                agent: agent.id,
+                provider: origin_provider(agent.origin()).unwrap_or_default(),
+                model: agent.model(),
+                cli_model_id: agent.cli_model_id(),
+                effort: &effort.unwrap_or_default(),
+                at,
+            };
+            let row = record::create_again(tx, &self.log, &again)?;
+            record::start(tx, row, at);
+            Some(row)
+        })
+    }
+
+    fn ended(&self, result: &Result<(), RunnerError>, tokens: &Tokens) {
+        let outcome = match result {
+            Ok(()) => Outcome::Done,
+            Err(RunnerError::TimedOut(_)) => Outcome::TimedOut,
+            Err(RunnerError::Stopped(_)) => Outcome::Stopped,
+            Err(_) => Outcome::Failed,
+        };
+        let now = self.hub.now();
+        let _ = self.hub.write_tx(|tx| {
+            live::ended(tx, self.agent.id, result.is_ok())?;
+            let row =
+                (self.started.get()).and_then(|&(at, row)| row.or_else(|| self.open_row(tx, at)));
+            if let Some(row) = row {
+                record::save_tokens(tx, row, tokens, now);
+                record::end(tx, row, outcome, now);
+            }
+            Ok::<_, HubError>(())
+        });
+    }
+}
 
 pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     let now = Arc::clone(&env.now);
@@ -96,16 +160,25 @@ where
         return 1;
     }
 
-    // Only for the live card: never a reason not to run.
-    let hub = Store::open_existing(&runner.db_path)
-        .ok()
-        .map(|store| Hub::new(store, Arc::clone(&env.now)));
-    if let Some(hub) = &hub {
-        let _ = hub.mark_joined(&agent);
+    // Only for the live card and Stats: never a reason not to run.
+    let noted = (Store::open_existing(&runner.db_path).ok())
+        .zip(Config::load_or_builtin(&runner.config_path).ok())
+        .map(|(store, cfg)| {
+            Arc::new(Noted {
+                hub: Hub::new(store, Arc::clone(&env.now)),
+                log: cfg.usage,
+                agent: agent.clone(),
+                started: OnceLock::new(),
+            })
+        });
+    if let Some(noted) = &noted {
+        let _ = noted.hub.mark_joined(&agent, StartedBy::Swarmyard);
+        let at_start = Arc::clone(noted);
+        runner.on_start = OnStart::new(move || at_start.started());
     }
     let run_res = runner.run(&token, &agent, cli, worker_args);
-    if let Some(hub) = &hub {
-        let _ = hub.mark_ended(&agent, run_res.is_ok());
+    if let Some(noted) = &noted {
+        noted.ended(&run_res, &runner.tokens);
     }
     env.restore_outputs(runner.stdout, runner.stderr);
     match run_res {
@@ -156,6 +229,7 @@ pub fn run_install_codex_trust(env: &mut CliEnv, args: &[String]) -> i32 {
 mod tests {
     use super::*;
     use crate::cli::test_support::test_cli_env;
+    use crate::hub::test_support::{add_attempt, attempts};
     use crate::hub::{Agent, Participant};
     use crate::runner::test_support::ProcessGuard;
     use base64::Engine;
@@ -326,6 +400,12 @@ done
         assert_eq!(code, 1);
         assert!(err.contains("API key"), "{err}");
         assert_eq!(starts(), before);
+        // The last one did not start, so it is no run.
+        let ended: Vec<(String, String)> = (store.view(attempts).unwrap().into_iter())
+            .map(|a| (a.source, a.outcome))
+            .collect();
+        let row = |outcome: &str| ("exec".to_string(), outcome.to_string());
+        assert_eq!(ended, [row("done"), row("done"), row("failed")]);
         assert!(plan().unwrap_err().to_string().contains("API key"));
     }
 
@@ -414,6 +494,153 @@ done
         let (code, out, diag) = exec(&["--output-format", "json"]);
         assert_eq!((code, out.as_str()), (0, "ran"), "{diag}");
         assert_eq!(noted(), [Some(true)]);
+    }
+
+    #[test]
+    fn the_output_passes_byte_for_byte_and_each_exec_is_a_row_of_its_own() {
+        use crate::runner::tokens::samples;
+        let mut guard = ProcessGuard::acquire();
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("swarmyard.db");
+        let bin = tempfile::tempdir().unwrap();
+        guard.prepend_path(bin.path());
+        let config = settings(tmp.path(), crate::config::DEFAULT_YAML);
+        let store = Store::open(&db).unwrap();
+        let hub = Hub::new(store.clone(), Arc::new(Timestamp::now));
+
+        let mut claude = b"\xff\xfe a note\r\n\n".to_vec();
+        claude.extend(samples::CLAUDE_FINISHED.lines().last().unwrap().bytes());
+        let codex = samples::CODEX_FINISHED.as_bytes().to_vec();
+        let stopped = samples::CODEX_STOPPED.as_bytes().to_vec();
+        for (origin, args, printed, code, outcome, tokens) in [
+            ("anthropic", &["claude"][..], &claude, 0, "done", "complete"),
+            (
+                "openai",
+                &["codex", "exec", "--json"],
+                &codex,
+                37,
+                "failed",
+                "complete",
+            ),
+            // Without --json it is only an answer that looks like events.
+            ("openai", &["codex", "exec"], &codex, 0, "done", "unknown"),
+            (
+                "openai",
+                &["codex", "exec", "--json"],
+                &stopped,
+                1,
+                "failed",
+                "unknown",
+            ),
+        ] {
+            let text = tmp.path().join("printed");
+            fs::write(&text, printed).unwrap();
+            let script = format!(
+                "#!/bin/sh\ncat '{}'\necho 'a warning' >&2\nexit {code}\n",
+                text.display()
+            );
+            write_executable(&bin.path().join(args[0]), &script);
+            let who = Participant {
+                cli_model_id: "m-1".into(),
+                model: "m".into(),
+                origin: origin.into(),
+            };
+            let run_ids = hub.create_run(&who, std::slice::from_ref(&who)).unwrap();
+            let token = run_ids.step_tokens[0].clone();
+            let agent = hub.resolve(&token).unwrap();
+            store
+                .write_tx(|tx| {
+                    let (run, agent) = (agent.run_id, agent.id);
+                    add_attempt(tx, record::Owner::Plan { run, agent });
+                    Ok::<_, crate::store::StoreError>(())
+                })
+                .unwrap();
+            let rows = || {
+                let mut rows = store.view(attempts).unwrap();
+                rows.retain(|r| r.agent == Some(agent.id));
+                rows
+            };
+            let exec = || {
+                let (mut env, out, diag) = test_cli_env(format!("{token}\nprompt"));
+                env.db_path = db.clone();
+                env.config_path = config.clone();
+                let args: Vec<String> = (["--"].iter().chain(args))
+                    .map(|a| (*a).to_string())
+                    .collect();
+                assert_eq!(run(&mut env, &args), code);
+                assert_eq!(&out.bytes(), printed, "{args:?}");
+                assert!(diag.to_string_lossy().contains("a warning\n"));
+            };
+            exec();
+            let first = rows();
+            assert_eq!(first.len(), 1);
+            assert_eq!((first[0].source.as_str(), first[0].number), ("exec", 1));
+            assert_eq!(first[0].outcome, outcome);
+            assert_eq!(first[0].tokens, tokens, "{args:?}");
+            assert!(first[0].started <= first[0].ended);
+            exec();
+            let both = rows();
+            assert_eq!(both.len(), 2);
+            assert_eq!(both[0], first[0]);
+            assert_eq!((both[1].number, both[1].kind.as_str()), (2, "docs"));
+            assert_eq!(
+                (&both[1].source, &both[1].outcome),
+                (&both[0].source, &both[0].outcome)
+            );
+        }
+    }
+
+    #[test]
+    fn the_row_of_an_exec_is_open_while_its_worker_runs() {
+        let mut guard = ProcessGuard::acquire();
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("swarmyard.db");
+        let bin = tempfile::tempdir().unwrap();
+        guard.prepend_path(bin.path());
+        let gate = tmp.path().join("go");
+        // It gives up by itself, so a failed test leaves nothing behind.
+        let script = format!(
+            "#!/bin/sh\ni=0\nwhile [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n",
+            gate.display()
+        );
+        write_executable(&bin.path().join("claude"), &script);
+        let store = Store::open(&db).unwrap();
+        let hub = Hub::new(store.clone(), Arc::new(Timestamp::now));
+        let who = Participant {
+            cli_model_id: "m-1".into(),
+            model: "m".into(),
+            origin: "anthropic".into(),
+        };
+        let token = hub
+            .create_run(&who, std::slice::from_ref(&who))
+            .unwrap()
+            .step_tokens[0]
+            .clone();
+        let agent = hub.resolve(&token).unwrap();
+        store
+            .write_tx(|tx| {
+                let (run, agent) = (agent.run_id, agent.id);
+                add_attempt(tx, record::Owner::Plan { run, agent });
+                Ok::<_, crate::store::StoreError>(())
+            })
+            .unwrap();
+        let config = settings(tmp.path(), crate::config::DEFAULT_YAML);
+        let exec = std::thread::spawn(move || {
+            let (mut env, _, _) = test_cli_env(format!("{token}\nprompt"));
+            env.db_path = db;
+            env.config_path = config;
+            run(&mut env, &["--".into(), "claude".into()])
+        });
+        let row = || store.view(attempts).unwrap().remove(0);
+        while row().source == "plan" && !exec.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let open = row();
+        assert_eq!((open.source.as_str(), open.outcome.as_str()), ("exec", ""));
+        assert!(open.started.is_some());
+        fs::write(&gate, "").unwrap();
+        assert_eq!(exec.join().unwrap(), 0);
+        assert_eq!(row().outcome, "done");
     }
 
     #[test]
