@@ -321,7 +321,7 @@ pub fn live_hide(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn live_open(app: AppHandle, id: i64, kind: GroupKind) {
+pub fn live_open(app: AppHandle, id: Option<i64>, kind: GroupKind) {
     tray::on_main(&app, move |app| live::open(app, id, kind));
 }
 

@@ -2596,6 +2596,13 @@ function showSwarm(id) {
   if (snapshot?.swarm?.swarms?.some(s => s.id === id)) openSwarm(id);
 }
 
+function showSwarms() {
+  closeOverlays();
+  place = { page: 'overview' };
+  if (view !== 'swarm') $('#swarm').click();
+  else render();
+}
+
 // A full reset date or a longer status must share one line with live output.
 // Measure the actual typeface once per render, independently of the token count.
 function fitUsageHeadline() {
@@ -2741,7 +2748,8 @@ async function start() {
     await bridge.event.listen('popup-hidden', popupHidden);
     await bridge.event.listen('popup-shown', popupShown);
     document.addEventListener('visibilitychange', syncOutput);
-    await bridge.event.listen('open-swarm', event => showSwarm(event.payload));
+    await bridge.event.listen('open-swarm', event =>
+      event.payload == null ? showSwarms() : showSwarm(event.payload));
     await bridge.event.listen('open-setup', () => showSwarm(null));
   } catch (error) {
     report(error);

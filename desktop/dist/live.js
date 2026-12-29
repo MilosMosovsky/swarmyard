@@ -90,7 +90,8 @@ function accept(data) {
     const agents = sent.agents.filter(agent => agent.state !== 'waiting');
     const item = { ...sent, agents, waiting: sent.agents.length - agents.length };
     // The same task of the same project keeps its place, however often it is started.
-    let key = JSON.stringify([item.kind, item.project, item.name]);
+    // Agents of one job already are one item, and another job can have the same name.
+    let key = JSON.stringify(item.grouped ? [item.kind, item.id] : [item.kind, item.project, item.name]);
     // Two at once can share a name.
     if (next.has(key)) key += item.id;
     const old = entries.get(key);
@@ -732,6 +733,17 @@ function agentRow(item, agent, open) {
   return row;
 }
 
+// One item can hold several runs: without a chosen agent the popup lists them all.
+function openRun(item, agent) {
+  const id = item.grouped ? agent?.run_id ?? null : item.id;
+  return invoke('live_open', { id, kind: item.kind });
+}
+
+function folderName(item) {
+  const name = item.project_name?.split('/').pop() || label(item.kind);
+  return item.folders > 1 ? name + ' and ' + (item.folders - 1) + ' more' : name;
+}
+
 // Project paths stay in memory for grouping, never in DOM keys or titles.
 function projectText(item, text) {
   return item.project && item.project.length > 1
@@ -739,8 +751,8 @@ function projectText(item, text) {
 }
 
 function taskFor({ item }, limit, named) {
-  const { id, kind, agents } = item;
-  const open = () => invoke('live_open', { id, kind });
+  const { agents } = item;
+  const open = () => openRun(item);
   const task = group('work');
   const key = runKey(item);
   task.dataset.key = key;
@@ -753,7 +765,7 @@ function taskFor({ item }, limit, named) {
   const priority = { failed: 0, running: 1, done: 2 };
   const overflow = agents.length > limit;
   const ordered = overflow ? [...agents].sort((a, b) => priority[a.state] - priority[b.state]) : agents;
-  for (const agent of ordered.slice(0, limit)) task.append(agentRow(item, agent, open));
+  for (const agent of ordered.slice(0, limit)) task.append(agentRow(item, agent, () => openRun(item, agent)));
   if (overflow) {
     const more = action('more', open);
     more.textContent = '+' + (agents.length - limit) + ' more';
@@ -764,9 +776,8 @@ function taskFor({ item }, limit, named) {
 
 function sectionFor(tasks, folded) {
   const items = tasks.map(({ entry }) => entry.item);
-  const { id, kind, project_name: folder } = items[0];
-  const goal = action('goal', () => invoke('live_open', { id, kind }));
-  goal.title = folder?.split('/').pop() || label(kind);
+  const goal = action('goal', () => openRun(items[0]));
+  goal.title = folderName(items[0]);
   const [only, ...others] = items.map(item => projectText(item, item.name));
   goal.append(group('brand', el('span', 'mark'), el('span', 'folder', goal.title)));
   if (only && !others.length) goal.append(el('span', 'task-name', only));

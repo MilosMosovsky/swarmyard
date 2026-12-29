@@ -45,8 +45,8 @@ function projectStatus(stats) {
 function projectRow(stats, folded) {
   const { item, done } = stats;
   const key = runKey(item);
-  const folder = item.project_name?.split('/').pop() || label(item.kind);
-  const title = projectText(item, item.name) || '';
+  const folder = folderName(item);
+  const title = projectText(item, item.name) || folder;
   const row = group('work');
   row.dataset.key = key;
   row.classList.toggle('deemphasized', queueFirst && !stats.queued && !stats.failed);
@@ -61,10 +61,10 @@ function projectRow(stats, folded) {
     refresh();
   });
   toggle.setAttribute('aria-expanded', String(expanded));
-  const session = title && title !== folder ? title : '';
-  toggle.title = [folder, session].filter(Boolean).join(' — ');
-  toggle.append(icon('next'), el('strong', 'project-title', folder));
-  if (session) toggle.append(el('span', 'session-title', session));
+  const place = title !== folder ? folder : '';
+  toggle.title = [title, place].filter(Boolean).join(' — ');
+  toggle.append(icon('next'), el('strong', 'project-title', title));
+  if (place) toggle.append(el('span', 'project-folder', place));
   // Once open, the child rows own working, waiting and completed status.
   if (!expanded || ['stopped', 'paused', 'checking', 'starting'].includes(stats.phase)
       || (stats.phase === 'failed' && !stats.failed)) toggle.append(projectStatus(stats));
@@ -103,17 +103,28 @@ function projectRow(stats, folded) {
     branch.append(fold);
     if (dockRuns.doneOpen(key)) agents.forEach(appendAgent);
   }
-  const open = choice('view-run', 'View run', () => invoke('live_open', { id: item.id, kind: item.kind }));
+  const chosen = item.agents.find(agent => rowKey(item, agent) === detailedAgent);
+  const open = choice('view-run', item.grouped && !chosen ? 'View all' : 'View run', () => openRun(item, chosen));
   open.append(icon('ahead'));
   const close = closeAction(() => {
     for (const entry of entries.values()) if (runKey(entry.item) === key) entry.closed = true;
     refresh();
-  }, 'Close ' + folder);
+  }, 'Close ' + [title, place].filter(Boolean).join(' in '));
   close.title = 'Hide this run';
   close.replaceChildren('Hide');
   branch.append(group('project-actions', open, close));
   row.append(branch);
   return row;
+}
+
+// Agents that a session started one by one are no swarm, also when they share a job.
+function openCount(active) {
+  const parts = [];
+  const add = (number, name) => number && parts.push(number + ' ' + name + (number === 1 ? '' : 's'));
+  const others = active.filter(item => !item.solo);
+  add(others.length, others.every(item => item.kind === 'swarm') ? 'swarm' : 'run');
+  add(active.filter(item => item.solo).reduce((sum, item) => sum + projectStats(item).total, 0), 'agent');
+  return parts.join(', ') || 'Recent';
 }
 
 function projectSheet(visible, folded, ...before) {
@@ -122,9 +133,7 @@ function projectSheet(visible, folded, ...before) {
   const active = items.filter(isOpen);
   dockRuns.sync(active.map(runKey), items.map(runKey));
   const working = runningCount(items);
-  const name = items.every(i => i.kind === 'swarm') ? 'swarm' : 'run';
-  const label = active.length ? active.length + ' ' + name + (active.length === 1 ? '' : 's') : 'Recent';
-  const bar = group('project-bar', el('span', 'mark'), el('strong', '', label));
+  const bar = group('project-bar', el('span', 'mark'), el('strong', '', openCount(active)));
   const { queued, limit } = capacity;
   const hasSlots = limit && items.some(i => i.kind === 'swarm');
   const hasQueue = stats.some(s => s.queued);
@@ -138,7 +147,7 @@ function projectSheet(visible, folded, ...before) {
       refresh();
       flyout.querySelector('.sheet')?.scrollTo(0, 0);
     });
-    filter.title = queueFirst ? 'Restore working swarms first' : 'Show queued swarms first';
+    filter.title = queueFirst ? 'Restore working ones first' : 'Show queued ones first';
     filter.setAttribute('aria-label', queued + ' steps queued. ' + filter.title);
     filter.setAttribute('aria-description', queueNote(capacity.working, limit));
     filter.setAttribute('aria-pressed', String(queueFirst));

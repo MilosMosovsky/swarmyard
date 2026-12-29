@@ -575,8 +575,8 @@ pub fn hide(app: &AppHandle) {
     }
 }
 
-/// Opens the popup, at the swarm when it is one.
-pub fn open(app: &AppHandle, id: i64, kind: GroupKind) {
+/// Opens the popup, at the swarm when it is one, or at all swarms without an `id`.
+pub fn open(app: &AppHandle, id: Option<i64>, kind: GroupKind) {
     tray::open_popup(app);
     if kind == GroupKind::Swarm
         && let Err(err) = app.emit_to(popup::LABEL, OPEN_EVENT, id)
@@ -609,7 +609,10 @@ mod tests {
             kind: GroupKind::Run,
             project: String::new(),
             project_name: String::new(),
+            folders: 1,
             name: String::new(),
+            solo: false,
+            grouped: false,
             state,
             started_at: Timestamp::UNIX_EPOCH,
             finished_at: None,
@@ -644,6 +647,7 @@ mod tests {
         let mut group = group(1, SwarmState::Running);
         group.agents = vec![LiveAgent {
             id: 7,
+            run_id: 1,
             title: String::new(),
             provider: "claude".into(),
             model: "one".into(),
@@ -705,6 +709,7 @@ mod tests {
         // What the pages read has to be there, and the events have to read this much.
         let dock = include_str!("../dist/dock.js");
         let card = include_str!("../dist/live.js");
+        let projects = include_str!("../dist/projects.js");
         for (page, object, sent, expected) in [
             (dock, "item", group, &["id", "kind", "advising"][..]),
             (
@@ -720,7 +725,13 @@ mod tests {
                 &["run_id", "from", "replier", "messages", "last_at"],
             ),
             (dock, "job", job, &["id", "agent_id", "started_at"]),
-            (card, "item", group, &["id", "kind", "state"]),
+            (
+                card,
+                "item",
+                group,
+                &["id", "kind", "state", "grouped", "folders"],
+            ),
+            (projects, "item", group, &["solo", "grouped", "planned"]),
             (card, "agent", agent, &["id", "state", "model"]),
         ] {
             let read = read_from(page, object);
