@@ -70,7 +70,7 @@ For a single question or a small edit, skip the swarm. Your agent is faster alon
 Each worker edits its own copy of the project. The engine merges the copies one after another into a local branch, `swarmyard/swarm-<id>`, and runs your `checks` on the merged result.
 
 - Nothing is pushed or merged, and no pull request is opened.
-- Your files, your branches and your uncommitted work stay as they are.
+- The engine leaves your files, your branches and your uncommitted work as they are. A worker is told to stay in its copy, but it can change files elsewhere if your CLI’s settings allow it. Swarmyard does not undo that.
 - If two changes do not fit together, the second worker does its step again on top of the first. If that fails too, its version stays on a branch of its own and the result says so.
 - If tests could not run, the result says "not tested".
 

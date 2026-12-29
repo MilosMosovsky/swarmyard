@@ -1452,6 +1452,16 @@ mod tests {
             r#"{"mcpServers":{"swarmyard":{},"mail":{}}}"#,
         )
         .unwrap();
+        let user = repo
+            .path()
+            .join(".git/test-home")
+            .join(crate::install::AGY_SETTINGS);
+        fs::create_dir_all(user.parent().unwrap()).unwrap();
+        fs::write(
+            user,
+            r#"{"permissions":{"allow":["command(ls)","write_file(/notes)","mcp(mail/*)"]}}"#,
+        )
+        .unwrap();
         let (args, _) = record("agy", "google", &[]);
         let settings = args::last_value(&args, &["--settings"]).unwrap();
         let settings: Value = serde_json::from_str(settings).unwrap();
@@ -1459,6 +1469,10 @@ mod tests {
             settings["permissions"]["deny"],
             serde_json::json!(["mcp(mail/*)"])
         );
+        let allow = settings["permissions"]["allow"].as_array().unwrap();
+        let has = |rule: &str| allow.contains(&serde_json::json!(rule));
+        assert!(has("command(ls)") && has("write_file(/notes)"));
+        assert!(!has("mcp(mail/*)"));
     }
 
     #[cfg(unix)]

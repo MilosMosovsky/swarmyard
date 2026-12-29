@@ -109,9 +109,15 @@ pub(crate) const AGY_PROJECT_DIRS: &[&str] = &[".agents", "_agents", ".agent", "
 
 /// agy's rules that refuse every MCP server except ours. It knows no "all
 /// others", so each one is named, with and without the name of its plugin.
-pub(crate) fn agy_other_servers(home: &Path, project: &Path) -> Result<Vec<String>, RunnerError> {
+/// `folders` are all that agy opens.
+pub(crate) fn agy_other_servers(
+    home: &Path,
+    folders: &[&Path],
+) -> Result<Vec<String>, RunnerError> {
     let mut roots = vec![home.join(".gemini/config")];
-    roots.extend(AGY_PROJECT_DIRS.iter().map(|dir| project.join(dir)));
+    for folder in folders {
+        roots.extend(AGY_PROJECT_DIRS.iter().map(|dir| folder.join(dir)));
+    }
     let mut servers = BTreeSet::new();
     for root in roots {
         servers.extend(agy_servers(&root.join("mcp_config.json"))?);
@@ -231,7 +237,8 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         };
-        let deny = || agy_other_servers(home.path(), project.path());
+        let added = tempfile::tempdir().unwrap();
+        let deny = || agy_other_servers(home.path(), &[project.path(), added.path()]);
         assert!(deny().unwrap().is_empty());
 
         let config = home.path().join(".gemini/config");
@@ -245,7 +252,7 @@ mod tests {
         );
         write(config.join("plugins/notes.txt"), "not a plugin");
         write(
-            project.path().join("_agents/mcp_config.json"),
+            added.path().join("_agents/mcp_config.json"),
             r#"{"mcpServers":{"local":{}}}"#,
         );
         write(

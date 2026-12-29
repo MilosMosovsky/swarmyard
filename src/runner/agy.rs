@@ -131,8 +131,11 @@ impl Runner {
             let home = home_dir()?;
             let mut rules = AgyRules::of_user(&home)?;
             if !self.user_mcp {
-                rules.allow.clear();
-                rules.deny.extend(agy_other_servers(&home, &dir)?);
+                rules.allow.retain(|rule| !rule.starts_with("mcp("));
+                let mut folders = vec![dir.as_path()];
+                let added = resolved_args.windows(2).filter(|w| w[0] == "--add-dir");
+                folders.extend(added.map(|w| Path::new(&w[1])));
+                rules.deny.extend(agy_other_servers(&home, &folders)?);
             }
             rules.allow.extend(mailbox_rules(&self.hub_tools));
             let setup = configure_agy(&self.binary, &dir, AGY_AGENT_TOOLS, Some(&dir))

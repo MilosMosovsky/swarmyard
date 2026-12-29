@@ -8,7 +8,7 @@
 
 ### Security
 
-- **This takes back the fence of 0.8.0.** In agy’s `auto` mode a worker can again add files outside its folder and edit other repositories. If you want it fenced in, add `deny` rules in agy. They always reach the worker. See [SECURITY.md](SECURITY.md).
+- **This takes back the fence of 0.8.0.** In agy’s `auto` mode a worker can again add files outside its folder, edit other repositories and run commands outside the sandbox, also in a step that only reads. Its commands can reach the network. If you want it fenced in, add `deny` rules in agy. They reach every worker. Swarmyard neither collects nor undoes what a worker changes outside its folder. See [SECURITY.md](SECURITY.md).
 
 ## 0.8.2
 
