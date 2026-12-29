@@ -535,8 +535,7 @@ fn login_of(auth: &Path) -> Option<String> {
         .and_then(|token| token.split('.').nth(1))
         .and_then(|claims| URL_SAFE_NO_PAD.decode(claims).ok())
         .and_then(|claims| serde_json::from_slice::<serde_json::Value>(&claims).ok())
-        .and_then(|claims| Some(claims["sub"].as_str()?.to_string()))
-        .unwrap_or_default();
+        .and_then(|claims| Some(claims["sub"].as_str()?.to_string()))?;
     Some(login_hash(&format!("{account}/{user}")))
 }
 
@@ -1504,6 +1503,12 @@ done
         write_auth(
             dir.path(),
             &serde_json::json!({"OPENAI_API_KEY": "invented"}),
+        );
+        assert_eq!(login_of(&path), None);
+        // Without the user, members of one workspace would look the same.
+        write_auth(
+            dir.path(),
+            &serde_json::json!({"tokens": {"access_token": "invented", "account_id": "team"}}),
         );
         assert_eq!(login_of(&path), None);
     }

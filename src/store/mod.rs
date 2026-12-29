@@ -489,6 +489,7 @@ impl<'a> Tx<'a> {
                 String::new()
             };
             if r.plan.is_empty()
+                && r.status == ReadingStatus::Ok
                 && !crate::providers::reports_login(&r.provider)
                 && r.login.is_empty()
                 && has_provider_plans
@@ -1735,7 +1736,7 @@ mod tests {
                 available_credits: 0,
                 newer_err: String::new(),
                 login: login.into(),
-                plan: String::new(),
+                plan: if ok { "pro".into() } else { String::new() },
             })
             .unwrap();
             let r = s.view(|tx| tx.latest_readings()).unwrap()["codex"].clone();
@@ -1746,7 +1747,9 @@ mod tests {
         assert_eq!(save(2, "a", true), Some(2));
         assert_eq!(save(3, "a", false), Some(2));
         assert_eq!(save(4, "b", false), None);
-        // Signed out.
+        // Signed out: neither the usage nor the plan of the last login.
         assert_eq!(save(5, "", false), None);
+        let signed_out = s.view(|tx| tx.latest_readings()).unwrap()["codex"].clone();
+        assert_eq!(signed_out.plan, "");
     }
 }
