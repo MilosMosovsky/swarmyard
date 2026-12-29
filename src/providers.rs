@@ -197,7 +197,8 @@ pub fn is_local(name: &str) -> bool {
     rank(name) == Rank::Local
 }
 
-/// Whether the provider identifies which login produced a reading.
+/// Whether every good reading names its login. Codex can only name one that it keeps
+/// in `auth.json`.
 pub fn reports_login(name: &str) -> bool {
     name == CLAUDE.name
 }

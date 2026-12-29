@@ -5,7 +5,7 @@ use crate::BoxFuture;
 use crate::config::ClaudeAccount;
 use crate::provider::fallback::{self, CliFailure, FallbackError, RawError};
 use crate::provider::{
-    KillGroup, Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, plan_size,
+    KillGroup, login_hash, Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, plan_size,
 };
 use crate::runner::lockdown::exec_env_removals;
 use jiff::{SignedDuration, Timestamp};
@@ -344,7 +344,7 @@ async fn read_credentials(
                 CredentialLoad::Valid(token) => return Ok(token),
                 // The file may hold an older login than the Keychain.
                 CredentialLoad::Expired => return Err(failed("token expired")),
-                CredentialLoad::Missing => {}
+                CredentialLoad::Missing => return Err(failed("no token in the Keychain")),
             },
             Ok(None) => {}
             Err(err) => return Err(failed(&err)),
@@ -671,7 +671,7 @@ impl Login {
         let text = |key: &str| profile[key].as_str().filter(|s| !s.is_empty());
         Self {
             id: text("accountUuid").map_or_else(String::new, |account| {
-                hash(&format!(
+                login_hash(&format!(
                     "{account}/{}",
                     text("organizationUuid").unwrap_or("")
                 ))
@@ -692,14 +692,6 @@ fn profile_path(account: &ResolvedAccount) -> PathBuf {
     } else {
         account.dir.join(".claude.json")
     }
-}
-
-fn hash(text: &str) -> String {
-    let mut out = String::with_capacity(16);
-    for b in &Sha256::digest(text.as_bytes())[..8] {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 pub struct ClaudeReader {
@@ -916,7 +908,7 @@ impl ClaudeReader {
                     .iter()
                     .map(|(id, active)| format!("{id}:{}", u8::from(*active)))
                     .collect();
-                hash(&parts.join("/"))
+                login_hash(&parts.join("/"))
             }
             _ => String::new(),
         };
@@ -2038,9 +2030,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got.access_token.0, file_token);
-        write_executable(&security, "#!/bin/sh\nexit 36\n");
-        let locked = read_credentials(&config_dir, false, Some(&kc), now).await;
-        assert!(locked.is_err());
+        for unusable in ["exit 36", "echo damaged", "echo '{}'"] {
+            write_executable(&security, &format!("#!/bin/sh\n{unusable}\n"));
+            let read = read_credentials(&config_dir, false, Some(&kc), now).await;
+            assert!(read.is_err(), "{unusable}");
+        }
         let expired_payload = credentials_json("invented-expired-kc", Some(past_ms), None);
         write_executable(
             &security,

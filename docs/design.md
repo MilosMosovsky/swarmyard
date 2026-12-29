@@ -72,7 +72,7 @@ HTTP 429 responses from a raw endpoint are returned as `Limited` hints (includin
 
 ### Last good reading reuse (`src/store/mod.rs`, `src/pace/mod.rs`)
 
-When a reading fails, `Store` reuses the latest `Ok` reading only when the provider matches: for Claude (`providers::reports_login("claude") == true`), the stored `reading_logins.login` hash must match the failed reading's hash (empty hashes never reuse a reading). For providers that do not report a login hash, the latest `Ok` reading for that provider is reused. In `src/pace/mod.rs`, `LAST_READING_LASTS` caps failed-reading staleness at 24 hours so swarms reuse a last good reading for up to 24 hours while newer reads fail, then wait for a new one.
+When a reading fails, `Store` reuses the latest `Ok` reading only when the provider matches: for Claude (`providers::reports_login("claude") == true`), the stored `reading_logins.login` hash must match the failed reading's hash (empty hashes never reuse a reading). Codex hashes the account and user in `auth.json`; a failed reading without a hash reuses the latest `Ok` reading only when that one has none either. Antigravity and Grok have no hash, so their latest `Ok` reading is reused. In `src/pace/mod.rs`, `LAST_READING_LASTS` caps failed-reading staleness at 24 hours so swarms reuse a last good reading for up to 24 hours while newer reads fail, then wait for a new one.
 
 ## Pacing
 

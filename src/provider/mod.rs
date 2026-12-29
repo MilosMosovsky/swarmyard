@@ -161,6 +161,15 @@ impl Drop for KillGroup {
     }
 }
 
+/// Names a login in the database without telling whose it is.
+pub(crate) fn login_hash(text: &str) -> String {
+    let mut out = String::with_capacity(16);
+    for b in &<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())[..8] {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
+    }
+    out
+}
+
 /// How big a subscription is: 0 free, 1 an ordinary plan or not known, 2 and 3 the
 /// large ones. For comparing providers, not prices.
 pub fn plan_size(provider: &str, plan: &str) -> u8 {

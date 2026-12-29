@@ -451,6 +451,10 @@ impl<'a> Tx<'a> {
                             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )
                         .optional()?
+                        // A login that is no longer known may be another one.
+                        .filter(|&(id, _, _)| {
+                            !has_reading_logins || !has_login(self.conn, id).unwrap_or(true)
+                        })
                 } else {
                     None
                 };
@@ -645,6 +649,11 @@ fn table_names(sql: &str) -> impl Iterator<Item = &str> {
     sql.split("CREATE TABLE IF NOT EXISTS ")
         .skip(1)
         .filter_map(|rest| rest.split([' ', '(']).next())
+}
+
+fn has_login(conn: &Connection, reading: i64) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare("SELECT 1 FROM reading_logins WHERE reading_id = ?1")?;
+    stmt.exists([reading]).map_err(StoreError::from)
 }
 
 fn has_table(conn: &Connection, name: &str) -> Result<bool, StoreError> {
@@ -1707,5 +1716,37 @@ mod tests {
         let readings = ro.view(|tx| tx.latest_readings()).unwrap();
         assert_eq!(readings["codex"].plan, "plus");
         assert_eq!(readings["claude"].plan, "");
+    }
+
+    #[test]
+    fn a_codex_login_is_optional_but_never_mixed_up() {
+        let (_dir, s) = open_temp();
+        let save = |mins: i64, login: &str, ok: bool| {
+            s.save_reading(&Reading {
+                provider: "codex".into(),
+                taken_at: t0() + SignedDuration::from_mins(mins),
+                status: match ok {
+                    true => ReadingStatus::Ok,
+                    false => ReadingStatus::Failed,
+                },
+                err: String::new(),
+                windows: vec![],
+                credits: vec![],
+                available_credits: 0,
+                newer_err: String::new(),
+                login: login.into(),
+                plan: String::new(),
+            })
+            .unwrap();
+            let r = s.view(|tx| tx.latest_readings()).unwrap()["codex"].clone();
+            (r.status == ReadingStatus::Ok).then(|| r.taken_at.duration_since(t0()).as_mins())
+        };
+        assert_eq!(save(0, "", true), Some(0));
+        assert_eq!(save(1, "", false), Some(0));
+        assert_eq!(save(2, "a", true), Some(2));
+        assert_eq!(save(3, "a", false), Some(2));
+        assert_eq!(save(4, "b", false), None);
+        // Signed out.
+        assert_eq!(save(5, "", false), None);
     }
 }

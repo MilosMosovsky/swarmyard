@@ -5,9 +5,11 @@ use crate::BoxFuture;
 use crate::provider::claude::{FIVE_HOURS, QUOTA_FIVE_HOUR};
 use crate::provider::fallback::{self, CliFailure, RawError};
 use crate::provider::{
-    Credit, KillGroup, Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window,
+    Credit, KillGroup, Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, login_hash,
 };
 use crate::runner::lockdown::exec_env_removals;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use std::ffi::OsStr;
@@ -105,12 +107,26 @@ impl CodexClient {
 
     pub async fn read_usage_with_limits(&self, allow_raw: bool) -> (Reading, Vec<Limited>) {
         let now = (self.now)();
-        match fallback::cli_then_raw(allow_raw, self.read_cli_usage(now), || {
+        let login = self.login();
+        let result = fallback::cli_then_raw(allow_raw, self.read_cli_usage(now), || {
             self.read_raw_usage(now)
         })
-        .await
-        {
-            Ok(reading) => (reading, Vec::new()),
+        .await;
+        let same_login = self.login() == login;
+        match result {
+            Ok(reading) if same_login => (Reading { login, ..reading }, Vec::new()),
+            Ok(reading) => (
+                Reading {
+                    status: ReadingStatus::Failed,
+                    err: "the Codex login changed during the check".into(),
+                    windows: Vec::new(),
+                    credits: Vec::new(),
+                    available_credits: 0,
+                    plan: String::new(),
+                    ..reading
+                },
+                Vec::new(),
+            ),
             Err(err) => {
                 let limited = err.limited().into_iter().collect();
                 (
@@ -123,13 +139,21 @@ impl CodexClient {
                         credits: Vec::new(),
                         available_credits: 0,
                         newer_err: String::new(),
-                        login: String::new(),
+                        login: if same_login { login } else { String::new() },
                         plan: String::new(),
                     },
                     limited,
                 )
             }
         }
+    }
+
+    /// Who is signed in, as a hash. Empty when `auth.json` does not hold the login.
+    fn login(&self) -> String {
+        let path = self.auth_path.clone().or_else(default_auth_path);
+        path.filter(|path| keeps_login_in_file(&path.with_file_name("config.toml")))
+            .and_then(|path| login_of(&path))
+            .unwrap_or_default()
     }
 
     async fn read_cli_usage(&self, now: Timestamp) -> Result<Reading, CliFailure> {
@@ -352,8 +376,9 @@ impl ProviderReader for CodexClient {
 }
 
 impl CodexApi for CodexClient {
+    /// Only the CLI can redeem, so nothing else is asked for it.
     fn read(&self) -> BoxFuture<'_, Reading> {
-        Box::pin(self.read_usage())
+        Box::pin(async { self.read_usage_with_limits(false).await.0 })
     }
 
     fn redeem<'a>(&'a self, credit_id: &'a str) -> BoxFuture<'a, Result<String, CodexError>> {
@@ -431,6 +456,8 @@ struct AuthTokens {
     access_token: Option<String>,
     #[serde(default)]
     account_id: Option<String>,
+    #[serde(default)]
+    id_token: Option<String>,
 }
 
 struct RawCredentials {
@@ -493,6 +520,23 @@ fn keeps_login_in_file(config: &Path) -> bool {
     toml::from_str::<toml::Table>(&text).is_ok_and(|config| {
         (config.get("cli_auth_credentials_store")).is_none_or(|v| v.as_str() == Some("file"))
     })
+}
+
+/// The workspace and, because its members have limits of their own, the user.
+fn login_of(auth: &Path) -> Option<String> {
+    let auth: AuthFile = serde_json::from_slice(&std::fs::read(auth).ok()?).ok()?;
+    if is_api_key_mode(&auth) {
+        return None;
+    }
+    let tokens = auth.tokens?;
+    let account = tokens.account_id.filter(|id| !id.is_empty())?;
+    let user = (tokens.id_token.as_deref())
+        .and_then(|token| token.split('.').nth(1))
+        .and_then(|claims| URL_SAFE_NO_PAD.decode(claims).ok())
+        .and_then(|claims| serde_json::from_slice::<serde_json::Value>(&claims).ok())
+        .and_then(|claims| Some(claims["sub"].as_str()?.to_string()))
+        .unwrap_or_default();
+    Some(login_hash(&format!("{account}/{user}")))
 }
 
 fn default_auth_path() -> Option<PathBuf> {
@@ -1434,5 +1478,29 @@ done
             std::fs::write(&config, text).unwrap();
             assert_eq!(keeps_login_in_file(&config), in_file, "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_reading_names_the_login_that_auth_json_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let login = |account: &str, user: &str| {
+            let claims = URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": user}).to_string());
+            write_auth(
+                dir.path(),
+                &serde_json::json!({"auth_mode": "chatgpt", "tokens": {
+                    "access_token": "invented",
+                    "account_id": account,
+                    "id_token": format!("e30.{claims}.x"),
+                }}),
+            );
+            login_of(&path).unwrap()
+        };
+        let one = login("team", "a");
+        assert_eq!(login("team", "a"), one);
+        assert_ne!(login("team", "b"), one);
+        assert_ne!(login("other", "a"), one);
+        write_auth(dir.path(), &serde_json::json!({"OPENAI_API_KEY": "invented"}));
+        assert_eq!(login_of(&path), None);
     }
 }

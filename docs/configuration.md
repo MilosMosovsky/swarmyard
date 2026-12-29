@@ -91,7 +91,7 @@ Choose a provider under **Usage → Priority** to use it first, even when it’s
 
 Choose **Automatic** to turn priority off. If you disable the provider or uninstall its CLI, priority pauses until it’s available again. You can clear the priority while it’s paused.
 
-When a provider fails a usage check, planning and swarms go on with the last good reading. For Claude Code, which reports a login hash, that reading is reused only from the same login (and never if the login is unknown or changed during the check). Codex, Antigravity and Grok do not report a login ID, so they reuse their latest good reading. A swarm uses a last good reading for up to 24 hours, then waits for a new one. A limit that was reached stays reached until its reset.
+When a provider fails a usage check, planning and swarms go on with the last good reading. For Claude Code and Codex, that reading must come from the same login. If Codex keeps its login outside `auth.json`, Swarmyard cannot tell logins apart. It cannot for Antigravity and Grok either. They reuse their latest good reading. A swarm uses a last good reading for up to 24 hours, then waits for a new one. A limit that was reached stays reached until its reset.
 
 ## Multiple Claude Code logins
 
