@@ -504,7 +504,7 @@ thread_local! {
     static ASKED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// Takes half a minute, and what it measures depends on how busy this Mac is:
+/// Takes about a minute, and what it measures depends on how busy this Mac is:
 /// `cargo test --lib twenty_engines -- --ignored --nocapture`
 #[test]
 #[ignore = "a measurement"]
@@ -576,7 +576,11 @@ fn twenty_engines_at_once_hardly_wait_for_stats() {
             .collect();
         until("all are at work", || env.started().len() == ENGINES);
         let hooks: Vec<_> = pauses.iter().map(|p| scope.spawn(|| hook(p))).collect();
-        std::thread::sleep(Duration::from_secs(26));
+        // Every engine also saves each second how long this Mac was awake.
+        for _ in 0..26 {
+            std::thread::sleep(Duration::from_secs(1));
+            env.awake.fetch_add(1000, SeqCst);
+        }
         over.store(true, SeqCst);
         done.store(true, SeqCst);
         for engine in engines {
