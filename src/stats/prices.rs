@@ -10,14 +10,13 @@ use jiff::civil::Date;
 use serde::{Deserialize, Deserializer, de::Error};
 use std::sync::LazyLock;
 
-/// The model that Stats compares with until the user picks another.
-const FIRST_COMPARISON: &str = "opus";
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prices {
     /// The day on which all of them were read.
     pub read_on: Date,
+    /// The model that Stats compares with until the user picks another.
+    compare_with: String,
     models: Vec<Model>,
 }
 
@@ -143,12 +142,12 @@ impl Prices {
             .find(|m| m.cli_model_ids.iter().any(|known| known == id))
     }
 
-    /// The model to compare with: the user's pick, or Opus without one that is known.
+    /// The model to compare with: the user's pick, or without a known one `compare_with` of the file.
     pub fn comparison(&self, picked: Option<&str>) -> &Model {
         let find = |id: &str| self.models.iter().find(|m| m.id == id);
         picked
             .and_then(find)
-            .or_else(|| find(FIRST_COMPARISON))
+            .or_else(|| find(&self.compare_with))
             .expect("the first comparison model has a price")
     }
 }

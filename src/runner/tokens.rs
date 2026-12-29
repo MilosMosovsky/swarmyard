@@ -332,7 +332,7 @@ impl Meter {
     }
 }
 
-/// Claude's result can mark a model that takes long prompts, as in `opus[1m]`, where
+/// Claude's result can mark a model that takes long prompts, as in `name[1m]`, where
 /// its messages do not.
 fn plain(model: &str) -> &str {
     model.strip_suffix("[1m]").unwrap_or(model)

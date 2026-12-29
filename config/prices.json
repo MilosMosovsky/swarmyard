@@ -1,5 +1,6 @@
 {
   "read_on": "2026-12-29",
+  "compare_with": "opus",
   "models": [
     {
       "id": "haiku",
