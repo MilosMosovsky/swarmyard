@@ -143,8 +143,8 @@ pub(crate) fn render(
             Err(why) => line(format!("They have no branch: {why}")),
             Ok(Some(made)) => {
                 line(format!(
-                    "On the local branch `{}`, with {} commits. Nothing was pushed, and your own \
-                     branches and files are as they were.\n\n{}",
+                    "On the local branch `{}`, with {} commits. Nothing was pushed or \
+                     merged into your own branches.\n\n{}",
                     made.branch,
                     made.commits,
                     files(made)
