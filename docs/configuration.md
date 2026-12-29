@@ -91,7 +91,7 @@ Choose a provider under **Usage → Priority** to use it first, even when it’s
 
 Choose **Automatic** to turn priority off. If you disable the provider or uninstall its CLI, priority pauses until it’s available again. You can clear the priority while it’s paused.
 
-When a provider refuses or fails a usage check, planning and swarms go on with the last good reading of the same login. A swarm uses that reading for up to 24 hours, then waits for a new one. A limit that was reached stays reached until its reset.
+When a provider fails a usage check, planning and swarms go on with the last good reading. For Claude Code, which reports a login hash, that reading is reused only from the same login (and never if the login is unknown or changed during the check). Codex, Antigravity and Grok do not report a login ID, so they reuse their latest good reading. A swarm uses a last good reading for up to 24 hours, then waits for a new one. A limit that was reached stays reached until its reset.
 
 ## Multiple Claude Code logins
 
@@ -112,11 +112,13 @@ When omitted or empty, `swarmyard` reads `~/.claude`. Whichever entry matches `~
 
 ## How provider usage is read
 
-- **Claude Code** — Asks `claude` for its usage over stdio (`get_usage`, as the Agent SDK does), once per login with that login’s `CLAUDE_CONFIG_DIR`. The check loads no settings, hooks or MCP servers and sends no prompt. Swarmyard does not read your sign-in; Claude Code renews it when needed. A login without a subscription yields an unmeasured window.
-- **Codex CLI** — Runs `codex app-server` over stdio JSON-RPC (`account/rateLimits/read`), including available free reset credits.
-- **Antigravity** — Runs `agy usage --json` and reads the `gemini-weekly` bucket.
-- **Grok** — Runs `grok agent stdio` and asks the CLI for the signed-in account and its weekly or monthly usage. This check opens no project and sends no prompt.
-- **OpenCode** — Swarmyard checks whether Ollama or LM Studio still serves your model. The check sends no prompt and reads no quota.
+Swarmyard asks each provider's CLI first. Only for Claude Code and Codex, if the CLI fails with a retryable error, Swarmyard falls back to a read-only HTTPS request to the provider's raw usage endpoint without following redirects. Tokens are never stored, refreshed or logged. Signed-out answers, API-key accounts, and mid-check Claude login changes never fall back. If a raw usage endpoint returns HTTP 429, only further raw fallback requests wait; the CLI check keeps running on its normal schedule.
+
+- **Claude Code** — Asks `claude` for its usage over stdio (`get_usage`, as the Agent SDK does), once per login with that login’s `CLAUDE_CONFIG_DIR` (or `CLAUDE_CONFIG_DIR` / `~/.claude` when no accounts are configured). The check loads no settings, hooks or MCP servers, strips API-key and backend override variables, and sends no prompt. Claude Code renews its own sign-in when needed. A login without a subscription yields an unmeasured window and does not call the raw endpoint. On a retryable CLI failure where the login did not change, Swarmyard tries `GET https://api.anthropic.com/api/oauth/usage` with the OAuth access token read read-only from macOS Keychain (`Claude Code-credentials`, or `Claude Code-credentials-<first 8 hex of SHA-256(config_dir)>` for non-default folders) or from `<config_dir>/.credentials.json`. Expired tokens are skipped.
+- **Codex CLI** — Runs `codex app-server` over stdio JSON-RPC (`account/rateLimits/read`), including available free reset credits. On a retryable CLI failure (not signed-out or API-key errors), Swarmyard tries `GET https://chatgpt.com/backend-api/wham/usage` with `tokens.access_token` (and `tokens.account_id` when present) read read-only from `$CODEX_HOME/auth.json` or `~/.codex/auth.json`. API-key sign-ins are skipped. Redeeming reset credits and reading hook hashes stay CLI-only.
+- **Antigravity** — CLI only. Runs `agy usage --json` and reads the `gemini-weekly` bucket (and `gemini-5h` when present). There is no raw usage endpoint fallback.
+- **Grok** — CLI only. Runs `grok agent stdio` and asks the CLI for the signed-in account and its weekly or monthly usage. This check opens no project and sends no prompt. There is no raw usage endpoint fallback, and Swarmyard never opens Grok's sign-in file.
+- **OpenCode** — Checks whether Ollama or LM Studio still serves your model over loopback HTTP. Sends no prompt, reads no quota, and has no raw usage endpoint.
 
 ## Paid usage
 

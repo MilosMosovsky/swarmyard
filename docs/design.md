@@ -10,10 +10,12 @@ Swarmyard is a single-binary CLI + stdio MCP server (`swarmyard`) split into a r
 | `internal/pace` | `src/pace/{mod,select}.rs` | Straight-line pace, needed speed, cell bands, cursors, pending |
 | `internal/store` | `src/store/{mod.rs,schema.sql}` | Unified v1 SQLite schema, `rusqlite` WAL writer + reader pool |
 | `internal/chooser` | `src/chooser.rs` | `agy -p` JSON-schema chooser with `SWARMYARD_ADVISOR=1` |
-| `internal/provider` | `src/provider/mod.rs` | `Reading`, `Window`, `Credit`, `ProviderReader` |
-| `internal/provider/claude` | `src/provider/claude.rs` | Asks `claude` for the usage of its login (`get_usage` over stdio) |
-| `internal/provider/codex` | `src/provider/codex.rs` | `codex app-server` JSON-RPC (`read`, `redeem`, `hook_hash`) |
-| `internal/provider/antigravity` | `src/provider/antigravity.rs` | `agy usage --json` Gemini weekly bucket reader |
+| `internal/provider` | `src/provider/mod.rs` | `Reading`, `Window`, `Credit`, `Limited`, `ProviderReader` |
+| — | `src/provider/fallback.rs` | Shared CLI-first policy (`cli_then_raw`), redirect-free HTTP helpers, HTTP 429 hint parsing |
+| `internal/provider/claude` | `src/provider/claude.rs` | `claude` `get_usage` over stdio; read-only OAuth usage fallback on retryable CLI failure |
+| `internal/provider/codex` | `src/provider/codex.rs` | `codex app-server` JSON-RPC (`read`, `redeem`, `hook_hash`); read-only `wham/usage` fallback on retryable `read` failure |
+| `internal/provider/antigravity` | `src/provider/antigravity.rs` | `agy usage --json` Gemini weekly/5h bucket reader (CLI only) |
+| — | `src/provider/grok.rs` | `grok agent stdio` account and billing reader (CLI only) |
 | `internal/advice` | `src/advice/{mod,notify}.rs` | Free reset advice + macOS `terminal-notifier` / `osascript` |
 | `internal/hub` | `src/hub/{mod,messages,audit}.rs` | Run tokens (SHA-256), bindings, mailboxes, audit queries |
 | `internal/advisor` | `src/advisor/{mod,request,jobs,evidence,audit}.rs` | Cross-origin candidate cell, `cap-std` evidence snapshot, jobs |
@@ -30,7 +32,7 @@ Swarmyard is a single-binary CLI + stdio MCP server (`swarmyard`) split into a r
 - `schemars` (`derive`, `jiff02`): JSON Schema 2020-12 generation for MCP tool input/output types.
 - `tokio` (`full`): Async runtime required by `rmcp`, `reqwest`, concurrent provider collection, and `inbox`/`advice` long-polling.
 - `rusqlite` (`bundled`): In-process SQLite 3 with WAL, `BEGIN IMMEDIATE`, `RETURNING`, and zero external `libsqlite3` version drift.
-- `reqwest` (`json`, default `rustls`): Update checks and the local model servers. Provider usage always comes from the provider’s CLI.
+- `reqwest` (`json`, default `rustls`): Update checks, local model servers, and read-only raw usage endpoint fallbacks when the Claude Code or Codex CLI check fails.
 - `jiff` (`serde`): Active timezone-aware timestamps (`Timestamp`, `SignedDuration`, system TZ formatting) replacing unmaintained `chrono`.
 - `serde`, `serde_json` (`raw_value`), `serde_yaml_ng`, `toml`: Config YAML, Codex TOML verification, and order/raw-preserving JSON edits.
 - `cap-std`: Capability-based `Dir` handles matching Go's `os.Root` for symlink-safe evidence snapshotting and config installation.
@@ -52,7 +54,25 @@ Swarmyard is a single-binary CLI + stdio MCP server (`swarmyard`) split into a r
 
 ## Config Format
 
-Keep YAML at `~/.config/swarmyard/config.yaml` (`SWARMYARD_CONFIG` overrides). YAML preserves inline flow maps/lists for compact routing tables (`config/default.yaml`). `providers.claude.accounts` adds optional `{name, config_dir}` entries (`CLAUDE_CONFIG_DIR` style); empty/omitted reads `~/.claude`. Active account is whichever account's canonical `config_dir` or signed-in account matches `~/.claude`. `ClaudeReader` never opens credentials; Claude Code renews its own sign-in.
+Keep YAML at `~/.config/swarmyard/config.yaml` (`SWARMYARD_CONFIG` overrides). YAML preserves inline flow maps/lists for compact routing tables (`config/default.yaml`). `providers.claude.accounts` adds optional `{name, config_dir}` entries (`CLAUDE_CONFIG_DIR` style); empty/omitted reads `CLAUDE_CONFIG_DIR` or `~/.claude`. Active account is whichever account's canonical `config_dir` or signed-in account matches the default login. `ClaudeReader` asks the CLI first (Claude Code renews its own sign-in) and reads credentials read-only only when falling back to the raw OAuth usage endpoint after a retryable CLI failure. Tokens are never stored, refreshed, or logged.
+
+## Provider Usage Reading and Fallback
+
+`src/provider/fallback.rs` provides `cli_then_raw`, which every provider with a fallback calls through `ProviderReader::read_with_limits(allow_raw)`. The CLI always runs first. Only a `CliFailure::Retryable` triggers the raw endpoint, and only when `allow_raw` is `true`. `CliFailure::Final` (signed-out, API-key account, or Claude login change) never calls the raw endpoint. HTTP helpers disable redirects, time out after 30 s, cap responses at 1 MiB, mark header values sensitive, and omit tokens, account IDs, headers, URLs, and bodies from errors.
+
+- **Claude Code (`src/provider/claude.rs`)** — Runs `claude -p` `get_usage` over stdio with API-key and backend override variables stripped and `CLAUDE_CONFIG_DIR` set only for non-default folders. A signed-out answer (`rate_limits_available: false`) returns unmeasured without fallback. On retryable CLI failure with an unchanged login hash (read from `.claude.json` and checked before and after CLI and raw calls), calls `GET https://api.anthropic.com/api/oauth/usage` with `anthropic-beta: oauth-2025-04-20` and a bearer token read read-only from macOS Keychain (`Claude Code-credentials`, or `Claude Code-credentials-<first 8 hex of sha256(config_dir)>` for non-default dirs; 5 s timeout, 256 KiB cap) or `<config_dir>/.credentials.json` (regular file, 256 KiB cap). Expired tokens are skipped. `refreshToken` is never read. Multi-account reads hash each account's `<id>:<active>` pair and fail with an empty hash if the default active login changes mid-check.
+- **Codex (`src/provider/codex.rs`)** — Runs `codex app-server` `account/rateLimits/read`. RPC errors indicating signed-out or API-key auth are `CliFailure::Final`. On retryable failure, calls `GET https://chatgpt.com/backend-api/wham/usage` with `tokens.access_token` (and `ChatGPT-Account-Id: <tokens.account_id>` when present) read read-only from `$CODEX_HOME/auth.json` or `~/.codex/auth.json` (1 MiB cap). API-key auth modes (`apikey`/`api_key`/`api-key`, or non-empty `OPENAI_API_KEY` without `auth_mode`) and missing tokens skip the raw call. `refresh_token` is never read. Reset credits are mapped only when present in the raw payload; `redeem` and `hook_hash` remain CLI-only.
+- **Antigravity (`src/provider/antigravity.rs`)** — CLI only (`agy usage --json`). Reads `gemini-weekly` and optional `gemini-5h`. No raw fallback because the internal endpoint, headers, and keyring/file token schema are unconfirmed.
+- **Grok (`src/provider/grok.rs`)** — CLI only (`grok agent stdio`). Queries `_x.ai/auth/info` and `_x.ai/billing`. No raw fallback because xAI documents no subscription usage endpoint or confirmed `auth.json`/team-check contract; never opens Grok's sign-in file.
+- **OpenCode (`src/provider/local.rs`)** — Probes loopback Ollama/LM Studio servers for model availability only. No quota and no raw usage endpoint.
+
+### Raw refusal cooldown (`src/usage_turn.rs`)
+
+HTTP 429 responses from a raw endpoint are returned as `Limited` hints (including on partial multi-account Claude successes) and saved in `usage_refusals` when local logging is enabled. `Turn` tracks `raw_until` and `raw_refusals` separately from the CLI schedule: a refused raw request sets `allow_raw = false` until `raw_until` but never delays CLI checks. `Retry-After` is clamped between 10 minutes and 24 hours; without it, backoff doubles from 15 minutes to 30 and caps at 60 minutes. When `requests_remaining == 0` with `requests_reset`, `raw_until` is at least `min(requests_reset, now + 24 h)`. Cooldown state clears only after a good reading with no active raw wait.
+
+### Last good reading reuse (`src/store/mod.rs`, `src/pace/mod.rs`)
+
+When a reading fails, `Store` reuses the latest `Ok` reading only when the provider matches: for Claude (`providers::reports_login("claude") == true`), the stored `reading_logins.login` hash must match the failed reading's hash (empty hashes never reuse a reading). For providers that do not report a login hash, the latest `Ok` reading for that provider is reused. In `src/pace/mod.rs`, `LAST_READING_LASTS` caps failed-reading staleness at 24 hours so swarms reuse a last good reading for up to 24 hours while newer reads fail, then wait for a new one.
 
 ## Pacing
 
