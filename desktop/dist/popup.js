@@ -2594,6 +2594,7 @@ function showSwarm(id) {
   if (view !== 'swarm') $('#swarm').click();
   if (id == null) return openConnectedApps();
   if (snapshot?.swarm?.swarms?.some(s => s.id === id)) openSwarm(id);
+  else showSwarms();
 }
 
 function showSwarms() {

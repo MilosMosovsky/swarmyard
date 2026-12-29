@@ -396,6 +396,24 @@ pub(crate) fn desktop_views(
         SELECT run_id FROM swarms WHERE state NOT IN ('running','paused')
         ORDER BY run_id DESC LIMIT ?1) ORDER BY run_id DESC";
     let found = swarms(tx, condition, [i64::try_from(history).unwrap_or(i64::MAX)])?;
+    with_queues(tx, found, now)
+}
+
+/// Every open swarm and all that ended after `since`.
+pub(crate) fn views_since(
+    tx: &Tx<'_>,
+    since: i64,
+    now: Timestamp,
+) -> Result<Vec<SwarmView>, StoreError> {
+    let condition = "state IN ('running','paused') OR finished_at > ?1 ORDER BY run_id DESC";
+    with_queues(tx, swarms(tx, condition, [since])?, now)
+}
+
+fn with_queues(
+    tx: &Tx<'_>,
+    found: Vec<Swarm>,
+    now: Timestamp,
+) -> Result<Vec<SwarmView>, StoreError> {
     let mut views = found
         .into_iter()
         .map(|s| view_of(tx, s))

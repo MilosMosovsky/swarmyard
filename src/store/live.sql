@@ -24,3 +24,4 @@ CREATE TABLE IF NOT EXISTS agent_groups (
   starter    TEXT    NOT NULL,            -- the tools server of the session that started it
   name       TEXT    NOT NULL
 );
+CREATE INDEX IF NOT EXISTS agent_groups_job ON agent_groups(starter, name);

@@ -526,7 +526,7 @@ fn recent(ended: Option<Timestamp>, now: Timestamp) -> bool {
 fn swarm_groups(tx: &Tx<'_>, now: Timestamp) -> Result<Vec<Group>, StoreError> {
     let mut out = Vec::new();
     let mut jobs: Vec<AgentGroup> = Vec::new();
-    let views = swarm::desktop_views_tx(tx, LIMIT, now)?;
+    let views = swarm::views_since_tx(tx, now.as_millisecond() - TELL_END_MS, now)?;
     for view in &views {
         if !recent(view.finished_at, now) {
             continue;
@@ -534,7 +534,7 @@ fn swarm_groups(tx: &Tx<'_>, now: Timestamp) -> Result<Vec<Group>, StoreError> {
         match group_of(tx, view.id)? {
             Some(job) if jobs.contains(&job) => {}
             Some(job) => {
-                out.push(job_group(tx, &job, &views)?);
+                out.extend(job_group(tx, &job, &views)?);
                 jobs.push(job);
             }
             None => out.push(swarm_group(tx, view)?),
@@ -543,42 +543,54 @@ fn swarm_groups(tx: &Tx<'_>, now: Timestamp) -> Result<Vec<Group>, StoreError> {
     Ok(out)
 }
 
+/// The runs of a job, oldest first: those since the last long pause.
+fn runs_of(tx: &Tx<'_>, job: &AgentGroup) -> Result<Vec<i64>, StoreError> {
+    let sql = "SELECT s.run_id, s.started_at, s.finished_at \
+               FROM agent_groups g JOIN swarms s ON s.run_id = g.run_id \
+               WHERE g.starter = ?1 AND g.name = ?2 ORDER BY s.started_at, s.run_id";
+    let mut stmt = tx.conn().prepare(sql)?;
+    let rows = stmt.query_map([&job.starter, &job.name], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?))
+    })?;
+    let mut runs = Vec::new();
+    let mut busy_until = i64::MIN;
+    for row in rows {
+        let (id, started, ended): (i64, i64, _) = row?;
+        if started > busy_until.saturating_add(NEW_JOB_MS) {
+            runs.clear();
+        }
+        busy_until = busy_until.max(ended.unwrap_or(i64::MAX));
+        runs.push(id);
+    }
+    Ok(runs)
+}
+
 /// All agents of a job as one group. Those that ended stay until the job is over.
-fn job_group(tx: &Tx<'_>, job: &AgentGroup, loaded: &[SwarmView]) -> Result<Group, StoreError> {
-    let sql = "SELECT run_id FROM agent_groups WHERE starter = ?1 AND name = ?2 \
-               ORDER BY run_id DESC";
-    let ids = (tx.conn().prepare(sql)?)
-        .query_map([&job.starter, &job.name], |r| r.get(0))?
-        .collect::<Result<Vec<i64>, _>>()?;
-    // Newest first.
+fn job_group(
+    tx: &Tx<'_>,
+    job: &AgentGroup,
+    loaded: &[SwarmView],
+) -> Result<Option<Group>, StoreError> {
     let mut runs: Vec<Group> = Vec::new();
-    for id in ids {
+    for id in runs_of(tx, job)? {
         // Only the loaded ones know how many steps wait for a slot.
-        let stored;
-        let view = match loaded.iter().find(|v| v.id == id) {
-            Some(view) => view,
+        let run = match loaded.iter().find(|v| v.id == id) {
+            Some(view) => agent_group(tx, view)?,
             None => match swarm::view_tx(tx, id)? {
-                Some(view) => {
-                    stored = view;
-                    &stored
-                }
+                Some(view) => agent_group(tx, &view)?,
                 None => continue,
             },
         };
-        let earlier_job = (runs.last().zip(view.finished_at)).is_some_and(|(next, ended)| {
-            next.started_at.as_millisecond() - ended.as_millisecond() > NEW_JOB_MS
-        });
-        if !earlier_job {
-            runs.push(agent_group(tx, view)?);
-        }
+        runs.push(run);
     }
-    // An agent that failed and was started again counts once.
-    let mut names = HashSet::new();
-    runs.retain(|run| {
-        let again = !names.insert(run.name.clone());
-        !(again && matches!(run.state, SwarmState::Failed | SwarmState::Stopped))
-    });
     Ok(together(job, runs))
+}
+
+/// Whether `new` does again what `old` did not finish.
+fn is_retry(old: &Group, new: &Group) -> bool {
+    matches!(old.state, SwarmState::Failed | SwarmState::Stopped)
+        && (&old.project, &old.name) == (&new.project, &new.name)
+        && old.finished_at.is_some_and(|ended| ended <= new.started_at)
 }
 
 /// One agent of a job, under its own name.
@@ -615,20 +627,26 @@ fn agent_group(tx: &Tx<'_>, view: &SwarmView) -> Result<Group, StoreError> {
     Ok(group)
 }
 
-/// `runs` are the agents of one job, newest first. The oldest gives the group its
-/// number and project, so that they stay when another agent joins.
-fn together(job: &AgentGroup, mut runs: Vec<Group>) -> Group {
+/// `runs` are the agents of one job, oldest first. The first one gives the group its
+/// number, so that it stays the same when another agent joins or one is started again.
+fn together(job: &AgentGroup, runs: Vec<Group>) -> Option<Group> {
     use SwarmState::{Done, Failed, Paused, Running, Stopped};
-    let states: Vec<SwarmState> = runs.iter().map(|r| r.state).collect();
-    let folders: HashSet<String> = runs.iter().map(|r| r.project.clone()).collect();
-    let mut group = runs
-        .pop()
-        .expect("a job has the agent that was found first");
-    for run in runs.into_iter().rev() {
-        group.finished_at = group
-            .finished_at
-            .zip(run.finished_at)
-            .map(|(a, b)| a.max(b));
+    let id = runs.first()?.id;
+    let shown: Vec<bool> = (runs.iter().enumerate())
+        .map(|(i, old)| !runs[i + 1..].iter().any(|new| is_retry(old, new)))
+        .collect();
+    let mut runs = runs
+        .into_iter()
+        .zip(shown)
+        .filter(|(_, s)| *s)
+        .map(|(r, _)| r);
+    let mut group = runs.next()?;
+    let mut states = vec![group.state];
+    let mut folders = HashSet::from([group.project.clone()]);
+    for run in runs {
+        states.push(run.state);
+        folders.insert(run.project);
+        group.finished_at = (group.finished_at.zip(run.finished_at)).map(|(a, b)| a.max(b));
         group.planned += run.planned;
         group.queued = match (group.queued, run.queued) {
             (None, None) => None,
@@ -641,10 +659,11 @@ fn together(job: &AgentGroup, mut runs: Vec<Group>) -> Group {
         .into_iter()
         .find(|state| states.contains(state))
         .unwrap_or(Stopped);
+    group.id = id;
     group.name.clone_from(&job.name);
     group.folders = folders.len();
     group.grouped = true;
-    group
+    Some(group)
 }
 
 /// Whether `agent_run` started it.
@@ -1186,6 +1205,8 @@ mod tests {
         assert_eq!((g.state, g.finished_at.is_some()), (Failed, true));
         assert!(load(&store, None, later(120)).unwrap().groups.is_empty());
 
+        assert_eq!(g.id, 2, "the first one, also when it was started again");
+
         solo(&store, job, (folder, "Quit"), Stopped, (-100, Some(-90)));
         solo(&store, job, (folder, "More"), Running, (-5, None));
         let g = only_group(&store);
@@ -1196,6 +1217,54 @@ mod tests {
         });
         let old = load(&store, None, later(0)).unwrap().groups;
         assert!(!old.is_empty() && old.iter().all(|g| !g.grouped));
+    }
+
+    #[test]
+    fn nobody_gets_lost_while_another_agent_of_the_job_still_works() {
+        use SwarmState::{Done, Failed, Running};
+        let store = Store::open_memory().unwrap();
+        let job = ("one", "Research");
+        // The first works all the time, so the pause between the others is none.
+        solo(&store, job, ("/tmp/a", "Long"), Running, (-5000, None));
+        solo(&store, job, ("/tmp/a", "Early"), Done, (-4900, Some(-4800)));
+        solo(&store, job, ("/tmp/a", "Late"), Done, (-100, Some(-90)));
+        // One name for two agents that have nothing to do with each other.
+        solo(&store, job, ("/tmp/a", "Review"), Failed, (-80, Some(-10)));
+        solo(&store, job, ("/tmp/b", "Review"), Done, (-70, Some(-5)));
+        assert_eq!(
+            names(&only_group(&store)),
+            ["Long", "Early", "Late", "Review", "Review"]
+        );
+    }
+
+    #[test]
+    fn a_large_group_hides_no_other_work_that_just_ended() {
+        let store = Store::open_memory().unwrap();
+        let ended = (-60, Some(-5));
+        solo(
+            &store,
+            ("one", "Other"),
+            ("/tmp/b", "Old"),
+            SwarmState::Done,
+            ended,
+        );
+        for i in 0..8 {
+            let name = format!("Part {i}");
+            solo(
+                &store,
+                ("one", "Job"),
+                ("/tmp/a", &name),
+                SwarmState::Done,
+                ended,
+            );
+        }
+        let groups = load(&store, None, later(0)).unwrap().groups;
+        let mut sizes: Vec<_> = groups
+            .iter()
+            .map(|g| (g.name.as_str(), g.planned))
+            .collect();
+        sizes.sort();
+        assert_eq!(sizes, [("Job", 8), ("Other", 1)]);
     }
 
     #[test]

@@ -852,9 +852,10 @@ function turnOff() {
 function footer(finished) {
   const line = group('foot');
   if (finished) {
-    const { id, kind } = finished;
     line.classList.add('result');
-    const open = choice('primary', kind === 'swarm' ? 'View swarm' : 'Open Swarmyard', () => invoke('live_open', { id, kind }));
+    const text = finished.grouped ? 'View all' : finished.solo ? 'View run'
+      : finished.kind === 'swarm' ? 'View swarm' : 'Open Swarmyard';
+    const open = choice('primary', text, () => openRun(finished));
     open.dataset.key = 'finish-' + runKey(finished);
     line.append(open);
   } else if (!dock) line.append(el('span', '', 'Drag to move'));

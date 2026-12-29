@@ -234,6 +234,7 @@ fn start_grouped(
         |tx: &crate::store::Tx<'_>| store::running_with(tx, &request.workspace, &plan_json);
     // Recover a dead engine before deciding whether there is still an agent
     // to join. Its checkout may differ from the user's current one.
+    // The agent stays in the group it was started for: another session may ask the same.
     if request.one_shot
         && let Some(id) = deps.store.view(running)?
         && revive_one(deps, id, now)?
@@ -491,15 +492,15 @@ pub fn views(store: &Store, limit: usize) -> Result<Vec<SwarmView>, SwarmError> 
 
 /// All open swarms plus recent history, so a busy project cannot hide live work.
 pub fn desktop_views(store: &Store, history: usize) -> Result<Vec<SwarmView>, SwarmError> {
-    Ok(store.view(|tx| desktop_views_tx(tx, history, jiff::Timestamp::now()))?)
+    Ok(store.view(|tx| store::desktop_views(tx, history, jiff::Timestamp::now()))?)
 }
 
-pub(crate) fn desktop_views_tx(
+pub(crate) fn views_since_tx(
     tx: &crate::store::Tx<'_>,
-    limit: usize,
+    since: i64,
     now: jiff::Timestamp,
 ) -> Result<Vec<SwarmView>, crate::store::StoreError> {
-    store::desktop_views(tx, limit, now)
+    store::views_since(tx, since, now)
 }
 
 pub(crate) fn view_tx(

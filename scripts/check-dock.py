@@ -949,6 +949,12 @@ def check_groups(context, view, card, output):
     expect(page.locator(".task-name")).to_have_text("Checkout research")
     page.locator(".agent").nth(2).click()
     assert latest(page, "live_open") == dict(kind="swarm", id=33)
+    job.update(state="done", finished_at=now)
+    for agent in job["agents"]:
+        agent.update(state="done", confirmed=True, finished_at=now)
+    page.evaluate("data => accept(data)", live)
+    page.locator(".foot").get_by_role("button", name="View all").click()
+    assert latest(page, "live_open") == dict(kind="swarm", id=None)
     page.close()
 
 

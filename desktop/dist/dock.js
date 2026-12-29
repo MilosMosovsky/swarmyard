@@ -493,7 +493,7 @@ function observeActivity({ card, now }, seed) {
         const at = Date.parse(chat.last_at);
         // A merged group can fall back to an older run's chat, which is not news.
         if (at >= since) {
-          events.push({ ...target, type: 'chat', key: 'chat' + chat.run_id, at,
+          events.push({ ...target, id: item.grouped ? chat.run_id : item.id, type: 'chat', key: 'chat' + chat.run_id, at,
             agent, reply, messages: chat.messages });
         }
       }
