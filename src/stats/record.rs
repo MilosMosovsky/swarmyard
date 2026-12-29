@@ -11,6 +11,7 @@ use super::{Outcome, Source};
 use crate::config::UsageConfig;
 use crate::modes;
 use crate::pace::Assignment;
+use crate::pace::why::Why;
 use crate::runner::tokens::{Counts, Coverage, Tokens};
 use crate::store::{Store, StoreError, Tx};
 use crate::usage::WRITE_PATIENCE;
@@ -29,7 +30,8 @@ const UNNAMED: &str = "unnamed";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AttemptId(i64);
 
-/// Whose attempt it is. A native run always begins as a planned one.
+/// Whose attempt it is. Native and `exec` runs begin as planned ones; see
+/// [`create_again`] for a step that `exec` runs again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Owner {
     Plan {
@@ -37,10 +39,6 @@ pub enum Owner {
         agent: i64,
     },
     Swarm {
-        run: i64,
-        agent: i64,
-    },
-    Exec {
         run: i64,
         agent: i64,
     },
@@ -60,6 +58,19 @@ pub struct NewAttempt<'a> {
     pub number: u32,
     /// With its reason in `why`.
     pub chosen: &'a Assignment,
+    pub at: Timestamp,
+}
+
+/// A planned step that `exec` runs once more, as the run knows its agent.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecAgain<'a> {
+    pub run: i64,
+    pub agent: i64,
+    pub provider: &'a str,
+    /// Its name in the config.
+    pub model: &'a str,
+    pub cli_model_id: &'a str,
+    pub effort: &'a str,
     pub at: Timestamp,
 }
 
@@ -101,35 +112,106 @@ pub fn create(tx: &Tx<'_>, log: &UsageConfig, new: &NewAttempt<'_>) -> Option<At
     let (source, run, agent, advice) = match new.owner {
         Owner::Plan { run, agent } => (Source::Plan, Some(run), Some(agent), None),
         Owner::Swarm { run, agent } => (Source::Swarm, Some(run), Some(agent), None),
-        Owner::Exec { run, agent } => (Source::Exec, Some(run), Some(agent), None),
         Owner::Advice { job, run, asker } => (Source::Advice, run, asker, Some(job)),
     };
     let chosen = new.chosen;
-    let why = serde_json::to_string(&chosen.why).ok()?;
-    let model = storable(&chosen.model).unwrap_or(UNNAMED);
+    let row = Row {
+        source,
+        run,
+        agent,
+        advice,
+        number: new.number,
+        kind: &chosen.kind,
+        difficulty: &chosen.difficulty,
+        provider: &chosen.provider,
+        model: &chosen.model,
+        cli_model_id: &chosen.cli_model_id,
+        effort: &chosen.effort,
+        why_json: &serde_json::to_string(&chosen.why).ok()?,
+        at: new.at,
+    };
+    apart(tx, |conn| insert(conn, &row).map(Some))
+}
+
+/// Adds a row for a step that `exec` runs again, when [`start_planned`] found
+/// none. The step was chosen once, so its kind, difficulty and reason come from
+/// the agent's row before; without one they are empty and not recorded.
+pub fn create_again(tx: &Tx<'_>, log: &UsageConfig, again: &ExecAgain<'_>) -> Option<AttemptId> {
+    if !log.enabled {
+        return None;
+    }
+    let unrecorded = serde_json::to_string(&Why::default()).ok()?;
     apart(tx, |conn| {
-        conn.execute(
-            "INSERT INTO attempts(source, run_id, agent_id, advice_id, number, kind, difficulty, \
-             provider, model, cli_model_id, effort, why_json, chosen_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                source.as_str(),
-                run,
-                agent,
-                advice,
-                new.number,
-                chosen.kind,
-                chosen.difficulty,
-                chosen.provider,
-                model,
-                model_id(&chosen.provider, &chosen.cli_model_id, model),
-                chosen.effort,
-                why,
-                new.at.as_millisecond(),
-            ],
-        )?;
-        Ok(Some(AttemptId(conn.last_insert_rowid())))
+        // An advice row names the agent that asked, not the one that ran.
+        let before = conn
+            .query_row(
+                "SELECT number, kind, difficulty, why_json FROM attempts \
+                 WHERE agent_id = ?1 AND source != ?2 ORDER BY id DESC LIMIT 1",
+                params![again.agent, Source::Advice.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (number, kind, difficulty, why_json): (u32, String, String, String) =
+            before.unwrap_or((0, String::new(), String::new(), unrecorded));
+        let row = Row {
+            source: Source::Exec,
+            run: Some(again.run),
+            agent: Some(again.agent),
+            advice: None,
+            number: number.saturating_add(1),
+            kind: &kind,
+            difficulty: &difficulty,
+            provider: again.provider,
+            model: again.model,
+            cli_model_id: again.cli_model_id,
+            effort: again.effort,
+            why_json: &why_json,
+            at: again.at,
+        };
+        insert(conn, &row).map(Some)
     })
+}
+
+/// The columns of a new row.
+struct Row<'a> {
+    source: Source,
+    run: Option<i64>,
+    agent: Option<i64>,
+    advice: Option<i64>,
+    number: u32,
+    kind: &'a str,
+    difficulty: &'a str,
+    provider: &'a str,
+    model: &'a str,
+    cli_model_id: &'a str,
+    effort: &'a str,
+    why_json: &'a str,
+    at: Timestamp,
+}
+
+fn insert(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<AttemptId> {
+    let model = storable(row.model).unwrap_or(UNNAMED);
+    conn.execute(
+        "INSERT INTO attempts(source, run_id, agent_id, advice_id, number, kind, difficulty, \
+         provider, model, cli_model_id, effort, why_json, chosen_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            row.source.as_str(),
+            row.run,
+            row.agent,
+            row.advice,
+            row.number,
+            row.kind,
+            row.difficulty,
+            row.provider,
+            model,
+            model_id(row.provider, row.cli_model_id, model),
+            row.effort,
+            row.why_json,
+            row.at.as_millisecond(),
+        ],
+    )?;
+    Ok(AttemptId(conn.last_insert_rowid()))
 }
 
 /// Notes that the worker started. Again changes nothing, except that a native

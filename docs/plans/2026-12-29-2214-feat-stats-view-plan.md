@@ -289,7 +289,7 @@ Indexes cover the period time of KTD5, `agent_id` and `run_id`. The tables carry
 - **Requirements:** R9, R10, R14
 - **Dependencies:** U3, U4
 - **Files:** `src/server/plan.rs`, `src/server/advisor.rs`, `src/advisor/request.rs`, `src/advisor/jobs.rs`, `src/hub/mod.rs`, `src/live.rs`, `src/push.rs`, `src/runner/mod.rs`, `src/runner/agy.rs`, `src/runner/advisor.rs`, `src/cli/exec.rs`, `src/cli/advisor.rs`
-- **Approach:** Follow KTD15. Create the row with the plan or advice. Hooks start, end and reopen native rows only, and closing a run ends open native rows. `exec` starts its row after the spawn and keeps its ID until the end. A second `exec` opens a new row from the plan's own data, not from the first row. Codex advice gets `--json`; its answer still comes from the output file. Native rows without activity end as interrupted by the staleness rule of `src/live.rs`.
+- **Approach:** Follow KTD15. Create the row with the plan or advice. Hooks start, end and reopen native rows only, and closing a run ends open native rows. `exec` starts its row after the spawn and keeps its ID until the end. A second `exec` opens a new row with `create_again`, which copies only the kind, difficulty and reason from the agent's earlier row, because the step was chosen once. Without an earlier row, as after a clear, kind and difficulty stay empty and the reason is not recorded. Codex advice gets `--json`; its answer still comes from the output file. Native rows without activity end as interrupted by the staleness rule of `src/live.rs`.
 - **Test scenarios:**
   - A planned step that never starts is no run.
   - Joining twice starts once.

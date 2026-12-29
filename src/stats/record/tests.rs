@@ -1,5 +1,5 @@
 use super::*;
-use crate::pace::why::{Cause, Why};
+use crate::pace::why::Cause;
 use crate::store::{SCHEMA_SQL, SCHEMA_VERSION};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,16 @@ const PLAN: Owner = Owner::Plan {
 const SWARM: Owner = Owner::Swarm {
     run: RUN,
     agent: AGENT,
+};
+
+const AGAIN: ExecAgain<'static> = ExecAgain {
+    run: RUN,
+    agent: AGENT,
+    provider: "claude",
+    model: "opus",
+    cli_model_id: "opus",
+    effort: "high",
+    at: Timestamp::constant(1_798_000_002, 0),
 };
 
 fn at(second: i64) -> Timestamp {
@@ -153,6 +163,8 @@ fn without_the_tables_every_call_succeeds_and_the_caller_keeps_its_work() {
         tx.set_cursor("cell", "before").unwrap();
         start(tx, id, at(1));
         assert_eq!(start_planned(tx, AGENT, Starter::Native, at(1)), None);
+        let log = UsageConfig::default();
+        assert_eq!(create_again(tx, &log, &AGAIN), None);
         assert_eq!(newest_native(tx, AGENT), None);
         assert_eq!(of_advice(tx, 1), None);
         save_tokens(tx, id, &tokens, at(1));
@@ -330,6 +342,7 @@ fn with_recording_off_no_row_is_added_and_an_open_one_still_ends() {
     };
     write(&store, |tx| {
         assert_eq!(create(tx, &off, &new), None);
+        assert_eq!(create_again(tx, &off, &AGAIN), None);
         start(tx, open, at(1));
         end(tx, open, Outcome::TimedOut, at(2));
     });
@@ -398,17 +411,7 @@ fn a_hook_finds_no_row_of_another_way_of_running() {
         assert_eq!(exec, Some(first));
         // A second `exec` finds nothing planned and adds a row of its own.
         assert_eq!(start_planned(tx, AGENT, Starter::Exec, at(2)), None);
-        let opus = chosen("claude", "opus", "opus");
-        let again = NewAttempt {
-            owner: Owner::Exec {
-                run: RUN,
-                agent: AGENT,
-            },
-            number: 2,
-            chosen: &opus,
-            at: at(2),
-        };
-        let second = create(tx, &UsageConfig::default(), &again).unwrap();
+        let second = create_again(tx, &UsageConfig::default(), &AGAIN).unwrap();
         start(tx, second, at(2));
         assert_eq!(newest_native(tx, AGENT), None);
         end_open(tx, OpenRows::Native { run: RUN }, Outcome::Done, at(3));
@@ -448,4 +451,65 @@ fn the_reason_and_the_comparison_model_read_back() {
     crate::usage::clear(&store).unwrap();
     let picked = write(&store, comparison_model);
     assert_eq!(picked.as_deref(), Some("claude-opus-5-6"));
+}
+
+/// Number, kind, difficulty and cause of a row.
+fn choice(store: &Store, id: AttemptId) -> (i64, String, String, Cause) {
+    store
+        .view::<_, _, StoreError>(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT number, kind, difficulty, why_json FROM attempts WHERE id = ?1",
+                [id.0],
+                |r| {
+                    let why: Why = serde_json::from_str(&r.get::<_, String>(3)?).unwrap();
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, why.cause))
+                },
+            )?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_repeated_exec_copies_the_choice_and_nothing_that_happened() {
+    let store = Store::open_memory().unwrap();
+    let first = add(&store, PLAN);
+    write(&store, |tx| {
+        start_planned(tx, AGENT, Starter::Exec, at(1));
+        save_tokens(tx, first, &Tokens::complete(models(&[("m", 8)])), at(1));
+        end(tx, first, Outcome::Failed, at(1));
+    });
+    // The agent also asked for advice, which was another choice.
+    let mut advisor = chosen("codex", "sol", "gpt-6.2-sol");
+    advisor.kind = "advise".into();
+    advisor.why = Why::default();
+    let asked = Owner::Advice {
+        job: advise_job(&store, at(0)),
+        run: Some(RUN),
+        asker: Some(AGENT),
+    };
+    add_with(&store, asked, &advisor).unwrap();
+
+    let log = UsageConfig::default();
+    let second = write(&store, |tx| create_again(tx, &log, &AGAIN)).unwrap();
+    let copied = (2, "review".into(), "medium".into(), Cause::Priority);
+    assert_eq!(choice(&store, second), copied);
+    assert_eq!(state(&store, second), is("exec", None, None, None));
+    assert_eq!(counted(&store, second), []);
+    let sql = "SELECT tokens FROM attempts ORDER BY id DESC LIMIT 1";
+    assert_eq!(one::<String>(&store, sql), "unknown");
+    let sql = "SELECT chosen_at FROM attempts ORDER BY id DESC LIMIT 1";
+    assert_eq!(one::<i64>(&store, sql), AGAIN.at.as_millisecond());
+}
+
+#[test]
+fn a_repeated_exec_without_an_earlier_row_has_no_recorded_reason() {
+    let store = Store::open_memory().unwrap();
+    let log = UsageConfig::default();
+    let unknown = || (1, String::new(), String::new(), Cause::Unrecorded);
+    let id = write(&store, |tx| create_again(tx, &log, &AGAIN)).unwrap();
+    assert_eq!(choice(&store, id), unknown());
+    add(&store, PLAN);
+    crate::usage::clear(&store).unwrap();
+    let id = write(&store, |tx| create_again(tx, &log, &AGAIN)).unwrap();
+    assert_eq!(choice(&store, id), unknown());
 }
