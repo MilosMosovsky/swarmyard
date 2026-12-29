@@ -236,6 +236,25 @@ fn an_agent_fails_instead_of_waiting_for_a_provider() {
     assert!(env.notes.0.lock().unwrap().is_empty());
 }
 
+#[test]
+fn a_swarm_that_waits_for_a_reset_does_not_ask_for_a_new_reading() {
+    let warned = |age| {
+        let env = TestEnv::new(|_, _| end("ok"));
+        for provider in ["claude", "codex"] {
+            env.read(fresh(provider, t0(), 10.0, 100.0));
+        }
+        env.later(age);
+        let started = start(
+            &env.deps(),
+            env.request(vec![step("a")]),
+            Starter::default(),
+        );
+        (started.unwrap().warnings.iter()).any(|w| w.contains("usable usage reading"))
+    };
+    assert!(!warned(SignedDuration::from_hours(3)));
+    assert!(warned(SignedDuration::from_hours(25)));
+}
+
 /// One refused check used to stop every swarm on Claude until the next good one.
 #[test]
 fn the_last_reading_counts_for_a_day_while_new_ones_fail() {
