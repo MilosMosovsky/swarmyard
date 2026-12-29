@@ -1034,6 +1034,18 @@ def check_tokens(context, view, card, output):
         swarm["tokens"] = dict(known="at_end")
         send(page, dict(live, card=style))
         expect(tokens).to_have_count(1)
+    # A number that grows during a press does not take the click away.
+    bubble.evaluate("""() => { const host = __TAURI__.core, send = host.invoke; window.calls = [];
+      host.invoke = (name, args) => { calls.push({name, args}); return send(name, args); }; }""")
+    for tokens in (10_000, 20_000):
+        swarm["tokens"] = dict(known="at_least", tokens=tokens)
+        send(bubble, dict(live, card=bubble_card))
+        expect(bubble.locator(".tokens")).to_have_text(f"At least {tokens // 1000}K tokens")
+        if tokens == 10_000:
+            bubble.locator(".agent").first.hover()
+            bubble.mouse.down()
+    bubble.mouse.up()
+    assert latest(bubble, "live_open") == dict(kind="swarm", id=18)
     bubble.close()
 
     # The longest names, folded, with a state and a progress at the right.

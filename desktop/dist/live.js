@@ -647,12 +647,25 @@ function pill(entries, burn) {
 }
 
 // What a swarm or group used so far, as a list to append: empty when nobody knows.
-function tokensUsed({ tokens: used }) {
+function tokensUsed(item) {
+  const used = item.tokens;
   if (!used) return [];
   const atEnd = used.known === 'at_end';
   const node = el('span', 'tokens', atEnd ? 'Counted at end' : tokenCount(used.tokens, used.known === 'exactly') + ' tokens');
   node.title = atEnd ? 'Tokens are counted when the work ends' : used.tokens.toLocaleString('en') + ' tokens';
   return [node];
+}
+
+// Token counts change every few seconds. A card with nothing else new keeps its
+// buttons, so that none loses a press.
+function updateTokens(shown, next) {
+  const nodes = shown.querySelectorAll('.tokens');
+  const found = next.querySelectorAll('.tokens');
+  if (nodes.length !== found.length) return;
+  nodes.forEach((node, i) => {
+    node.textContent = found[i].textContent;
+    node.title = found[i].title;
+  });
 }
 
 function summary(items) {
@@ -954,6 +967,7 @@ async function change(face) {
     return;
   }
   hidden = false;
+  if (old) updateTokens(old, face);
   if (old?.lastElementChild.isEqualNode(face)) return resize(old.offsetWidth, old.offsetHeight);
   const oldHeight = old?.firstElementChild.offsetHeight;
 

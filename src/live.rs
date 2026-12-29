@@ -2188,6 +2188,16 @@ mod tests {
         save(&store, id, &Tokens::complete(used(500)));
         ends(&store, id, Outcome::Done);
         assert_eq!(only_group(&store).tokens, exactly(1_100));
+
+        let asker = other(&store, run, "lead", hub::COORDINATOR);
+        let job = ask(&store, Some(asker), "running", own_pid(), now_ms());
+        let owner = Owner::Advice {
+            job,
+            run: Some(run),
+            asker: Some(asker),
+        };
+        tries(&store, owner, "codex");
+        assert_eq!(only_group(&store).tokens, exactly(1_100));
     }
 
     #[test]

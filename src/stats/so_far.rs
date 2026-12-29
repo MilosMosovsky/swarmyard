@@ -54,7 +54,8 @@ impl RunUse {
     }
 }
 
-/// What each of `runs` used, read at once. Runs without a record are left out.
+/// What each of `runs` used, read at once. Runs without a record are left out. Advice
+/// counts when a worker of the run asked for it, not when its coordinator did.
 pub(crate) fn by_run(tx: &Tx<'_>, runs: &[i64]) -> Result<HashMap<i64, RunUse>, StoreError> {
     or_empty(read(tx, runs))
 }
@@ -67,7 +68,9 @@ fn read(tx: &Tx<'_>, runs: &[i64]) -> Result<HashMap<i64, RunUse>, StoreError> {
                 COALESCE(t.cache_read, 0), COALESCE(t.cache_write, 0), \
                 COALESCE(t.cache_write_long, 0), COALESCE(t.output, 0) \
          FROM attempts a LEFT JOIN attempt_tokens t ON t.attempt_id = a.id \
-         WHERE a.run_id IN (SELECT value FROM json_each(?1)) AND {IS_RUN}"
+         WHERE a.run_id IN (SELECT value FROM json_each(?1)) AND {IS_RUN} \
+           AND (a.source != 'advice' OR EXISTS \
+             (SELECT 1 FROM agents g WHERE g.id = a.agent_id AND g.role = 'worker'))"
     ))?;
     let rows = stmt.query_map([serde_json::json!(runs).to_string()], |r| {
         let source = Source::from_word(&r.get::<_, String>(1)?);
