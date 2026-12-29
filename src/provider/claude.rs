@@ -1302,7 +1302,7 @@ fn unmeasured_window(
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1380,8 +1380,15 @@ mod tests {
     }
 
     fn write_executable(path: &Path, script: &str) {
-        std::fs::write(path, script).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Linux starts no file that is open for writing, and a program that another
+        // test starts meanwhile inherits our open files. So `install` writes it.
+        let text = path.with_extension("txt");
+        std::fs::write(&text, script).unwrap();
+        let done = std::process::Command::new("install")
+            .args(["-m", "700"])
+            .args([&text, path])
+            .status();
+        assert!(done.unwrap().success());
     }
 
     fn credentials_json(token: &str, expires_at: Option<i64>, tier: Option<&str>) -> String {
@@ -2546,8 +2553,7 @@ exec sleep 60
         let dir = tempfile::tempdir().unwrap();
         let ask = async |script: &str, timeout| {
             let program = dir.path().join("claude");
-            std::fs::write(&program, format!("#!/bin/sh\nread -r request\n{script}\n")).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            write_executable(&program, &format!("#!/bin/sh\nread -r request\n{script}\n"));
             CliUsageClient::new(program, timeout)
                 .fetch_usage(Some(Path::new("/some/login")))
                 .await
