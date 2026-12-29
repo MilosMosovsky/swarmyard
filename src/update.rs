@@ -365,18 +365,23 @@ mod tests {
     #[test]
     #[ignore = "needs a built release"]
     fn the_built_release_is_signed() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let read = |path: &str| std::fs::read(root.join(path)).expect(path);
-        let sums = read("dist/checksums.txt");
-        verify(PUBLIC_KEY, &sums, &read("dist/checksums.txt.sig")).unwrap();
+        let dir = std::env::var_os("SWARMYARD_RELEASE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release-app"));
+        let key = std::env::var("SWARMYARD_RELEASE_KEY").unwrap_or_else(|_| PUBLIC_KEY.into());
+        let read = |name: &str| {
+            let path = dir.join(name);
+            std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        };
+        let sums = read("checksums.txt");
+        verify(&key, &sums, &read("checksums.txt.sig")).unwrap();
 
-        let latest: serde_json::Value =
-            serde_json::from_slice(&read("target/release-app/latest.json")).unwrap();
+        let latest: serde_json::Value = serde_json::from_slice(&read("latest.json")).unwrap();
         for (platform, file) in latest["platforms"].as_object().unwrap() {
             let name = file["url"].as_str().unwrap().rsplit('/').next().unwrap();
-            let app = read(&format!("target/release-app/{name}"));
+            let app = read(name);
             let signature = file["signature"].as_str().unwrap();
-            verify(PUBLIC_KEY, &app, signature.as_bytes()).expect(platform);
+            verify(&key, &app, signature.as_bytes()).expect(platform);
             let line = format!("{}  {name}", checksum(&app));
             let sums = std::str::from_utf8(&sums).unwrap();
             assert!(sums.lines().any(|l| l == line), "{name} is not in the list");
