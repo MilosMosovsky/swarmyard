@@ -694,7 +694,9 @@ function agentRow(item, agent, open) {
   const [symbol, tone, name] = stepStates[state];
   const task = projectText(item, agent.title?.trim()) || 'Agent';
   const called = dock ? modelName(agent) : agent.model || label(provider);
-  const hard = effort ? label(effort) + ' effort' : '';
+  const tierName = roles[level] || (dock ? 'Level unknown' : '');
+  const effortName = effort ? label(effort) : (dock ? 'Effort unknown' : '');
+  const effortDescription = effort ? effortName + ' effort' : effortName;
   const using = group('model', el('strong', '', called));
   const mark = stepMark(state, symbol);
   if (dock && state === 'running') {
@@ -704,12 +706,14 @@ function agentRow(item, agent, open) {
     });
   }
   const status = group('state ' + state + ' ' + tone, group('state-label', mark, name));
-  if (roles[level]) {
-    const tier = el('span', 'tier');
-    tier.append(strength(level), roles[level]);
-    using.append(tier);
+  const details = dock ? el('span', 'model-details') : using;
+  if (tierName) {
+    const tier = el('span', 'tier', tierName);
+    if (roles[level]) tier.prepend(strength(level));
+    details.append(tier);
   }
-  if (hard) using.append(el('span', 'effort', dock ? label(effort) : hard));
+  if (effortName) details.append(el('span', 'effort', dock ? effortName : effortDescription));
+  if (dock) using.append(details);
   const start = Date.parse(agent.started_at);
   const end = Date.parse(agent.finished_at || item.finished_at);
   if (finite(start) && (finite(end) || state === 'running')) {
@@ -721,8 +725,8 @@ function agentRow(item, agent, open) {
     status.append(elapsed);
   }
   row.dataset.key = rowKey(item, agent);
-  row.title = [task, label(provider), called, hard, roles[level]].filter(Boolean).join(', ');
-  row.setAttribute('aria-label', [task, label(provider), called, hard, roles[level], name].filter(Boolean).join(', '));
+  row.title = [task, label(provider), called, tierName, effortDescription].filter(Boolean).join(', ');
+  row.setAttribute('aria-label', [row.title, name].join(', '));
   const logo = dock ? providerLogo(provider, true) : projectFace(item, provider);
   row.append(logo, group('copy', el('span', 'task', task), using), status);
   return row;
