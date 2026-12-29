@@ -569,6 +569,20 @@ pub(crate) mod test_support {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, MutexGuard};
 
+    /// Makes a script that a test wrote runnable. Linux starts no file that somebody
+    /// has open for writing, and a program that another test starts at that moment
+    /// inherits our open files. So another process writes the file that runs.
+    pub(crate) fn make_runnable(script: &Path) {
+        let mut copy = script.as_os_str().to_owned();
+        copy.push(".new");
+        let done = std::process::Command::new("/usr/bin/install")
+            .args(["-m", "755"])
+            .args([script.as_os_str(), &copy])
+            .status();
+        assert!(done.expect("start install").success());
+        std::fs::rename(copy, script).expect("put the script in place");
+    }
+
     /// Serializes tests that mutate process-global environment variables or cwd.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -607,13 +621,11 @@ pub(crate) mod test_support {
         /// All three CLIs are installed, whatever this computer has. They do
         /// nothing. Keep the folder as long as the guard.
         pub(crate) fn install_clis(&mut self) -> tempfile::TempDir {
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().expect("folder for the CLIs");
             for name in ["claude", "codex", "agy"] {
                 let file = dir.path().join(name);
                 std::fs::write(&file, "#!/bin/sh\nexit 1\n").expect("write a CLI");
-                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
-                    .expect("make it runnable");
+                make_runnable(&file);
             }
             self.prepend_path(dir.path());
             dir
@@ -1478,14 +1490,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_agy_worktree_does_not_run_the_projects_hooks() {
-        use std::os::unix::fs::PermissionsExt;
         let mut guard = ProcessGuard::acquire();
         let repo = test_repo(&mut guard);
         let marker = repo.path().join(".git/marker");
         let hook = repo.path().join("hooks/post-checkout");
         fs::create_dir(repo.path().join("hooks")).unwrap();
         fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        test_support::make_runnable(&hook);
         git(&[
             "config",
             "core.hooksPath",

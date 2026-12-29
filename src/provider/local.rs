@@ -385,7 +385,6 @@ mod tests {
     use crate::runner::opencode::tests::ModelServer;
     use jiff::SignedDuration;
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
 
     fn serving(models: Value) -> ModelServer {
         let body = json!({ "models": models }).to_string();
@@ -473,7 +472,7 @@ mod tests {
              'ls --json --port '*) echo '{copies}';;\n*) exit 1;;\nesac\n"
         );
         std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        crate::runner::test_support::make_runnable(&path);
         path
     }
 

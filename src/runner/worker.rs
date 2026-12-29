@@ -988,7 +988,6 @@ mod tests {
     use crate::runner::opencode::tests::ModelServer;
     use crate::runner::test_support::ProcessGuard;
     use crate::supervise::tests::{assert_gone, lives, read_pid};
-    use std::os::unix::fs::PermissionsExt;
 
     const TOKEN: &str = "tok-3n_secret";
     const SOON: Duration = Duration::from_secs(10);
@@ -1050,7 +1049,7 @@ receive() { IFS= read -r line || exit 1; printf '%s\n' "$line" >> "$D/stdin"; }"
                 ),
             )
             .unwrap();
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::runner::test_support::make_runnable(&file);
         }
 
         fn spec(&self, cli: Cli) -> WorkerSpec {

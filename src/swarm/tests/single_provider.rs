@@ -6,7 +6,6 @@ use crate::config::{DIFFICULTIES, IMAGE_KIND};
 use crate::providers::test_support::{added, remote_providers};
 use crate::runner::worker::{self, CliWorkers};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 
 const SAVED: &str = include_str!("../../../tests/fixtures/configs/v0.4.3.yaml");
 
@@ -173,7 +172,7 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"edited"}}'
 "#,
     )
     .unwrap();
-    fs::set_permissions(agy, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::runner::test_support::make_runnable(&agy);
     SwarmDeps {
         workers: Arc::new(CliWorkers {
             binary: "/opt/bin/swarmyard".into(),

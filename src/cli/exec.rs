@@ -187,11 +187,7 @@ mod tests {
 
     fn write_executable(path: &Path, contents: &str) {
         fs::write(path, contents).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        crate::runner::test_support::make_runnable(path);
     }
 
     #[test]

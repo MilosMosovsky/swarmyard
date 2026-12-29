@@ -8,15 +8,21 @@ use rmcp::service::{ClientLifecycleMode, ClientServiceExt};
 use rmcp::transport::TokioChildProcess;
 use serde_json::json;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 
 fn put(path: &Path, script: &str) {
     let new = path.with_extension("new");
     std::fs::write(&new, script).unwrap();
-    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::rename(&new, path).unwrap();
+    // Written by another process, because Linux starts no file that a program we
+    // start meanwhile inherits open for writing.
+    let run = path.with_extension("run");
+    let done = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "755"])
+        .args([&new, &run])
+        .status();
+    assert!(done.unwrap().success());
+    std::fs::rename(&run, path).unwrap();
 }
 
 #[tokio::test]

@@ -490,11 +490,7 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' '  --tools <TOOLS> An empty string disables all tools.'\n",
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        crate::runner::test_support::make_runnable(&script);
         guard.prepend_path(dir.path());
         dir
     }
@@ -781,11 +777,7 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' 'codex exec --sandbox <SANDBOX>'\n",
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        crate::runner::test_support::make_runnable(&script);
         guard.prepend_path(dir.path());
 
         let (mut r, _tmp) = advisor_runner();

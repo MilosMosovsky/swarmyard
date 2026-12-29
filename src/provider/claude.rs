@@ -1380,15 +1380,8 @@ mod tests {
     }
 
     fn write_executable(path: &Path, script: &str) {
-        // Linux starts no file that is open for writing, and a program that another
-        // test starts meanwhile inherits our open files. So `install` writes it.
-        let text = path.with_extension("txt");
-        std::fs::write(&text, script).unwrap();
-        let done = std::process::Command::new("install")
-            .args(["-m", "700"])
-            .args([&text, path])
-            .status();
-        assert!(done.unwrap().success());
+        std::fs::write(path, script).unwrap();
+        crate::runner::test_support::make_runnable(path);
     }
 
     fn credentials_json(token: &str, expires_at: Option<i64>, tier: Option<&str>) -> String {
