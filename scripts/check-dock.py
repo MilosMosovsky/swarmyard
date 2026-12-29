@@ -281,6 +281,10 @@ def check_list(context, view, card, output, reduced):
                                 finished_at=pictures["NOW"]))
     group["name"] += " in " + group["project"]
     group["agents"][1]["title"] += " in " + group["project"]
+    long_name = "Astra International " + "LongModelVersion" * 4
+    group["agents"][2].update(model=long_name, level=None, effort=None)
+    group["agents"][3].update(level="standard", effort="")
+    group["agents"][4].pop("level")
     live = dict(now=pictures["NOW"], groups=[group], card=card)
     page = live_page(context, live)
     handle = page.locator(".dock-handle")
@@ -313,6 +317,28 @@ def check_list(context, view, card, output, reduced):
     expect(agent.locator(".model strong")).to_have_text(group["agents"][1]["model"])
     expect(agent.locator(".effort")).to_be_visible()
     expect(agent.locator(".effort")).to_have_text("High")
+    long_row = rows.nth(2)
+    expect(long_row.locator(".model strong")).to_have_text(long_name)
+    assert long_row.evaluate("""row => {
+        const model = row.querySelector('.model strong');
+        const details = row.querySelector('.model-details');
+        const status = row.querySelector('.state');
+        return !row.matches(':hover') && model.scrollWidth <= model.clientWidth + 1
+            && model.scrollHeight <= model.clientHeight + 1
+            && model.getBoundingClientRect().bottom <= details.getBoundingClientRect().top
+            && details.getBoundingClientRect().bottom <= row.getBoundingClientRect().bottom
+            && row.querySelector('.model').getBoundingClientRect().right <= status.getBoundingClientRect().left;
+    }""")
+    for index, tier, effort in [(2, "Level unknown", "Effort unknown"),
+                                (3, "Mid", "Effort unknown"), (4, "Level unknown", "High")]:
+        row = rows.nth(index)
+        expect(row).to_have_attribute("aria-expanded", "false")
+        for selector, text in [(".tier", tier), (".effort", effort)]:
+            expect(row.locator(selector)).to_be_visible()
+            expect(row.locator(selector)).to_have_text(text)
+            expect(row).to_have_accessible_name(re.compile(re.escape(text)))
+        if tier == "Level unknown":
+            expect(row.locator(".strength")).to_have_count(0)
     agent.click()
     expect(agent.locator(".effort")).to_be_visible()
     expect(rows.nth(1).locator(".timed")).to_be_visible()
