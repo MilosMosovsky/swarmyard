@@ -1,5 +1,7 @@
 //! What ran, why it went to its provider and what it used.
 
+pub mod compare;
+pub mod prices;
 pub mod record;
 
 /// An enum that the database holds as one word each. A word of a later version
