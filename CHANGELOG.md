@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Gemini Neon is the only Gemini model in Frontier.** Gemini Helium was there too and took about half of the hardest Gemini work, although it is weaker. It stays in the Worker and Mid levels. This is the default for new setups; your own levels stay.
+
 ## 0.8.3
 
 ### Fixed
