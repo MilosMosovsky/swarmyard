@@ -85,13 +85,24 @@ pub struct AccountPace {
 impl AccountPace {
     /// The next reset. An old reading can name one that has passed.
     pub(crate) fn next_reset(&self, now: Timestamp) -> Timestamp {
-        let past = now.duration_since(self.resets_at).as_secs();
-        let length = self.length.as_secs();
-        if past < 0 || length <= 0 {
+        if self.resets_at > now {
             return self.resets_at;
         }
-        let ahead = SignedDuration::from_secs((past / length + 1) * length);
-        self.resets_at.checked_add(ahead).unwrap_or(self.resets_at)
+        if self.length <= SignedDuration::ZERO {
+            return now;
+        }
+        let past = now.duration_since(self.resets_at).as_nanos();
+        let length = self.length.as_nanos();
+        let Some(ahead_ns) = (past / length + 1).checked_mul(length) else {
+            return now;
+        };
+        let Ok(secs) = i64::try_from(ahead_ns / 1_000_000_000) else {
+            return now;
+        };
+        let nanos = (ahead_ns % 1_000_000_000) as i32;
+        self.resets_at
+            .checked_add(SignedDuration::new(secs, nanos))
+            .unwrap_or(now)
     }
 }
 
@@ -114,12 +125,13 @@ pub struct QuotaPace {
     pub ahead: f64,
     pub speed: f64,
     pub slack: f64,
+    pub failed: bool,
 }
 
 impl QuotaPace {
     /// Whether it was measured recently enough for a swarm to go by it.
     pub(crate) fn usable(&self, now: Timestamp) -> bool {
-        let fresh = self.accounts.iter().any(|a| a.pooled && !a.stale);
+        let fresh = !self.failed && self.accounts.iter().any(|a| a.pooled && !a.stale);
         let recent = |at| now.duration_since(at) <= LAST_READING_LASTS;
         self.known && (fresh || self.read_at.is_some_and(recent))
     }
@@ -382,7 +394,10 @@ pub fn assess(input: &Input<'_>) -> Assessment {
             }
         }
 
-        let stale_after = SignedDuration::from_mins(cfg.stale_minutes(name) as i64);
+        let mut stale_after = SignedDuration::from_mins(cfg.stale_minutes(name) as i64);
+        if !r.newer_err.is_empty() {
+            stale_after = stale_after.min(LAST_READING_LASTS);
+        }
         let target = cfg.target(name);
         let has_active = r.windows.iter().any(|w| w.active);
         let mut measured: BTreeMap<String, Vec<(usize, Timestamp)>> = BTreeMap::new();
@@ -400,6 +415,7 @@ pub fn assess(input: &Input<'_>) -> Assessment {
                 ahead: f64::INFINITY,
                 speed: 0.0,
                 slack: cfg.pace_slack,
+                failed: !r.newer_err.is_empty(),
             });
             let mut ap = measure(w, target, now);
             ap.stale = !w.ok || now.duration_since(w.read_at) > stale_after;
@@ -863,7 +879,84 @@ mod tests {
             ahead: 96.0,
             speed: 0.0,
             slack: 2.0,
+            failed: false,
         };
         assert_eq!(full.stopped_until(now), Some(now + hours(4)));
+
+        // Sub-second comparisons never truncate to whole seconds or return a past time.
+        let ms = SignedDuration::from_millis;
+        assert_eq!(account(now + ms(300)).next_reset(now), now + ms(300));
+        assert_eq!(account(now + ms(1)).next_reset(now), now + ms(1));
+        assert_eq!(
+            account(now - ms(300)).next_reset(now),
+            now + hours(5) - ms(300)
+        );
+        assert_eq!(account(now).next_reset(now), now + hours(5));
+        for bad_len in [SignedDuration::ZERO, -hours(1)] {
+            let mut a = account(now - hours(1));
+            a.length = bad_len;
+            assert_eq!(a.next_reset(now), now);
+            a.resets_at = now + ms(300);
+            assert_eq!(a.next_reset(now), now + ms(300));
+        }
+        let mut sub_sec_len = account(now - ms(700));
+        sub_sec_len.length = ms(500);
+        assert_eq!(sub_sec_len.next_reset(now), now + ms(300));
+    }
+
+    #[test]
+    fn failed_provider_expires_after_24h_even_when_stale_minutes_exceeds_a_day() {
+        let now: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
+        let hours = SignedDuration::from_hours;
+        let mut cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        cfg.providers.get_mut("claude").unwrap().stale_minutes = 2880;
+        let make = |age: SignedDuration, newer_err: &str| {
+            let read_at = now - age;
+            let r = Reading {
+                provider: "claude".into(),
+                taken_at: read_at,
+                status: ReadingStatus::Ok,
+                err: String::new(),
+                windows: vec![Window {
+                    quota: "weekly".into(),
+                    account: "a".into(),
+                    used_pct: 20.0,
+                    resets_at: now + hours(24),
+                    length: hours(168),
+                    read_at,
+                    ok: true,
+                    active: true,
+                }],
+                credits: vec![],
+                available_credits: 0,
+                newer_err: newer_err.into(),
+                login: String::new(),
+                plan: String::new(),
+            };
+            assess(&Input {
+                config: &cfg,
+                now,
+                readings: BTreeMap::from([("claude".into(), r)]),
+                pending: vec![],
+                cursors: HashMap::new(),
+                prefer: vec![],
+                exclude: Default::default(),
+            })
+        };
+
+        let failed_old = make(hours(25), "timeout");
+        assert!(!failed_old.usage_known("claude"));
+        assert!(!failed_old.quota("claude", "weekly").unwrap().usable(now));
+        assert!(failed_old.quota("claude", "weekly").unwrap().accounts[0].stale);
+
+        let failed_border = make(LAST_READING_LASTS - SignedDuration::from_secs(1), "timeout");
+        let q = failed_border.quota("claude", "weekly").unwrap();
+        assert!(q.usable(now));
+        assert!(!q.usable(now + SignedDuration::from_secs(2)));
+
+        let ok_old = make(hours(30), "");
+        assert!(ok_old.usage_known("claude"));
+        assert!(ok_old.quota("claude", "weekly").unwrap().usable(now));
+        assert!(!ok_old.quota("claude", "weekly").unwrap().accounts[0].stale);
     }
 }

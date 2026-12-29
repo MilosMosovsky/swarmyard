@@ -113,17 +113,14 @@ pub fn run_once(env: &mut CliEnv, need: Need) -> i32 {
             return 1;
         }
     };
-    for name in names.iter().filter(|name| !mine.contains(name)) {
-        let now = (env.now)();
-        let why = match usage_turn::refused_until(&store, name, need, now) {
-            Ok(Some(until)) => format!(
-                "next usage check after {}",
-                until.to_zoned(TimeZone::system()).strftime("%H:%M")
-            ),
-            _ => "using the recent reading".into(),
-        };
-        let now = now.to_zoned(TimeZone::system()).strftime("%Y-%m-%d %H:%M");
-        let _ = writeln!(env.stdout, "{now} {name} kept: {why}");
+    for name in names
+        .iter()
+        .filter(|name| !mine.iter().any(|claim| claim.name == **name))
+    {
+        let now = (env.now)()
+            .to_zoned(TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M");
+        let _ = writeln!(env.stdout, "{now} {name} kept: using the recent reading");
     }
     let collected = collect_with(
         mine,
@@ -165,7 +162,7 @@ pub fn names(cfg: &Config) -> Vec<String> {
 
 #[allow(clippy::too_many_arguments)]
 fn collect_with(
-    names: Vec<String>,
+    claims: Vec<usage_turn::Claim>,
     cfg: &Config,
     readers: &HashMap<String, Arc<dyn ProviderReader>>,
     store: &StoreAndHub<'_>,
@@ -175,10 +172,10 @@ fn collect_with(
     stderr: &mut dyn Write,
 ) -> Result<(), String> {
     let mut errs = Vec::new();
-    let readings = read_all_concurrent(&names, readers, &mut errs);
+    let readings = read_all_concurrent(&claims, readers, &mut errs);
     if let Err(e) = store.request.give_back_missing(
         store.store,
-        &names,
+        &claims,
         readings.as_deref().unwrap_or_default(),
     ) {
         errs.push(format!("return unused readings: {e}"));
@@ -209,7 +206,7 @@ fn collect_with(
 }
 
 pub(crate) fn read_all_concurrent(
-    names: &[String],
+    claims: &[usage_turn::Claim],
     readers: &HashMap<String, Arc<dyn ProviderReader>>,
     errs: &mut Vec<String>,
 ) -> Result<Vec<(Reading, Vec<Limited>)>, String> {
@@ -218,19 +215,19 @@ pub(crate) fn read_all_concurrent(
         .build()
         .map_err(|e| format!("create tokio runtime: {e}"))?;
 
-    let mut selected: Vec<(usize, Arc<dyn ProviderReader>)> = Vec::new();
-    for (i, name) in names.iter().enumerate() {
-        match readers.get(name) {
-            Some(r) => selected.push((i, Arc::clone(r))),
-            None => errs.push(format!("no adapter for provider {name}")),
+    let mut selected: Vec<(usize, Arc<dyn ProviderReader>, bool)> = Vec::new();
+    for (i, claim) in claims.iter().enumerate() {
+        match readers.get(&claim.name) {
+            Some(r) => selected.push((i, Arc::clone(r), claim.allow_raw)),
+            None => errs.push(format!("no adapter for provider {}", claim.name)),
         }
     }
 
-    let mut ordered: Vec<Option<(Reading, Vec<Limited>)>> = vec![None; names.len()];
+    let mut ordered: Vec<Option<(Reading, Vec<Limited>)>> = vec![None; claims.len()];
     rt.block_on(async {
         let mut set = tokio::task::JoinSet::new();
-        for (i, reader) in selected {
-            set.spawn(async move { (i, reader.read_with_limits().await) });
+        for (i, reader, allow_raw) in selected {
+            set.spawn(async move { (i, reader.read_with_limits(allow_raw).await) });
         }
         while let Some(res) = set.join_next().await {
             match res {
@@ -632,11 +629,10 @@ done
         let mut stderr = Vec::new();
 
         let mut errs = Vec::new();
-        let names = vec![
-            "antigravity".to_string(),
-            "claude".to_string(),
-            "codex".to_string(),
-        ];
+        let names = ["antigravity", "claude", "codex"].map(|name| usage_turn::Claim {
+            name: name.to_string(),
+            allow_raw: true,
+        });
         let readings = read_all_concurrent(&names, &readers, &mut errs).unwrap();
         collect_readings(
             &reset_advice_cfg(),
@@ -711,7 +707,10 @@ done
         let notifier = CountingNotifier::default();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let names = vec!["codex".to_string()];
+        let names = [usage_turn::Claim {
+            name: "codex".to_string(),
+            allow_raw: true,
+        }];
 
         for _ in 0..2 {
             let mut errs = Vec::new();

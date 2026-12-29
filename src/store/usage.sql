@@ -55,6 +55,12 @@ CREATE TABLE IF NOT EXISTS reading_logins (
   login      TEXT    NOT NULL
 );
 
+-- The subscription named by one reading, so a plan never bleeds across logins.
+CREATE TABLE IF NOT EXISTS reading_plans (
+  reading_id INTEGER PRIMARY KEY REFERENCES readings(id) ON DELETE CASCADE,
+  plan       TEXT    NOT NULL
+);
+
 -- One row per refused account request. Never store account or request details.
 -- A NULL retry_after_s means the server supplied no usable wait.
 CREATE TABLE IF NOT EXISTS usage_refusals (

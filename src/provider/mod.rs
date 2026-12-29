@@ -3,6 +3,7 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod fallback;
 pub mod grok;
 pub mod local;
 
@@ -158,7 +159,8 @@ pub trait ProviderReader: Send + Sync {
     /// Applies the loaded config before a read. Readers without settings ignore it.
     fn configure(&self, _cfg: &crate::config::Config) {}
     /// Account refusals belong to this particular read, including partial successes.
-    fn read_with_limits(&self) -> BoxFuture<'_, (Reading, Vec<Limited>)> {
+    /// `allow_raw` is false while a recent 429 delays raw usage endpoint fallback.
+    fn read_with_limits(&self, _allow_raw: bool) -> BoxFuture<'_, (Reading, Vec<Limited>)> {
         Box::pin(async move { (self.read().await, Vec::new()) })
     }
 }

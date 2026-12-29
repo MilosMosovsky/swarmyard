@@ -314,7 +314,7 @@ impl Budget<'_> {
             }
             let limit = self.limits.five_hour_limit_pct;
             let full = (window.accounts.iter()).filter(|a| a.pooled && a.used >= limit);
-            if let Some(reset) = full.map(|a| a.resets_at).max() {
+            if let Some(reset) = full.map(|a| a.next_reset(self.input.now)).max() {
                 let why = format!("{name}: its 5-hour window is at {limit}% or more");
                 return Standing::Later(Some(reset), why);
             }
@@ -491,6 +491,57 @@ mod tests {
             no_week,
             window(QUOTA_FIVE_HOUR, 10.0, 5, true)
         ]));
+
+        // A full five-hour account with a past reset never returns a time in the past.
+        let reading = Reading {
+            provider: "codex".into(),
+            taken_at: now,
+            status: ReadingStatus::Ok,
+            err: String::new(),
+            windows: vec![
+                week(),
+                Window {
+                    quota: QUOTA_FIVE_HOUR.into(),
+                    account: String::new(),
+                    used_pct: 90.0,
+                    resets_at: now - SignedDuration::from_hours(1),
+                    length: SignedDuration::ZERO,
+                    read_at: now,
+                    ok: true,
+                    active: false,
+                },
+            ],
+            credits: Vec::new(),
+            available_credits: 0,
+            newer_err: String::new(),
+            login: String::new(),
+            plan: String::new(),
+        };
+        let input = pace::Input {
+            config: &config,
+            now,
+            readings: BTreeMap::from([("codex".to_string(), reading)]),
+            pending: Vec::new(),
+            cursors: Default::default(),
+            prefer: Vec::new(),
+            exclude: BTreeSet::new(),
+        };
+        let budget = Budget {
+            input: &input,
+            state: &pace::assess(&input),
+            limits: SwarmLimits::new(&SwarmConfig::default(), None),
+            usage: &Usage::new(),
+            spent: &BTreeMap::new(),
+            others: &BTreeMap::new(),
+        };
+        let step = serde_json::from_value(serde_json::json!({
+            "id": "a", "kind": "implementation", "difficulty": "low", "prompt": "p",
+        }))
+        .unwrap();
+        assert!(matches!(
+            budget.standing(&step, "codex"),
+            Standing::Later(Some(at), _) if at >= now
+        ));
     }
 
     #[test]

@@ -84,36 +84,37 @@ struct Turn {
     done: bool,
     /// It answered with numbers.
     good: bool,
-    /// The provider refused to answer before this.
-    until: Option<Timestamp>,
-    refusals: u32,
-    /// Successful checks still needed before the normal automatic cadence resumes.
-    #[serde(default)]
-    recovery: u8,
+    /// The raw usage endpoint refused to answer before this. Never blocks the CLI check.
+    #[serde(default, alias = "until")]
+    raw_until: Option<Timestamp>,
+    #[serde(default, alias = "refusals")]
+    raw_refusals: u32,
 }
 
 impl Turn {
     fn delay(&self, need: Need, provider: &str) -> SignedDuration {
-        let mut age = need.age(self.good || !self.done || self.refusals > 0, provider);
+        let mut age = need.age(self.good || !self.done, provider);
         if !self.done && !is_local(provider) {
             age = READING_TAKES;
-        }
-        if self.recovery > 0 && !matches!(need, Need::AppRefresh) {
-            age = age.max(if self.recovery == 1 {
-                SignedDuration::from_mins(30)
-            } else {
-                LONGEST_WAIT
-            });
         }
         age
     }
 
     fn is_over(&self, need: Need, now: Timestamp, provider: &str) -> bool {
         // A clock that was set back must not stop the readings.
-        self.at > now
-            || (self.until.is_none_or(|until| until <= now)
-                && now.duration_since(self.at) >= self.delay(need, provider))
+        self.at > now || now.duration_since(self.at) >= self.delay(need, provider)
     }
+
+    fn raw_wait(&self, now: Timestamp) -> Option<Timestamp> {
+        self.raw_until.filter(|until| *until > now)
+    }
+}
+
+/// One provider claimed for reading, and whether raw fallback is allowed now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Claim {
+    pub name: String,
+    pub allow_raw: bool,
 }
 
 fn key(provider: &str) -> String {
@@ -135,7 +136,7 @@ impl Request {
 
     /// Those of `names` that the caller has to read now. Nobody else gets them
     /// meanwhile, and the caller tells `finish` what came of it.
-    pub fn take(self, store: &Store, names: &[String]) -> Result<Vec<String>, StoreError> {
+    pub fn take(self, store: &Store, names: &[String]) -> Result<Vec<Claim>, StoreError> {
         let Request { need, at: now } = self;
         store.write_tx(|tx| {
             let mut mine = Vec::new();
@@ -147,16 +148,20 @@ impl Request {
                 {
                     continue;
                 }
+                let raw_until = last.as_ref().and_then(|turn| turn.raw_wait(now));
+                let allow_raw = raw_until.is_none();
                 let turn = Turn {
                     at: now,
                     done: false,
                     good: false,
-                    until: None,
-                    recovery: last.as_ref().map_or(0, |turn| turn.recovery),
-                    refusals: last.map_or(0, |turn| turn.refusals),
+                    raw_until,
+                    raw_refusals: last.map_or(0, |turn| turn.raw_refusals),
                 };
                 modes::write(tx, &key(name), &turn)?;
-                mine.push(name.clone());
+                mine.push(Claim {
+                    name: name.clone(),
+                    allow_raw,
+                });
             }
             Ok(mine)
         })
@@ -166,21 +171,21 @@ impl Request {
     pub fn give_back_missing(
         self,
         store: &Store,
-        names: &[String],
+        claims: &[Claim],
         readings: &[(Reading, Vec<Limited>)],
     ) -> Result<(), StoreError> {
-        for name in names
+        for claim in claims
             .iter()
-            .filter(|name| !readings.iter().any(|(r, _)| r.provider == **name))
+            .filter(|claim| !readings.iter().any(|(r, _)| r.provider == claim.name))
         {
             store.write_tx(|tx| {
-                let Some(turn) = modes::read::<Turn>(tx, &key(name))? else {
+                let Some(turn) = modes::read::<Turn>(tx, &key(&claim.name))? else {
                     return Ok(());
                 };
                 if turn.at != self.at || turn.done {
                     return Ok(());
                 }
-                modes::write(tx, &key(name), &Turn { done: true, ..turn })
+                modes::write(tx, &key(&claim.name), &Turn { done: true, ..turn })
             })?;
         }
         Ok(())
@@ -199,34 +204,31 @@ impl Request {
             let Some(mut turn) = modes::read::<Turn>(tx, &key)? else {
                 return Ok(());
             };
-            // A late refusal still extends the shared wait, but must never
+            // A late refusal still extends the raw wait, but must never
             // close a replacement's turn or shorten an existing cooldown.
             if self.at == turn.at && !turn.done {
                 turn.done = true;
                 turn.good = reading.status == ReadingStatus::Ok
                     && (reading.windows.iter().any(|w| w.ok) || is_local(&reading.provider));
-                if limits.is_empty() && turn.good && turn.until.is_none() {
-                    turn.refusals = 0;
-                    turn.recovery = turn.recovery.saturating_sub(1);
+                if limits.is_empty() && turn.good && turn.raw_wait(now).is_none() {
+                    turn.raw_until = None;
+                    turn.raw_refusals = 0;
                 }
             }
             if !limits.is_empty() {
                 // Several accounts can refuse in a single turn. Keep every hint,
                 // but advance the backoff just once and honor the longest wait.
-                turn.refusals = turn.refusals.saturating_add(1);
-                if reading.provider == "claude" {
-                    turn.recovery = turn.recovery.saturating_add(1).min(2);
-                }
-                turn.until = limits
+                turn.raw_refusals = turn.raw_refusals.saturating_add(1);
+                turn.raw_until = limits
                     .iter()
                     .map(|limit| {
-                        let until = now + wait(*limit, turn.refusals);
+                        let until = now + wait(*limit, turn.raw_refusals);
                         match (limit.requests_remaining, limit.requests_reset) {
                             (Some(0), Some(reset)) => until.max(reset.min(now + LONGEST_ASKED)),
                             _ => until,
                         }
                     })
-                    .chain(turn.until)
+                    .chain(turn.raw_until)
                     .max();
                 if log_enabled {
                     for limit in limits {
@@ -239,7 +241,7 @@ impl Request {
                                 now.as_millisecond(),
                                 self.need.source(),
                                 limit.retry_after.map(|d| d.as_secs()),
-                                turn.until.map(|t| t.as_millisecond()),
+                                turn.raw_until.map(|t| t.as_millisecond()),
                                 limit.request_limit,
                                 limit.requests_remaining,
                                 limit.requests_reset.map(|t| t.as_millisecond())
@@ -277,21 +279,14 @@ pub fn due(store: &Store, names: &[String], now: Timestamp) -> Result<bool, Stor
     })
 }
 
-/// When the provider may be asked again, after it refused.
-pub fn refused_until(
+/// When the provider's raw usage endpoint may be asked again, after it refused.
+pub fn raw_refused_until(
     store: &Store,
     name: &str,
-    need: Need,
     now: Timestamp,
 ) -> Result<Option<Timestamp>, StoreError> {
     let turn: Option<Turn> = store.view(|tx| modes::read(tx, &key(name)))?;
-    Ok(turn
-        .and_then(|turn| {
-            let automatic = (turn.recovery > 0 && !matches!(need, Need::AppRefresh))
-                .then(|| turn.at + turn.delay(need, name));
-            turn.until.max(automatic)
-        })
-        .filter(|until| *until > now))
+    Ok(turn.and_then(|turn| turn.raw_wait(now)))
 }
 
 /// Waits while somebody else reads any of `names`, but not for long.
@@ -362,11 +357,16 @@ mod tests {
         }
     }
 
-    fn may(store: &Store, need: Need, now: Timestamp) -> bool {
-        !Request::new(need, now)
+    fn claim(store: &Store, need: Need, now: Timestamp) -> Option<Claim> {
+        Request::new(need, now)
             .take(store, &["claude".into()])
             .unwrap()
-            .is_empty()
+            .into_iter()
+            .next()
+    }
+
+    fn may(store: &Store, need: Need, now: Timestamp) -> bool {
+        claim(store, need, now).is_some()
     }
 
     const REFUSED: &[Limited] = &[Limited {
@@ -388,7 +388,10 @@ mod tests {
         assert_eq!(
             Request::new(Need::Schedule, t(3))
                 .take(&store, &names)
-                .unwrap(),
+                .unwrap()
+                .into_iter()
+                .map(|c| c.name)
+                .collect::<Vec<_>>(),
             ["codex"]
         );
         assert!(!may(&store, Need::ScheduledJob, t(4)));
@@ -420,13 +423,19 @@ mod tests {
         .enumerate()
         {
             let at = t(120 * i as i64);
-            assert!(may(&store, need, at));
+            assert_eq!(
+                claim(&store, need, at),
+                Some(Claim {
+                    name: "claude".into(),
+                    allow_raw: true
+                })
+            );
             Request::new(need, at)
                 .finish(&store, &reading(true), &limits, true, at)
                 .unwrap();
             let until = at + SignedDuration::from_mins(30);
             assert_eq!(
-                refused_until(&store, "claude", Need::AppRefresh, at).unwrap(),
+                raw_refused_until(&store, "claude", at).unwrap(),
                 Some(until)
             );
             let hints = store
@@ -447,7 +456,13 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(hints, [Some(1800), None]);
-            assert!(may(&store, Need::AppRefresh, until));
+            assert_eq!(
+                claim(&store, Need::AppRefresh, until),
+                Some(Claim {
+                    name: "claude".into(),
+                    allow_raw: true
+                })
+            );
             Request::new(Need::AppRefresh, until)
                 .finish(&store, &reading(true), &[], true, until)
                 .unwrap();
@@ -470,7 +485,14 @@ mod tests {
             .finish(&store, &reading(false), REFUSED, false, t(1500))
             .unwrap();
         assert_eq!(count(), 0);
-        assert!(!may(&store, Need::AppRefresh, t(1501)));
+        // Raw is delayed, while the CLI check stays available on normal cadence.
+        assert_eq!(
+            claim(&store, Need::AppRefresh, t(1501)),
+            Some(Claim {
+                name: "claude".into(),
+                allow_raw: false
+            })
+        );
     }
 
     #[test]
@@ -479,11 +501,12 @@ mod tests {
         let slow = Request::new(Need::Collect, t(0));
         let timer = Request::new(Need::Schedule, t(3));
         let names = ["claude".to_owned()];
-        assert_eq!(slow.take(&store, &names).unwrap(), names);
-        assert_eq!(timer.take(&store, &names).unwrap(), names);
+        let claims = slow.take(&store, &names).unwrap();
+        assert_eq!(claims[0].name, "claude");
+        assert_eq!(timer.take(&store, &names).unwrap()[0].name, "claude");
         slow.finish(&store, &reading(false), REFUSED, true, t(4))
             .unwrap();
-        slow.give_back_missing(&store, &names, &[]).unwrap();
+        slow.give_back_missing(&store, &claims, &[]).unwrap();
         let current = store
             .view(|tx| modes::read::<Turn>(tx, &key("claude")))
             .unwrap()
@@ -501,37 +524,61 @@ mod tests {
         timer
             .finish(&store, &reading(true), &[], true, t(5))
             .unwrap();
-        assert!(!may(&store, Need::AppRefresh, t(18)));
+        // Normal AppRefresh cadence (2m) allows CLI check with allow_raw = false.
         assert_eq!(
-            refused_until(&store, "claude", Need::AppRefresh, t(6)).unwrap(),
+            claim(&store, Need::AppRefresh, t(18)),
+            Some(Claim {
+                name: "claude".into(),
+                allow_raw: false
+            })
+        );
+        assert_eq!(
+            raw_refused_until(&store, "claude", t(6)).unwrap(),
             Some(t(19))
         );
-        assert_eq!(
-            refused_until(&store, "claude", Need::Setup, t(6)).unwrap(),
-            Some(t(33))
-        );
-        assert!(!may(&store, Need::Setup, t(25)));
     }
 
     #[test]
     fn an_intervening_network_error_does_not_restart_the_refusal_count() {
         let (_dir, store) = store();
-        for (start, limits) in [(0, REFUSED), (15, REFUSED), (45, &[][..]), (47, REFUSED)] {
+        for (start, limits, want_after_raw) in [
+            (0, REFUSED, false),
+            (15, REFUSED, false),
+            (45, &[][..], true),
+            (47, REFUSED, false),
+        ] {
             let press = Request::new(Need::AppRefresh, t(start));
-            assert_eq!(press.take(&store, &["claude".into()]).unwrap(), ["claude"]);
+            let got = press.take(&store, &["claude".into()]).unwrap();
+            assert_eq!(
+                got,
+                [Claim {
+                    name: "claude".into(),
+                    allow_raw: true
+                }]
+            );
             press
                 .finish(&store, &reading(false), limits, true, t(start))
                 .unwrap();
-            assert!(!may(&store, Need::AppRefresh, t(start + 1)));
+            // CLI retry is still allowed immediately after 15s (not blocked by raw 429).
+            assert_eq!(
+                claim(&store, Need::AppRefresh, t(start + 1)),
+                Some(Claim {
+                    name: "claude".into(),
+                    allow_raw: want_after_raw
+                })
+            );
+            Request::new(Need::AppRefresh, t(start + 1))
+                .finish(&store, &reading(false), &[], true, t(start + 1))
+                .unwrap();
         }
         assert_eq!(
-            refused_until(&store, "claude", Need::AppRefresh, t(48)).unwrap(),
+            raw_refused_until(&store, "claude", t(48)).unwrap(),
             Some(t(107))
         );
     }
 
     #[test]
-    fn spent_request_budget_blocks_the_button_too_until_reset() {
+    fn spent_request_budget_delays_only_raw_until_reset() {
         let (_dir, store) = store();
         let limits = [Limited {
             request_limit: Some(17),
@@ -543,46 +590,151 @@ mod tests {
         Request::new(Need::Schedule, t(0))
             .finish(&store, &reading(false), &limits, true, t(0))
             .unwrap();
-        assert!(!may(&store, Need::AppRefresh, t(52)));
-        assert!(may(&store, Need::AppRefresh, t(53)));
+        assert_eq!(
+            claim(&store, Need::AppRefresh, t(52)),
+            Some(Claim {
+                name: "claude".into(),
+                allow_raw: false
+            })
+        );
+        Request::new(Need::AppRefresh, t(52))
+            .finish(&store, &reading(false), &[], true, t(52))
+            .unwrap();
+        assert_eq!(
+            claim(&store, Need::AppRefresh, t(53)),
+            Some(Claim {
+                name: "claude".into(),
+                allow_raw: true
+            })
+        );
     }
 
     #[test]
-    fn repeated_short_hints_slow_automatic_checks_until_two_good_readings() {
+    fn older_app_state_json_parses_and_delays_only_raw() {
         let (_dir, store) = store();
-        let short = [Limited {
-            retry_after: Some(SignedDuration::from_secs(60)),
-            ..Default::default()
-        }];
-        for (start, next) in [(0, 30), (30, 90)] {
-            assert!(may(&store, Need::Schedule, t(start)));
-            Request::new(Need::Schedule, t(start))
-                .finish(&store, &reading(false), &short, true, t(start))
+        let old = serde_json::json!({
+            "at": t(0).to_string(),
+            "done": true,
+            "good": false,
+            "until": t(30).to_string(),
+            "refusals": 2,
+            "recovery": 2
+        });
+        store
+            .write_tx(|tx| modes::write(tx, &key("claude"), &old))
+            .unwrap();
+        // CLI checks are not delayed by the legacy until/recovery fields.
+        assert!(due(&store, &["claude".into()], t(20)).unwrap());
+        assert_eq!(
+            claim(&store, Need::AppRefresh, t(10)),
+            Some(Claim {
+                name: "claude".into(),
+                allow_raw: false
+            })
+        );
+        assert_eq!(
+            raw_refused_until(&store, "claude", t(10)).unwrap(),
+            Some(t(30))
+        );
+        Request::new(Need::AppRefresh, t(10))
+            .finish(&store, &reading(true), &[], true, t(10))
+            .unwrap();
+        // Succeeding via CLI while raw cooldown is active keeps the cooldown and refusal count.
+        assert_eq!(
+            raw_refused_until(&store, "claude", t(12)).unwrap(),
+            Some(t(30))
+        );
+        assert_eq!(
+            claim(&store, Need::AppRefresh, t(30)),
+            Some(Claim {
+                name: "claude".into(),
+                allow_raw: true
+            })
+        );
+        // Even older JSON without recovery still parses.
+        let oldest = serde_json::json!({
+            "at": t(0).to_string(),
+            "done": true,
+            "good": false,
+            "until": null,
+            "refusals": 0
+        });
+        store
+            .write_tx(|tx| modes::write(tx, &key("codex"), &oldest))
+            .unwrap();
+        assert_eq!(
+            Request::new(Need::AppRefresh, t(1))
+                .take(&store, &["codex".into()])
+                .unwrap(),
+            [Claim {
+                name: "codex".into(),
+                allow_raw: true
+            }]
+        );
+    }
+
+    #[test]
+    fn raw_refusal_is_shared_across_processes_and_backs_off_exponentially() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.db");
+        let proc_a = Store::open(&path).unwrap();
+        let proc_b = Store::open(&path).unwrap();
+
+        let mut now = t(0);
+        for mins in [15, 30, 60, 60] {
+            let taken = claim(&proc_a, Need::AppRefresh, now).unwrap();
+            assert!(taken.allow_raw);
+            Request::new(Need::AppRefresh, now)
+                .finish(&proc_a, &reading(false), REFUSED, true, now)
                 .unwrap();
-            assert!(!may(&store, Need::AppRefresh, t(start + 9)));
-            for need in [
-                Need::Schedule,
-                Need::ScheduledJob,
-                Need::Setup,
-                Need::AgentFailed,
-                Need::SwarmStart,
-                Need::Swarm,
-                Need::Collect,
-            ] {
-                assert!(!may(&store, need, t(next - 1)));
-            }
+            let until = now + SignedDuration::from_mins(mins);
+            assert_eq!(
+                raw_refused_until(&proc_b, "claude", now).unwrap(),
+                Some(until)
+            );
+            // Process B can still run CLI checks on normal cadence, with raw disabled.
+            let before = until - SignedDuration::from_secs(20);
+            assert!(
+                due(
+                    &proc_b,
+                    &["claude".into()],
+                    now + SignedDuration::from_mins(20)
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                claim(&proc_b, Need::AppRefresh, before),
+                Some(Claim {
+                    name: "claude".into(),
+                    allow_raw: false
+                })
+            );
+            Request::new(Need::AppRefresh, before)
+                .finish(&proc_b, &reading(false), &[], true, before)
+                .unwrap();
+            now = until;
         }
-        assert!(may(&store, Need::Schedule, t(90)));
-        Request::new(Need::Schedule, t(90))
-            .finish(&store, &reading(true), &[], true, t(90))
+        assert_eq!(
+            claim(&proc_b, Need::AppRefresh, now),
+            Some(Claim {
+                name: "claude".into(),
+                allow_raw: true
+            })
+        );
+        Request::new(Need::AppRefresh, now)
+            .finish(&proc_b, &reading(true), &[], true, now)
             .unwrap();
-        assert!(!may(&store, Need::Schedule, t(119)));
-        assert!(may(&store, Need::Schedule, t(120)));
-        Request::new(Need::Schedule, t(120))
-            .finish(&store, &reading(true), &[], true, t(120))
+        assert_eq!(raw_refused_until(&proc_a, "claude", now).unwrap(), None);
+        // After a good reading, backoff starts over at 15 minutes.
+        now += SignedDuration::from_mins(30);
+        assert!(claim(&proc_a, Need::Schedule, now).unwrap().allow_raw);
+        Request::new(Need::Schedule, now)
+            .finish(&proc_a, &reading(false), REFUSED, true, now)
             .unwrap();
-        assert!(!may(&store, Need::Schedule, t(139)));
-        assert!(may(&store, Need::Schedule, t(140)));
+        assert_eq!(
+            raw_refused_until(&proc_b, "claude", now).unwrap(),
+            Some(now + SignedDuration::from_mins(15))
+        );
     }
 
     #[test]
@@ -639,9 +791,9 @@ mod tests {
             let (mut started, mut asked) = (Vec::new(), Vec::new());
             for secs in (0..45 * 60).step_by(15) {
                 let now = t(0) + SignedDuration::from_secs(secs);
-                let read = |mine: Vec<String>| {
-                    for provider in &mine {
-                        let provider = provider.clone();
+                let read = |mine: Vec<Claim>| {
+                    for claim in &mine {
+                        let provider = claim.name.clone();
                         let there = Reading {
                             windows: match is_local(&provider) {
                                 true => Vec::new(),
@@ -664,7 +816,10 @@ mod tests {
                             Request::new(Need::Collect, now)
                                 .take(&store, alone)
                                 .unwrap()
-                        ),
+                        )
+                        .into_iter()
+                        .map(|c| c.name)
+                        .collect::<Vec<_>>(),
                         std::slice::from_ref(&local)
                     );
                 }
@@ -675,7 +830,7 @@ mod tests {
                             .take(&store, &names)
                             .unwrap(),
                     );
-                    if mine.contains(&"claude".to_string()) {
+                    if mine.iter().any(|c| c.name == "claude") {
                         asked.push(secs);
                     }
                 }
@@ -687,58 +842,6 @@ mod tests {
         assert_eq!(without.0, without.1);
         assert_eq!(times(&["claude", providers::OPENCODE.name]), without);
         assert!(times(&[providers::OPENCODE.name]).0.is_empty());
-    }
-
-    #[test]
-    fn nobody_asks_a_provider_that_refuses() {
-        let (_dir, store) = store();
-        let mut now = t(0);
-        for mins in [15, 30, 60, 60] {
-            assert!(may(&store, Need::AppRefresh, now));
-            Request::new(Need::AppRefresh, now)
-                .finish(&store, &reading(false), REFUSED, true, now)
-                .unwrap();
-            let until = now + SignedDuration::from_mins(mins);
-            assert_eq!(
-                refused_until(&store, "claude", Need::AppRefresh, now).unwrap(),
-                Some(until)
-            );
-            let before = until - SignedDuration::from_secs(1);
-            for need in [
-                Need::Collect,
-                Need::AppRefresh,
-                Need::AgentFailed,
-                Need::Schedule,
-                Need::Swarm,
-            ] {
-                assert!(!may(&store, need, before), "{need:?}");
-            }
-            assert!(!due(&store, &["claude".into()], before).unwrap());
-            now = until;
-        }
-        assert!(may(&store, Need::AppRefresh, now));
-        Request::new(Need::AppRefresh, now)
-            .finish(&store, &reading(true), &[], true, now)
-            .unwrap();
-        assert_eq!(
-            refused_until(&store, "claude", Need::AppRefresh, now).unwrap(),
-            None
-        );
-        assert!(!may(
-            &store,
-            Need::Schedule,
-            now + SignedDuration::from_mins(10)
-        ));
-        now += SignedDuration::from_mins(30);
-        assert!(may(&store, Need::Schedule, now));
-        Request::new(Need::Schedule, now)
-            .finish(&store, &reading(false), REFUSED, true, now)
-            .unwrap();
-        let again = now + SignedDuration::from_mins(15);
-        assert_eq!(
-            refused_until(&store, "claude", Need::AppRefresh, now).unwrap(),
-            Some(again)
-        );
     }
 
     #[test]

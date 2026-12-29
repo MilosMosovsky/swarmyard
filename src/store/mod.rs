@@ -236,10 +236,16 @@ impl Store {
             }
             if !reading.plan.is_empty() {
                 conn.execute(
-                    "INSERT INTO provider_plans(provider, plan) VALUES (?1, ?2) \
-                     ON CONFLICT(provider) DO UPDATE SET plan = excluded.plan",
-                    params![reading.provider, reading.plan],
+                    "INSERT INTO reading_plans(reading_id, plan) VALUES (?1, ?2)",
+                    params![id, reading.plan],
                 )?;
+                if !crate::providers::reports_login(&reading.provider) {
+                    conn.execute(
+                        "INSERT INTO provider_plans(provider, plan) VALUES (?1, ?2) \
+                         ON CONFLICT(provider) DO UPDATE SET plan = excluded.plan",
+                        params![reading.provider, reading.plan],
+                    )?;
+                }
             }
             if reading.status == ReadingStatus::Ok {
                 conn.execute(
@@ -405,29 +411,49 @@ impl<'a> Tx<'a> {
         drop(rows);
         drop(stmt);
 
+        let has_reading_logins = has_table(self.conn, "reading_logins")?;
+        let has_reading_plans = has_table(self.conn, "reading_plans")?;
+        let has_provider_plans = has_table(self.conn, "provider_plans")?;
         let mut out = BTreeMap::new();
         for (mut id, mut r) in found {
-            r.login = (self.conn)
-                .query_row(
-                    "SELECT login FROM reading_logins WHERE reading_id = ?1",
-                    params![id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .unwrap_or_default();
-            if r.status == ReadingStatus::Failed {
-                let last: Option<(i64, i64, i64)> = self
-                    .conn
+            r.login = if has_reading_logins {
+                self.conn
                     .query_row(
-                        // Never the usage of another login.
-                        "SELECT id, taken_at, available_credits FROM readings \
-                         WHERE provider = ?1 AND status = ?2 AND (?3 = '' OR ?3 = \
-                           (SELECT login FROM reading_logins WHERE reading_id = readings.id)) \
-                         ORDER BY taken_at DESC, id DESC LIMIT 1",
-                        params![r.provider, ReadingStatus::Ok.as_str(), r.login],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        "SELECT login FROM reading_logins WHERE reading_id = ?1",
+                        params![id],
+                        |row| row.get(0),
                     )
-                    .optional()?;
+                    .optional()?
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if r.status == ReadingStatus::Failed {
+                let last: Option<(i64, i64, i64)> = if !r.login.is_empty() && has_reading_logins {
+                    self.conn
+                        .query_row(
+                            // Never the usage of another login.
+                            "SELECT id, taken_at, available_credits FROM readings \
+                             WHERE provider = ?1 AND status = ?2 AND \
+                               (SELECT login FROM reading_logins WHERE reading_id = readings.id) = ?3 \
+                             ORDER BY taken_at DESC, id DESC LIMIT 1",
+                            params![r.provider, ReadingStatus::Ok.as_str(), r.login],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()?
+                } else if !crate::providers::reports_login(&r.provider) && r.login.is_empty() {
+                    self.conn
+                        .query_row(
+                            "SELECT id, taken_at, available_credits FROM readings \
+                             WHERE provider = ?1 AND status = ?2 \
+                             ORDER BY taken_at DESC, id DESC LIMIT 1",
+                            params![r.provider, ReadingStatus::Ok.as_str()],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()?
+                } else {
+                    None
+                };
                 if let Some((last_id, taken, avail_credits)) = last {
                     id = last_id;
                     r = Reading {
@@ -446,11 +472,33 @@ impl<'a> Tx<'a> {
             }
             r.windows = windows_of(self.conn, id)?;
             r.credits = credits_of(self.conn, id)?;
-            let plan = "SELECT plan FROM provider_plans WHERE provider = ?1";
-            r.plan = (self.conn)
-                .query_row(plan, params![r.provider], |row| row.get(0))
-                .optional()?
-                .unwrap_or_default();
+            r.plan = if has_reading_plans {
+                self.conn
+                    .query_row(
+                        "SELECT plan FROM reading_plans WHERE reading_id = ?1",
+                        params![id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if r.plan.is_empty()
+                && !crate::providers::reports_login(&r.provider)
+                && r.login.is_empty()
+                && has_provider_plans
+            {
+                r.plan = self
+                    .conn
+                    .query_row(
+                        "SELECT plan FROM provider_plans WHERE provider = ?1",
+                        params![r.provider],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_default();
+            }
             out.insert(r.provider.clone(), r);
         }
         Ok(out)
@@ -597,6 +645,12 @@ fn table_names(sql: &str) -> impl Iterator<Item = &str> {
     sql.split("CREATE TABLE IF NOT EXISTS ")
         .skip(1)
         .filter_map(|rest| rest.split([' ', '(']).next())
+}
+
+fn has_table(conn: &Connection, name: &str) -> Result<bool, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?;
+    stmt.exists([name]).map_err(StoreError::from)
 }
 
 fn has_advice_note(conn: &Connection) -> Result<bool, StoreError> {
@@ -1524,6 +1578,134 @@ mod tests {
         assert_eq!(save(3, "b", true), Some((3, "b".into())));
         assert_eq!(save(4, "a", false), Some((2, "a".into())));
         assert_eq!(save(5, "c", false), None);
-        assert!(save(6, "", false).is_some());
+        // An unknown Claude login must not inherit another login's usage.
+        assert_eq!(save(6, "", false), None);
+    }
+
+    #[test]
+    fn non_login_providers_fall_back_with_empty_login() {
+        let (_dir, s) = open_temp();
+        for provider in ["codex", "antigravity", "grok"] {
+            s.save_reading(&Reading {
+                provider: provider.into(),
+                taken_at: t0(),
+                status: ReadingStatus::Ok,
+                err: String::new(),
+                windows: vec![],
+                credits: vec![],
+                available_credits: 0,
+                newer_err: String::new(),
+                login: String::new(),
+                plan: "pro".into(),
+            })
+            .unwrap();
+            s.save_reading(&Reading {
+                provider: provider.into(),
+                taken_at: t0() + SignedDuration::from_mins(1),
+                status: ReadingStatus::Failed,
+                err: "boom".into(),
+                windows: vec![],
+                credits: vec![],
+                available_credits: 0,
+                newer_err: String::new(),
+                login: String::new(),
+                plan: String::new(),
+            })
+            .unwrap();
+            let r = s.view(|tx| tx.latest_readings()).unwrap()[provider].clone();
+            assert_eq!(r.status, ReadingStatus::Ok, "{provider}");
+            assert_eq!(r.newer_err, "boom", "{provider}");
+            assert_eq!(r.plan, "pro", "{provider}");
+        }
+    }
+
+    #[test]
+    fn plan_never_comes_from_another_login() {
+        let (_dir, s) = open_temp();
+        let save = |mins: i64, login: &str, ok: bool, plan: &str| {
+            s.save_reading(&Reading {
+                provider: "claude".into(),
+                taken_at: t0() + SignedDuration::from_mins(mins),
+                status: match ok {
+                    true => ReadingStatus::Ok,
+                    false => ReadingStatus::Failed,
+                },
+                err: String::new(),
+                windows: vec![],
+                credits: vec![],
+                available_credits: 0,
+                newer_err: String::new(),
+                login: login.into(),
+                plan: plan.into(),
+            })
+            .unwrap();
+            s.view(|tx| tx.latest_readings()).unwrap()["claude"].clone()
+        };
+        assert_eq!(
+            save(0, "a", true, "default_claude_max_20x").plan,
+            "default_claude_max_20x"
+        );
+        assert_eq!(save(1, "b", true, "").plan, "");
+        assert_eq!(save(2, "b", false, "").plan, "");
+        assert_eq!(save(3, "", true, "").plan, "");
+        assert_eq!(save(4, "", false, "").plan, "");
+        assert_eq!(
+            save(5, "b", true, "default_claude_pro").plan,
+            "default_claude_pro"
+        );
+        let back_to_a = save(6, "a", false, "");
+        assert_eq!(back_to_a.status, ReadingStatus::Ok);
+        assert_eq!(back_to_a.plan, "default_claude_max_20x");
+    }
+
+    #[test]
+    fn read_only_older_db_without_login_or_plan_tables_works() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("old.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(SCHEMA_SQL).unwrap();
+            for (provider, mins, status, err) in [
+                ("claude", 0_i64, "ok", ""),
+                ("claude", 1, "failed", "timeout"),
+                ("codex", 0, "ok", ""),
+                ("codex", 1, "failed", "timeout"),
+            ] {
+                conn.execute(
+                    "INSERT INTO readings(provider, taken_at, status, err, available_credits) \
+                     VALUES (?1, ?2, ?3, ?4, 0)",
+                    params![
+                        provider,
+                        to_ms(t0() + SignedDuration::from_mins(mins)),
+                        status,
+                        err
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let ro = Store::open_read_only(&db).unwrap();
+        let readings = ro.view(|tx| tx.latest_readings()).unwrap();
+        assert_eq!(readings["claude"].status, ReadingStatus::Failed);
+        assert_eq!(readings["claude"].login, "");
+        assert_eq!(readings["claude"].plan, "");
+        assert_eq!(readings["codex"].status, ReadingStatus::Ok);
+        assert_eq!(readings["codex"].newer_err, "timeout");
+        assert_eq!(readings["codex"].login, "");
+        assert_eq!(readings["codex"].plan, "");
+
+        // With provider_plans present (and still no reading_logins/reading_plans),
+        // Codex may use it, while Claude must not guess another login's plan.
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE provider_plans (provider TEXT PRIMARY KEY, plan TEXT NOT NULL);
+             INSERT INTO provider_plans(provider, plan) VALUES ('codex', 'plus'), ('claude', 'max');",
+        )
+        .unwrap();
+        drop(conn);
+        let ro = Store::open_read_only(&db).unwrap();
+        let readings = ro.view(|tx| tx.latest_readings()).unwrap();
+        assert_eq!(readings["codex"].plan, "plus");
+        assert_eq!(readings["claude"].plan, "");
     }
 }

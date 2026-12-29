@@ -197,6 +197,11 @@ pub fn is_local(name: &str) -> bool {
     rank(name) == Rank::Local
 }
 
+/// Whether the provider identifies which login produced a reading.
+pub fn reports_login(name: &str) -> bool {
+    name == CLAUDE.name
+}
+
 pub fn rank(name: &str) -> Rank {
     get(name).map_or(Rank::Main, |p| p.rank)
 }

@@ -260,10 +260,14 @@ fn a_swarm_that_waits_for_a_reset_does_not_ask_for_a_new_reading() {
 fn the_last_reading_counts_for_a_day_while_new_ones_fail() {
     let run = |five_hour, age| {
         let env = TestEnv::new(|_, _| end("ok"));
-        env.read(fresh("claude", t0(), five_hour, 10.0));
+        env.read(Reading {
+            login: "acct".into(),
+            ..fresh("claude", t0(), five_hour, 10.0)
+        });
         let now = env.later(age);
         env.read(Reading {
             err: "GET https://api.anthropic.com/api/oauth/usage returned HTTP 429".into(),
+            login: "acct".into(),
             ..no_reading("claude", now, ReadingStatus::Failed)
         });
         let id = env.begin_agent("claude");
