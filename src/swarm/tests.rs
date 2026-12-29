@@ -531,6 +531,70 @@ fn a_retry_can_reuse_the_only_provider_above_its_reserve() {
 }
 
 #[test]
+fn only_a_timeout_keeps_the_second_try_at_the_prioritized_provider() {
+    let tried = |first: fn() -> Fake, prioritized: Option<&str>| {
+        let env = TestEnv::new(move |n, _| if n == 0 { first() } else { end("ok") });
+        if let Some(provider) = prioritized {
+            let mut cfg = env.config.lock().unwrap();
+            *cfg = crate::priority::applied(&cfg, provider);
+        }
+        let id = env.begin(vec![step("a")]);
+        assert_eq!(finish(&env, id).state, SwarmState::Done);
+        clis(&env)
+    };
+    let late = || Fake::Ends(WorkerEnd::TimedOut);
+    assert_eq!(tried(late, Some("claude")), [Cli::Claude, Cli::Claude]);
+    assert_eq!(tried(late, Some("codex")), [Cli::Codex, Cli::Codex]);
+    let broken = || fail("broken");
+    assert_eq!(tried(broken, Some("claude")), [Cli::Claude, Cli::Codex]);
+    let automatic = tried(late, None);
+    assert_ne!(automatic[0], automatic[1]);
+}
+
+#[test]
+fn a_timeout_is_remembered_when_the_swarm_pauses_before_the_second_try() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    {
+        let mut cfg = env.config.lock().unwrap();
+        *cfg = crate::priority::applied(&cfg, "claude");
+    }
+    let id = env.begin(vec![step("a")]);
+    let by_user = env.deps();
+    env.on(move |n, _| match n {
+        0 => {
+            control(&by_user, id, Action::Pause).unwrap();
+            Fake::Ends(WorkerEnd::TimedOut)
+        }
+        _ => end("ok"),
+    });
+    assert_eq!(finish(&env, id).state, SwarmState::Paused);
+    control(&env.deps(), id, Action::Resume).unwrap();
+    assert_eq!(finish(&env, id).state, SwarmState::Done);
+    assert_eq!(clis(&env), [Cli::Claude, Cli::Claude]);
+}
+
+#[test]
+fn a_check_goes_to_another_provider_than_the_prioritized_finder() {
+    let env = TestEnv::new(|_, spec| {
+        if is_step(spec, "find") {
+            answer(items(&["k"]))
+        } else {
+            answer(verdict("confirmed"))
+        }
+    });
+    {
+        let mut cfg = env.config.lock().unwrap();
+        *cfg = crate::priority::applied(&cfg, "claude");
+    }
+    let id = env.begin(vec![
+        returns("find", ReturnType::List),
+        each("check", "find", ReturnType::Verdict),
+    ]);
+    assert_eq!(finish(&env, id).state, SwarmState::Done);
+    assert_eq!(clis(&env), [Cli::Claude, Cli::Codex]);
+}
+
+#[test]
 fn a_failed_worker_gets_one_more_try_at_another_provider() {
     let env = TestEnv::new(|n, _| match n {
         0 => Fake::Ends(WorkerEnd::TimedOut),
