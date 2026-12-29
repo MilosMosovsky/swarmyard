@@ -452,14 +452,12 @@ impl CliWorkers {
     /// Antigravity as the user has set it up. Only our server and hooks are
     /// added, and agents and the coordinator's tools are taken away.
     fn agy(&self, spec: &WorkerSpec) -> Result<(Vec<String>, Reader, AgySetup), RunnerError> {
-        let user = AgyRules::of_user(&home_dir()?)?;
-        let mut allow = mailbox_rules(&MAILBOX.map(String::from));
-        allow.extend(user.allow);
-        let mut deny = mailbox_rules(&other_tools());
-        deny.extend(user.deny);
+        let mut rules = AgyRules::of_user(&home_dir()?)?;
+        rules
+            .allow
+            .extend(mailbox_rules(&MAILBOX.map(String::from)));
+        rules.deny.extend(mailbox_rules(&other_tools()));
         let top = (spec.top != spec.dir).then(|| resolve_add_dir(&spec.top.to_string_lossy()));
-        // Without the rule, agy may not read a folder it was given.
-        allow.extend(top.iter().map(|top| format!("read_file({top})")));
         let mut args = vec!["--model".to_string(), spec.cli_model_id.clone()];
         args.extend(AGY_LOCK.iter().map(|s| (*s).to_string()));
         args.extend(AGY_STREAM_ARGS.iter().map(|s| (*s).to_string()));
@@ -468,7 +466,7 @@ impl CliWorkers {
             "--print-timeout".into(),
             format!("{}s", spec.deadline.as_secs() + 60),
             "--settings".into(),
-            agy_settings(&allow, &deny).to_string(),
+            agy_settings(&rules).to_string(),
         ]);
         if let Some(top) = top {
             args.extend(["--add-dir".into(), top]);
@@ -2143,24 +2141,20 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","structur
         }
         assert_eq!(values(&args, "--print-timeout"), ["90s"]);
         let settings: Value = serde_json::from_str(values(&args, "--settings")[0]).unwrap();
-        assert_eq!(settings["allowNonWorkspaceAccess"], false);
-        assert_eq!(settings["enableTerminalSandbox"], true);
-        assert_eq!(settings["toolPermission"], "proceed-in-sandbox");
-        // In agy's own `auto` mode the lines above keep nothing inside.
-        assert_eq!(settings["agentMode"], "accept-edits");
+        // Everything else is the user's own.
+        assert_eq!(settings.as_object().unwrap().len(), 1);
         let list = |name: &str| settings["permissions"][name].as_array().unwrap().clone();
         let (allow, deny) = (list("allow"), list("deny"));
-        for rule in ["mcp(mail/*)", "mcp(swarmyard/join)"] {
+        for rule in ["command(ls)", "mcp(mail/*)", "mcp(swarmyard/join)"] {
             assert!(allow.contains(&json!(rule)), "{rule}");
         }
-        assert!(
-            !allow.contains(&json!("command(ls)")),
-            "it would leave the sandbox"
-        );
         // Started in a part of the project, it may still read all of it.
         let top = s.path("work").display().to_string();
         assert_eq!(values(&args, "--add-dir"), [top.as_str()]);
-        assert!(allow.contains(&json!(format!("read_file({top})"))));
+        // The web, for its commands too, and files outside the project.
+        for rule in ["read_file(*)", "read_url(*)"] {
+            assert!(allow.contains(&json!(rule)), "{rule}");
+        }
         for rule in ["command(rm)", "mcp(swarmyard/run_close)"] {
             assert!(deny.contains(&json!(rule)), "{rule}");
         }

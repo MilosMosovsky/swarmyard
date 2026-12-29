@@ -431,8 +431,19 @@ impl Snapshot {
         token: &str,
     ) -> Result<Change, Failure> {
         let git = self.git()?;
+        // A new one: a worker that may write outside its folder could have changed
+        // the old one, and git would believe it about what the worker did.
         let index = index_of(&place.top);
+        match fs::remove_file(&index) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("remove {}: {e}", index.display()).into());
+            }
+            _ => {}
+        }
         let folder = git.for_folder(&place.top, &index)?;
+        folder.run(&["read-tree", "--reset", &place.given])?;
+        // Git calls it a failure when a file has changed, which is why we are here.
+        let _ = folder.run(&["update-index", "-q", "--refresh"]);
         let copied = self.edits.as_ref().map_or(&[][..], |c| &c.names);
         let found = files(&folder, &["--modified", "--others"], &|path, full| {
             let (path, within) = (Path::new(path), |a: &Path, b: &String| a.starts_with(b));
@@ -638,7 +649,7 @@ fn real(workspace: &Path) -> Result<PathBuf, Failure> {
     fs::canonicalize(workspace).map_err(|e| format!("open {}: {e}", workspace.display()).into())
 }
 
-/// Beside the folder, where its worker cannot write.
+/// Beside the folder, not in it. A worker may still be able to write there.
 fn index_of(top: &Path) -> PathBuf {
     top.with_extension("index")
 }
@@ -1255,6 +1266,45 @@ mod tests {
         assert!(!project.join(".git").exists());
         snapshot.forget(&state, 1);
         assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_worker_cannot_change_what_is_collected_through_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state) = (dir.path().join("repo"), dir.path().join("state"));
+        private_dir(&root).unwrap();
+        private_dir(&state).unwrap();
+        let git = Git::init(&root).unwrap();
+        fs::write(root.join(".gitignore"), "kept.log\n").unwrap();
+        fs::write(root.join("kept.log"), "tracked all the same").unwrap();
+        fs::write(root.join("a.txt"), "old").unwrap();
+        git.run(&["add", "-f", ".gitignore", "kept.log", "a.txt"])
+            .unwrap();
+        git.run(&["commit", "-q", "-m", "x"]).unwrap();
+        let snapshot = Snapshot::take(&root, &state, 1, true).unwrap();
+
+        let collect = |name: &str, tamper: &dyn Fn(&Place, &Path)| {
+            let top = state.join("work").join(name);
+            let place = snapshot.check_out(1, &top, true).unwrap();
+            fs::write(top.join("a.txt"), "new").unwrap();
+            tamper(&place, &index_of(&top));
+            let change = snapshot.collect(1, &place, name, "m", "TOKEN").unwrap();
+            let commit = change.commit.unwrap();
+            let changed = changes(&git, &place.base, &commit).unwrap();
+            (changed, change.left_out.len())
+        };
+        let only_a = vec![("M".to_string(), "a.txt".to_string())];
+        assert_eq!(collect("1-1", &|_, _| {}), (only_a.clone(), 0));
+        // Without the index, the ignored file would look deleted.
+        let gone = collect("2-1", &|_, index| fs::remove_file(index).unwrap());
+        assert_eq!(gone, (only_a.clone(), 0));
+        // A file already in the index would look unchanged, and nobody would check it.
+        let staged = collect("3-1", &|place, index| {
+            fs::write(place.top.join("b.txt"), "TOKEN").unwrap();
+            let folder = git.for_folder(&place.top, index).unwrap();
+            folder.run(&["update-index", "--add", "b.txt"]).unwrap();
+        });
+        assert_eq!(staged, (only_a, 1));
     }
 
     #[test]

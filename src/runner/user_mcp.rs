@@ -32,19 +32,12 @@ fn strings(value: &Value) -> impl Iterator<Item = &str> {
 
 /// The user's agy permission rules, except those for our own server, which the
 /// launch sets. A worker gets settings of its own, so these have to be handed over.
-/// What the user allowed for a command or for writing a file stays behind: agy then
-/// runs that command without its sandbox, and nobody watches a worker.
 #[derive(Default)]
 pub(crate) struct AgyRules {
     pub(crate) allow: Vec<String>,
+    /// Nobody is there to answer, so agy refuses these.
+    pub(crate) ask: Vec<String>,
     pub(crate) deny: Vec<String>,
-}
-
-/// Everything else could widen what a worker writes to.
-fn is_safe_to_allow(rule: &str) -> bool {
-    ["mcp(", "read_file(", "read_url("]
-        .iter()
-        .any(|kind| rule.starts_with(kind))
 }
 
 fn is_ours(rule: &str) -> bool {
@@ -62,10 +55,9 @@ impl AgyRules {
                 .map(String::from)
                 .collect()
         };
-        let mut allow: Vec<String> = rules("allow");
-        allow.retain(|rule| is_safe_to_allow(rule));
         Ok(Self {
-            allow,
+            allow: rules("allow"),
+            ask: rules("ask"),
             deny: rules("deny"),
         })
     }
@@ -83,7 +75,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_keeps_the_users_rules_for_servers() {
+    fn agy_keeps_the_users_rules() {
         let home = tempfile::tempdir().unwrap();
         assert!(AgyRules::of_user(home.path()).unwrap().allow.is_empty());
         write(
@@ -91,17 +83,24 @@ mod tests {
             json!({ "permissions": {
                 "allow": [
                     "mcp(mail/read)", "mcp(docs/*)", "read_file(/data)", "mcp(swarmyard/plan)",
-                    // These would lead out of the sandbox.
-                    "command(ls)", "write_file(*)", "unsandboxed(git push)", "*",
+                    "command(ls)", "write_file(/notes)",
                 ],
+                "ask": ["read_file(/private)", "command(git push)"],
                 "deny": ["mcp(docs/wipe)", "command(rm)"],
             }}),
         );
         let rules = AgyRules::of_user(home.path()).unwrap();
         assert_eq!(
             rules.allow,
-            ["mcp(mail/read)", "mcp(docs/*)", "read_file(/data)"]
+            [
+                "mcp(mail/read)",
+                "mcp(docs/*)",
+                "read_file(/data)",
+                "command(ls)",
+                "write_file(/notes)"
+            ]
         );
+        assert_eq!(rules.ask, ["read_file(/private)", "command(git push)"]);
         assert_eq!(rules.deny, ["mcp(docs/wipe)", "command(rm)"]);
     }
 }

@@ -165,7 +165,7 @@ An agent that starts its own subagents does not need a swarm. It asks `plan` whi
    |---|---|
    | Claude Code | Your permission mode and your rules for MCP tools. In `auto` mode Claude decides by itself. Servers from plugins and claude.ai connectors are included. |
    | Codex | Your `config.toml`: its sandbox, approvals, servers and hooks. |
-   | Antigravity | Your `permissions` rules. Shell commands run in agy’s sandbox. A call that is refused can end the run, and `exec` reports a failure if there is no answer. |
+   | Antigravity | Your mode, sandbox and `permissions` rules. It may also read any file and open any website, unless your rules deny it or ask first. A call that is refused can end the run, and `exec` reports a failure if there is no answer. |
    | Grok | Grok workers use only the private mailbox, with or without `--no-mcp`. If `grok inspect` still finds other servers, the worker stops before opening a session. The sandbox is `read-only` by default and `workspace` with `--edits`. See [sandbox limits](../SECURITY.md). |
    | OpenCode | The worker gets only the private mailbox and tools to read, list and search files in its folder. OpenCode enforces these limits through its own permissions. See [local worker restrictions](../SECURITY.md). |
 
