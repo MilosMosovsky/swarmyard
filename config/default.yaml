@@ -52,7 +52,6 @@ levels:
     - {model: opus,     effort: auto}
     - {model: astra,    effort: auto}
     - {model: neon,     effort: xhigh}
-    - {model: helium,   effort: xhigh}
 
 # Minimum level per task kind.
 kinds:
