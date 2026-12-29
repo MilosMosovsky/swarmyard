@@ -214,6 +214,7 @@ mod tests {
             available_credits: 0,
             plan: plan.into(),
             newer_err: String::new(),
+            login: String::new(),
         }
     }
 

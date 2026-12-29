@@ -170,8 +170,8 @@ pub(super) fn ask_usage(
     if mine.is_empty() {
         return Ok(());
     }
-    for name in &mine {
-        deps.readers[name].configure(cfg);
+    for claim in &mine {
+        deps.readers[&claim.name].configure(cfg);
     }
     // On a thread of its own, because the caller may already be inside a runtime.
     let read = std::thread::scope(|s| {

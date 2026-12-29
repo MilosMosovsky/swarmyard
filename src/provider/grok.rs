@@ -1,8 +1,10 @@
 //! Reads Grok subscription usage with the billing queries of `grok agent stdio` (ACP).
 //! It only asks: no session, no prompt, and no credential of Grok is opened here.
+//! CLI-only: xAI documents no raw subscription usage endpoint, and public sources do not
+//! confirm the `auth.json` token layout, required headers, response shape, or team/API-key check.
 
 use crate::BoxFuture;
-use crate::provider::{ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window};
+use crate::provider::{KillGroup, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -107,6 +109,7 @@ impl GrokReader {
             available_credits: 0,
             plan: String::new(),
             newer_err: String::new(),
+            login: String::new(),
         };
         let mut signed_in = false;
         match self.ask(now, &mut signed_in).await {
@@ -144,7 +147,7 @@ impl GrokReader {
         })?;
         // After `child`, so that it is dropped first: the group dies while its
         // leader is not collected, and its number cannot belong to anyone else.
-        let group = KillGroup(child.id().ok_or(GrokError::Start)? as i32);
+        let group = KillGroup::new(child.id().ok_or(GrokError::Start)? as i32);
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(GrokError::Start);
         };
@@ -200,16 +203,6 @@ fn isolate(cmd: &mut Command) {
         ENV.iter()
             .filter_map(|key| Some((key, std::env::var_os(key)?))),
     );
-}
-
-/// Grok may start helpers of its own; they end with it.
-struct KillGroup(i32);
-
-impl Drop for KillGroup {
-    fn drop(&mut self) {
-        // SAFETY: a plain signal to a group whose leader is not collected yet.
-        unsafe { libc::kill(-self.0, libc::SIGKILL) };
-    }
 }
 
 struct Rpc {

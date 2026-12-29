@@ -294,29 +294,27 @@ impl Budget<'_> {
         if unread {
             return Standing::Free;
         }
-        match self.state.providers.get(provider) {
-            Some(ProviderState::Fresh) => {}
-            Some(ProviderState::Unavailable) => {
-                return Standing::Out(format!("{name} is not set up on this Mac"));
-            }
-            _ => return Standing::Later(None, format!("{name}: its usage could not be read")),
+        if self.state.providers.get(provider) == Some(&ProviderState::Unavailable) {
+            return Standing::Out(format!("{name} is not set up on this Mac"));
+        }
+        if !self.state.usage_known(provider) {
+            return Standing::Later(None, format!("{name}: its usage could not be read"));
         }
         // The short window alone says nothing about the share of the week.
         let mut long = (self.state.quotas.values())
             .filter(|q| q.provider == provider && q.quota != QUOTA_FIVE_HOUR);
-        if !long.any(|q| q.known) {
+        if !long.any(|q| q.usable(self.input.now)) {
             let why = format!("{name}: its use of the week could not be read");
             return Standing::Later(None, why);
         }
         if let Some(window) = self.state.quota(provider, QUOTA_FIVE_HOUR) {
-            let old = window.accounts.iter().any(|a| a.pooled && a.stale);
-            if !window.known || old {
+            if !window.usable(self.input.now) {
                 let why = format!("{name}: its 5-hour window could not be read");
                 return Standing::Later(None, why);
             }
             let limit = self.limits.five_hour_limit_pct;
             let full = (window.accounts.iter()).filter(|a| a.pooled && a.used >= limit);
-            if let Some(reset) = full.map(|a| a.resets_at).max() {
+            if let Some(reset) = full.map(|a| a.next_reset(self.input.now)).max() {
                 let why = format!("{name}: its 5-hour window is at {limit}% or more");
                 return Standing::Later(Some(reset), why);
             }
@@ -395,6 +393,7 @@ mod tests {
             credits: Vec::new(),
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         };
         let day = SignedDuration::from_hours(24);
@@ -447,6 +446,7 @@ mod tests {
                 credits: Vec::new(),
                 available_credits: 0,
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             };
             let input = pace::Input {
@@ -491,6 +491,57 @@ mod tests {
             no_week,
             window(QUOTA_FIVE_HOUR, 10.0, 5, true)
         ]));
+
+        // A full five-hour account with a past reset never returns a time in the past.
+        let reading = Reading {
+            provider: "codex".into(),
+            taken_at: now,
+            status: ReadingStatus::Ok,
+            err: String::new(),
+            windows: vec![
+                week(),
+                Window {
+                    quota: QUOTA_FIVE_HOUR.into(),
+                    account: String::new(),
+                    used_pct: 90.0,
+                    resets_at: now - SignedDuration::from_hours(1),
+                    length: SignedDuration::ZERO,
+                    read_at: now,
+                    ok: true,
+                    active: false,
+                },
+            ],
+            credits: Vec::new(),
+            available_credits: 0,
+            newer_err: String::new(),
+            login: String::new(),
+            plan: String::new(),
+        };
+        let input = pace::Input {
+            config: &config,
+            now,
+            readings: BTreeMap::from([("codex".to_string(), reading)]),
+            pending: Vec::new(),
+            cursors: Default::default(),
+            prefer: Vec::new(),
+            exclude: BTreeSet::new(),
+        };
+        let budget = Budget {
+            input: &input,
+            state: &pace::assess(&input),
+            limits: SwarmLimits::new(&SwarmConfig::default(), None),
+            usage: &Usage::new(),
+            spent: &BTreeMap::new(),
+            others: &BTreeMap::new(),
+        };
+        let step = serde_json::from_value(serde_json::json!({
+            "id": "a", "kind": "implementation", "difficulty": "low", "prompt": "p",
+        }))
+        .unwrap();
+        assert!(matches!(
+            budget.standing(&step, "codex"),
+            Standing::Later(Some(at), _) if at >= now
+        ));
     }
 
     #[test]
@@ -553,6 +604,7 @@ mod tests {
             credits: Vec::new(),
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         };
         let step = |choice: Option<ModelChoice>| PlanStepSpec {
@@ -662,6 +714,7 @@ mod tests {
             );
             let old = Reading {
                 newer_err: signed_out.err.clone(),
+                login: String::new(),
                 ..reading("grok", "weekly", 10.0)
             };
             let api_key = Reading {

@@ -153,7 +153,7 @@ struct FirstLook {
     readings: std::collections::BTreeMap<String, crate::provider::Reading>,
     refused: Option<String>,
     waiting: bool,
-    any_fresh: bool,
+    any_known: bool,
 }
 
 fn first_look(
@@ -194,11 +194,11 @@ fn first_look(
         }
     }
     let refused = refused.or_else(|| budget.too_much(plan.steps()));
-    let any_fresh = (state.providers.values()).any(|s| *s == pace::ProviderState::Fresh);
+    let any_known = (state.providers.keys()).any(|p| state.usage_known(p));
     Ok(FirstLook {
         refused,
         waiting,
-        any_fresh,
+        any_known,
         readings: input.readings,
     })
 }
@@ -256,10 +256,10 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
     }
     if first.waiting
         && !request.one_shot
-        && !first.any_fresh
+        && !first.any_known
         && !plan.steps().iter().any(|step| step.may_use_local(&cfg))
     {
-        let warning = "no provider has a fresh usage reading; the swarm waits until one has";
+        let warning = "no provider has a usable usage reading; the swarm waits until one has";
         started.warnings.push(warning.into());
     }
     let edits = plan.steps().iter().any(|s| s.edits);

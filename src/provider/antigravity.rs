@@ -1,4 +1,7 @@
 //! Reads Antigravity's Gemini quotas from `agy usage --json`.
+//!
+//! CLI only: the internal quota endpoint contract, required headers, and
+//! keyring/file token payload format are not confirmed by public docs.
 
 use crate::BoxFuture;
 use crate::provider::claude::{FIVE_HOURS, QUOTA_FIVE_HOUR};
@@ -58,6 +61,7 @@ impl AntigravityReader {
             credits: Vec::new(),
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         };
 

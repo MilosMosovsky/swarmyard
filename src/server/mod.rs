@@ -1689,6 +1689,7 @@ pub(crate) mod test_support {
                     credits: Vec::new(),
                     available_credits: row.get(5)?,
                     newer_err: String::new(),
+                    login: String::new(),
                     plan: String::new(),
                 },
             ))
@@ -2155,6 +2156,7 @@ pub(crate) mod test_support {
                     },
                 ],
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             },
             Reading {
@@ -2193,6 +2195,7 @@ pub(crate) mod test_support {
                 ],
                 credits: Vec::new(),
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             },
             Reading {
@@ -2231,6 +2234,7 @@ pub(crate) mod test_support {
                 ],
                 credits: Vec::new(),
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             },
         ]
@@ -3497,6 +3501,7 @@ mod tests {
                     credits: Vec::new(),
                     available_credits: 0,
                     newer_err: String::new(),
+                    login: String::new(),
                     plan: String::new(),
                 });
                 HashMap::from([(
@@ -3576,6 +3581,7 @@ mod tests {
                         credits: Vec::new(),
                         available_credits: 0,
                         newer_err: String::new(),
+                        login: String::new(),
                         plan: String::new(),
                     });
                 }

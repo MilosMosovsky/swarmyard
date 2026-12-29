@@ -3,6 +3,7 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod fallback;
 pub mod grok;
 pub mod local;
 
@@ -111,6 +112,9 @@ pub struct Reading {
     /// Set by `store` on a last-known reading when a newer read failed.
     #[serde(default)]
     pub newer_err: String,
+    /// Whose usage this is, as a hash. Empty when the provider does not tell.
+    #[serde(default)]
+    pub login: String,
 }
 
 impl Reading {
@@ -129,6 +133,41 @@ impl Reading {
                     .is_some_and(|(_, status)| status.split_whitespace().next() == Some("429"))
             })
     }
+}
+
+/// A child process may start helpers of its own; they end with it.
+pub(crate) struct KillGroup(Option<i32>);
+
+impl KillGroup {
+    pub fn new(pgid: i32) -> Self {
+        Self(Some(pgid))
+    }
+
+    pub fn kill_now(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            // SAFETY: a plain signal to a group whose leader is not collected yet.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+/// Names a login in the database without telling whose it is.
+pub(crate) fn login_hash(text: &str) -> String {
+    let mut out = String::with_capacity(16);
+    for b in &<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())[..8] {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
+    }
+    out
 }
 
 /// How big a subscription is: 0 free, 1 an ordinary plan or not known, 2 and 3 the
@@ -155,7 +194,8 @@ pub trait ProviderReader: Send + Sync {
     /// Applies the loaded config before a read. Readers without settings ignore it.
     fn configure(&self, _cfg: &crate::config::Config) {}
     /// Account refusals belong to this particular read, including partial successes.
-    fn read_with_limits(&self) -> BoxFuture<'_, (Reading, Vec<Limited>)> {
+    /// `allow_raw` is false while a recent 429 delays raw usage endpoint fallback.
+    fn read_with_limits(&self, _allow_raw: bool) -> BoxFuture<'_, (Reading, Vec<Limited>)> {
         Box::pin(async move { (self.read().await, Vec::new()) })
     }
 }

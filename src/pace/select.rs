@@ -231,7 +231,7 @@ fn eval_model(as_state: &Assessment, cfg: &Config, id: &str) -> ModelState {
                 .accounts
                 .iter()
                 .filter(|a| a.pooled)
-                .map(|a| a.resets_at)
+                .map(|a| a.next_reset(as_state.now))
                 .min();
             st.reserve_until = st.reserve_until.max(reset);
         }
@@ -823,6 +823,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
             credits: Vec::new(),
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         }
     }
@@ -1016,6 +1017,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         };
         let out = plan(&world(&cfg, vec![gem]), &steps("implementation", "low", 3)).unwrap();
@@ -1367,6 +1369,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             }],
         );
@@ -1390,6 +1393,7 @@ pending_estimates: {low: 0.2, medium: 0.5, ultrahard: 1.5}
                     credits: vec![],
                     available_credits: 0,
                     newer_err: String::new(),
+                    login: String::new(),
                     plan: String::new(),
                 },
             );
@@ -2308,6 +2312,7 @@ kinds: {review: frontier}
         );
         let old = Reading {
             newer_err: signed_out.err.clone(),
+            login: String::new(),
             ..ok_reading("grok", vec![win("weekly", "", 10.0, 0.5)])
         };
         for reading in [signed_out, old] {

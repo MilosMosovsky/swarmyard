@@ -1,10 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.8.4
 
 ### Changed
 
 - **Gemini Neon is the only Gemini model in Frontier.** Gemini Helium was there too and took about half of the hardest Gemini work, although it is weaker. It stays in the Worker and Mid levels. This is the default for new setups; your own levels stay.
+- **Usage comes from each provider’s own CLI.** Swarmyard used to ask Anthropic’s server for Claude’s usage itself and was often refused. It now asks `claude`, as it already asked the other CLIs. If the Claude or Codex CLI fails, Swarmyard tries the provider’s server directly. A refusal there no longer delays the next check with the CLI.
+
+### Fixed
+
+- **Swarms keep using Claude when a usage check fails.** One refused check used to stop every swarm and single agent on Claude. They now go on with the last good reading for up to 24 hours. A limit that was reached stays reached until its reset.
+- **Usage of different logins is no longer mixed up.** After you switch the Claude or Codex account, a failed check does not show the usage of the account before it. For Codex this needs the login in `auth.json`, which is the default.
+- **A paused swarm waits for the next reset,** also when the last known reset has already passed.
+- **Usage checks no longer receive API keys** or the session token of the Claude session they were started from.
 
 ## 0.8.3
 

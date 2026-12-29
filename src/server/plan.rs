@@ -656,7 +656,7 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                     depleted: false,
                     free_at: None,
                     stopped_until: q
-                        .stopped_until()
+                        .stopped_until(now)
                         .filter(|_| !ps.monitor_only && !cfg.allows_paid_usage(name)),
                     accounts: Vec::with_capacity(q.accounts.len()),
                 };
@@ -840,6 +840,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         }
     }
@@ -949,13 +950,14 @@ mod tests {
     fn a_refusal_keeps_the_last_measurement_and_its_original_time() {
         let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
         let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
-        let good = week_reading(
+        let mut good = week_reading(
             "claude",
             QUOTA_WEEKLY,
             51.0,
             3.0,
             now - SignedDuration::from_mins(14),
         );
+        good.login = "a".into();
         let refused = Reading {
             status: ReadingStatus::Failed,
             err: "GET example returned HTTP 429 Too Many Requests".into(),
