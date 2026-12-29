@@ -582,7 +582,7 @@ fn job_group(
     job: &AgentGroup,
     loaded: &[SwarmView],
 ) -> Result<Option<Group>, StoreError> {
-    let mut runs: Vec<Group> = Vec::new();
+    let mut runs: Vec<Attempt> = Vec::new();
     for id in runs_of(tx, job)? {
         // Only the loaded ones know how many steps wait for a slot.
         let run = match loaded.iter().find(|v| v.id == id) {
@@ -592,16 +592,38 @@ fn job_group(
                 None => continue,
             },
         };
-        runs.push(run);
+        runs.push(Attempt {
+            run,
+            prompt: prompt_of(tx, id)?,
+        });
     }
     Ok(together(job, runs))
 }
 
-/// Whether `new` does again what `old` did not finish.
-fn is_retry(old: &Group, new: &Group) -> bool {
-    matches!(old.state, SwarmState::Failed | SwarmState::Stopped)
-        && (&old.project, &old.name) == (&new.project, &new.name)
-        && old.finished_at.is_some_and(|ended| ended <= new.started_at)
+/// One agent of a job and what it was told to do.
+struct Attempt {
+    run: Group,
+    prompt: Option<String>,
+}
+
+impl Attempt {
+    /// Whether this does again what `old` did not finish. Two agents can share a name,
+    /// and a failure may only go when the same work was really tried again.
+    fn repeats(&self, old: &Self) -> bool {
+        let (new, before) = (&self.run, &old.run);
+        matches!(before.state, SwarmState::Failed | SwarmState::Stopped)
+            && new.state != SwarmState::Stopped
+            && self.prompt.is_some()
+            && self.prompt == old.prompt
+            && (&before.project, &before.name) == (&new.project, &new.name)
+            && (before.finished_at).is_some_and(|ended| ended <= new.started_at)
+    }
+}
+
+/// What the only step of an `agent_run` says. Compared, never shown.
+fn prompt_of(tx: &Tx<'_>, id: i64) -> Result<Option<String>, StoreError> {
+    let sql = "SELECT json_extract(plan_json, '$.steps[0].prompt') FROM swarms WHERE run_id = ?1";
+    Ok(tx.conn().query_row(sql, [id], |r| r.get(0))?)
 }
 
 /// One agent of a job, under its own name.
@@ -645,17 +667,17 @@ fn agent_group(tx: &Tx<'_>, view: &SwarmView) -> Result<Group, StoreError> {
 
 /// `runs` are the agents of one job, oldest first. The first one gives the group its
 /// number, so that it stays the same when another agent joins or one is started again.
-fn together(job: &AgentGroup, runs: Vec<Group>) -> Option<Group> {
+fn together(job: &AgentGroup, runs: Vec<Attempt>) -> Option<Group> {
     use SwarmState::{Done, Failed, Paused, Running, Stopped};
-    let id = runs.first()?.id;
+    let id = runs.first()?.run.id;
     let shown: Vec<bool> = (runs.iter().enumerate())
-        .map(|(i, old)| !runs[i + 1..].iter().any(|new| is_retry(old, new)))
+        .map(|(i, old)| !runs[i + 1..].iter().any(|new| new.repeats(old)))
         .collect();
     let runs = runs
         .into_iter()
         .zip(shown)
         .filter(|(_, s)| *s)
-        .map(|(r, _)| r);
+        .map(|(a, _)| a.run);
     let runs: Vec<Group> = runs.collect();
     let states: Vec<SwarmState> = runs.iter().map(|r| r.state).collect();
     let folders: HashSet<String> = (runs.iter())
@@ -1125,6 +1147,9 @@ mod tests {
             SwarmState::Stopped => ("stopped", "waiting"),
         };
         let at = |secs| later(secs).as_millisecond();
+        // "Name: work" is an agent of that name with another assignment.
+        let plan = serde_json::json!({"one_shot": true, "steps": [{"prompt": name}]}).to_string();
+        let name = name.split(": ").next().unwrap();
         write(store, |tx| {
             name_run(tx, run.run_id, Path::new(folder), name)?;
             if !group.is_empty() {
@@ -1134,8 +1159,8 @@ mod tests {
             tx.conn().execute(
                 "INSERT INTO swarms(run_id, goal, project, plan_json, weekly_share, state, \
                      progress_at, started_at, finished_at) \
-                 VALUES (?1, ?2, ?3, '{\"one_shot\":true}', 1.0, ?4, ?5, ?5, ?6)",
-                params![run.run_id, name, folder, state, at(from), to.map(at)],
+                 VALUES (?1, ?2, ?3, ?7, 1.0, ?4, ?5, ?5, ?6)",
+                params![run.run_id, name, folder, state, at(from), to.map(at), plan],
             )?;
             tx.conn().execute(
                 "INSERT INTO swarm_tasks(run_id, step, round, agent_id, state) \
@@ -1268,6 +1293,37 @@ mod tests {
             names(&only_group(&store)),
             ["Long", "Early", "Late", "Review", "Review"]
         );
+    }
+
+    #[test]
+    fn a_failure_goes_only_when_the_same_work_was_tried_again() {
+        use SwarmState::{Done, Failed, Running, Stopped};
+        let shown = |second: &str, state| {
+            let store = Store::open_memory().unwrap();
+            let job = ("one", "Research");
+            let ended = (state != Running).then_some(-10);
+            solo(
+                &store,
+                job,
+                ("/tmp/a", "Review: login"),
+                Failed,
+                (-90, Some(-80)),
+            );
+            solo(&store, job, ("/tmp/a", second), state, (-70, ended));
+            let g = only_group(&store);
+            let states: Vec<_> = g.agents.iter().map(|a| a.state).collect();
+            (g.state, states)
+        };
+        use AgentState as A;
+        // The same name for other work.
+        assert_eq!(
+            shown("Review: billing", Done),
+            (Failed, vec![A::Failed, A::Done])
+        );
+        assert_eq!(shown("Review: login", Done), (Done, vec![A::Done]));
+        assert_eq!(shown("Review: login", Running), (Running, vec![A::Running]));
+        // Nobody did the work, so the failure is still the last word.
+        assert_eq!(shown("Review: login", Stopped), (Failed, vec![A::Failed]));
     }
 
     #[test]

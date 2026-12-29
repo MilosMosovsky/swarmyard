@@ -357,8 +357,9 @@ def check_list(context, view, card, output, reduced):
     group["agents"][2].update(state="done", confirmed=True, finished_at=pictures["NOW"])
     send(page, live)
     assert mounted.evaluate("node => node.isConnected && node.getAttribute('aria-expanded') === 'true'")
-    # Chrome restores :hover with the next frame, which a busy computer paints late.
-    page.wait_for_function("node => node.isConnected && node.matches(':hover')", arg=row, timeout=3000)
+    # The list is centred, so its new height moves the rows and the pointer can be on the next one.
+    assert row.evaluate("node => node.isConnected")
+    expect(page.locator(".agent:hover")).to_have_count(1)
     assert page.locator(".dock-bubble").count() == 0
     expect(page.locator(".agent.inspecting")).to_have_count(1)
     expect(page.locator(".dock-highlight")).to_be_visible()
@@ -972,6 +973,29 @@ def check_groups(context, view, card, output):
     job["agents"].append(dict(job["agents"][0], id=77, run_id=77, state="running", finished_at=None, title="Sum up"))
     page.evaluate("data => accept(data)", live)
     expect(page.locator(".task-name")).to_have_text("Checkout research")
+
+    # The next agent fails before the card saw it at work: that must not go unseen.
+    def end(state):
+        job.update(state=state, finished_at=now)
+        for agent in job["agents"]:
+            if agent["state"] == "running":
+                agent.update(state=state, confirmed=state == "done", finished_at=now)
+        page.evaluate("data => accept(data)", live)
+
+    close = "() => { for (const entry of entries.values()) entry.closed = true; refresh(); }"
+    end("done")
+    page.evaluate(close)
+    expect(page.locator(".pill, .sheet")).to_have_count(0)
+    page.evaluate("data => accept(data)", live)
+    expect(page.locator(".pill, .sheet")).to_have_count(0)
+    job["agents"].append(dict(job["agents"][0], id=78, run_id=78, state="running", finished_at=None, title="Check it"))
+    end("failed")
+    expect(page.locator(".sheet")).to_contain_text("1 failed")
+    page.evaluate(close)
+    page.evaluate("data => accept(data)", live)
+    expect(page.locator(".pill, .sheet")).to_have_count(0)
+    job["agents"].append(dict(job["agents"][0], id=79, run_id=79, state="running", finished_at=None, title="Go on"))
+    job.update(state="running", finished_at=None)
 
     # Another session's job in the same folder is a section of its own.
     live["groups"] = [job, other]

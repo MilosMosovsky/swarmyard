@@ -14,7 +14,7 @@ use jiff::Timestamp;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use swarmyard::config::{CardPreferences, CardStyle};
-use swarmyard::live::{Group, GroupKind, Live};
+use swarmyard::live::{AgentState, Group, GroupKind, Live, LiveAgent};
 use swarmyard::store::{Store, default_db_path};
 use swarmyard::swarm::SwarmState;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -197,13 +197,19 @@ fn is_open(group: &Group) -> bool {
     matches!(group.state, SwarmState::Running | SwarmState::Paused)
 }
 
-/// Whether something is at work in `after` that was not in `before`.
+/// Whether something is at work in `after` that was not in `before`. An agent can also
+/// join a job that had ended and fail before anybody saw it at work.
 fn starts(before: &[Group], after: &[Group]) -> bool {
-    after.iter().filter(|g| is_open(g)).any(|g| {
-        !before
-            .iter()
-            .any(|b| (b.kind, b.id) == (g.kind, g.id) && is_open(b))
+    after.iter().any(|g| {
+        let known = before.iter().find(|b| (b.kind, b.id) == (g.kind, g.id));
+        known.map_or(is_open(g), |b| !is_open(b) && (is_open(g) || joined(b, g)))
     })
+}
+
+fn joined(before: &Group, after: &Group) -> bool {
+    let seen = |a: &&LiveAgent| a.state != AgentState::Waiting;
+    (after.agents.iter().filter(seen))
+        .any(|a| !before.agents.iter().filter(seen).any(|b| b.id == a.id))
 }
 
 /// Takes a new reading to the page, and shows the window when a group starts.
@@ -589,7 +595,7 @@ pub fn open(app: &AppHandle, id: Option<i64>, kind: GroupKind) {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-    use swarmyard::live::{Advice, AgentState, Chat, LiveAgent};
+    use swarmyard::live::{Advice, Chat};
 
     /// The fields that a page reads from what it calls `object`.
     fn read_from(page: &str, object: &str) -> BTreeSet<String> {
@@ -625,6 +631,22 @@ mod tests {
         }
     }
 
+    fn agent(id: i64, state: AgentState) -> LiveAgent {
+        LiveAgent {
+            id,
+            run_id: 1,
+            title: String::new(),
+            provider: "claude".into(),
+            model: "one".into(),
+            effort: None,
+            level: None,
+            state,
+            confirmed: true,
+            started_at: Some(Timestamp::UNIX_EPOCH),
+            finished_at: Some(Timestamp::UNIX_EPOCH),
+        }
+    }
+
     #[test]
     fn only_a_start_brings_the_card_up() {
         use SwarmState::{Done, Paused, Running};
@@ -639,25 +661,26 @@ mod tests {
         assert!(!starts(&[], &[group(1, Done)]));
         assert!(starts(&[group(1, Done)], &one), "it goes on again");
         assert!(starts(&one, &[group(2, Running), group(1, Running)]));
+
+        // The next agent of a job that had ended failed between two readings.
+        let ended = |ids: &[i64]| {
+            let mut job = group(1, SwarmState::Failed);
+            job.agents = ids
+                .iter()
+                .map(|&id| agent(id, AgentState::Failed))
+                .collect();
+            [job]
+        };
+        assert!(starts(&ended(&[7]), &ended(&[7, 8])));
+        assert!(!starts(&ended(&[7, 8]), &ended(&[7, 8])));
+        assert!(!starts(&ended(&[7, 8]), &ended(&[7])));
     }
 
     #[test]
     fn the_page_reads_the_names_that_are_sent() {
         let now = Timestamp::UNIX_EPOCH;
         let mut group = group(1, SwarmState::Running);
-        group.agents = vec![LiveAgent {
-            id: 7,
-            run_id: 1,
-            title: String::new(),
-            provider: "claude".into(),
-            model: "one".into(),
-            effort: None,
-            level: None,
-            state: AgentState::Done,
-            confirmed: true,
-            started_at: Some(now),
-            finished_at: Some(now),
-        }];
+        group.agents = vec![agent(7, AgentState::Done)];
         group.chat = Some(Chat {
             id: 19,
             run_id: 55,

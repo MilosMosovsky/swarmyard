@@ -97,7 +97,9 @@ function accept(data) {
     const old = entries.get(key);
     // Closed means this start of it; the next one shows again.
     // So does one that goes on, as a job does when its next agent starts.
-    const goesOn = old && isOpen(item) && !isOpen(old.item);
+    // That agent can also have failed before anybody saw it at work.
+    const goesOn = old && !isOpen(old.item)
+      && (isOpen(item) || agents.some(agent => !old.item.agents.some(a => a.id === agent.id)));
     const entry = { item, closed: old?.closed && old.item.id === item.id && !goesOn, expires: old?.expires };
     next.set(key, entry);
     if (entry.closed) continue;
