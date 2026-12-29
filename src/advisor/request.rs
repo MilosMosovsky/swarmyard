@@ -4,7 +4,7 @@ use crate::BoxFuture;
 use crate::advisor::{AdvisorResult, evidence, jobs};
 use crate::config::{
     AdvisorWho, Cell, Config, ConfigError, DIFFICULTIES, Entry, ModelConfig, ModelUse,
-    ULTRAHARD_TIER,
+    ULTRAHARD_TIER, UsageConfig,
 };
 use crate::hub::{ADVISOR_ROLE, Agent, COORDINATOR, Hub, HubError, check_advisor_limit};
 use crate::pace::why::{PassedOver, Reason, Scope, Why};
@@ -71,6 +71,8 @@ pub struct Prepared {
     pub question: String,
     pub rationale: String,
     pub evidence: String,
+    /// Whether to keep a row in Stats.
+    pub log: UsageConfig,
 }
 
 /// Keep the alternate route separate from the evidence and job payload.
@@ -288,6 +290,7 @@ pub(crate) async fn prepare_with(
         question: req.question,
         rationale: req.rationale,
         evidence,
+        log: cfg.usage.clone(),
     };
     let mut plan = AdvisorPlan {
         job,

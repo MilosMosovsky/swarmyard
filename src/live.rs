@@ -7,6 +7,7 @@
 
 use crate::advisor::jobs::still_working;
 use crate::config::origin_provider;
+use crate::stats::Source;
 use crate::store::{Store, StoreError, Tx};
 use crate::swarm::{self, Checking, SwarmState, SwarmView, TaskState};
 use jiff::Timestamp;
@@ -271,20 +272,17 @@ pub(crate) fn ended(tx: &Tx<'_>, agent_id: i64, ok: bool) -> Result<(), StoreErr
     Ok(())
 }
 
-/// The agent goes on after its end was noted, as in a session that gets another
-/// message. Called often, so it writes only when there is something to change.
-pub(crate) fn resumed(store: &Store, agent_id: i64) -> Result<(), StoreError> {
-    let has_ended = store.view(|tx| Ok::<_, StoreError>(work_of(tx, agent_id)?.ended.is_some()))?;
-    if !has_ended {
-        return Ok(());
-    }
-    store.write_tx(|tx| {
-        tx.conn().execute(
-            "UPDATE agent_work SET ended_at = NULL, ok = NULL WHERE agent_id = ?1",
-            [agent_id],
-        )?;
-        Ok(())
-    })
+pub(crate) fn has_ended(tx: &Tx<'_>, agent_id: i64) -> Result<bool, StoreError> {
+    Ok(work_of(tx, agent_id)?.ended.is_some())
+}
+
+/// The agent goes on after its end was noted.
+pub(crate) fn resumed(tx: &Tx<'_>, agent_id: i64) -> Result<(), StoreError> {
+    tx.conn().execute(
+        "UPDATE agent_work SET ended_at = NULL, ok = NULL WHERE agent_id = ?1",
+        [agent_id],
+    )?;
+    Ok(())
 }
 
 /// The step of each worker of a run, by agent.
@@ -814,6 +812,43 @@ fn time(ms: Option<i64>) -> Option<Timestamp> {
     ms.and_then(|ms| Timestamp::from_millisecond(ms).ok())
 }
 
+/// The last time that anything moved in a run, in SQL over its agents `a` and
+/// their work `w`.
+const MOVED: &str =
+    "MAX(MAX(COALESCE(w.began_at, 0), COALESCE(w.ended_at, 0), COALESCE(a.last_seen, 0)))";
+
+/// Whether nobody in an open run can still be at work.
+fn forgotten(moved: i64, now: Timestamp, started_up: Option<Timestamp>) -> bool {
+    started_up.is_some_and(|at| moved < at.as_millisecond())
+        || now.as_millisecond() - moved > FORGET_MS
+}
+
+/// Open runs that are forgotten while Stats still has a native agent at work in
+/// them, and when they last moved.
+pub(crate) fn forgotten_native_runs(
+    tx: &Tx<'_>,
+    now: Timestamp,
+) -> Result<Vec<(i64, Timestamp)>, StoreError> {
+    let sql = format!(
+        "SELECT r.id, {MOVED} \
+         FROM runs r JOIN agents a ON a.run_id = r.id JOIN agent_work w ON w.agent_id = a.id \
+         WHERE r.closed_at IS NULL AND r.id IN \
+           (SELECT run_id FROM attempts WHERE source = ?1 AND outcome IS NULL) \
+         GROUP BY r.id"
+    );
+    let mut stmt = tx.conn().prepare(&sql)?;
+    let rows = stmt.query_map([Source::Native.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let started_up = started_up();
+    let mut out = Vec::new();
+    for row in rows {
+        let (run, moved): (i64, i64) = row?;
+        if let Some(at) = time(Some(moved)).filter(|_| forgotten(moved, now, started_up)) {
+            out.push((run, at));
+        }
+    }
+    Ok(out)
+}
+
 fn run_groups(
     tx: &Tx<'_>,
     home: Option<&Path>,
@@ -823,15 +858,14 @@ fn run_groups(
     if !has_table(tx, "agent_work")? {
         return Ok(Vec::new());
     }
-    let mut stmt = tx.conn().prepare(
-        "SELECT r.id, r.closed_at, COALESCE(r.workspace_root, ''), MIN(w.began_at), \
-                MAX(MAX(COALESCE(w.began_at, 0), COALESCE(w.ended_at, 0), COALESCE(a.last_seen, 0))) \
+    let mut stmt = tx.conn().prepare(&format!(
+        "SELECT r.id, r.closed_at, COALESCE(r.workspace_root, ''), MIN(w.began_at), {MOVED} \
          FROM runs r JOIN agents a ON a.run_id = r.id JOIN agent_work w ON w.agent_id = a.id \
          WHERE a.role = 'worker' AND w.began_at NOTNULL \
            AND NOT EXISTS (SELECT 1 FROM swarms s WHERE s.run_id = r.id) \
            AND (r.closed_at IS NULL OR r.closed_at > ?1) \
-         GROUP BY r.id ORDER BY r.id DESC LIMIT ?2",
-    )?;
+         GROUP BY r.id ORDER BY r.id DESC LIMIT ?2"
+    ))?;
     let now_ms = now.as_millisecond();
     let rows = stmt.query_map(params![now_ms - TELL_END_MS, LIMIT as i64], |r| {
         Ok((
@@ -846,8 +880,7 @@ fn run_groups(
     for row in rows {
         let (id, closed, root, began, moved) = row?;
         let closed = time(closed);
-        let before_start = started_up.is_some_and(|at| moved < at.as_millisecond());
-        if closed.is_none() && (before_start || now_ms - moved > FORGET_MS) {
+        if closed.is_none() && forgotten(moved, now, started_up) {
             continue;
         }
         let agents = run_agents(tx, id, closed)?;
@@ -1026,7 +1059,7 @@ mod tests {
         let groups = |at| load_since(&store, None, at, None, true).unwrap().groups;
         assert_eq!(groups(later(60))[0].agents[0].state, AgentState::Done);
         assert!(groups(later(11 * 60)).is_empty(), "the second never came");
-        resumed(&store, one).unwrap();
+        write(&store, |tx| resumed(tx, one));
         let again = groups(later(11 * 60));
         assert_eq!(again[0].agents[0].state, AgentState::Running);
     }

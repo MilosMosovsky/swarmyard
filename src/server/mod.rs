@@ -1351,7 +1351,14 @@ pub(crate) mod test_support {
                 res.stale_providers = out.stale;
                 res.reset_advice = fake_advice_for(&cfg, readings, now);
                 if let Some(names) = &names {
-                    plan::create_plan_run(tx, now, &mut res, names, fake_provider_origin)?;
+                    plan::create_plan_run(
+                        tx,
+                        now,
+                        &mut res,
+                        names,
+                        &cfg.usage,
+                        fake_provider_origin,
+                    )?;
                 }
                 Ok(())
             })

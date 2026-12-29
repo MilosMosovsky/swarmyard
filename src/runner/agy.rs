@@ -3,11 +3,15 @@
 use crate::git::Git;
 use crate::hub::Agent;
 use crate::runner::agystream::{agy_prompt, agy_result};
+use crate::runner::args::last_value;
 use crate::runner::codex::create_dir_all_0700;
 use crate::runner::lockdown::{
     AGY_AGENT_TOOLS, agy_other_servers, agy_settings, exec_env_removals, home_dir,
 };
+use crate::runner::metered::Metered;
+use crate::runner::tokens::Meter;
 use crate::runner::user_mcp::AgyRules;
+use crate::runner::worker::Cli;
 use crate::runner::{CommandSpec, Runner, RunnerError, TempDir, hook_command};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, DirBuilder, MetadataExt, OpenOptions};
@@ -202,10 +206,14 @@ impl Runner {
             env_removals: exec_env_removals(),
             set_pgid: false,
             wait_delay: None,
+            on_start: self.on_start.clone(),
         };
+        let model = last_value(args, &["--model"]).unwrap_or_default();
         let mut stream = Vec::new();
         let mut reader = Cursor::new(input);
-        let exec_res = (self.exec)(spec, &mut reader, &mut stream, &mut *self.stderr);
+        let mut out = Metered::new(&mut stream, Some(Meter::new(Cli::Agy, model)));
+        let exec_res = (self.exec)(spec, &mut reader, &mut out, &mut *self.stderr);
+        self.tokens = out.tokens();
         let child_err = match exec_res {
             Ok(status) if status.success() => Ok(()),
             Ok(status) => Err(RunnerError::Exit {
@@ -1174,6 +1182,8 @@ mod tests {
                     writeln!(stdout, "{done}")?;
                     Ok(ok_status())
                 }),
+                on_start: Default::default(),
+                tokens: Default::default(),
             };
             let agent = Agent {
                 id: 1,

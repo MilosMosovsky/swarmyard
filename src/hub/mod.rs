@@ -10,6 +10,8 @@ pub use messages::{
 };
 
 use crate::live;
+use crate::stats::Outcome;
+use crate::stats::record::{self, OpenRows, Starter};
 use crate::store::{Store, StoreError, Tx};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -133,6 +135,28 @@ impl Agent {
     }
     pub fn workspace_identity(&self) -> &str {
         &self.workspace_identity
+    }
+}
+
+/// Who started the process that an event of an agent comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartedBy {
+    /// `exec` or the engine, which keep the agent's row in Stats themselves.
+    Swarmyard,
+    /// The session that asked for the plan. Only its own events tell about the
+    /// agent, so they keep its row.
+    Session,
+}
+
+impl StartedBy {
+    /// `token` as in the environment of that process: Swarmyard gives one to each
+    /// worker that it starts.
+    pub fn of(token: &str) -> Self {
+        if token.is_empty() {
+            Self::Session
+        } else {
+            Self::Swarmyard
+        }
     }
 }
 
@@ -561,13 +585,55 @@ impl Hub {
     }
 
     /// The agent is at work from now on.
-    pub fn mark_joined(&self, agent: &Agent) -> Result<(), HubError> {
-        self.write_tx(|tx| Ok(live::joined(tx, agent.id)?))
+    pub fn mark_joined(&self, agent: &Agent, by: StartedBy) -> Result<(), HubError> {
+        let now = self.now();
+        self.write_tx(|tx| {
+            live::joined(tx, agent.id)?;
+            if by == StartedBy::Session && require_open_run(tx, agent.run_id).is_ok() {
+                record::start_planned(tx, agent.id, Starter::Native, now);
+            }
+            Ok(())
+        })
     }
 
-    /// The process of the agent ended.
-    pub fn mark_ended(&self, agent: &Agent, ok: bool) -> Result<(), HubError> {
-        self.write_tx(|tx| Ok(live::ended(tx, agent.id, ok)?))
+    /// The agent goes on after its end was noted, as in a session that gets another
+    /// message. Called often, so it writes only when there is something to change.
+    pub fn mark_resumed(&self, agent: &Agent, by: StartedBy) -> Result<(), HubError> {
+        let row = |tx: &Tx<'_>| {
+            (by == StartedBy::Session)
+                .then(|| record::newest_native(tx, agent.id))
+                .flatten()
+                .filter(|row| row.ended)
+        };
+        if !self
+            .view(|tx| Ok::<_, HubError>(live::has_ended(tx, agent.id)? || row(tx).is_some()))?
+        {
+            return Ok(());
+        }
+        let now = self.now();
+        self.write_tx(|tx| {
+            live::resumed(tx, agent.id)?;
+            if let Some(row) = row(tx) {
+                record::start(tx, row.id, now);
+            }
+            Ok(())
+        })
+    }
+
+    /// The agent's turn is over.
+    pub fn mark_done(&self, agent: &Agent, by: StartedBy) -> Result<(), HubError> {
+        let now = self.now();
+        self.write_tx(|tx| {
+            live::ended(tx, agent.id, true)?;
+            if by == StartedBy::Session
+                && let Some(row) = record::newest_native(tx, agent.id)
+            {
+                // A turn without tools ends again without having gone on before.
+                record::start(tx, row.id, now);
+                record::end(tx, row.id, Outcome::Done, now);
+            }
+            Ok(())
+        })
     }
 
     pub fn lookup(
@@ -699,9 +765,20 @@ impl Hub {
         })
     }
 
+    /// Runs with each collection: removes old messages, and ends the rows in Stats
+    /// of native agents that nobody heard from any more.
     pub fn expire(&self) -> Result<(), HubError> {
-        let cutoff = self.now().as_millisecond() - 7 * 24 * 3_600_000;
+        let now = self.now();
+        let cutoff = now.as_millisecond() - 7 * 24 * 3_600_000;
         self.write_tx(|tx| {
+            for (run, last_sign) in live::forgotten_native_runs(tx, now).unwrap_or_default() {
+                record::end_open(
+                    tx,
+                    OpenRows::Native { run },
+                    Outcome::Interrupted,
+                    last_sign,
+                );
+            }
             tx.conn()
                 .execute(
                     "UPDATE messages SET expired = 1, topic = '', body = '' \
@@ -725,6 +802,9 @@ impl Hub {
             }
             let counts = messages::unread_counts(tx, agent.run_id)?;
             close_run_tx(tx, agent.run_id, now)?;
+            // The live card takes them for done too.
+            let native = OpenRows::Native { run: agent.run_id };
+            record::end_open(tx, native, Outcome::Done, now);
             Ok(counts)
         })
     }
@@ -759,7 +839,9 @@ fn is_swarm_run(tx: &Tx<'_>, run_id: i64) -> Result<bool, StoreError> {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use crate::store::{LIVE_SCHEMA_SQL, SCHEMA_SQL, SWARM_SCHEMA_SQL, USAGE_SCHEMA_SQL};
+    use crate::store::{
+        LIVE_SCHEMA_SQL, SCHEMA_SQL, STATS_SCHEMA_SQL, SWARM_SCHEMA_SQL, USAGE_SCHEMA_SQL,
+    };
     use rusqlite::Connection;
     use std::path::Path;
     use std::sync::Mutex;
@@ -781,6 +863,8 @@ pub(crate) mod test_support {
                 .expect("apply usage schema");
             conn.execute_batch(LIVE_SCHEMA_SQL)
                 .expect("apply live schema");
+            conn.execute_batch(STATS_SCHEMA_SQL)
+                .expect("apply stats schema");
             Arc::new(Self {
                 writer: Mutex::new(conn),
                 reader_path: None,
@@ -800,6 +884,8 @@ pub(crate) mod test_support {
                 .expect("apply usage schema");
             conn.execute_batch(LIVE_SCHEMA_SQL)
                 .expect("apply live schema");
+            conn.execute_batch(STATS_SCHEMA_SQL)
+                .expect("apply stats schema");
             Arc::new(Self {
                 writer: Mutex::new(conn),
                 reader_path: Some(path.to_path_buf()),
@@ -846,6 +932,56 @@ pub(crate) mod test_support {
         }
     }
 
+    /// A row of `attempts`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct Attempt {
+        pub(crate) source: String,
+        pub(crate) agent: Option<i64>,
+        pub(crate) number: i64,
+        pub(crate) kind: String,
+        /// Unix ms.
+        pub(crate) started: Option<i64>,
+        pub(crate) ended: Option<i64>,
+        pub(crate) outcome: String,
+        pub(crate) tokens: String,
+    }
+
+    pub(crate) fn attempts(tx: &Tx<'_>) -> Result<Vec<Attempt>, StoreError> {
+        let mut stmt = tx.conn().prepare(
+            "SELECT source, agent_id, number, kind, started_at, ended_at, \
+             COALESCE(outcome, ''), tokens FROM attempts ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Attempt {
+                source: r.get(0)?,
+                agent: r.get(1)?,
+                number: r.get(2)?,
+                kind: r.get(3)?,
+                started: r.get(4)?,
+                ended: r.get(5)?,
+                outcome: r.get(6)?,
+                tokens: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Gives the agent the row that a plan or the engine gives it.
+    pub(crate) fn add_attempt(tx: &Tx<'_>, owner: record::Owner) -> record::AttemptId {
+        let chosen: crate::pace::Assignment = serde_json::from_value(serde_json::json!({
+            "kind": "docs", "difficulty": "low", "cell": "", "model": "m", "cli_model_id": "m",
+            "effort": "low", "wrapper": "", "provider": "claude", "reason": "",
+        }))
+        .unwrap();
+        let new = record::NewAttempt {
+            owner,
+            number: 1,
+            chosen: &chosen,
+            at: Timestamp::now(),
+        };
+        record::create(tx, &Default::default(), &new).unwrap()
+    }
+
     impl Hub {
         pub(crate) fn new_test(
             db: Arc<TestDb>,
@@ -861,9 +997,10 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::TestDb;
+    use super::test_support::{TestDb, add_attempt, attempts};
     use super::*;
     use std::collections::HashSet;
+    use std::sync::Mutex;
 
     fn test_time() -> Timestamp {
         "2026-12-10T12:00:00Z".parse().unwrap()
@@ -1046,6 +1183,168 @@ mod tests {
         assert_eq!(audit.agents[1].unread, 1);
         assert_eq!(audit.messages.len(), 1);
         assert_eq!(audit.messages[0].id, msg_id);
+    }
+
+    /// A run whose steps have the rows of a plan, and a clock to turn.
+    fn planned(steps: usize) -> (Hub, RunCredentials, Arc<Mutex<Timestamp>>) {
+        let clock = Arc::new(Mutex::new(Timestamp::now()));
+        let turned = Arc::clone(&clock);
+        let now = Arc::new(move || *turned.lock().unwrap());
+        let h = Hub::new(Store::open_memory().unwrap(), now);
+        let run = create_run(&h, steps);
+        for token in &run.step_tokens {
+            let agent = h.resolve(token).unwrap();
+            let owner = record::Owner::Plan {
+                run: agent.run_id,
+                agent: agent.id,
+            };
+            h.write_tx(|tx| {
+                add_attempt(tx, owner);
+                Ok::<_, HubError>(())
+            })
+            .unwrap();
+        }
+        (h, run, clock)
+    }
+
+    /// Source, start and end in seconds after `zero`, and outcome of each row.
+    fn rows(h: &Hub, zero: Timestamp) -> Vec<(String, Option<i64>, Option<i64>, String)> {
+        let after = |ms: Option<i64>| ms.map(|ms| (ms - zero.as_millisecond()) / 1000);
+        let found = h.view(|tx| Ok::<_, HubError>(attempts(tx)?)).unwrap();
+        (found.into_iter())
+            .map(|a| (a.source, after(a.started), after(a.ended), a.outcome))
+            .collect()
+    }
+
+    fn is(
+        source: &str,
+        start: Option<i64>,
+        end: Option<i64>,
+        outcome: &str,
+    ) -> (String, Option<i64>, Option<i64>, String) {
+        (source.into(), start, end, outcome.into())
+    }
+
+    #[test]
+    fn a_native_agent_is_one_row_from_its_first_join_to_its_last_end() {
+        let (h, run, clock) = planned(2);
+        let zero = h.now();
+        let at = |secs: i64| {
+            *clock.lock().unwrap() = zero + jiff::SignedDuration::from_secs(secs);
+        };
+        let agent = h.resolve(&run.step_tokens[0]).unwrap();
+        let never = is("plan", None, None, "");
+        assert_eq!(rows(&h, zero), [never.clone(), never.clone()]);
+
+        at(1);
+        h.mark_joined(&agent, StartedBy::Session).unwrap();
+        at(2);
+        h.mark_joined(&agent, StartedBy::Session).unwrap();
+        h.mark_resumed(&agent, StartedBy::Session).unwrap();
+        assert_eq!(
+            rows(&h, zero),
+            [is("native", Some(1), None, ""), never.clone()]
+        );
+        at(3);
+        h.mark_done(&agent, StartedBy::Session).unwrap();
+        assert_eq!(rows(&h, zero)[0], is("native", Some(1), Some(3), "done"));
+        at(4);
+        h.mark_resumed(&agent, StartedBy::Session).unwrap();
+        assert_eq!(rows(&h, zero)[0], is("native", Some(1), None, ""));
+        at(5);
+        h.mark_done(&agent, StartedBy::Session).unwrap();
+        // Another turn without a tool in between.
+        at(6);
+        h.mark_done(&agent, StartedBy::Session).unwrap();
+        assert_eq!(
+            rows(&h, zero),
+            [is("native", Some(1), Some(6), "done"), never]
+        );
+        let tokens = h.view(|tx| Ok::<_, HubError>(attempts(tx)?)).unwrap();
+        assert_eq!(tokens[0].tokens, "unknown", "uncounted, not zero");
+    }
+
+    #[test]
+    fn closing_a_run_ends_its_open_native_rows_and_no_others() {
+        let (h, run, _) = planned(4);
+        let (other, zero) = (create_run(&h, 1), h.now());
+        let agents: Vec<Agent> = (run.step_tokens.iter().chain(&other.step_tokens))
+            .map(|t| h.resolve(t).unwrap())
+            .collect();
+        h.write_tx(|tx| {
+            add_attempt(
+                tx,
+                record::Owner::Plan {
+                    run: other.run_id,
+                    agent: agents[4].id,
+                },
+            );
+            Ok::<_, HubError>(())
+        })
+        .unwrap();
+        for agent in [&agents[0], &agents[1], &agents[4]] {
+            h.mark_joined(agent, StartedBy::Session).unwrap();
+        }
+        h.mark_done(&agents[1], StartedBy::Session).unwrap();
+        h.write_tx(|tx| {
+            record::start_planned(tx, agents[2].id, Starter::Exec, zero);
+            Ok::<_, HubError>(())
+        })
+        .unwrap();
+        h.close(&run.coordinator_token).unwrap();
+        // Too late to start.
+        h.mark_joined(&agents[3], StartedBy::Session).unwrap();
+        assert_eq!(
+            rows(&h, zero),
+            [
+                is("native", Some(0), Some(0), "done"),
+                is("native", Some(0), Some(0), "done"),
+                is("exec", Some(0), None, ""),
+                is("plan", None, None, ""),
+                is("native", Some(0), None, ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_native_agent_that_nobody_hears_from_is_interrupted_until_it_goes_on() {
+        let (h, run, clock) = planned(2);
+        let zero = h.now();
+        let agents = [0, 1].map(|i| h.resolve(&run.step_tokens[i]).unwrap());
+        h.mark_joined(&agents[0], StartedBy::Session).unwrap();
+        h.write_tx(|tx| {
+            live::joined(tx, agents[1].id)?;
+            record::start_planned(tx, agents[1].id, Starter::Exec, zero);
+            Ok::<_, HubError>(())
+        })
+        .unwrap();
+        let exec = is("exec", Some(0), None, "");
+        let hour = |n: i64| {
+            *clock.lock().unwrap() = zero + jiff::SignedDuration::from_hours(n);
+        };
+        hour(2);
+        h.expire().unwrap();
+        assert_eq!(
+            rows(&h, zero),
+            [is("native", Some(0), None, ""), exec.clone()]
+        );
+        hour(4);
+        h.expire().unwrap();
+        let [native, other] = &rows(&h, zero)[..] else {
+            panic!("two rows");
+        };
+        assert_eq!((native.3.as_str(), other), ("interrupted", &exec));
+        assert!(
+            native.2.unwrap() < 60,
+            "it ended when it last did something"
+        );
+        h.mark_resumed(&agents[0], StartedBy::Session).unwrap();
+        assert_eq!(rows(&h, zero)[0], is("native", Some(0), None, ""));
+        h.mark_done(&agents[0], StartedBy::Session).unwrap();
+        assert_eq!(
+            rows(&h, zero)[0],
+            is("native", Some(0), Some(4 * 3600), "done")
+        );
     }
 
     #[test]

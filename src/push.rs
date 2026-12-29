@@ -1,7 +1,6 @@
 //! Adapts native PostToolUse hook events to hub mailbox deliveries.
 
-use crate::hub::{Agent, Hub, HubError, JOIN_TOOL, JoinInput, Message};
-use crate::live;
+use crate::hub::{Agent, Hub, HubError, JOIN_TOOL, JoinInput, Message, StartedBy};
 use crate::server::SWARM_RESULT_NOTICE;
 use crate::store::Store;
 use crate::swarm::{self, FinishedNotice, name_of};
@@ -90,9 +89,9 @@ pub(crate) trait PushHub {
     ) -> Result<(), HubError>;
     fn envelope(&self, messages: &[Message]) -> String;
     /// The agent used a tool, so it is at work.
-    fn at_work(&self, _agent: &Agent) {}
+    fn at_work(&self, _agent: &Agent, _by: StartedBy) {}
     /// The agent's turn is over.
-    fn done(&self, _agent: &Agent) {}
+    fn done(&self, _agent: &Agent, _by: StartedBy) {}
     /// The mailbox of the swarm that this session started.
     fn started_by(&self, _cli: &str, _session: &str) -> Result<Agent, HubError> {
         Err(HubError::NoBinding)
@@ -147,13 +146,13 @@ impl PushHub for RealPushHub {
         self.hub.started_by(cli, session)
     }
 
-    // Only for the live card: a failure must not cost the agent its messages.
-    fn at_work(&self, agent: &Agent) {
-        let _ = live::resumed(&self.store, agent.id);
+    // Only for the live card and Stats: a failure must not cost the agent its messages.
+    fn at_work(&self, agent: &Agent, by: StartedBy) {
+        let _ = self.hub.mark_resumed(agent, by);
     }
 
-    fn done(&self, agent: &Agent) {
-        let _ = self.hub.mark_ended(agent, true);
+    fn done(&self, agent: &Agent, by: StartedBy) {
+        let _ = self.hub.mark_done(agent, by);
     }
 
     fn take_finished_notes(&self, cli: &str, session: &str) -> Vec<FinishedNotice> {
@@ -247,7 +246,7 @@ fn deliver<H, F>(
             && let Ok(hub) = open_hub()
             && let Ok(agent) = hub.lookup(cli, session, agent)
         {
-            hub.done(&agent);
+            hub.done(&agent, StartedBy::of(token));
         }
         return;
     }
@@ -398,7 +397,7 @@ fn deliver<H, F>(
     if let Ok(agent) = &agent_res
         && cli == "claude"
     {
-        hub.at_work(agent);
+        hub.at_work(agent, StartedBy::of(token));
     }
     let led = lead_session.and_then(|s| hub.started_by(cli, s).ok());
     let mut sent_with_mailbox = false;
@@ -539,6 +538,7 @@ mod tests {
     use super::*;
     use crate::advice::{AdviceError, Notifier};
     use crate::config::{Config, DEFAULT_YAML};
+    use crate::live;
     use crate::runner::worker::{RunningWorker, WorkerEnd, WorkerSpec, Workers};
     use crate::swarm::{Action, PlanStepSpec, StartRequest, Starter, SwarmDeps};
     use std::collections::HashMap;
@@ -776,6 +776,60 @@ mod tests {
         assert_eq!(states(), [Running, Running]);
         call(json!({"hook_event_name": "Stop", "session_id": "c-1", "background_tasks": []}));
         assert_eq!(states(), [Done, Running]);
+    }
+
+    #[test]
+    fn the_hooks_of_a_worker_that_swarmyard_started_change_no_row() {
+        use crate::hub::test_support::{add_attempt, attempts};
+        use crate::stats::record::{self, Owner, Starter as By};
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("swarmyard.db");
+        let store = Store::open(&db).unwrap();
+        let hub = Hub::with_system_clock(store.clone());
+        let nobody = crate::hub::Participant::default();
+        let run = hub
+            .create_run(&nobody, &[nobody.clone(), nobody.clone(), nobody.clone()])
+            .unwrap();
+        let agents: Vec<Agent> = (run.step_tokens.iter())
+            .map(|t| hub.resolve(t).unwrap())
+            .collect();
+        let now = Timestamp::now();
+        store
+            .write_tx(|tx| {
+                for a in &agents[..2] {
+                    let (run, agent) = (a.run_id, a.id);
+                    add_attempt(tx, Owner::Plan { run, agent });
+                }
+                // One that `exec` runs, one that it runs after the session did, and
+                // one of a swarm.
+                record::start_planned(tx, agents[0].id, By::Exec, now).unwrap();
+                let native = record::start_planned(tx, agents[1].id, By::Native, now).unwrap();
+                record::end(tx, native, crate::stats::Outcome::Done, now);
+                let (run, agent) = (agents[2].run_id, agents[2].id);
+                let swarm = add_attempt(tx, Owner::Swarm { run, agent });
+                record::start(tx, swarm, now);
+                Ok::<_, crate::store::StoreError>(())
+            })
+            .unwrap();
+        let rows = || store.view(attempts).unwrap();
+        let before = rows();
+        assert_eq!(before.len(), 3);
+        let events = |session: &str, token: &str| {
+            for event in ["PostToolUse", "Stop", "PostToolUse", "Stop"] {
+                let payload = json!({"hook_event_name": event, "session_id": session,
+                    "tool_name": "Read"});
+                assert_eq!(call_hook("claude", token, &db, payload), "{}");
+            }
+        };
+        for (i, token) in run.step_tokens.iter().enumerate() {
+            events(&format!("w{i}"), token);
+        }
+        assert_eq!(rows(), before);
+        // The same events of a session's own agent do.
+        events("w1", "");
+        let after = rows();
+        assert_eq!((&after[0], &after[2]), (&before[0], &before[2]));
+        assert!(after[1].ended > before[1].ended, "{after:?}");
     }
 
     #[test]
