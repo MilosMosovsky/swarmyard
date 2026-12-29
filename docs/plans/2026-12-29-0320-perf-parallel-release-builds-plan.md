@@ -84,6 +84,7 @@ Release 0.8.1 had already waited 66 minutes for 0.8.0, because only one release 
 - The first release without a cache takes at most 35 minutes from the start of its run.
 - The next release, with caches, takes at most 20 minutes.
 - These are estimates from the 0.8.0 step times, not measurements. U5 records the real numbers.
+- GitHub deletes a cache that nobody used for 7 days, and a new Rust version starts a new one. A release after either takes as long as the first.
 
 ### Scope Boundaries
 
@@ -127,8 +128,8 @@ flowchart TB
     L1[tool, Linux arm64]
     L2[tool, Linux x64]
   end
-  B -->|all four done| A[package-app: join, bundle, dmg]
-  A --> S[publish: archive, sign, verify]
+  B -->|all four done| A[package-app: join, bundle, dmg, app archive]
+  A --> S[publish: tool archives, sign, verify]
   C --> S
   S -->|push or tag| R[GitHub release]
   S -->|trial| T[downloadable files only]
@@ -149,7 +150,7 @@ GitHub lets a job wait for a whole matrix, not for single rows. The slowest of t
 | Risk | Handling |
 |---|---|
 | The app from joined halves does not start or update | U5 installs the trial app and checks both halves and the ad-hoc signature |
-| Uploaded artifacts lose the executable bit | U3 sets it when it stages the binaries, and tests the mode in the archive |
+| Uploaded artifacts lose the executable bit | U3 sets it on the tools and U4 on the joined app program. Both are checked in the finished archives |
 | A plain `cargo` Mac build needs a newer macOS than the zig build did | U5 compares the minimum version in both halves with v0.8.0 |
 | The caches exceed GitHub's 10 GB limit and push each other out | KTD7 limits who saves, and U5 records the sizes after the first release |
 | More macOS jobs wait for a runner | One release needs three Macs at once, and R4 removes the fourth |
@@ -209,14 +210,15 @@ GitHub lets a job wait for a whole matrix, not for single rows. The slowest of t
 - **Goal:** One script turns the compiled files into the exact file set of a release.
 - **Requirements:** R9, R10, KTD4, KTD5.
 - **Dependencies:** none.
-- **Files:** `scripts/release-files.sh`, `scripts/release-files-test.sh` (new), `.github/workflows/ci.yml`, `.goreleaser.yaml` (delete), `src/update.rs` (only the paths and comment in the signature test).
+- **Files:** `scripts/release-files.sh`, `scripts/release-files-test.sh` (new), `.github/workflows/ci.yml`, `.goreleaser.yaml` (delete), `src/update.rs` (only the signature test).
 - **Approach:**
   1. Give the script a folder of compiled files, the version and an output folder.
   2. Make the four tool archives with `LICENSE`, `README.md` and an executable `swarmyard` at the root.
-  3. Sign the app archive, write `latest.json` from that signature, and extract the release notes as today.
+  3. Sign the app archive and write `latest.json` from that signature. The release notes go beside the output folder, and the app's signature file is not kept, so the folder holds only the nine files.
   4. Write `checksums.txt` for the four archives, the app archive and the disk image, then sign it.
   5. Collect everything in one folder, and read that folder in `the_built_release_is_signed`.
-  6. Run the script test in the Linux test job.
+  6. Let `the_built_release_is_signed` take another folder and public key from the environment. The script test uses it to check signatures, so there is no second verifier.
+  7. Run the script test in the Linux test job, which needs bun for the signing tool.
 - **Patterns to follow:** the existing changelog and `latest.json` code in `scripts/release-files.sh`.
 - **Execution note:** Write the script test first, with small stand-in files and a throwaway signing key.
 - **Test scenarios:** The script test catches wrong names, layout and signatures. It does not catch a broken real binary, which U5 covers.
@@ -236,8 +238,8 @@ GitHub lets a job wait for a whole matrix, not for single rows. The slowest of t
 - **Dependencies:** U2, U3.
 - **Files:** `.github/workflows/release.yml`, `CONTRIBUTING.md`.
 - **Approach:**
-  1. `package-app` needs `version` and `build`. It downloads both app halves, joins them where Tauri expects the universal program, bundles the app and the disk image, and uploads them.
-  2. `publish` needs `version`, `checks`, `build` and `package-app`. It runs the packaging script with the signing key set on that step only.
+  1. `package-app` needs `version` and `build`. It downloads both app halves, joins them where Tauri expects the universal program, and makes the result executable, because `lipo` keeps the mode of its inputs. It bundles the app and the disk image, checks the app's signature, archives the app per KTD4, and uploads the archive and the disk image, never the bare `.app` folder.
+  2. `publish` needs `version`, `checks`, `build` and `package-app`. The checkout keeps no credentials, and the signing tool is installed before the key is available. It runs the packaging script with the signing key set on that step only.
   3. It runs the existing signature test, using the Linux test cache.
   4. On a push or tag it first refuses to continue if the version's tag already belongs to another commit, as the current workflow does. `gh release create --target` ignores the commit when the tag exists.
   5. It then creates the release for this commit, marked as a prerelease when the version has a suffix. On a trial it uploads the files instead.
