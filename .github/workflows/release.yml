@@ -97,9 +97,11 @@ jobs:
         if: matrix.app
       # Static musl builds on Linux use zig; its own cache is off so it does not
       # crowd GitHub's repository cache limit.
+      # The fixed version saves a lookup on ziglang.org, which can fail the build.
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         if: matrix.app == false
         with:
+          version: 0.17.1
           use-cache: false
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         if: matrix.app == false
