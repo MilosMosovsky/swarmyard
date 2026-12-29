@@ -1,9 +1,9 @@
 name: Release
 
-# Runs the test suite on every push to main. When Cargo.toml has a version that
-# is not published yet (or a `vX.Y.Z` tag is pushed), it builds all four targets
-# in parallel, bundles the macOS app, signs and verifies the files, and publishes
-# them. Started by hand, it uploads the built files as an artifact instead.
+# Runs on every push to main. When Cargo.toml has a version that is not published
+# yet (or a `vX.Y.Z` tag is pushed), it builds and publishes the release.
+# Otherwise it only runs the tests. Started by hand, it uploads the built files as
+# an artifact instead.
 on:
   push:
     branches: [main]
@@ -12,13 +12,6 @@ on:
 
 permissions:
   contents: read
-
-# Pushes and tags wait in line so each run sees what the one before it published,
-# and `queue: max` keeps waiting runs from being cancelled. Trials get a group of
-# their own so they never block or wait for a real release.
-concurrency:
-  group: ${{ github.event_name == 'workflow_dispatch' && format('trial-{0}', github.run_id) || 'release' }}
-  queue: max
 
 jobs:
   version:
@@ -35,244 +28,27 @@ jobs:
         id: version
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "the tag is not v$version"; exit 1; }
-            git merge-base --is-ancestor HEAD origin/main || { echo "the tag is not on main"; exit 1; }
-          fi
-          found=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v$version")
-          case "$GITHUB_EVENT_NAME $found" in
-            workflow_dispatch*|*404) due=true ;;
-            *200) due=false ;;
-            *) echo "GitHub answered $found"; exit 1 ;;
-          esac
-          echo "v$version: due=$due"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "due=$due" >> "$GITHUB_OUTPUT"
+        run: scripts/release-due.sh
 
-  # Runs on every push alongside the builds, so pushes without a new version are
-  # still tested and a good release does not wait for tests before compiling.
+  # Without a new version there is nothing to wait for. The tests also run when
+  # the version could not be looked up. A release runs them itself.
   checks:
+    needs: version
+    if: ${{ !cancelled() && needs.version.outputs.due != 'true' }}
     uses: ./.github/workflows/ci.yml
 
-  build:
+  # Releases wait in line so each one sees what the one before it published, and
+  # `queue: max` keeps waiting ones from being cancelled. Trials get a group of
+  # their own so they never block or wait for a real release.
+  release:
     needs: version
     if: needs.version.outputs.due == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-26-intel
-            app: true
-          - target: x86_64-apple-darwin
-            os: macos-26-intel
-            app: true
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-            app: false
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            app: false
-    runs-on: ${{ matrix.os }}
-    env:
-      # Match Tauri's minimumSystemVersion so the command and app share macOS
-      # dependencies in one target folder.
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.target }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        if: matrix.app
-      # Static musl builds on Linux use zig; its own cache is off so it does not
-      # crowd GitHub's repository cache limit.
-      # The fixed version saves a lookup on ziglang.org, which can fail the build.
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        if: matrix.app == false
-        with:
-          version: 0.17.1
-          use-cache: false
-      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
-        if: matrix.app == false
-        with:
-          tool: cargo-zigbuild
-      - name: Build the app
-        if: matrix.app
-        working-directory: desktop
-        run: >
-          bunx @tauri-apps/cli@2.13.1 build --ci --no-bundle
-          --target ${{ matrix.target }} -- --locked
-      - name: Build the command
-        if: matrix.app
-        run: cargo build --release --locked --package swarmyard --target ${{ matrix.target }}
-      - name: Build the command
-        if: matrix.app == false
-        run: cargo zigbuild --release --locked --package swarmyard --target ${{ matrix.target }}
-      - name: Check that the build changed no file
-        run: |
-          changed=$(git status --porcelain)
-          if [ -n "$changed" ]; then
-            echo "$changed"
-            exit 1
-          fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: swarmyard-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/swarmyard
-          overwrite: true
-          retention-days: 7
-          if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: matrix.app
-        with:
-          name: desktop-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/swarmyard-desktop
-          overwrite: true
-          retention-days: 7
-          if-no-files-found: error
-
-  # Joins both macOS app binaries into a universal bundle and disk image without
-  # touching the signing key.
-  package-app:
-    needs: [version, build]
-    if: needs.version.outputs.due == 'true'
-    runs-on: macos-26-intel
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          pattern: desktop-*
-          path: target/desktop
-      - name: Join the Apple Silicon and Intel app binaries
-        run: |
-          mkdir -p target/universal-apple-darwin/release
-          lipo -create \
-            target/desktop/desktop-aarch64-apple-darwin/swarmyard-desktop \
-            target/desktop/desktop-x86_64-apple-darwin/swarmyard-desktop \
-            -output target/universal-apple-darwin/release/swarmyard-desktop
-          # Artifacts lose the executable bit, and lipo keeps the mode of its inputs.
-          chmod 755 target/universal-apple-darwin/release/swarmyard-desktop
-      - name: Bundle the app and disk image
-        working-directory: desktop
-        run: >
-          bunx @tauri-apps/cli@2.13.1 bundle --ci
-          --target universal-apple-darwin --bundles app,dmg
-      - name: Verify and archive the app bundle
-        run: |
-          app=target/universal-apple-darwin/release/bundle/macos/Swarmyard.app
-          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
-          [ -x "$app/Contents/MacOS/$exe" ]
-          codesign --verify --deep --strict "$app"
-          mkdir -p target/app
-          COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs \
-            -C target/universal-apple-darwin/release/bundle/macos \
-            -czf target/app/Swarmyard.app.tar.gz Swarmyard.app
-          cp "target/universal-apple-darwin/release/bundle/dmg/Swarmyard_${VERSION}_universal.dmg" target/app/
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: app
-          path: target/app
-          overwrite: true
-          retention-days: 7
-          if-no-files-found: error
-
-  # Only this job can read the signing key or write releases.
-  publish:
-    needs: [version, checks, build, package-app]
-    if: needs.version.outputs.due == 'true'
-    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && format('trial-{0}', github.run_id) || 'release' }}
+      queue: max
     permissions:
       contents: write
-    env:
-      # Match ci.yml's linux job so the signature check restores its test cache.
-      CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_DEV_DEBUG: 0
-      VERSION: ${{ needs.version.outputs.version }}
-      TRIAL: ${{ github.event_name == 'workflow_dispatch' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-      # Install the signing tool before the signing key enters the environment.
-      - name: Install the signing tool
-        run: bunx @tauri-apps/cli@2.13.1 --version
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          pattern: swarmyard-*
-          path: target/built
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: app
-          path: target/built/app
-      - name: Package and sign the release files
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: scripts/release-files.sh "$VERSION" target/built "$RUNNER_TEMP/release-app"
-      # Restore the toolchain and test cache only after signing so cached files
-      # never share the runner with the signing key.
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: linux-test
-          cache-bin: false
-          save-if: false
-      # An installed copy refuses files with a wrong signature, so check before
-      # anything is uploaded.
-      - name: Check the signatures as an installed copy does
-        env:
-          SWARMYARD_RELEASE_DIR: ${{ runner.temp }}/release-app
-        run: cargo test --locked --lib -- --ignored --exact update::tests::the_built_release_is_signed
-      - name: Publish
-        if: env.TRIAL != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
-            [ "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$(git rev-parse HEAD)" ] || {
-              echo "v$VERSION is already the tag of another commit"
-              exit 1
-            }
-          fi
-          flags=(
-            --title "v$VERSION"
-            --notes-file "$RUNNER_TEMP/release-app.notes.md"
-            --target "$(git rev-parse HEAD)"
-          )
-          case "$VERSION" in
-            *-*) flags+=(--prerelease) ;;
-          esac
-          gh release create "v$VERSION" "${flags[@]}" "$RUNNER_TEMP/release-app"/*
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: env.TRIAL == 'true'
-        with:
-          name: release-files
-          overwrite: true
-          retention-days: 3
-          if-no-files-found: error
-          path: |
-            ${{ runner.temp }}/release-app/*
-            ${{ runner.temp }}/release-app.notes.md
+    uses: ./.github/workflows/build-release.yml
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
