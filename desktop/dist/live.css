@@ -91,7 +91,13 @@
   line-height: 23px;
 }
 .live .summary { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 12px; margin-top: 6px; line-height: 17px; }
-.live .summary > * + span::before { content: '·'; margin-right: 12px; }
+.live .summary > * + span:not(.tokens)::before { content: '·'; margin-right: 12px; }
+.live .name { gap: 12px; }
+.live .name-text { flex: 1; min-width: 0; }
+.live .tokens { color: var(--secondary); white-space: nowrap; }
+.live .summary .tokens { margin-left: auto; }
+.live .name .tokens { flex: none; font-weight: 400; }
+.live :is(.summary, .name) .tokens { font-size: 12px; }
 .live .tasks { border-top: 1px solid var(--hairline); margin-top: 6px; }
 .live .work { display: flow-root; }
 .live .agent + .agent { margin-top: 0; }

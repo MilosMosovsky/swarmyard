@@ -64,7 +64,10 @@ function projectRow(stats, folded) {
   const place = title !== folder ? folder : '';
   toggle.title = [title, place].filter(Boolean).join(' — ');
   toggle.append(icon('next'), el('strong', 'project-title', title));
-  if (place) toggle.append(el('span', 'project-folder', place));
+  const tokens = tokensUsed(item);
+  if (place || tokens.length) {
+    toggle.append(group('project-place', ...(place ? [el('span', 'project-folder', place)] : []), ...tokens));
+  }
   // Once open, the child rows own working, waiting and completed status.
   if (!expanded || ['stopped', 'paused', 'checking', 'starting'].includes(stats.phase)
       || (stats.phase === 'failed' && !stats.failed)) toggle.append(projectStatus(stats));

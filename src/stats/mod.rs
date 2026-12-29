@@ -4,6 +4,7 @@ pub mod compare;
 pub mod prices;
 pub mod record;
 pub mod report;
+pub mod so_far;
 
 /// An enum that the database holds as one word each. A word of a later version
 /// reads as `None`.

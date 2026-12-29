@@ -1004,6 +1004,69 @@ def check_groups(context, view, card, output):
     page.close()
 
 
+def check_tokens(context, view, card, output):
+    """The number grows in the open card and takes no room from the state."""
+    swarm = dict(pictures["swarm"](view, 3, "running"), tokens=dict(known="at_end"))
+    live = dict(now=pictures["NOW"], groups=[swarm], card=card)
+    dock = live_page(context, live)
+    dock.locator(".dock-handle").click()
+    dock.locator(".pin").click()
+    bubble_card = dict(card, card_style="bubble")
+    bubble = pictures["page_for"](context, "live.html", {
+        "live_snapshot": dict(live, card=bubble_card), "live_pointed": True})
+    bubble.locator(".pill").click()
+    for page, style, row in ((dock, card, ".group-toggle"), (bubble, bubble_card, ".goal")):
+        tokens = page.locator(".tokens")
+        expect(tokens).to_have_text("Counted at end")
+        page.locator(row).focus()
+        for used, text in (
+            (dict(known="at_least", tokens=140_000), "At least 140K tokens"),
+            (dict(known="at_least", tokens=1_236_000), "At least 1.24M tokens"),
+            (dict(known="exactly", tokens=1_300_000), "1.3M tokens"),
+        ):
+            swarm["tokens"] = used
+            send(page, dict(live, card=style))
+            expect(tokens).to_have_text(text)
+            expect(page.locator(row)).to_be_focused()
+        swarm["tokens"] = None
+        send(page, dict(live, card=style))
+        expect(tokens).to_have_count(0)
+        swarm["tokens"] = dict(known="at_end")
+        send(page, dict(live, card=style))
+        expect(tokens).to_have_count(1)
+    # A number that grows during a press does not take the click away.
+    bubble.evaluate("""() => { const host = __TAURI__.core, send = host.invoke; window.calls = [];
+      host.invoke = (name, args) => { calls.push({name, args}); return send(name, args); }; }""")
+    for tokens in (10_000, 20_000):
+        swarm["tokens"] = dict(known="at_least", tokens=tokens)
+        send(bubble, dict(live, card=bubble_card))
+        expect(bubble.locator(".tokens")).to_have_text(f"At least {tokens // 1000}K tokens")
+        if tokens == 10_000:
+            bubble.locator(".agent").first.hover()
+            bubble.mouse.down()
+    bubble.mouse.up()
+    assert latest(bubble, "live_open") == dict(kind="swarm", id=18)
+    bubble.close()
+
+    # The longest names, folded, with a state and a progress at the right.
+    swarm.update(name="Review the calendar, the post editor and keyboard navigation", planned=12,
+                 project_name="a-very-long-project-folder-name-for-the-shop",
+                 tokens=dict(known="at_least", tokens=999_000_000))
+    swarm["agents"][0].update(state="done", confirmed=True, finished_at=live["now"])
+    send(dock, live)
+    dock.locator(".group-toggle").click()
+    expect(dock.locator(".project-progress")).to_have_text("1 of 12 done")
+    assert dock.locator(".group-toggle").evaluate("""row => {
+        const box = name => row.querySelector(name).getBoundingClientRect();
+        const [phase, progress, tokens, title] = ['.project-phase', '.project-progress', '.tokens', '.project-title'].map(box);
+        const edge = row.getBoundingClientRect().right;
+        return phase.right <= edge && progress.right <= edge && title.right <= phase.left
+            && tokens.right <= progress.left && row.scrollWidth <= row.clientWidth;
+    }""")
+    screenshot(dock, output / "tokens.png")
+    dock.close()
+
+
 def check_card_actions(context, view, card, output):
     group = pictures["swarm"](view, 2, "running")
     live = dict(now=pictures["NOW"], groups=[group], card=card)
@@ -1082,6 +1145,7 @@ if __name__ == "__main__":
         check_capacity(context, config, preferences)
         check_threshold(context, config, preferences, output)
         check_groups(context, config, preferences, output)
+        check_tokens(context, config, preferences, output)
         check_seeding(context, config, preferences)
         check_feed(context, config, preferences)
         check_card_actions(context, config, preferences, output)

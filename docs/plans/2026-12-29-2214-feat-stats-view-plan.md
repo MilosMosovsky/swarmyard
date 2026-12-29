@@ -377,8 +377,11 @@ The largest prompt comes from the message usage of Claude and the step usage of 
 - **Goal:** Show the tokens of each swarm or group while it works.
 - **Requirements:** R11
 - **Dependencies:** U5, U6
-- **Files:** `src/live.rs`, `desktop/src/live.rs`, `desktop/dist/live.js`, `desktop/dist/dock.js`, `desktop/dist/projects.js`, `desktop/dist/shared.js`
+- **Files:** `src/live.rs`, `src/stats/so_far.rs`, `desktop/src/live.rs`, `desktop/dist/live.js`, `desktop/dist/dock.js`, `desktop/dist/projects.js`, `desktop/dist/shared.js`
 - **Approach:** Sum all attempts of every run in the group before failed or replaced ones are hidden from the card. Show the number, "at least" the number, "Counted at end", or nothing when no count can come.
+  - An open native row, and an open Codex row of `exec`, promise no count: native agents never have one, and Codex has one only if the caller passed `--json`, which the row does not say. A count that comes is shown.
+  - Advice that a worker asked for counts for the swarm of that worker.
+  - A swarm or planned run that is started again under the same name in the same project keeps the tokens of the earlier ones, also when they are no longer on the card. The pause that starts a new job of `agent_run` also starts a new number here.
 - **Test scenarios:**
   - Covers AE2. A hidden failed run still adds its tokens.
   - A swarm with only a running Codex worker shows "Counted at end".
