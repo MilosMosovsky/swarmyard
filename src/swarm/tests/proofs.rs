@@ -427,8 +427,8 @@ fn a_reset_time_that_moves_by_a_second_is_the_same_week() {
 #[test]
 fn a_five_hour_window_that_could_not_be_read_is_not_taken_as_free() {
     let unreadable = |w: &mut Window| w.ok = false;
-    // The reading is new, but this part of it is from the morning.
-    let old = |w: &mut Window| w.read_at = t0() - SignedDuration::from_hours(6);
+    // The reading is new, but this part of it is from the day before.
+    let old = |w: &mut Window| w.read_at = t0() - SignedDuration::from_hours(25);
     for spoil in [&unreadable as &dyn Fn(&mut Window), &old] {
         let env = TestEnv::new(|_, _| end("ok"));
         let mut claude = fresh("claude", t0(), 0.0, 5.0);
@@ -500,8 +500,9 @@ fn the_same_key_with_other_spacing_is_not_a_new_finding() {
 #[test]
 fn a_swarm_paused_without_a_reading_goes_on_when_readings_are_back() {
     let env = TestEnv::new(|_, _| end("ok"));
+    let now = env.later(SignedDuration::from_hours(25));
     for provider in ["claude", "codex"] {
-        env.read(no_reading(provider, t0(), ReadingStatus::Failed));
+        env.read(no_reading(provider, now, ReadingStatus::Failed));
     }
     let id = env.begin(vec![step("s1")]);
     // Offline for three hours, with a look every half hour.
@@ -1032,14 +1033,13 @@ fn no_worker_starts_after_stop_even_if_it_came_while_choosing_a_model() {
 #[test]
 fn an_agent_tries_another_provider_if_a_reading_expires_during_the_choice() {
     let env = TestEnv::new(|_, _| end("done"));
-    env.config
-        .lock()
-        .unwrap()
-        .providers
-        .get_mut("claude")
-        .unwrap()
-        .stale_minutes = 1;
-    env.later(SignedDuration::from_secs(59));
+    let almost = pace::LAST_READING_LASTS - SignedDuration::from_secs(1);
+    let now = env.later(almost);
+    // The same use and resets as Claude, so that the chooser is asked.
+    let mut codex = fresh("codex", t0(), 10.0, 10.0);
+    codex.taken_at = now;
+    codex.windows.iter_mut().for_each(|w| w.read_at = now);
+    env.read(codex);
     let id = env.begin_agent("cheapest");
     let mut deps = env.deps();
     let clock = Arc::clone(&env.now);
@@ -1051,7 +1051,7 @@ fn an_agent_tries_another_provider_if_a_reading_expires_during_the_choice() {
     let view = run_engine(&deps, id).unwrap();
     assert_eq!(
         *env.now.lock().unwrap(),
-        t0() + SignedDuration::from_secs(61)
+        t0() + almost + SignedDuration::from_secs(2)
     );
     assert_eq!(view.state, SwarmState::Done, "{}", view.why);
     assert_eq!(env.started().len(), 1);

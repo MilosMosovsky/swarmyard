@@ -294,23 +294,21 @@ impl Budget<'_> {
         if unread {
             return Standing::Free;
         }
-        match self.state.providers.get(provider) {
-            Some(ProviderState::Fresh) => {}
-            Some(ProviderState::Unavailable) => {
-                return Standing::Out(format!("{name} is not set up on this Mac"));
-            }
-            _ => return Standing::Later(None, format!("{name}: its usage could not be read")),
+        if self.state.providers.get(provider) == Some(&ProviderState::Unavailable) {
+            return Standing::Out(format!("{name} is not set up on this Mac"));
+        }
+        if !self.state.usage_known(provider) {
+            return Standing::Later(None, format!("{name}: its usage could not be read"));
         }
         // The short window alone says nothing about the share of the week.
         let mut long = (self.state.quotas.values())
             .filter(|q| q.provider == provider && q.quota != QUOTA_FIVE_HOUR);
-        if !long.any(|q| q.known) {
+        if !long.any(|q| q.usable(self.input.now)) {
             let why = format!("{name}: its use of the week could not be read");
             return Standing::Later(None, why);
         }
         if let Some(window) = self.state.quota(provider, QUOTA_FIVE_HOUR) {
-            let old = window.accounts.iter().any(|a| a.pooled && a.stale);
-            if !window.known || old {
+            if !window.usable(self.input.now) {
                 let why = format!("{name}: its 5-hour window could not be read");
                 return Standing::Later(None, why);
             }

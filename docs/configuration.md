@@ -91,6 +91,8 @@ Choose a provider under **Usage → Priority** to use it first, even when it’s
 
 Choose **Automatic** to turn priority off. If you disable the provider or uninstall its CLI, priority pauses until it’s available again. You can clear the priority while it’s paused.
 
+When a provider refuses or fails a usage check, planning and swarms go on with its last good reading. A swarm uses that reading for up to 24 hours, then waits for a new one. A limit that was reached stays reached until its reset.
+
 ## Multiple Claude Code logins
 
 Configure `providers.claude.accounts` with `CLAUDE_CONFIG_DIR`-style paths when you use more than one Claude Code login:

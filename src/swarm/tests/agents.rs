@@ -228,12 +228,49 @@ fn an_agent_fails_instead_of_waiting_for_a_provider() {
         .unwrap()
         .enabled = Some(false);
     blocked(id, "switched off");
-    env.later(SignedDuration::from_hours(3));
+    env.later(SignedDuration::from_hours(25));
     let started = start_agent(&deps, env.agent("claude"), Starter::default()).unwrap();
     assert!(!started.warnings.iter().any(|w| w.contains("waits")));
     blocked(started.swarm_id.unwrap(), "could not be read");
     assert!(env.started().is_empty());
     assert!(env.notes.0.lock().unwrap().is_empty());
+}
+
+/// One refused check used to stop every swarm on Claude until the next good one.
+#[test]
+fn the_last_reading_counts_for_a_day_while_new_ones_fail() {
+    let run = |five_hour, age| {
+        let env = TestEnv::new(|_, _| end("ok"));
+        env.read(fresh("claude", t0(), five_hour, 10.0));
+        let now = env.later(age);
+        env.read(Reading {
+            err: "GET https://api.anthropic.com/api/oauth/usage returned HTTP 429".into(),
+            ..no_reading("claude", now, ReadingStatus::Failed)
+        });
+        let id = env.begin_agent("claude");
+        let view = finish(&env, id);
+        (view.state, view.why, env.started().len())
+    };
+    for (five_hour, age) in [
+        (10.0, SignedDuration::from_mins(100)),
+        // That five-hour window has reset since.
+        (90.0, SignedDuration::from_hours(3)),
+        (10.0, SignedDuration::from_hours(24)),
+    ] {
+        let (state, why, started) = run(five_hour, age);
+        assert_eq!(state, SwarmState::Done, "{age}: {why}");
+        assert_eq!(started, 1);
+    }
+    for (five_hour, age, reason) in [
+        // Use only grows until the reset, so an old full window is still full.
+        (90.0, SignedDuration::from_mins(100), "5-hour window"),
+        (10.0, SignedDuration::from_hours(25), "could not be read"),
+    ] {
+        let (state, why, started) = run(five_hour, age);
+        assert_eq!(state, SwarmState::Failed);
+        assert!(why.contains(reason), "{reason}: {why}");
+        assert_eq!(started, 0);
+    }
 }
 
 #[test]

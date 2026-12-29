@@ -82,6 +82,9 @@ pub struct AccountPace {
     pub inactive: bool,
 }
 
+/// How long a swarm goes by the last good reading while newer reads fail.
+pub(crate) const LAST_READING_LASTS: SignedDuration = SignedDuration::from_hours(24);
+
 /// A quota this full gets no more steps: past 100% a provider with extra usage or
 /// credits bills money, and a step started just below it would cross the line.
 const STOP_AT_PCT: f64 = 95.0;
@@ -101,6 +104,11 @@ pub struct QuotaPace {
 }
 
 impl QuotaPace {
+    /// Whether it was measured recently enough for a swarm to go by it.
+    pub(crate) fn usable(&self, now: Timestamp) -> bool {
+        self.known && (self.read_at).is_some_and(|at| now.duration_since(at) <= LAST_READING_LASTS)
+    }
+
     pub fn depleted(&self) -> bool {
         self.known && self.ahead > self.slack
     }
@@ -240,6 +248,18 @@ impl Assessment {
             })
             .filter_map(|q| Some((q.quota.as_str(), q.stopped_until()?)))
             .max_by_key(|&(_, until)| until)
+    }
+
+    /// Whether a swarm may go by what is known of a provider's usage. After a failed
+    /// read that is the last good reading.
+    pub(crate) fn usage_known(&self, provider: &str) -> bool {
+        match self.providers.get(provider) {
+            Some(ProviderState::Fresh) => true,
+            Some(ProviderState::Stale) => {
+                (self.quotas.values()).any(|q| q.provider == provider && q.usable(self.now))
+            }
+            _ => false,
+        }
     }
 
     pub fn stale_providers(&self) -> Vec<String> {

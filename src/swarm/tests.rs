@@ -659,6 +659,7 @@ fn a_refusal_waits_for_the_others_and_a_resume_asks_again() {
     assert_eq!(env.revive_until_quiet(&env.deps()), 0);
     assert_eq!(env.stored(id).resume_at, None);
     assert_eq!(clis(&env), [Cli::Codex, Cli::Codex]);
+    env.read(fresh("claude", now, 75.0, 10.0));
     env.read(fresh("codex", now, 10.0, 10.0));
 
     control(&env.deps(), id, Action::Stop).unwrap();
@@ -693,7 +694,7 @@ fn a_swarm_waits_for_a_provider_and_gives_up_waiting_after_twelve_hours() {
     assert_eq!(env.stored(id).state, SwarmState::Done);
 
     // Nobody can read the usage any more.
-    let now = env.later(SignedDuration::from_hours(3));
+    let now = env.later(SignedDuration::from_hours(25));
     let offline = SwarmDeps {
         readers: HashMap::new(),
         ..env.deps()
@@ -1387,17 +1388,20 @@ fn a_missing_reading_can_be_collected_and_a_full_week_can_reset() {
 /// Reasons are for people: product names, and nothing only a programmer knows.
 #[test]
 fn reasons_are_in_plain_words() {
+    // Long enough that no earlier reading counts.
+    let age = SignedDuration::from_hours(25);
+    let now = t0() + age;
     let spoiled = |status: ReadingStatus| Reading {
         err: "codex app-server: five_hour: EOF".into(),
-        ..no_reading("codex", t0(), status)
+        ..no_reading("codex", now, status)
     };
-    let mut unreadable = fresh("codex", t0(), 10.0, 10.0);
+    let mut unreadable = fresh("codex", now, 10.0, 10.0);
     unreadable.windows[0].ok = false;
     for (reading, expected) in [
-        (fresh("codex", t0(), 90.0, 10.0), "Codex: its 5-hour window"),
+        (fresh("codex", now, 90.0, 10.0), "Codex: its 5-hour window"),
         (unreadable, "Codex: its 5-hour window"),
         (
-            fresh("codex", t0(), 10.0, 100.0),
+            fresh("codex", now, 10.0, 100.0),
             "Codex is at its usage limit",
         ),
         (
@@ -1407,7 +1411,8 @@ fn reasons_are_in_plain_words() {
         (spoiled(ReadingStatus::Unavailable), "Codex is not set up"),
     ] {
         let env = TestEnv::new(|_, _| end("ok"));
-        env.read(fresh("claude", t0(), 90.0, 10.0));
+        env.later(age);
+        env.read(fresh("claude", now, 90.0, 10.0));
         let unavailable = reading.status == ReadingStatus::Unavailable;
         env.read(reading);
         let why = if unavailable {
