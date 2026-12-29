@@ -21,6 +21,19 @@ pub struct Counts {
 }
 
 impl Counts {
+    /// All tokens together, of every kind.
+    pub fn total(&self) -> u64 {
+        [
+            self.input,
+            self.cache_read,
+            self.cache_write,
+            self.cache_write_long,
+            self.output,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+
     fn is_zero(&self) -> bool {
         *self == Self::default()
     }

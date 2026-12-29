@@ -1,7 +1,7 @@
 //! Machine-wide slot demand. No task, project, message or provider identifiers.
 use super::store::slot_counts;
 use crate::config::UsageConfig;
-use crate::store::{Store, StoreError};
+use crate::store::{Store, StoreError, Tx};
 use jiff::Timestamp;
 use rusqlite::params;
 use serde::Serialize;
@@ -75,6 +75,47 @@ fn record(store: &Store, now: Timestamp, days: u32, limit: usize) -> Result<(), 
         )?;
         Ok(())
     })
+}
+
+/// The slots of this computer in one minute.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct Sample {
+    pub at: Timestamp,
+    pub running: i64,
+    /// Steps that could start and wait for a free slot.
+    pub queued: i64,
+    pub capacity: i64,
+}
+
+/// What was sampled from `from` to `until`, oldest first. A minute in which nobody
+/// looked has no entry.
+pub(crate) fn samples(
+    tx: &Tx<'_>,
+    from: Timestamp,
+    until: Timestamp,
+) -> Result<Vec<Sample>, StoreError> {
+    let mut stmt = tx.conn().prepare(
+        "SELECT minute, running, queued, capacity FROM swarm_pressure
+         WHERE minute BETWEEN ?1 AND ?2 ORDER BY minute",
+    )?;
+    let rows = stmt.query_map([minute(from), minute(until)], |r| {
+        let row = (r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        Ok(row)
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (minute, running, queued, capacity) = row?;
+        // No engine writes a minute that is not a time.
+        if let Ok(at) = Timestamp::from_second(minute.saturating_mul(60)) {
+            out.push(Sample {
+                at,
+                running,
+                queued,
+                capacity,
+            });
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy, Serialize)]

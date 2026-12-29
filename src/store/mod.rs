@@ -3,7 +3,7 @@
 use crate::provider::{Credit, Reading, ReadingStatus, Window};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -594,6 +594,57 @@ impl<'a> Tx<'a> {
         Ok(out)
     }
 
+    /// Every reading taken from `from` to `until`, also the failed ones, oldest
+    /// first, with its windows and the login it names. In one query, for graphs.
+    pub(crate) fn readings_between(
+        &self,
+        from: Timestamp,
+        until: Timestamp,
+    ) -> Result<Vec<Reading>, StoreError> {
+        let (login, logins) = if has_table(self.conn, "reading_logins")? {
+            (
+                "COALESCE(l.login, '')",
+                "LEFT JOIN reading_logins l ON l.reading_id = r.id",
+            )
+        } else {
+            ("''", "")
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT r.id, r.provider, r.taken_at, r.status, {login}, w.reading_id IS NOT NULL, \
+                    w.quota, w.account, w.used_pct, w.resets_at, w.length_ms, w.read_at, w.ok, w.active \
+             FROM readings r {logins} LEFT JOIN windows w ON w.reading_id = r.id \
+             WHERE r.taken_at BETWEEN ?1 AND ?2 ORDER BY r.taken_at, r.id, w.rowid"
+        ))?;
+        let mut rows = stmt.query(params![to_ms(from), to_ms(until)])?;
+        let mut out: Vec<Reading> = Vec::new();
+        let mut last = None;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if last != Some(id) {
+                last = Some(id);
+                let status: String = row.get(3)?;
+                out.push(Reading {
+                    provider: row.get(1)?,
+                    taken_at: from_ms(row.get(2)?)?,
+                    status: ReadingStatus::from_str(&status).map_err(StoreError::Invalid)?,
+                    err: String::new(),
+                    windows: Vec::new(),
+                    credits: Vec::new(),
+                    available_credits: 0,
+                    newer_err: String::new(),
+                    login: row.get(4)?,
+                    plan: String::new(),
+                });
+            }
+            if row.get(5)?
+                && let Some(reading) = out.last_mut()
+            {
+                reading.windows.push(window_at(row, 6)?);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn pending(&self) -> Result<Vec<Pending>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT provider, quota, pct, created_at, model, cell FROM pending ORDER BY id",
@@ -768,23 +819,25 @@ fn windows_of(conn: &Connection, id: i64) -> Result<Vec<Window>, StoreError> {
     let mut rows = stmt.query(params![id])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let resets: i64 = row.get(3)?;
-        let length_ms: i64 = row.get(4)?;
-        let read_at: i64 = row.get(5)?;
-        let ok: i32 = row.get(6)?;
-        let active: i32 = row.get(7)?;
-        out.push(Window {
-            quota: row.get(0)?,
-            account: row.get(1)?,
-            used_pct: row.get(2)?,
-            resets_at: from_ms(resets)?,
-            length: SignedDuration::from_millis(length_ms),
-            read_at: from_ms(read_at)?,
-            ok: ok == 1,
-            active: active == 1,
-        });
+        out.push(window_at(row, 0)?);
     }
     Ok(out)
+}
+
+/// The window in the columns from `first` on, in the order of [`windows_of`].
+fn window_at(row: &Row<'_>, first: usize) -> Result<Window, StoreError> {
+    let ok: i32 = row.get(first + 6)?;
+    let active: i32 = row.get(first + 7)?;
+    Ok(Window {
+        quota: row.get(first)?,
+        account: row.get(first + 1)?,
+        used_pct: row.get(first + 2)?,
+        resets_at: from_ms(row.get(first + 3)?)?,
+        length: SignedDuration::from_millis(row.get(first + 4)?),
+        read_at: from_ms(row.get(first + 5)?)?,
+        ok: ok == 1,
+        active: active == 1,
+    })
 }
 
 fn credits_of(conn: &Connection, id: i64) -> Result<Vec<Credit>, StoreError> {

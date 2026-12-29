@@ -104,7 +104,7 @@ Swarmyard starts hundreds of agents a day over several subscriptions. The app sh
 - KTD7. **The engine saves live counts for all changed workers in one short transaction, at most every 5 seconds.** Every `agent_run` has its own engine process, so 20 of them can write at once.
 - KTD8. **`Why` is a typed value built where the choice is made and carried on `Assignment`.** It is made of closed enums, numbers and times, without free text. It separates the user's priority from a configured first choice, and a fast model from tie rotation. Providers ruled out before the choice are carried along as typed exclusions: from `src/swarm/budget.rs` and `preferred` per task, and from the advisor's candidate filter. Working them out again later could give another answer.
 - KTD9. **`src/stats/record.rs` is the only writer, and it never returns an error to routing or running code.** Live saves and hook writes wait at most 250 ms for a lock. The chosen comparison model is saved in `app_state` through the same file.
-- KTD10. **The agents graph reads only `swarm_pressure`, and the limits graph takes used share and pace line of one account from the same reading with the pace functions of `src/pace/mod.rs`.** A second way to count agents or measure pace would give a second truth. Accounts are not pooled in the graph, because a pooled reading has no single used share. A failed reading or a known login change breaks the line.
+- KTD10. **The agents graph reads only `swarm_pressure`, and the limits graph takes used share and pace line of one account from the same reading with the pace functions of `src/pace/mod.rs`.** A second way to count agents or measure pace would give a second truth. Accounts are not pooled in the graph, because a pooled reading has no single used share. A bucket whose readings all failed, readings missing for longer than the provider's stale time, or a known login change breaks the line. A failed reading beside a good one in the same bucket does not, because many readings fail and the next one works. A bucket longer than a minute shows the peak of running and of waiting agents, with its highest slot limit.
 - KTD11. **The comparison divides price differences by the input price of the comparison model.** A rate per run can flip the sign of the net. A blended rate per period lets unrelated runs change the result.
 - KTD12. **Prices live in `config/prices.json` with one date and are matched by exact model ID, after the effort suffix of an `agy` model is removed.** The file lists the full IDs that the CLIs report, not only aliases. An unknown ID is named as "no price". Cache writes without a listed price count as ordinary input.
 - KTD13. **A report reads everything inside one read transaction, through a new reader in `src/store/mod.rs` that always rolls back.** `Store::view` starts none, so sections could disagree. A hand-written `BEGIN` could return an open transaction to the pool.
@@ -356,7 +356,8 @@ Indexes cover the period time of KTD5, `agent_id` and `run_id`. The tables carry
   - A minute without a sample is a gap, and a sampled 0 is 0.
   - A quota reset inside a bucket is marked, and a login change breaks the line.
   - Two accounts with different resets give two lines without jumps.
-  - A failed reading between two good ones leaves a gap.
+  - A failed reading between two good ones leaves a gap when its bucket has no good one.
+  - A day with 25 percent failed readings stays one line in the 7-day view.
   - An open row whose swarm has ended is shown as ended and uncounted.
   - Retention of 7 days: the 30-day view names the boundary.
   - Failed runs count in Tokens and in the left-out numbers of the comparison.

@@ -740,10 +740,7 @@ fn swarm_group(tx: &Tx<'_>, view: &SwarmView) -> Result<Group, StoreError> {
             // Waiting tasks have no agent yet; their place in the list is as stable.
             id: task.agent_id.unwrap_or(-(index as i64) - 1),
             run_id: view.id,
-            title: match (readable(&task.step), task.item.trim()) {
-                (step, "") => step,
-                (step, item) => format!("{step}: {item}"),
-            },
+            title: task_title(&task.step, &task.item),
             provider: task.provider.clone(),
             model: task.model.clone(),
             effort: work.effort,
@@ -932,11 +929,7 @@ fn run_agents(
         Ok(LiveAgent {
             id: r.get(0)?,
             run_id,
-            title: if title.is_empty() {
-                format!("Step {step}")
-            } else {
-                readable(&title)
-            },
+            title: step_title(&step, &title),
             provider: origin_provider(&origin).unwrap_or_default().to_string(),
             model: r.get(2)?,
             effort: some_text(r.get(5)?),
@@ -953,6 +946,23 @@ fn run_agents(
         agents.retain(|a| a.state != AgentState::Waiting);
     }
     Ok(agents)
+}
+
+/// What people call a task of a swarm.
+pub(crate) fn task_title(step: &str, item: &str) -> String {
+    match (readable(step), item.trim()) {
+        (step, "") => step,
+        (step, item) => format!("{step}: {item}"),
+    }
+}
+
+/// What people call a step of a planned run, by what it is about if that was noted.
+pub(crate) fn step_title(step: &str, title: &str) -> String {
+    if title.is_empty() {
+        format!("Step {step}")
+    } else {
+        readable(title)
+    }
 }
 
 /// Earlier versions noted only the kind of a step: `code_review` is "Code review".
