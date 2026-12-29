@@ -5,6 +5,7 @@ use jiff::{SignedDuration, Timestamp};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::ErrorKind;
@@ -35,6 +36,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("database schema version {found}, need {expected}")]
     SchemaVersion { found: i32, expected: i32 },
+    #[error("the database gave up the whole transaction, so nothing of it was saved")]
+    Lost,
     #[error("{0}")]
     Invalid(String),
 }
@@ -288,9 +291,7 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
-        let res = f(&Tx::new(&tx))?;
-        tx.commit().map_err(StoreError::from)?;
-        Ok(res)
+        run_and_commit(tx, f)
     }
 
     /// Like `write_tx`, but gives up when it cannot begin within `wait`, whether
@@ -321,9 +322,7 @@ impl Store {
         let begun = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate);
         conn.busy_timeout(usual).map_err(StoreError::from)?;
         let tx = begun.map_err(StoreError::from)?;
-        let res = f(&Tx::new(&tx))?;
-        tx.commit().map_err(StoreError::from)?;
-        Ok(res)
+        run_and_commit(tx, f)
     }
 
     /// Run read-only `f` on one state of the database, however many statements it
@@ -402,6 +401,22 @@ impl Store {
     }
 }
 
+/// Rolls back when `f` fails, and also when a failure that `f` passed over took
+/// the transaction with it.
+fn run_and_commit<F, T, E>(tx: Transaction<'_>, f: F) -> Result<T, E>
+where
+    F: FnOnce(&Tx<'_>) -> Result<T, E>,
+    E: From<StoreError>,
+{
+    let handle = Tx::new(&tx);
+    let res = f(&handle)?;
+    if handle.lost.get() {
+        return Err(StoreError::Lost.into());
+    }
+    tx.commit().map_err(StoreError::from)?;
+    Ok(res)
+}
+
 struct ReaderGuard<'a> {
     pool: &'a Mutex<Vec<Connection>>,
     conn: Option<Connection>,
@@ -422,11 +437,27 @@ impl Drop for ReaderGuard<'_> {
 /// Scoped SQLite connection handle passed to `write_tx` and `view` closures.
 pub struct Tx<'a> {
     conn: &'a Connection,
+    /// What was written before is gone, and what comes now is not kept either.
+    lost: Cell<bool>,
 }
 
 impl<'a> Tx<'a> {
     pub fn new(conn: &'a Connection) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            lost: Cell::new(false),
+        }
+    }
+
+    /// For whoever goes on after a failed write. SQLite ends the whole transaction
+    /// for some failures, such as a full disk, and each later write would then be
+    /// saved on its own. So those get a transaction that is never committed.
+    pub(crate) fn passed_over_a_failure(&self) {
+        if self.conn.is_autocommit() {
+            self.lost.set(true);
+            // Takes no lock and writes nothing, so it does not fail for the same reason.
+            let _ = self.conn.execute_batch("BEGIN");
+        }
     }
 
     pub fn conn(&self) -> &Connection {

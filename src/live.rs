@@ -8,8 +8,10 @@
 use crate::advisor::jobs::still_working;
 use crate::config::origin_provider;
 use crate::stats::Source;
+use crate::stats::so_far::{self, RunUse, SoFar};
 use crate::store::{Store, StoreError, Tx};
 use crate::swarm::{self, Checking, SwarmState, SwarmView, TaskState};
+use crate::usage::or_empty;
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -45,6 +47,9 @@ pub enum GroupKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Group {
     pub id: i64,
+    /// Every run whose tokens it adds up, also those whose agents it does not show.
+    #[serde(skip)]
+    pub runs: Vec<i64>,
     pub kind: GroupKind,
     /// The path of the project, the same for everything that belongs to it.
     pub project: String,
@@ -67,6 +72,8 @@ pub struct Group {
     /// The check that runs on the result, once the agents are done.
     pub checking: Option<Checking>,
     pub agents: Vec<LiveAgent>,
+    /// What all its tries used; `None` when nobody knows and nobody will tell.
+    pub tokens: Option<SoFar>,
     /// What its workers said to everybody and answered each other; `None` when
     /// none of those shown started to talk.
     pub chat: Option<Chat>,
@@ -357,6 +364,7 @@ fn load_since(
         let active = groups.partition_point(|group| group.finished_at.is_none());
         groups.truncate(active.max(LIMIT));
         add_activity(tx, &mut groups, now)?;
+        add_tokens(tx, &mut groups)?;
         Ok(Live { now, groups })
     })
 }
@@ -384,9 +392,12 @@ fn in_place(groups: Vec<Group>) -> Vec<Group> {
         if old.kind == GroupKind::Swarm {
             if old.finished_at.is_none() {
                 out.push(old);
+            } else {
+                new.runs.append(&mut old.runs);
             }
             continue;
         }
+        new.runs.append(&mut old.runs);
         old.agents
             .retain(|a| !new.agents.iter().any(|n| n.title == a.title));
         if old.agents.is_empty() {
@@ -403,6 +414,90 @@ fn in_place(groups: Vec<Group>) -> Vec<Group> {
         new.agents.append(&mut old.agents);
     }
     out
+}
+
+/// Gives each group what its runs used, with one reading for all of them.
+fn add_tokens(tx: &Tx<'_>, groups: &mut [Group]) -> Result<(), StoreError> {
+    add_earlier_runs(tx, groups)?;
+    let runs: Vec<i64> = groups.iter().flat_map(|g| g.runs.iter().copied()).collect();
+    let used = so_far::by_run(tx, &runs)?;
+    for group in groups {
+        let mut sum = RunUse::default();
+        for run in &group.runs {
+            sum += used.get(run).copied().unwrap_or_default();
+        }
+        group.tokens = sum.so_far(group.finished_at.is_none());
+    }
+    Ok(())
+}
+
+/// Adds the runs that were started again under the same name and are no longer
+/// told about. Without them the number would fall a minute after a new start.
+fn add_earlier_runs(tx: &Tx<'_>, groups: &mut [Group]) -> Result<(), StoreError> {
+    let mut taken: HashSet<i64> = groups.iter().flat_map(|g| g.runs.iter().copied()).collect();
+    let is_named = |g: &Group| !g.grouped && !g.name.is_empty();
+    let names: BTreeSet<&str> = (groups.iter().filter(|g| is_named(g)))
+        .map(|g| g.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let named = or_empty(named_runs(tx, &names))?;
+    // With several of one name side by side, the newest has the earlier ones.
+    for group in groups.iter_mut().filter(|g| is_named(g)) {
+        let same = named.iter().filter(|r| {
+            r.span.id <= group.id
+                && (r.kind, &r.project, &r.name) == (group.kind, &group.project, &group.name)
+        });
+        for id in since_the_pause(same.map(|r| r.span)) {
+            if taken.insert(id) {
+                group.runs.push(id);
+            }
+        }
+    }
+    Ok(())
+}
+
+struct NamedRun {
+    kind: GroupKind,
+    project: String,
+    name: String,
+    span: Span,
+}
+
+/// The runs with one of these names that began and belong to no job, oldest first.
+fn named_runs(tx: &Tx<'_>, names: &BTreeSet<&str>) -> Result<Vec<NamedRun>, StoreError> {
+    // Nobody closes some planned runs, so those end when they last moved.
+    let mut stmt = tx.conn().prepare_cached(&format!(
+        "SELECT t.run_id, t.project, t.name, s.run_id IS NOT NULL, \
+                COALESCE(s.started_at, MIN(w.began_at)) AS began, \
+                CASE WHEN s.run_id IS NULL THEN COALESCE(r.closed_at, {MOVED}) \
+                     ELSE s.finished_at END \
+         FROM run_task t JOIN runs r ON r.id = t.run_id \
+         LEFT JOIN swarms s ON s.run_id = t.run_id \
+         LEFT JOIN agents a ON a.run_id = t.run_id AND a.role = 'worker' \
+         LEFT JOIN agent_work w ON w.agent_id = a.id \
+         WHERE t.name IN (SELECT value FROM json_each(?1)) \
+           AND NOT EXISTS (SELECT 1 FROM agent_groups g WHERE g.run_id = t.run_id) \
+         GROUP BY t.run_id HAVING began NOTNULL ORDER BY began, t.run_id"
+    ))?;
+    let rows = stmt.query_map([serde_json::json!(names).to_string()], |r| {
+        Ok(NamedRun {
+            kind: if r.get(3)? {
+                GroupKind::Swarm
+            } else {
+                GroupKind::Run
+            },
+            project: r.get(1)?,
+            name: r.get(2)?,
+            span: Span {
+                id: r.get(0)?,
+                began: r.get(4)?,
+                ended: r.get(5)?,
+            },
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Gives each group what its agents do with each other and with the advisor.
@@ -552,6 +647,29 @@ fn swarm_groups(tx: &Tx<'_>, now: Timestamp, join_jobs: bool) -> Result<Vec<Grou
     Ok(out)
 }
 
+/// A run and when it was at work, in unix ms.
+#[derive(Clone, Copy)]
+struct Span {
+    id: i64,
+    began: i64,
+    /// `None` while it goes on.
+    ended: Option<i64>,
+}
+
+/// Those of `runs`, oldest first, that began after the last long pause.
+fn since_the_pause(runs: impl IntoIterator<Item = Span>) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut busy_until = i64::MIN;
+    for run in runs {
+        if run.began > busy_until.saturating_add(NEW_JOB_MS) {
+            out.clear();
+        }
+        busy_until = busy_until.max(run.ended.unwrap_or(i64::MAX));
+        out.push(run.id);
+    }
+    out
+}
+
 /// The runs of a job, oldest first: those since the last long pause.
 fn runs_of(tx: &Tx<'_>, job: &AgentGroup) -> Result<Vec<i64>, StoreError> {
     let sql = "SELECT s.run_id, s.started_at, s.finished_at \
@@ -559,19 +677,13 @@ fn runs_of(tx: &Tx<'_>, job: &AgentGroup) -> Result<Vec<i64>, StoreError> {
                WHERE g.starter = ?1 AND g.name = ?2 ORDER BY s.started_at, s.run_id";
     let mut stmt = tx.conn().prepare(sql)?;
     let rows = stmt.query_map([&job.starter, &job.name], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?))
+        Ok(Span {
+            id: r.get(0)?,
+            began: r.get(1)?,
+            ended: r.get(2)?,
+        })
     })?;
-    let mut runs = Vec::new();
-    let mut busy_until = i64::MIN;
-    for row in rows {
-        let (id, started, ended): (i64, i64, _) = row?;
-        if started > busy_until.saturating_add(NEW_JOB_MS) {
-            runs.clear();
-        }
-        busy_until = busy_until.max(ended.unwrap_or(i64::MAX));
-        runs.push(id);
-    }
-    Ok(runs)
+    Ok(since_the_pause(rows.collect::<Result<Vec<_>, _>>()?))
 }
 
 /// All agents of a job as one group. Those that ended stay until the job is over.
@@ -668,6 +780,9 @@ fn agent_group(tx: &Tx<'_>, view: &SwarmView) -> Result<Group, StoreError> {
 fn together(job: &AgentGroup, runs: Vec<Attempt>) -> Option<Group> {
     use SwarmState::{Done, Failed, Paused, Running, Stopped};
     let id = runs.first()?.run.id;
+    let all: Vec<i64> = (runs.iter())
+        .flat_map(|r| r.run.runs.iter().copied())
+        .collect();
     let shown: Vec<bool> = (runs.iter().enumerate())
         .map(|(i, old)| !runs[i + 1..].iter().any(|new| new.repeats(old)))
         .collect();
@@ -706,6 +821,7 @@ fn together(job: &AgentGroup, runs: Vec<Attempt>) -> Option<Group> {
         .find(|state| states.contains(state))
         .unwrap_or(Done);
     group.id = id;
+    group.runs = all;
     group.name.clone_from(&job.name);
     group.folders = folders.len().max(1);
     group.grouped = true;
@@ -751,6 +867,7 @@ fn swarm_group(tx: &Tx<'_>, view: &SwarmView) -> Result<Group, StoreError> {
     }
     Ok(Group {
         id: view.id,
+        runs: vec![view.id],
         kind: GroupKind::Swarm,
         project_name: project_name(&view.project, None),
         project: view.project.clone(),
@@ -768,6 +885,7 @@ fn swarm_group(tx: &Tx<'_>, view: &SwarmView) -> Result<Group, StoreError> {
             _ => None,
         },
         agents,
+        tokens: None,
         chat: None,
         advising: Vec::new(),
     })
@@ -900,6 +1018,7 @@ fn run_groups(
         let (project, name) = name_of(tx, id)?.unwrap_or((root, String::new()));
         out.push(Group {
             id,
+            runs: vec![id],
             kind: GroupKind::Run,
             project_name: project_name(&project, home),
             project,
@@ -918,6 +1037,7 @@ fn run_groups(
             queued: None,
             checking: None,
             agents,
+            tokens: None,
             chat: None,
             advising: Vec::new(),
         });
@@ -1014,7 +1134,11 @@ fn readable(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub::{self, Participant, RunCredentials};
+    use crate::hub::{self, Participant, RunCredentials, test_support::add_attempt};
+    use crate::runner::tokens::{Counts, Tokens};
+    use crate::stats::Outcome;
+    use crate::stats::record::{self, AttemptId, Owner, Starter};
+    use std::collections::BTreeMap;
 
     fn run(store: &Store, at: Timestamp, project: &Path, steps: usize) -> RunCredentials {
         let who = Participant {
@@ -1150,6 +1274,7 @@ mod tests {
         let at = Timestamp::now();
         let swarm = |id, finished_at: Option<Timestamp>| Group {
             id,
+            runs: vec![id],
             kind: GroupKind::Swarm,
             project: "/code/shop".into(),
             project_name: "shop".into(),
@@ -1164,6 +1289,7 @@ mod tests {
             queued: None,
             checking: None,
             agents: Vec::new(),
+            tokens: None,
             chat: None,
             advising: Vec::new(),
         };
@@ -1831,15 +1957,275 @@ mod tests {
         write(&store, |tx| {
             Ok(tx.conn().execute_batch(
                 "DROP TABLE deliveries; DROP TABLE messages; \
-                 DROP TABLE advise_jobs; DROP TABLE run_task;",
+                 DROP TABLE advise_jobs; DROP TABLE run_task; \
+                 DROP TABLE attempt_tokens; DROP TABLE attempts;",
             )?)
         });
         let g = only_group(&store);
-        assert_eq!((g.chat, g.advising), (None, Vec::new()));
+        assert_eq!((g.chat, g.advising, g.tokens), (None, Vec::new(), None));
         write(&store, |tx| {
             Ok(tx.conn().execute_batch("DROP TABLE agent_work")?)
         });
         assert!(load(&store, None, later(1)).unwrap().groups.is_empty());
+    }
+
+    fn in_swarm(store: &Store, run: i64) -> Owner {
+        let agent = agent(store, run, "1");
+        Owner::Swarm { run, agent }
+    }
+
+    /// A try that started and is at work.
+    fn tries(store: &Store, owner: Owner, provider: &str) -> AttemptId {
+        let mut id = None;
+        write(store, |tx| {
+            let new = add_attempt(tx, owner);
+            let last =
+                "UPDATE attempts SET provider = ?1 WHERE id = (SELECT MAX(id) FROM attempts)";
+            tx.conn().execute(last, [provider])?;
+            record::start(tx, new, Timestamp::now());
+            id = Some(new);
+            Ok(())
+        });
+        id.unwrap()
+    }
+
+    /// `sent` tokens to each of two models, spread over all five counts.
+    fn used(sent: u64) -> BTreeMap<String, Counts> {
+        let counts = Counts {
+            input: sent - 40,
+            cache_read: 10,
+            cache_write: 10,
+            cache_write_long: 10,
+            output: 10,
+        };
+        BTreeMap::from([("one".into(), counts), ("two".into(), counts)])
+    }
+
+    fn save(store: &Store, id: AttemptId, tokens: &Tokens) {
+        write(store, |tx| {
+            record::save_tokens(tx, id, tokens, Timestamp::now());
+            Ok(())
+        });
+    }
+
+    fn ends(store: &Store, id: AttemptId, outcome: Outcome) {
+        write(store, |tx| {
+            record::end(tx, id, outcome, Timestamp::now());
+            Ok(())
+        });
+    }
+
+    /// A whole try with twice `sent` tokens, all counted.
+    fn counted(store: &Store, run: i64, sent: u64) {
+        let id = tries(store, in_swarm(store, run), "claude");
+        save(store, id, &Tokens::complete(used(sent)));
+        ends(store, id, Outcome::Done);
+    }
+
+    fn exactly(tokens: u64) -> Option<SoFar> {
+        Some(SoFar::Exactly { tokens })
+    }
+
+    fn at_least(tokens: u64) -> Option<SoFar> {
+        Some(SoFar::AtLeast { tokens })
+    }
+
+    const ALONE: (&str, &str) = ("one", "");
+    const JOB: (&str, &str) = ("one", "Research");
+    const LOGIN: (&str, &str) = ("/tmp/a", "Review: login");
+
+    #[test]
+    fn a_second_try_adds_to_the_tokens_of_the_first() {
+        let store = Store::open_memory().unwrap();
+        let run = solo(&store, ALONE, LOGIN, SwarmState::Done, (-90, Some(-5)));
+        let first = tries(&store, in_swarm(&store, run), "claude");
+        save(&store, first, &Tokens::partial(used(20_000)));
+        ends(&store, first, Outcome::TimedOut);
+        counted(&store, run, 50_000);
+        assert_eq!(only_group(&store).tokens, at_least(140_000));
+    }
+
+    #[test]
+    fn a_hidden_failed_run_still_adds_its_tokens() {
+        let store = Store::open_memory().unwrap();
+        let failed = solo(&store, JOB, LOGIN, SwarmState::Failed, (-90, Some(-80)));
+        let again = solo(&store, JOB, LOGIN, SwarmState::Done, (-70, Some(-5)));
+        counted(&store, failed, 20_000);
+        counted(&store, again, 50_000);
+        let g = only_group(&store);
+        assert_eq!((g.agents.len(), g.tokens), (1, exactly(140_000)));
+    }
+
+    #[test]
+    fn a_worker_that_counts_at_its_end_is_told_so_until_then() {
+        let store = Store::open_memory().unwrap();
+        let run = solo(&store, ALONE, LOGIN, SwarmState::Running, (-90, None));
+        let id = tries(&store, in_swarm(&store, run), "codex");
+        assert_eq!(only_group(&store).tokens, Some(SoFar::AtEnd));
+        save(&store, id, &Tokens::complete(used(50)));
+        ends(&store, id, Outcome::Done);
+        assert_eq!(only_group(&store).tokens, at_least(100), "it goes on");
+        let end = |state: &str| {
+            write(&store, |tx| {
+                let sql = "UPDATE swarms SET state = ?1, finished_at = ?2";
+                tx.conn().execute(sql, params![state, now_ms()])?;
+                Ok(())
+            });
+        };
+        end("done");
+        assert_eq!(only_group(&store).tokens, exactly(100));
+        // Its engine died with an open row: nobody will count that one.
+        tries(&store, in_swarm(&store, run), "codex");
+        assert_eq!(only_group(&store).tokens, at_least(100));
+    }
+
+    #[test]
+    fn three_jobs_add_up_and_so_does_a_planned_run_that_was_started_again() {
+        let store = Store::open_memory().unwrap();
+        for (name, sent) in [("One", 100), ("Two", 200), ("Three", 300)] {
+            let at = ("/tmp/a", name);
+            let run = solo(&store, JOB, at, SwarmState::Running, (-9, None));
+            counted(&store, run, sent);
+        }
+        assert_eq!(only_group(&store).tokens, at_least(1_200));
+
+        let store = Store::open_memory().unwrap();
+        let start = |sent| {
+            let dir = tempfile::tempdir().unwrap();
+            let (run, ids) = at_work(&store, dir.path(), 1);
+            let (run, agent) = (run.run_id, ids[0]);
+            write(&store, |tx| name_run(tx, run, Path::new("/tmp/a"), "Audit"));
+            let id = tries(&store, Owner::Plan { run, agent }, "claude");
+            write(&store, |tx| {
+                record::start_planned(tx, agent, Starter::Exec, Timestamp::now());
+                Ok(())
+            });
+            save(&store, id, &Tokens::complete(used(sent)));
+            ends(&store, id, Outcome::Done);
+            write(&store, |tx| ended(tx, agent, true));
+            run
+        };
+        let first = start(100);
+        // The only step of the first run is done again, so none of its agents shows.
+        start(200);
+        let g = only_group(&store);
+        assert_eq!((g.agents.len(), g.tokens), (1, exactly(600)));
+        write(&store, |tx| {
+            let sql = "UPDATE runs SET closed_at = ?1 WHERE id = ?2";
+            tx.conn()
+                .execute(sql, params![now_ms() - 2 * TELL_END_MS, first])?;
+            Ok(())
+        });
+        assert_eq!(only_group(&store).tokens, exactly(600), "still added");
+    }
+
+    #[test]
+    fn without_a_count_there_is_no_number_and_no_promise() {
+        let store = Store::open_memory().unwrap();
+        let run = solo(&store, ALONE, LOGIN, SwarmState::Running, (-90, None));
+        assert_eq!(only_group(&store).tokens, None, "recording is off");
+        let id = tries(&store, in_swarm(&store, run), "codex");
+        ends(&store, id, Outcome::Stopped);
+        assert_eq!(only_group(&store).tokens, None);
+        counted(&store, run, 50);
+        write(&store, |tx| {
+            let sql = "UPDATE swarms SET state = 'done', finished_at = ?1";
+            tx.conn().execute(sql, [now_ms()])?;
+            Ok(())
+        });
+        assert_eq!(only_group(&store).tokens, at_least(100));
+
+        // One that never started used nothing, so the number is whole.
+        let store = Store::open_memory().unwrap();
+        let run = solo(&store, ALONE, LOGIN, SwarmState::Done, (-90, Some(-5)));
+        let owner = in_swarm(&store, run);
+        write(&store, |tx| {
+            let id = add_attempt(tx, owner);
+            record::end(tx, id, Outcome::Failed, Timestamp::now());
+            Ok(())
+        });
+        assert_eq!(only_group(&store).tokens, None);
+        counted(&store, run, 50);
+        assert_eq!(only_group(&store).tokens, exactly(100));
+    }
+
+    #[test]
+    fn a_planned_step_promises_a_count_only_when_its_cli_gives_one() {
+        let shown = |by, provider| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open_memory().unwrap();
+            let (run, ids) = at_work(&store, dir.path(), 1);
+            let (run, agent) = (run.run_id, ids[0]);
+            let id = tries(&store, Owner::Plan { run, agent }, provider);
+            write(&store, |tx| {
+                record::start_planned(tx, agent, by, Timestamp::now()).unwrap();
+                Ok(())
+            });
+            let before = only_group(&store).tokens;
+            save(&store, id, &Tokens::complete(used(50)));
+            assert_eq!(only_group(&store).tokens, at_least(100));
+            before
+        };
+        assert_eq!(shown(Starter::Exec, "claude"), Some(SoFar::AtEnd));
+        assert_eq!(shown(Starter::Exec, "codex"), None);
+        assert_eq!(shown(Starter::Native, "claude"), None);
+    }
+
+    #[test]
+    fn the_advice_that_a_worker_asked_for_counts_for_its_swarm() {
+        let store = Store::open_memory().unwrap();
+        let run = solo(&store, ALONE, LOGIN, SwarmState::Done, (-90, Some(-5)));
+        counted(&store, run, 50);
+        let asker = agent(&store, run, "1");
+        let job = ask(&store, Some(asker), "running", own_pid(), now_ms());
+        let owner = Owner::Advice {
+            job,
+            run: Some(run),
+            asker: Some(asker),
+        };
+        let id = tries(&store, owner, "codex");
+        assert_eq!(only_group(&store).tokens, at_least(100));
+        save(&store, id, &Tokens::complete(used(500)));
+        ends(&store, id, Outcome::Done);
+        assert_eq!(only_group(&store).tokens, exactly(1_100));
+
+        let asker = other(&store, run, "lead", hub::COORDINATOR);
+        let job = ask(&store, Some(asker), "running", own_pid(), now_ms());
+        let owner = Owner::Advice {
+            job,
+            run: Some(run),
+            asker: Some(asker),
+        };
+        tries(&store, owner, "codex");
+        assert_eq!(only_group(&store).tokens, exactly(1_100));
+    }
+
+    #[test]
+    fn a_new_start_keeps_the_tokens_of_the_earlier_ones_until_a_long_pause() {
+        use SwarmState::{Failed, Running};
+        let store = Store::open_memory().unwrap();
+        let add = |state, at, sent| {
+            let run = solo(&store, ALONE, LOGIN, state, at);
+            counted(&store, run, sent);
+            run
+        };
+        add(Failed, (-9000, Some(-8000)), 1_000);
+        add(Failed, (-900, Some(-500)), 100);
+        // This one is still told about, the one before is not.
+        add(Failed, (-400, Some(-30)), 200);
+        let newest = add(Running, (-20, None), 300);
+        assert_eq!(only_group(&store).tokens, at_least(1_200));
+
+        // One of the same name beside it has only its own.
+        let beside = add(Running, (-10, None), 400);
+        let other = ("/tmp/b", "Review: login");
+        let elsewhere = solo(&store, ALONE, other, Running, (-5, None));
+        counted(&store, elsewhere, 500);
+        let groups = load(&store, None, later(1)).unwrap().groups;
+        let shown: HashMap<i64, _> = groups.iter().map(|g| (g.id, g.tokens)).collect();
+        assert_eq!(shown[&beside], at_least(2 * (100 + 200 + 400)));
+        assert_eq!(shown[&newest], at_least(600));
+        assert_eq!(shown[&elsewhere], at_least(1_000));
     }
 
     #[test]

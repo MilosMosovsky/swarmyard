@@ -488,7 +488,7 @@ function statsTokens() {
   const sum = rows => rows.reduce((all, row) => all.map((n, i) => n + row[i]), [0, 0, 0]);
   const total = sum(used.flatMap(p => p.models.map(kinds))).reduce((a, b) => a + b);
   const missing = used.some(p => p.open || p.partial || p.uncounted);
-  const amount = el('strong', 'stats-total', total ? (missing ? 'At least ' : '') + shortCount(total) : missing ? 'Not counted' : 'None');
+  const amount = el('strong', 'stats-total', total ? tokenCount(total, !missing) : missing ? 'Not counted' : 'None');
   amount.title = total ? total.toLocaleString('en') : '';
   const section = statsSection('Tokens', amount);
   const table = el('table', 'stats-tokens');

@@ -536,7 +536,11 @@ impl Field<'_> {
         if could().next().is_none() {
             Cause::OnlyOption
         } else if level.peek().is_none() {
-            Cause::NextChoice
+            let before = |e: &Entry| e.weight > chosen.weight;
+            match self.cell.entries.iter().any(before) {
+                true => Cause::NextChoice,
+                false => Cause::FirstChoice,
+            }
         } else if level.any(|e| self.in_tie(e)) {
             Cause::Rotation
         } else {
@@ -576,7 +580,11 @@ impl Field<'_> {
             };
             (3, reason)
         } else if e.weight < chosen.weight {
-            (2, Reason::LowerChoice)
+            let reason = match cause {
+                Cause::Priority => Reason::NotPrioritized,
+                _ => Reason::LowerChoice,
+            };
+            (2, reason)
         } else if !self.in_tie(e) {
             (1, Reason::LessUnused { speed: st.speed })
         } else if cause == Cause::Chooser {
@@ -2655,7 +2663,8 @@ kinds: {review: frontier}
         };
         let won = why(80.0);
         assert_eq!(won.cause, Cause::Priority);
-        assert_eq!(lost(&won, "codex"), Some(Reason::LowerChoice));
+        // It even comes first in the settings.
+        assert_eq!(lost(&won, "codex"), Some(Reason::NotPrioritized));
         assert!((won.pace.unwrap().ahead() - 35.0).abs() < 1e-6);
         for (used, reserve) in [(90.0, true), (100.0, false)] {
             let next = why(used);
@@ -2688,6 +2697,23 @@ kinds: {review: frontier}
         let why = why_of(
             &world(&cfg, vec![fast]),
             &steps("implementation", "low", 1)[0],
+        );
+        assert_eq!(why.cause, Cause::FirstChoice);
+        assert_eq!(lost(&why, "claude"), Some(Reason::LowerChoice));
+
+        // Now `sol` comes before `neon`, and `sonnet` still after it.
+        let mut ranked = load_cfg();
+        let list = ranked.cells.get_mut("equal").unwrap();
+        for e in list.get_mut("default").unwrap() {
+            e.weight = match ranked.models[&e.model].provider.as_str() {
+                "codex" => 3,
+                "gemini" => 2,
+                _ => 1,
+            };
+        }
+        let why = why_of(
+            &world(&ranked, vec![weekly("codex", 70.0)]),
+            &steps("equal", "low", 1)[0],
         );
         assert_eq!(why.cause, Cause::NextChoice);
         assert_eq!(lost(&why, "claude"), Some(Reason::LowerChoice));
@@ -2794,7 +2820,7 @@ kinds: {review: frontier}
         step.why.pass_over("codex", Reason::FoundIt);
         let why = why_of(&input, &step);
         assert_eq!(lost(&why, "codex"), Some(Reason::FoundIt));
-        assert_eq!(why.cause, Cause::NextChoice);
+        assert_eq!(why.cause, Cause::FirstChoice);
 
         input.exclude.extend(["gemini".into(), "claude".into()]);
         let err = plan(&input, &[step]).unwrap_err();

@@ -21,15 +21,17 @@ struct Noted {
     hub: Hub,
     log: UsageConfig,
     agent: Agent,
-    /// When the process started, and its row if that could be saved.
-    started: OnceLock<(Timestamp, Option<AttemptId>)>,
+    /// Its row, once the process started. Without one then there is none later
+    /// either: the user may have cleared the records meanwhile.
+    row: OnceLock<AttemptId>,
 }
 
 impl Noted {
     fn started(&self) {
         let at = self.hub.now();
-        let row = record::briefly(self.hub.store(), |tx| self.open_row(tx, at)).flatten();
-        let _ = self.started.set((at, row));
+        if let Some(row) = record::briefly(self.hub.store(), |tx| self.open_row(tx, at)).flatten() {
+            let _ = self.row.set(row);
+        }
     }
 
     /// The row of the planned step, or another one when the step ran before.
@@ -62,9 +64,7 @@ impl Noted {
         let now = self.hub.now();
         let _ = self.hub.write_tx(|tx| {
             live::ended(tx, self.agent.id, result.is_ok())?;
-            let row =
-                (self.started.get()).and_then(|&(at, row)| row.or_else(|| self.open_row(tx, at)));
-            if let Some(row) = row {
+            if let Some(&row) = self.row.get() {
                 record::save_tokens(tx, row, tokens, now);
                 record::end(tx, row, outcome, now);
             }
@@ -168,7 +168,7 @@ where
                 hub: Hub::new(store, Arc::clone(&env.now)),
                 log: cfg.usage,
                 agent: agent.clone(),
-                started: OnceLock::new(),
+                row: OnceLock::new(),
             })
         });
     if let Some(noted) = &noted {
@@ -641,6 +641,29 @@ done
         fs::write(&gate, "").unwrap();
         assert_eq!(exec.join().unwrap(), 0);
         assert_eq!(row().outcome, "done");
+    }
+
+    #[test]
+    fn an_exec_without_a_row_at_its_start_adds_none_at_its_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("swarmyard.db");
+        let store = Store::open(&db).unwrap();
+        let hub = Hub::new(store.clone(), Arc::new(Timestamp::now));
+        let who = Participant::default();
+        let run = hub.create_run(&who, std::slice::from_ref(&who)).unwrap();
+        let agent = hub.resolve(&run.step_tokens[0]).unwrap();
+        let noted = Noted {
+            hub,
+            log: UsageConfig::default(),
+            agent,
+            row: OnceLock::new(),
+        };
+        let busy = rusqlite::Connection::open(&db).unwrap();
+        busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+        noted.started();
+        busy.execute_batch("COMMIT").unwrap();
+        noted.ended(&Ok(()), &Tokens::default());
+        assert!(store.view(attempts).unwrap().is_empty());
     }
 
     #[test]

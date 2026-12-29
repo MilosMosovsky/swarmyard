@@ -646,6 +646,28 @@ function pill(entries, burn) {
   return button;
 }
 
+// What a swarm or group used so far, as a list to append: empty when nobody knows.
+function tokensUsed(item) {
+  const used = item.tokens;
+  if (!used) return [];
+  const atEnd = used.known === 'at_end';
+  const node = el('span', 'tokens', atEnd ? 'Counted at end' : tokenCount(used.tokens, used.known === 'exactly') + ' tokens');
+  node.title = atEnd ? 'Tokens are counted when the work ends' : used.tokens.toLocaleString('en') + ' tokens';
+  return [node];
+}
+
+// Token counts change every few seconds. A card with nothing else new keeps its
+// buttons, so that none loses a press.
+function updateTokens(shown, next) {
+  const nodes = shown.querySelectorAll('.tokens');
+  const found = next.querySelectorAll('.tokens');
+  if (nodes.length !== found.length) return;
+  nodes.forEach((node, i) => {
+    node.textContent = found[i].textContent;
+    node.title = found[i].title;
+  });
+}
+
 function summary(items) {
   const agents = items.flatMap(item => item.agents);
   const state = ['running', 'paused', 'failed', 'stopped', 'done'].find(s => items.some(item => item.state === s));
@@ -763,7 +785,7 @@ function taskFor({ item }, limit, named) {
   if (named && item.name) {
     const name = action('name', open);
     name.title = projectText(item, item.name);
-    name.append(el('span', '', name.title));
+    name.append(el('span', 'name-text', name.title), ...tokensUsed(item));
     task.append(name);
   }
   const priority = { failed: 0, running: 1, done: 2 };
@@ -785,7 +807,10 @@ function sectionFor(tasks, folded) {
   const [only, ...others] = items.map(item => projectText(item, item.name));
   goal.append(group('brand', el('span', 'mark'), el('span', 'folder', goal.title)));
   if (only && !others.length) goal.append(el('span', 'task-name', only));
-  goal.append(summary(items));
+  const line = summary(items);
+  // Several in one project each have it beside their name.
+  if (!others.length) line.append(...tokensUsed(items[0]));
+  goal.append(line);
   const close = closeAction(() => {
     const runs = new Set(items.map(runKey));
     for (const current of entries.values()) if (runs.has(runKey(current.item))) current.closed = true;
@@ -942,6 +967,7 @@ async function change(face) {
     return;
   }
   hidden = false;
+  if (old) updateTokens(old, face);
   if (old?.lastElementChild.isEqualNode(face)) return resize(old.offsetWidth, old.offsetHeight);
   const oldHeight = old?.firstElementChild.offsetHeight;
 

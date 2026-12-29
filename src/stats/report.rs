@@ -29,12 +29,13 @@ const PAGE: usize = 50;
 
 /// Which rows of `attempts` are runs. A planned step that nothing started and a
 /// worker that was refused are none; one that failed before its start cost a try.
-const IS_RUN: &str = "a.source != 'plan' AND (a.started_at IS NOT NULL OR a.outcome = 'failed')";
+pub(super) const IS_RUN: &str =
+    "a.source != 'plan' AND (a.started_at IS NOT NULL OR a.outcome = 'failed')";
 
 /// Whether nobody works on a row any more: it ended, or the job it belongs to did.
 /// An older version, or an engine that died, can end a job without its rows. The
 /// job is looked up only for a row without an outcome, because that is slow.
-const ENDED: &str = "CASE WHEN a.outcome IS NOT NULL THEN 1 \
+pub(super) const ENDED: &str = "CASE WHEN a.outcome IS NOT NULL THEN 1 \
      WHEN a.source = 'swarm' THEN NOT EXISTS (SELECT 1 FROM swarms s \
          WHERE s.run_id = a.run_id AND s.state IN ('running', 'paused')) \
      WHEN a.source = 'advice' THEN NOT EXISTS (SELECT 1 FROM advise_jobs j \
@@ -750,7 +751,7 @@ fn names(
 }
 
 /// The five counts in the columns from `first` on. No count is below zero.
-fn counts_at(row: &Row<'_>, first: usize) -> rusqlite::Result<Counts> {
+pub(super) fn counts_at(row: &Row<'_>, first: usize) -> rusqlite::Result<Counts> {
     let count = |i| Ok::<_, rusqlite::Error>(row.get::<_, i64>(first + i)?.max(0) as u64);
     Ok(Counts {
         input: count(0)?,
@@ -761,7 +762,7 @@ fn counts_at(row: &Row<'_>, first: usize) -> rusqlite::Result<Counts> {
     })
 }
 
-fn coverage_at(row: &Row<'_>, column: usize) -> rusqlite::Result<Coverage> {
+pub(super) fn coverage_at(row: &Row<'_>, column: usize) -> rusqlite::Result<Coverage> {
     let word: String = row.get(column)?;
     Ok(Coverage::from_word(&word).unwrap_or_default())
 }
