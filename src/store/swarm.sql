@@ -56,6 +56,13 @@ CREATE TABLE IF NOT EXISTS swarm_pauses (
   run_id INTEGER PRIMARY KEY REFERENCES swarms(run_id)
 );
 
+-- Tries that ran out of time. A task's last try did if its number is here.
+CREATE TABLE IF NOT EXISTS swarm_timeouts (
+  task_id INTEGER NOT NULL REFERENCES swarm_tasks(id) ON DELETE CASCADE,
+  attempt INTEGER NOT NULL,
+  PRIMARY KEY (task_id, attempt)
+);
+
 -- Swarms with steps that could start, but every agent of this Mac is at work.
 CREATE TABLE IF NOT EXISTS swarm_queue (
   run_id INTEGER PRIMARY KEY REFERENCES swarms(run_id),

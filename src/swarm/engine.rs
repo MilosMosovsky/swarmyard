@@ -90,7 +90,7 @@ struct Engine<'a> {
     /// They get no more work from this engine. A resume starts a new one, which
     /// asks them again.
     not_starting: NotStarting,
-    /// Tasks whose last worker ran out of time.
+    /// Tasks whose last try ran out of time, as stored.
     timed_out: BTreeSet<i64>,
     /// After a refusal, so that the chooser is not asked at every turn.
     choose_again: Instant,
@@ -477,6 +477,7 @@ impl<'a> Engine<'a> {
             local::refresh(&self.deps.store, &self.cfg, now)?;
         }
         self.others = (self.deps.store).view(|tx| store::spent_by_others(tx, swarm))?;
+        self.timed_out = (self.deps.store).view(|tx| store::timed_out(tx, swarm.id))?;
         let input = self.input()?;
         let state = pace::assess(&input);
         let budget = self.budget(&input, &state, &swarm.spent);
@@ -868,11 +869,7 @@ impl<'a> Engine<'a> {
         let task = &attempt.task;
         let step = self.plan.step(&task.step);
         let minutes = self.limits.worker_deadline_ms / 60_000;
-        if matches!(end, WorkerEnd::TimedOut) {
-            self.timed_out.insert(task.id);
-        } else {
-            self.timed_out.remove(&task.id);
-        }
+        let late = matches!(end, WorkerEnd::TimedOut);
         let result = match end {
             WorkerEnd::Done { text, structured } => {
                 (answer::check(step.returns, &text, structured.as_ref()))
@@ -916,6 +913,9 @@ impl<'a> Engine<'a> {
                 let now = (self.deps.now)();
                 self.deps.store.write_tx(|tx| {
                     let why = reason_to_store(&why, &attempt.token);
+                    if late {
+                        store::note_timeout(tx, task.id)?;
+                    }
                     store::end_task(tx, id, task.id, state, &why)?;
                     store::note_progress(tx, id, now)
                 })?;

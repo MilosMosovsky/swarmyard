@@ -12,7 +12,7 @@ use jiff::{SignedDuration, Timestamp};
 use rusqlite::{OptionalExtension, Params, Row, params, types::Type};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -813,6 +813,25 @@ pub(crate) fn drop_attempt(
     }
     update(tx, id, "spent_json = ?1", "1", &[&to_json(spent)?])?;
     Ok(())
+}
+
+/// The try of `task` that runs now ran out of time.
+pub(crate) fn note_timeout(tx: &Tx<'_>, task: i64) -> Result<(), StoreError> {
+    let sql = "INSERT OR IGNORE INTO swarm_timeouts(task_id, attempt) \
+               SELECT id, attempt FROM swarm_tasks WHERE id = ?1";
+    tx.conn().execute(sql, [task])?;
+    Ok(())
+}
+
+/// The tasks of a swarm whose last try ran out of time.
+pub(crate) fn timed_out(tx: &Tx<'_>, id: i64) -> Result<BTreeSet<i64>, StoreError> {
+    let mut stmt = tx.conn().prepare_cached(
+        "SELECT t.id FROM swarm_tasks t \
+         JOIN swarm_timeouts o ON o.task_id = t.id AND o.attempt = t.attempt \
+         WHERE t.run_id = ?1",
+    )?;
+    let ids = stmt.query_map([id], |row| row.get(0))?;
+    Ok(ids.collect::<Result<_, _>>()?)
 }
 
 pub(crate) fn set_process(tx: &Tx<'_>, task: i64, process: &ProcessId) -> Result<(), StoreError> {

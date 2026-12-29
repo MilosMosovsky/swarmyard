@@ -552,6 +552,28 @@ fn only_a_timeout_keeps_the_second_try_at_the_prioritized_provider() {
 }
 
 #[test]
+fn a_timeout_is_remembered_when_the_swarm_pauses_before_the_second_try() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    {
+        let mut cfg = env.config.lock().unwrap();
+        *cfg = crate::priority::applied(&cfg, "claude");
+    }
+    let id = env.begin(vec![step("a")]);
+    let by_user = env.deps();
+    env.on(move |n, _| match n {
+        0 => {
+            control(&by_user, id, Action::Pause).unwrap();
+            Fake::Ends(WorkerEnd::TimedOut)
+        }
+        _ => end("ok"),
+    });
+    assert_eq!(finish(&env, id).state, SwarmState::Paused);
+    control(&env.deps(), id, Action::Resume).unwrap();
+    assert_eq!(finish(&env, id).state, SwarmState::Done);
+    assert_eq!(clis(&env), [Cli::Claude, Cli::Claude]);
+}
+
+#[test]
 fn a_check_goes_to_another_provider_than_the_prioritized_finder() {
     let env = TestEnv::new(|_, spec| {
         if is_step(spec, "find") {
