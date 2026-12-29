@@ -298,6 +298,14 @@ async fn agents_with_the_same_group_show_as_one() {
         ("Read the log", false, true)
     );
 
+    // Whoever writes to an agent or stops it needs its own number.
+    let list = crate::server::swarm::handle_swarm_list(&rig.deps())
+        .unwrap()
+        .work;
+    let mut names: Vec<_> = list.iter().map(|w| w.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["Compare providers", "Find reasons", "Read the log"]);
+
     let long = start(&rig, named("Look", &"x".repeat(61)))
         .await
         .unwrap_err();

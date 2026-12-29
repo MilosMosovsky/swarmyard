@@ -357,7 +357,8 @@ def check_list(context, view, card, output, reduced):
     group["agents"][2].update(state="done", confirmed=True, finished_at=pictures["NOW"])
     send(page, live)
     assert mounted.evaluate("node => node.isConnected && node.getAttribute('aria-expanded') === 'true'")
-    assert row.evaluate("node => node.isConnected && node.matches(':hover')")
+    # Chrome restores :hover with the next frame, which a busy computer paints late.
+    page.wait_for_function("node => node.isConnected && node.matches(':hover')", arg=row, timeout=3000)
     assert page.locator(".dock-bubble").count() == 0
     expect(page.locator(".agent.inspecting")).to_have_count(1)
     expect(page.locator(".dock-highlight")).to_be_visible()
@@ -919,6 +920,11 @@ def check_groups(context, view, card, output):
     first.get_by_role("button", name="View run").click()
     assert latest(page, "live_open") == dict(kind="swarm", id=32)
 
+    # The next agent brings its own target, also straight after another one.
+    first.locator(".agent").nth(2).click()
+    first.get_by_role("button", name="View run").click()
+    assert latest(page, "live_open") == dict(kind="swarm", id=33)
+
     # A hidden job stays hidden when the order changes, and the other one stays.
     works.last.get_by_role("button", name="Close Checkout research").click()
     expect(works).to_have_count(1)
@@ -935,6 +941,9 @@ def check_groups(context, view, card, output):
     send(page, live)
     expect(heading).to_have_text("1 agent")
     expect(page.locator(".project-title")).to_have_text("Find the slow query")
+    live["groups"] = [dict(alone, planned=0, agents=[])]
+    send(page, live)
+    expect(heading).to_have_text("1 agent")
     live["groups"] = [dict(alone, name="")]
     send(page, live)
     expect(page.locator(".project-title")).to_have_text("shop-api")
@@ -955,6 +964,19 @@ def check_groups(context, view, card, output):
     page.evaluate("data => accept(data)", live)
     page.locator(".foot").get_by_role("button", name="View all").click()
     assert latest(page, "live_open") == dict(kind="swarm", id=None)
+
+    # The card lets go of a finished job and shows it again when its next agent starts.
+    page.evaluate("() => { for (const entry of entries.values()) entry.closed = true; refresh(); }")
+    expect(page.locator(".pill, .sheet")).to_have_count(0)
+    job.update(state="running", finished_at=None, planned=4)
+    job["agents"].append(dict(job["agents"][0], id=77, run_id=77, state="running", finished_at=None, title="Sum up"))
+    page.evaluate("data => accept(data)", live)
+    expect(page.locator(".task-name")).to_have_text("Checkout research")
+
+    # Another session's job in the same folder is a section of its own.
+    live["groups"] = [job, other]
+    page.evaluate("data => accept(data)", live)
+    expect(page.locator(".sheet section .task-name")).to_have_text(["Checkout research"] * 2)
     page.close()
 
 

@@ -105,12 +105,14 @@ function projectRow(stats, folded) {
   }
   const chosen = item.agents.find(agent => rowKey(item, agent) === detailedAgent);
   const open = choice('view-run', item.grouped && !chosen ? 'View all' : 'View run', () => openRun(item, chosen));
+  // A changed target brings its own handler with it.
+  open.dataset.run = chosen?.run_id ?? item.id;
   open.append(icon('ahead'));
   const close = closeAction(() => {
     for (const entry of entries.values()) if (runKey(entry.item) === key) entry.closed = true;
     refresh();
   }, 'Close ' + [title, place].filter(Boolean).join(' in '));
-  close.title = 'Hide this run';
+  close.title = item.grouped ? 'Hide this job' : 'Hide this run';
   close.replaceChildren('Hide');
   branch.append(group('project-actions', open, close));
   row.append(branch);
@@ -118,12 +120,15 @@ function projectRow(stats, folded) {
 }
 
 // Agents that a session started one by one are no swarm, also when they share a job.
+// One that is only starting has no agent yet and still counts.
+const soloCount = item => Math.max(1, projectStats(item).total);
+
 function openCount(active) {
   const parts = [];
   const add = (number, name) => number && parts.push(number + ' ' + name + (number === 1 ? '' : 's'));
   const others = active.filter(item => !item.solo);
   add(others.length, others.every(item => item.kind === 'swarm') ? 'swarm' : 'run');
-  add(active.filter(item => item.solo).reduce((sum, item) => sum + projectStats(item).total, 0), 'agent');
+  add(active.filter(item => item.solo).reduce((sum, item) => sum + soloCount(item), 0), 'agent');
   return parts.join(', ') || 'Recent';
 }
 
@@ -140,7 +145,7 @@ function projectSheet(visible, folded, ...before) {
   if (!hasQueue) queueFirst = false;
   if (hasSlots) {
     bar.append(el('span', 'project-total', slotSummary(capacity.working, limit)));
-  } else if (working && !active.every(item => item.solo && projectStats(item).working === projectStats(item).total)) {
+  } else if (working && !active.every(item => item.solo && projectStats(item).working === soloCount(item))) {
     bar.append(el('span', 'project-total', working + (working === 1 ? ' agent working' : ' agents working')));
   }
   if (queued) {

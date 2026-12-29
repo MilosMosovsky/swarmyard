@@ -8,7 +8,7 @@
 
 ### Changed
 
-- **The live card shows what the work is about first** and the folder small below it. It counts single agents apart from swarms.
+- **The dock shows what the work is about first** and the folder small below it. It counts single agents apart from swarms.
 
 ## 0.8.4
 

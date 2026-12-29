@@ -96,7 +96,9 @@ function accept(data) {
     if (next.has(key)) key += item.id;
     const old = entries.get(key);
     // Closed means this start of it; the next one shows again.
-    const entry = { item, closed: old?.closed && old.item.id === item.id, expires: old?.expires };
+    // So does one that goes on, as a job does when its next agent starts.
+    const goesOn = old && isOpen(item) && !isOpen(old.item);
+    const entry = { item, closed: old?.closed && old.item.id === item.id && !goesOn, expires: old?.expires };
     next.set(key, entry);
     if (entry.closed) continue;
     if (isOpen(item)) {
@@ -813,9 +815,10 @@ function sheet(entries, folded, ...before) {
   }
   const projects = new Map();
   entries.forEach((entry, i) => {
-    const { project } = entry.item;
-    if (!projects.has(project)) projects.set(project, []);
-    projects.get(project).push({ entry, limit: limits[i] });
+    // A job can span folders, and another session's job in one of them is another job.
+    const place = entry.item.grouped ? runKey(entry.item) : entry.item.project;
+    if (!projects.has(place)) projects.set(place, []);
+    projects.get(place).push({ entry, limit: limits[i] });
   });
   const finished = entries.length === 1 && !isOpen(entries[0].item) ? entries[0].item : null;
   const panel = group('face sheet', ...before, ...[...projects.values()].map(tasks => sectionFor(tasks, folded)),

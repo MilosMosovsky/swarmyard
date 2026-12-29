@@ -304,7 +304,12 @@ fn now_ms() -> i64 {
 /// Everything at work now, and what ended within the last minute. `home` is not
 /// a project: a run started there has no title.
 pub fn load(store: &Store, home: Option<&Path>, now: Timestamp) -> Result<Live, StoreError> {
-    load_since(store, home, now, started_up())
+    load_since(store, home, now, started_up(), true)
+}
+
+/// The same with every run on its own, for those who write to one or stop one.
+pub(crate) fn load_runs(store: &Store, now: Timestamp) -> Result<Live, StoreError> {
+    load_since(store, None, now, started_up(), false)
 }
 
 /// When this computer started. No agent from before that can still be at work.
@@ -343,9 +348,10 @@ fn load_since(
     home: Option<&Path>,
     now: Timestamp,
     started_up: Option<Timestamp>,
+    join_jobs: bool,
 ) -> Result<Live, StoreError> {
     store.view(|tx| {
-        let mut groups = swarm_groups(tx, now)?;
+        let mut groups = swarm_groups(tx, now, join_jobs)?;
         groups.extend(run_groups(tx, home, now, started_up)?);
         groups.sort_by_key(|g| std::cmp::Reverse((g.started_at, g.id)));
         let mut groups = in_place(groups);
@@ -523,7 +529,7 @@ fn recent(ended: Option<Timestamp>, now: Timestamp) -> bool {
     ended.is_none_or(|at| now.as_millisecond() - at.as_millisecond() < TELL_END_MS)
 }
 
-fn swarm_groups(tx: &Tx<'_>, now: Timestamp) -> Result<Vec<Group>, StoreError> {
+fn swarm_groups(tx: &Tx<'_>, now: Timestamp, join_jobs: bool) -> Result<Vec<Group>, StoreError> {
     let mut out = Vec::new();
     let mut jobs: Vec<AgentGroup> = Vec::new();
     let views = swarm::views_since_tx(tx, now.as_millisecond() - TELL_END_MS, now)?;
@@ -531,7 +537,12 @@ fn swarm_groups(tx: &Tx<'_>, now: Timestamp) -> Result<Vec<Group>, StoreError> {
         if !recent(view.finished_at, now) {
             continue;
         }
-        match group_of(tx, view.id)? {
+        let job = if join_jobs {
+            group_of(tx, view.id)?
+        } else {
+            None
+        };
+        match job {
             Some(job) if jobs.contains(&job) => {}
             Some(job) => {
                 out.extend(job_group(tx, &job, &views)?);
@@ -596,6 +607,11 @@ fn is_retry(old: &Group, new: &Group) -> bool {
 /// One agent of a job, under its own name.
 fn agent_group(tx: &Tx<'_>, view: &SwarmView) -> Result<Group, StoreError> {
     let mut group = swarm_group(tx, view)?;
+    if group.state == SwarmState::Stopped {
+        // Its task waits in case the user resumes it, but nobody will do it now.
+        group.agents.retain(|a| a.state != AgentState::Waiting);
+        group.planned = group.agents.len();
+    }
     if group.agents.is_empty() {
         let state = match group.state {
             SwarmState::Running | SwarmState::Paused => Some(AgentState::Waiting),
@@ -635,17 +651,27 @@ fn together(job: &AgentGroup, runs: Vec<Group>) -> Option<Group> {
     let shown: Vec<bool> = (runs.iter().enumerate())
         .map(|(i, old)| !runs[i + 1..].iter().any(|new| is_retry(old, new)))
         .collect();
-    let mut runs = runs
+    let runs = runs
         .into_iter()
         .zip(shown)
         .filter(|(_, s)| *s)
         .map(|(r, _)| r);
+    let runs: Vec<Group> = runs.collect();
+    let states: Vec<SwarmState> = runs.iter().map(|r| r.state).collect();
+    let folders: HashSet<String> = (runs.iter())
+        .filter(|r| !r.agents.is_empty())
+        .map(|r| r.project.clone())
+        .collect();
+    // One that was stopped has nobody to show.
+    let first = runs.iter().position(|r| !r.agents.is_empty()).unwrap_or(0);
+    let place = (
+        runs[first].project.clone(),
+        runs[first].project_name.clone(),
+    );
+    let mut runs = runs.into_iter();
     let mut group = runs.next()?;
-    let mut states = vec![group.state];
-    let mut folders = HashSet::from([group.project.clone()]);
+    (group.project, group.project_name) = place;
     for run in runs {
-        states.push(run.state);
-        folders.insert(run.project);
         group.finished_at = (group.finished_at.zip(run.finished_at)).map(|(a, b)| a.max(b));
         group.planned += run.planned;
         group.queued = match (group.queued, run.queued) {
@@ -655,13 +681,13 @@ fn together(job: &AgentGroup, runs: Vec<Group>) -> Option<Group> {
         group.checking = group.checking.or(run.checking);
         group.agents.extend(run.agents);
     }
-    group.state = [Running, Paused, Failed, Done]
+    group.state = [Running, Paused, Failed, Stopped]
         .into_iter()
         .find(|state| states.contains(state))
-        .unwrap_or(Stopped);
+        .unwrap_or(Done);
     group.id = id;
     group.name.clone_from(&job.name);
-    group.folders = folders.len();
+    group.folders = folders.len().max(1);
     group.grouped = true;
     Some(group)
 }
@@ -975,7 +1001,7 @@ mod tests {
         let one = agent(&store, run.run_id, "1");
         write(&store, |tx| joined(tx, one));
         write(&store, |tx| ended(tx, one, true));
-        let groups = |at| load_since(&store, None, at, None).unwrap().groups;
+        let groups = |at| load_since(&store, None, at, None, true).unwrap().groups;
         assert_eq!(groups(later(60))[0].agents[0].state, AgentState::Done);
         assert!(groups(later(11 * 60)).is_empty(), "the second never came");
         resumed(&store, one).unwrap();
@@ -991,7 +1017,7 @@ mod tests {
         let one = agent(&store, run.run_id, "1");
         write(&store, |tx| joined(tx, one));
         let shown = |start| {
-            let live = load_since(&store, None, later(20), start).unwrap();
+            let live = load_since(&store, None, later(20), start, true).unwrap();
             live.groups.len()
         };
         assert_eq!(shown(Some(later(10))), 0);
@@ -1096,7 +1122,7 @@ mod tests {
             SwarmState::Paused => ("paused", "waiting"),
             SwarmState::Done => ("done", "done"),
             SwarmState::Failed => ("failed", "failed"),
-            SwarmState::Stopped => ("stopped", "skipped"),
+            SwarmState::Stopped => ("stopped", "waiting"),
         };
         let at = |secs| later(secs).as_millisecond();
         write(store, |tx| {
@@ -1212,6 +1238,13 @@ mod tests {
         let g = only_group(&store);
         assert_eq!(names(&g), ["Broken", "Again", "More"]);
         assert_eq!((g.state, g.planned), (Running, 3));
+
+        let store2 = Store::open_memory().unwrap();
+        solo(&store2, job, ("/tmp/b", "Quit"), Stopped, (-100, Some(-50)));
+        solo(&store2, job, (folder, "Fine"), Done, (-90, Some(-60)));
+        let g = only_group(&store2);
+        assert_eq!((names(&g), g.state, g.folders), (vec!["Fine"], Stopped, 1));
+        assert_eq!(g.project, folder);
         write(&store, |tx| {
             Ok(tx.conn().execute_batch("DROP TABLE agent_groups")?)
         });
