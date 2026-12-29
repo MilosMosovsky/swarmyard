@@ -791,6 +791,52 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_answer_is_saved_as_a_whole_or_not_at_all() {
+        let store = Store::open_memory().unwrap();
+        let now: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(base_time);
+        let hub = Hub::new(store.clone(), Arc::clone(&now));
+        let asker = Participant {
+            model: "astra".to_string(),
+            origin: "openai".to_string(),
+            ..Participant::default()
+        };
+        let run = hub.create_run(&Participant::default(), &[asker]).unwrap();
+        let agent = hub.resolve(&run.step_tokens[0]).unwrap();
+        let (p, a) = job(Some(agent));
+        let queued = store
+            .write_tx(|tx| {
+                let queued = p.enqueue(tx, base_time(), &a)?;
+                tx.conn()
+                    .execute_batch(
+                        "CREATE TRIGGER broken BEFORE UPDATE OF outcome ON attempts \
+                         BEGIN SELECT RAISE(ROLLBACK, 'disk full'); END",
+                    )
+                    .map_err(StoreError::from)?;
+                Ok::<_, AdvisorError>(queued)
+            })
+            .unwrap();
+        let count = |table: &str| {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            let count = store.view::<_, i64, StoreError>(|tx| {
+                Ok(tx.conn().query_row(&sql, [], |r| r.get(0))?)
+            });
+            count.unwrap()
+        };
+        let agents = count("agents");
+        let ran = Jobs::new(store.clone(), now)
+            .run(&queued.job_id, |_, _| {
+                Box::pin(async { Ok("an answer".to_string()) })
+            })
+            .await;
+        assert!(ran.is_err());
+        // Its state, its answer, its place in the run and the message go together.
+        let raw = (store.view(|tx| lookup_raw_tx(tx, &queued.job_id))).unwrap();
+        assert_eq!(raw.result.state, "running");
+        assert!(raw.result.answer.is_empty());
+        assert_eq!((count("agents"), count("messages")), (agents, 0));
+    }
+
     #[test]
     fn advisor_spawn_failure_and_abandoned_jobs() {
         for state in ["spawn error", "queued", "running"] {

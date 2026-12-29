@@ -26,7 +26,7 @@ use crate::swarm::store::{self, Swarm, SwarmState, SwarmView, Task, TaskState};
 use crate::swarm::{SwarmDeps, SwarmError, answer, checks, prompt, report};
 use crate::usage_turn::{self, Need};
 use jiff::{SignedDuration, Timestamp};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -112,6 +112,8 @@ struct Engine<'a> {
     not_starting: NotStarting,
     /// Tasks whose last try ran out of time, as stored.
     timed_out: BTreeSet<i64>,
+    /// Agents whose last try failed by itself, for the reason of the next one.
+    failed_last: HashSet<i64>,
     /// After a refusal, so that the chooser is not asked at every turn.
     choose_again: Instant,
     queue_again: Instant,
@@ -257,6 +259,7 @@ impl<'a> Engine<'a> {
             active: Vec::new(),
             not_starting: NotStarting::new(),
             timed_out: BTreeSet::new(),
+            failed_last: HashSet::new(),
             choose_again: Instant::now(),
             queue_again: Instant::now(),
             count_again: Instant::now(),
@@ -519,7 +522,10 @@ impl<'a> Engine<'a> {
             local::refresh(&self.deps.store, &self.cfg, now)?;
         }
         self.others = (self.deps.store).view(|tx| store::spent_by_others(tx, swarm))?;
-        self.timed_out = (self.deps.store).view(|tx| store::timed_out(tx, swarm.id))?;
+        (self.timed_out, self.failed_last) = (self.deps.store).view(|tx| {
+            let failed = record::failed_last(tx, swarm.id);
+            Ok::<_, StoreError>((store::timed_out(tx, swarm.id)?, failed))
+        })?;
         let input = self.input()?;
         let state = pace::assess(&input);
         let budget = self.budget(&input, &state, &swarm.spent);
@@ -630,7 +636,12 @@ impl<'a> Engine<'a> {
             && (step.cell(&self.cfg))
                 .is_ok_and(|cell| crate::priority::provider(&self.cfg, &cell) == Some(provider));
         let failed = (task.attempt > 0 && task.conflicts == 0 && !keeps).then_some(provider);
-        let failed = failed.map(|p| (p, Reason::FailedBefore));
+        // Another provider is worth a try too when the last one was cut off.
+        let itself = (task.agent_id).is_some_and(|agent| self.failed_last.contains(&agent));
+        let failed = failed.map(|p| match itself {
+            true => (p, Reason::FailedBefore),
+            false => (p, Reason::UsedLastTime),
+        });
         let finder = finder.map(|t| (t.provider.as_str(), Reason::FoundIt));
         let mut avoided = Why::default();
         for (avoid, reason) in failed.into_iter().chain(finder) {

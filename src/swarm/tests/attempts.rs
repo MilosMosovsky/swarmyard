@@ -332,6 +332,11 @@ fn a_stopped_worker_keeps_its_counts_and_a_resume_is_a_new_try() {
             (2, "done", Some(9)),
         ]
     );
+    // They were cut off, which is no failure of theirs.
+    for (first, second) in all[..2].iter().zip(&all[2..]) {
+        let last = (first.provider.as_str(), Reason::UsedLastTime);
+        assert_eq!(second.passed_over()[0], last);
+    }
 }
 
 #[test]
@@ -353,6 +358,7 @@ fn a_killed_engine_keeps_the_counts_it_saved() {
     });
     assert!(run(&deps, id).is_none());
     assert_eq!(finish(&env, id).state, SwarmState::Done);
+    assert_eq!(tries(&env, id)[1].passed_over()[0].1, Reason::UsedLastTime);
     let ends: Vec<_> = (tries(&env, id).iter())
         .map(|t| (t.number, t.end().2.to_string(), t.input))
         .collect();
@@ -488,6 +494,34 @@ fn a_swarm_ends_the_same_when_nothing_can_be_recorded() {
         fails("INSERT ON attempt_tokens"),
     ] {
         assert_eq!(result(&broken), usual, "{broken}");
+    }
+}
+
+#[test]
+fn the_end_of_a_task_is_saved_as_a_whole_or_not_at_all() {
+    for ends in [fail("broken"), end("ok")] {
+        let Fake::Ends(first) = ends else {
+            unreachable!("it ends")
+        };
+        let env = TestEnv::new(move |_, _| Fake::Ends(first.clone()));
+        let id = env.begin(vec![step("a")]);
+        sql(
+            &env,
+            "CREATE TRIGGER broken BEFORE UPDATE OF outcome ON attempts \
+             WHEN NEW.outcome IN ('done', 'failed') \
+             BEGIN SELECT RAISE(ROLLBACK, 'disk full'); END",
+        );
+        let error = run(&env.deps(), id).unwrap().unwrap_err();
+        assert!(error.to_string().contains("nothing of it was saved"));
+        let task = env.store.view(|tx| store::tasks(tx, id)).unwrap().remove(0);
+        assert_eq!((task.state, task.error.as_str()), (TaskState::Running, ""));
+        assert!(task.process.is_some(), "a part of its end was saved");
+        assert_eq!(tries(&env, id)[0].outcome, None);
+
+        // The next engine goes on from there.
+        sql(&env, "DROP TRIGGER broken");
+        env.on(|_, _| super::end("ok"));
+        assert_eq!(finish(&env, id).state, SwarmState::Done);
     }
 }
 
