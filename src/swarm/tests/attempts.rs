@@ -3,6 +3,7 @@
 use super::edits::{edit, same_line};
 use super::shared::{at_once, until};
 use super::*;
+use crate::hub::StartedBy;
 use crate::pace::why::{Reason, Why};
 use crate::runner::tokens::Counts as Used;
 use crate::stats::record;
@@ -152,8 +153,9 @@ fn an_answer_in_the_wrong_form_is_failed_whatever_a_hook_said() {
     let env = TestEnv::new(|_, _| end("no list"));
     let hub = Hub::new(env.store.clone(), env.deps().now);
     env.on(move |_, spec| {
-        hub.mark_ended(&hub.resolve(&spec.token).unwrap(), true)
-            .unwrap();
+        // Even a hook that takes the worker for one of the session's own.
+        let worker = hub.resolve(&spec.token).unwrap();
+        hub.mark_done(&worker, StartedBy::Session).unwrap();
         end("no list")
     });
     env.counts(|_| complete(7));
