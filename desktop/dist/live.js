@@ -646,6 +646,15 @@ function pill(entries, burn) {
   return button;
 }
 
+// What a swarm or group used so far, as a list to append: empty when nobody knows.
+function tokensUsed({ tokens: used }) {
+  if (!used) return [];
+  const atEnd = used.known === 'at_end';
+  const node = el('span', 'tokens', atEnd ? 'Counted at end' : tokenCount(used.tokens, used.known === 'exactly') + ' tokens');
+  node.title = atEnd ? 'Tokens are counted when the work ends' : used.tokens.toLocaleString('en') + ' tokens';
+  return [node];
+}
+
 function summary(items) {
   const agents = items.flatMap(item => item.agents);
   const state = ['running', 'paused', 'failed', 'stopped', 'done'].find(s => items.some(item => item.state === s));
@@ -763,7 +772,7 @@ function taskFor({ item }, limit, named) {
   if (named && item.name) {
     const name = action('name', open);
     name.title = projectText(item, item.name);
-    name.append(el('span', '', name.title));
+    name.append(el('span', 'name-text', name.title), ...tokensUsed(item));
     task.append(name);
   }
   const priority = { failed: 0, running: 1, done: 2 };
@@ -785,7 +794,10 @@ function sectionFor(tasks, folded) {
   const [only, ...others] = items.map(item => projectText(item, item.name));
   goal.append(group('brand', el('span', 'mark'), el('span', 'folder', goal.title)));
   if (only && !others.length) goal.append(el('span', 'task-name', only));
-  goal.append(summary(items));
+  const line = summary(items);
+  // Several in one project each have it beside their name.
+  if (!others.length) line.append(...tokensUsed(items[0]));
+  goal.append(line);
   const close = closeAction(() => {
     const runs = new Set(items.map(runKey));
     for (const current of entries.values()) if (runs.has(runKey(current.item))) current.closed = true;

@@ -612,6 +612,7 @@ mod tests {
     fn group(id: i64, state: SwarmState) -> Group {
         Group {
             id,
+            runs: vec![id],
             kind: GroupKind::Run,
             project: String::new(),
             project_name: String::new(),
@@ -626,6 +627,7 @@ mod tests {
             queued: Some(0),
             checking: None,
             agents: Vec::new(),
+            tokens: None,
             chat: None,
             advising: Vec::new(),
         }
