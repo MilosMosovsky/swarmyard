@@ -113,6 +113,24 @@ pub struct Reading {
     pub newer_err: String,
 }
 
+impl Reading {
+    /// The stored error is also the only signal in databases from older versions.
+    /// Keep a real error visible if one account failed for a different reason.
+    pub(crate) fn usage_limited(&self) -> bool {
+        let err = match self.status {
+            ReadingStatus::Failed => &self.err,
+            ReadingStatus::Ok => &self.newer_err,
+            _ => return false,
+        };
+        self.provider == "claude"
+            && err.split("; ").all(|message| {
+                message
+                    .split_once(" returned HTTP ")
+                    .is_some_and(|(_, status)| status.split_whitespace().next() == Some("429"))
+            })
+    }
+}
+
 /// How big a subscription is: 0 free, 1 an ordinary plan or not known, 2 and 3 the
 /// large ones. For comparing providers, not prices.
 pub fn plan_size(provider: &str, plan: &str) -> u8 {
@@ -136,17 +154,21 @@ pub trait ProviderReader: Send + Sync {
     fn read(&self) -> BoxFuture<'_, Reading>;
     /// Applies the loaded config before a read. Readers without settings ignore it.
     fn configure(&self, _cfg: &crate::config::Config) {}
-    /// Whether the provider refused the last read because it was asked too often.
-    fn limited(&self) -> Option<Limited> {
-        None
+    /// Account refusals belong to this particular read, including partial successes.
+    fn read_with_limits(&self) -> BoxFuture<'_, (Reading, Vec<Limited>)> {
+        Box::pin(async move { (self.read().await, Vec::new()) })
     }
 }
 
 /// A provider wants to be asked less often.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Limited {
     /// As long as the provider says, when it says so.
     pub retry_after: Option<jiff::SignedDuration>,
+    /// Optional response hints. Do not infer a time window from the counts.
+    pub request_limit: Option<u32>,
+    pub requests_remaining: Option<u32>,
+    pub requests_reset: Option<Timestamp>,
 }
 
 #[cfg(test)]

@@ -483,6 +483,32 @@ def check_banked(context, snapshot):
     page.close()
 
 
+def check_delayed_usage(context, snapshot):
+    provider = snapshot["status"]["providers"][0]
+    provider.update(state="stale", usage_limited=True, reading_taken_at=pictures["timestamp"](-14),
+                    reason="using the last known reading, 14m old; newest read failed: GET example returned HTTP 429")
+    page = pictures["page_for"](context, "index.html", {"snapshot": snapshot})
+    row = page.locator('[data-key="provider-claude"]')
+    row.hover()
+    expect(page.locator(".usage-hero")).to_contain_text("Claude asked us to wait")
+    expect(row).to_contain_text("Updated 14m ago")
+    expect(row).to_contain_text("% used")
+    expect(page.locator(".usage-page .alert")).to_have_count(0)
+    expect(row.locator("..")).not_to_contain_text("HTTP")
+    row.click()
+    expect(page.locator(".usage-detail")).to_contain_text("Updated 14m ago")
+    expect(page.locator(".usage-page .alert")).to_have_count(0)
+    page.keyboard.press("Escape")
+    provider.update(state="unknown", quotas=[], reading_taken_at=pictures["timestamp"](-1))
+    page.evaluate("s => accept(s)", snapshot)
+    expect(row).to_contain_text("Waiting for usage")
+    expect(row).not_to_contain_text("Updated")
+    provider.update(usage_limited=False, reason="Sign in again")
+    page.evaluate("s => accept(s)", snapshot)
+    expect(page.locator(".usage-page .alert")).to_contain_text("Sign in again")
+    page.close()
+
+
 def check_rulers(context, snapshot):
     provider = snapshot["status"]["providers"][0]
     quota = provider["quotas"][0]
@@ -634,6 +660,7 @@ if __name__ == "__main__":
             check_pressure(context, pictures["popup"](config))
             check_banked(context, pictures["popup"](config))
             check_rulers(context, pictures["popup"](config))
+            check_delayed_usage(context, pictures["popup"](config))
             check(context, pictures["popup"](config))
             check_local(context, pictures["popup"](config))
             check_grok(context, pictures["popup"](dict(config, monitor_grok=True)))

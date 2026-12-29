@@ -110,6 +110,10 @@ function usagePlan(provider) {
 
 function forecastText(plan) {
   const { stale, reset, paused, estimate, limit, risk, judged } = plan;
+  if (plan.provider.usage_limited) {
+    const age = plan.account && lastSeenText(plan.provider);
+    return age ? 'Updated ' + (age === 'Just now' ? 'just now' : age) : 'Waiting for usage';
+  }
   if (stale) return 'Forecast unavailable';
   if (paused) return 'Paused until ' + usageTime(paused);
   if (reset <= now) return 'Awaiting update';
@@ -182,14 +186,22 @@ function usageHero(caption, headline, text, units = '', warning = false) {
 }
 
 function lastReading(plan) {
+  if (plan.provider.usage_limited && !plan.account) return label(plan.provider.provider) + ' has no reading yet';
   const time = Date.parse(plan.provider.reading_taken_at);
   return label(plan.provider.provider) + (finite(time) ? ' last updated ' + usageTime(time) : ' has no reading yet');
+}
+
+function delayedUsage(title, provider) {
+  return usageHero(title, 'Update delayed', label(provider.provider) + ' asked us to wait. We’ll check again.');
 }
 
 function weeklyOutlook(plans, together, pending) {
   const stale = plans.find(p => p.stale);
   const title = 'AI access · next 7 days';
   if (pending || stale || plans.some(p => p.reset <= now)) {
+    if (!pending && stale && plans.every(p => p.provider.usage_limited || (!p.stale && p.reset > now))) {
+      return delayedUsage('AI access', stale.provider);
+    }
     return usageHero('AI access', 'Partial data', stale ? lastReading(stale) : 'Waiting for updated usage.');
   }
 
@@ -907,10 +919,10 @@ function usageRefresh(key) {
 function providerNotes(plan) {
   const { provider, quota } = plan;
   const notes = [];
-  if (provider.state !== 'fresh' || provider.reason) {
+  if (!provider.usage_limited && (provider.state !== 'fresh' || provider.reason)) {
     const state = provider.state === 'unavailable' ? 'Unavailable' : provider.state === 'stale' ? 'Stale reading' : 'Reading failed';
     if (provider.reason || provider.state !== 'stale') notes.push(el('p', 'alert', state + (provider.reason ? '. ' + provider.reason : '')));
-  } else if (!quota) notes.push(el('p', 'usage-note', 'No usage data yet'));
+  } else if (!quota && !provider.usage_limited) notes.push(el('p', 'usage-note', 'No usage data yet'));
   if (snapshot.status.prioritized === provider.provider) {
     const message = { unavailable: 'Priority paused', spent: 'Priority paused until quota resets' }[snapshot.status.priority_state];
     if (message) notes.push(el('p', 'usage-note', message));
@@ -1051,6 +1063,7 @@ function detailOutlook(plan) {
   const { provider, risk, paused, stale, limit, period, reset, budget } = plan.warning || plan;
   const name = label(provider.provider);
   const renewal = finite(reset) ? resetDescription(reset) : lastReading(plan);
+  if (provider.usage_limited) return delayedUsage('Usage outlook', provider);
   if (stale) return usageHero('Usage outlook', 'Partial data', lastReading(plan));
   if (paused) return usageHero(period + ' limit reached', 'Paused', name + ' resumes ' + usageTime(paused), '', true);
   if (limit > now && limit < reset) {

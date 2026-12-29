@@ -15,21 +15,46 @@ use swarmyard::store::{Store, default_db_path};
 use swarmyard::usage_turn;
 
 /// First argument that makes this binary collect once and exit.
-const COLLECT_ARG: &str = "--collect-once";
+#[derive(Clone, Copy)]
+pub enum Trigger {
+    Refresh,
+    Timer,
+    Setup,
+}
+
+impl Trigger {
+    fn arg(self) -> &'static str {
+        match self {
+            Self::Refresh => "--collect-once",
+            Self::Timer => "--collect-due",
+            Self::Setup => "--collect-plans",
+        }
+    }
+
+    fn need(arg: &std::ffi::OsStr) -> Option<usage_turn::Need> {
+        if arg == Self::Refresh.arg() {
+            Some(usage_turn::Need::AppRefresh)
+        } else if arg == Self::Timer.arg() {
+            Some(usage_turn::Need::Schedule)
+        } else if arg == Self::Setup.arg() {
+            Some(usage_turn::Need::Setup)
+        } else {
+            None
+        }
+    }
+}
 /// Longer than the 120 s each provider reader allows itself.
 const DEADLINE: Duration = Duration::from_secs(150);
 
 /// Runs the collection and returns its exit code when started as the child.
 pub fn run_if_child() -> Option<i32> {
-    if std::env::args_os().nth(1)? != COLLECT_ARG {
-        return None;
-    }
+    let need = Trigger::need(&std::env::args_os().nth(1)?)?;
     let mut env = CliEnv::with_io(
         Box::new(io::empty()),
         Box::new(io::sink()),
         Box::new(io::stderr()),
     );
-    Some(collect::run(&mut env, &[]))
+    Some(collect::run_once(&mut env, need))
 }
 
 /// Whether the reading that all swarms share is due. The app keeps it fresh once
@@ -52,10 +77,10 @@ fn due(store: &Store, cfg: &Config) -> bool {
 }
 
 /// Collects once. Blocks for at most `DEADLINE`; call it off the main thread.
-pub fn collect_once() -> Result<(), String> {
+pub fn collect_once(trigger: Trigger) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("find the app binary: {e}"))?;
     let mut cmd = Command::new(exe);
-    cmd.arg(COLLECT_ARG);
+    cmd.arg(trigger.arg());
     run_with_deadline(cmd, DEADLINE)
 }
 
@@ -106,6 +131,23 @@ fn run_with_deadline(mut cmd: Command, limit: Duration) -> Result<(), String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_and_button_reach_the_child_as_distinct_requests() {
+        assert!(matches!(
+            Trigger::need(Trigger::Timer.arg().as_ref()),
+            Some(usage_turn::Need::Schedule)
+        ));
+        assert!(matches!(
+            Trigger::need(Trigger::Refresh.arg().as_ref()),
+            Some(usage_turn::Need::AppRefresh)
+        ));
+        assert!(matches!(
+            Trigger::need(Trigger::Setup.arg().as_ref()),
+            Some(usage_turn::Need::Setup)
+        ));
+        assert!(Trigger::need("--help".as_ref()).is_none());
+    }
 
     fn sh(script: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");

@@ -685,6 +685,7 @@ pub fn clear(store: &Store) -> Result<(), StoreError> {
             delete(tx, &format!("DELETE FROM {table}"), [])?;
         }
         delete(tx, "DELETE FROM swarm_pressure", [])?;
+        delete(tx, "DELETE FROM usage_refusals", [])?;
         delete(tx, "DELETE FROM tool_calls", [])
     })
 }
@@ -701,6 +702,11 @@ pub fn prune(store: &Store, now: Timestamp, keep_days: u32) -> Result<(), StoreE
             delete(tx, &sql, params![cutoff])?;
         }
         delete(tx, "DELETE FROM tool_calls WHERE at < ?1", params![cutoff])?;
+        delete(
+            tx,
+            "DELETE FROM usage_refusals WHERE at < ?1",
+            params![cutoff],
+        )?;
         delete(
             tx,
             "DELETE FROM swarm_pressure WHERE minute < ?1",
