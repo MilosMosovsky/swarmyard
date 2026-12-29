@@ -908,6 +908,7 @@ def check_groups(context, view, card, output):
     expect(works.first.locator(".task")).to_have_text(titles)
     expect(works.last.locator(".task")).to_have_text(["Check the prices"])
     expect(heading).to_have_text("4 agents")
+    expect(page.locator(".project-total")).to_have_count(0)
     screenshot(page, output / "groups.png")
 
     # Without a chosen agent the popup lists all of them.

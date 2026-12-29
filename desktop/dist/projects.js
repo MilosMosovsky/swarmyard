@@ -140,7 +140,9 @@ function projectSheet(visible, folded, ...before) {
   if (!hasQueue) queueFirst = false;
   if (hasSlots) {
     bar.append(el('span', 'project-total', slotSummary(capacity.working, limit)));
-  } else if (working) bar.append(el('span', 'project-total', working + (working === 1 ? ' agent working' : ' agents working')));
+  } else if (working && !active.every(item => item.solo && projectStats(item).working === projectStats(item).total)) {
+    bar.append(el('span', 'project-total', working + (working === 1 ? ' agent working' : ' agents working')));
+  }
   if (queued) {
     const filter = action('queue-total', () => {
       queueFirst = !queueFirst;
