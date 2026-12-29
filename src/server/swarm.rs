@@ -954,6 +954,7 @@ pub(crate) mod tests {
                         credits: Vec::new(),
                         available_credits: 0,
                         newer_err: String::new(),
+                        login: String::new(),
                         plan: String::new(),
                     })
                     .unwrap();

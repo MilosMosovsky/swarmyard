@@ -49,6 +49,12 @@ CREATE TABLE IF NOT EXISTS call_unknown_kinds (
 );
 CREATE INDEX IF NOT EXISTS call_unknown_kinds_call ON call_unknown_kinds(call_id);
 
+-- Whose usage a reading is, as a hash. Without a row nobody knows.
+CREATE TABLE IF NOT EXISTS reading_logins (
+  reading_id INTEGER PRIMARY KEY REFERENCES readings(id) ON DELETE CASCADE,
+  login      TEXT    NOT NULL
+);
+
 -- One row per refused account request. Never store account or request details.
 -- A NULL retry_after_s means the server supplied no usable wait.
 CREATE TABLE IF NOT EXISTS usage_refusals (

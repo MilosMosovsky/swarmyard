@@ -656,7 +656,7 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                     depleted: false,
                     free_at: None,
                     stopped_until: q
-                        .stopped_until()
+                        .stopped_until(now)
                         .filter(|_| !ps.monitor_only && !cfg.allows_paid_usage(name)),
                     accounts: Vec::with_capacity(q.accounts.len()),
                 };
@@ -840,6 +840,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         }
     }

@@ -91,7 +91,7 @@ Choose a provider under **Usage → Priority** to use it first, even when it’s
 
 Choose **Automatic** to turn priority off. If you disable the provider or uninstall its CLI, priority pauses until it’s available again. You can clear the priority while it’s paused.
 
-When a provider refuses or fails a usage check, planning and swarms go on with its last good reading. A swarm uses that reading for up to 24 hours, then waits for a new one. A limit that was reached stays reached until its reset.
+When a provider refuses or fails a usage check, planning and swarms go on with the last good reading of the same login. A swarm uses that reading for up to 24 hours, then waits for a new one. A limit that was reached stays reached until its reset.
 
 ## Multiple Claude Code logins
 
@@ -108,11 +108,11 @@ providers:
         config_dir: ~/.claude-work
 ```
 
-When omitted or empty, `swarmyard` reads `~/.claude`. Whichever entry matches `~/.claude` (by directory or stored OAuth credential) is the active account; inactive accounts still appear in `swarmyard status`, marked as not pooled.
+When omitted or empty, `swarmyard` reads `~/.claude`. Whichever entry matches `~/.claude` (by directory or signed-in account) is the active account; inactive accounts still appear in `swarmyard status`, marked as not pooled.
 
 ## How provider usage is read
 
-- **Claude Code** — Read-only credential lookup: on macOS, reads the Keychain generic password `"Claude Code-credentials"` (or `"Claude Code-credentials-<sha256_8>"` for non-default `config_dir` paths) and falls back to `<config_dir>/.credentials.json` (the only path on Linux). Calls `GET https://api.anthropic.com/api/oauth/usage` with the bearer token. `swarmyard` never refreshes tokens; an expired token yields an unmeasured window. It reads the Keychain through macOS's own `security` tool, which already has access to this item, so macOS does not ask you for permission.
+- **Claude Code** — Asks `claude` for its usage over stdio (`get_usage`, as the Agent SDK does), once per login with that login’s `CLAUDE_CONFIG_DIR`. The check loads no settings, hooks or MCP servers and sends no prompt. Swarmyard does not read your sign-in; Claude Code renews it when needed. A login without a subscription yields an unmeasured window.
 - **Codex CLI** — Runs `codex app-server` over stdio JSON-RPC (`account/rateLimits/read`), including available free reset credits.
 - **Antigravity** — Runs `agy usage --json` and reads the `gemini-weekly` bucket.
 - **Grok** — Runs `grok agent stdio` and asks the CLI for the signed-in account and its weekly or monthly usage. This check opens no project and sends no prompt.

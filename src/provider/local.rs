@@ -345,6 +345,7 @@ fn reading(there: Result<(), String>) -> Reading {
         available_credits: 0,
         plan: String::new(),
         newer_err: String::new(),
+        login: String::new(),
     }
 }
 

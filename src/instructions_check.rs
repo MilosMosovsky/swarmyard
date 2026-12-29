@@ -1052,6 +1052,7 @@ mod tests {
             available_credits: 0,
             plan: "default_claude_max_20x".to_string(),
             newer_err: String::new(),
+            login: String::new(),
         };
         let told = |cfg: &Config, used| {
             let readings = BTreeMap::from([("claude".to_string(), reading(used))]);

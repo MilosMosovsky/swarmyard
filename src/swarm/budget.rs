@@ -393,6 +393,7 @@ mod tests {
             credits: Vec::new(),
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         };
         let day = SignedDuration::from_hours(24);
@@ -445,6 +446,7 @@ mod tests {
                 credits: Vec::new(),
                 available_credits: 0,
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             };
             let input = pace::Input {
@@ -551,6 +553,7 @@ mod tests {
             credits: Vec::new(),
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         };
         let step = |choice: Option<ModelChoice>| PlanStepSpec {
@@ -660,6 +663,7 @@ mod tests {
             );
             let old = Reading {
                 newer_err: signed_out.err.clone(),
+                login: String::new(),
                 ..reading("grok", "weekly", 10.0)
             };
             let api_key = Reading {

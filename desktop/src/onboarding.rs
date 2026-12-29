@@ -675,6 +675,7 @@ mod tests {
             available_credits: 0,
             plan: plan.to_string(),
             newer_err: String::new(),
+            login: String::new(),
         }
     }
 

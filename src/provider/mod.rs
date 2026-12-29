@@ -111,6 +111,9 @@ pub struct Reading {
     /// Set by `store` on a last-known reading when a newer read failed.
     #[serde(default)]
     pub newer_err: String,
+    /// Whose usage this is, as a hash. Empty when the provider does not tell.
+    #[serde(default)]
+    pub login: String,
 }
 
 impl Reading {

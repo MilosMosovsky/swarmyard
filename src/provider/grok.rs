@@ -107,6 +107,7 @@ impl GrokReader {
             available_credits: 0,
             plan: String::new(),
             newer_err: String::new(),
+            login: String::new(),
         };
         let mut signed_in = false;
         match self.ask(now, &mut signed_in).await {

@@ -110,7 +110,7 @@ swarmyard collect
 swarmyard status
 ```
 
-The macOS app checks Claude usage every 20 minutes and other subscriptions every 10 minutes. Swarms share these readings. After Claude limits a check, automatic checks wait 30 minutes, then an hour if it happens again. A longer wait from Claude takes precedence. Without the app, run `swarmyard collect --scheduled` every 10 minutes. On macOS, save this as `~/Library/LaunchAgents/local.swarmyard.collect.plist` and run `launchctl load` on it:
+The macOS app checks Claude usage every 20 minutes and other subscriptions every 10 minutes. Swarms share these readings. If a check fails, Swarmyard goes on with the last good reading of the same login and tries again at the next check. Without the app, run `swarmyard collect --scheduled` every 10 minutes. On macOS, save this as `~/Library/LaunchAgents/local.swarmyard.collect.plist` and run `launchctl load` on it:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>

@@ -228,6 +228,12 @@ impl Store {
                     params![id, c.id, c.status, to_ms(c.expires_at)],
                 )?;
             }
+            if !reading.login.is_empty() {
+                conn.execute(
+                    "INSERT INTO reading_logins(reading_id, login) VALUES (?1, ?2)",
+                    params![id, reading.login],
+                )?;
+            }
             if !reading.plan.is_empty() {
                 conn.execute(
                     "INSERT INTO provider_plans(provider, plan) VALUES (?1, ?2) \
@@ -391,6 +397,7 @@ impl<'a> Tx<'a> {
                     credits: Vec::new(),
                     available_credits,
                     newer_err: String::new(),
+                    login: String::new(),
                     plan: String::new(),
                 },
             ));
@@ -400,13 +407,24 @@ impl<'a> Tx<'a> {
 
         let mut out = BTreeMap::new();
         for (mut id, mut r) in found {
+            r.login = (self.conn)
+                .query_row(
+                    "SELECT login FROM reading_logins WHERE reading_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
             if r.status == ReadingStatus::Failed {
                 let last: Option<(i64, i64, i64)> = self
                     .conn
                     .query_row(
+                        // Never the usage of another login.
                         "SELECT id, taken_at, available_credits FROM readings \
-                         WHERE provider = ?1 AND status = ?2 ORDER BY taken_at DESC, id DESC LIMIT 1",
-                        params![r.provider, ReadingStatus::Ok.as_str()],
+                         WHERE provider = ?1 AND status = ?2 AND (?3 = '' OR ?3 = \
+                           (SELECT login FROM reading_logins WHERE reading_id = readings.id)) \
+                         ORDER BY taken_at DESC, id DESC LIMIT 1",
+                        params![r.provider, ReadingStatus::Ok.as_str(), r.login],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()?;
@@ -421,6 +439,7 @@ impl<'a> Tx<'a> {
                         credits: Vec::new(),
                         available_credits: avail_credits,
                         newer_err: r.err,
+                        login: r.login,
                         plan: String::new(),
                     };
                 }
@@ -459,6 +478,7 @@ impl<'a> Tx<'a> {
                 credits: Vec::new(),
                 available_credits,
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             });
         }
@@ -834,6 +854,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         };
         let resets = [
@@ -850,6 +871,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         };
         for (i, &r) in resets.iter().enumerate() {
@@ -877,6 +899,7 @@ mod tests {
             }],
             available_credits: 2,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         };
         for r in [&old, &latest, &codex] {
@@ -927,6 +950,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         })
         .unwrap();
@@ -942,6 +966,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         })
         .unwrap();
@@ -1099,6 +1124,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         })
         .unwrap();
@@ -1263,6 +1289,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 1,
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             },
             Reading {
@@ -1274,6 +1301,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             },
             Reading {
@@ -1285,6 +1313,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             },
             Reading {
@@ -1296,6 +1325,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             },
             Reading {
@@ -1307,6 +1337,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             },
             Reading {
@@ -1318,6 +1349,7 @@ mod tests {
                 credits: vec![],
                 available_credits: 0,
                 newer_err: String::new(),
+                login: String::new(),
                 plan: String::new(),
             },
         ];
@@ -1459,5 +1491,39 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ver_old, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_failed_read_falls_back_only_to_the_same_login() {
+        let (_dir, s) = open_temp();
+        let save = |mins: i64, login: &str, ok: bool| {
+            s.save_reading(&Reading {
+                provider: "claude".into(),
+                taken_at: t0() + SignedDuration::from_mins(mins),
+                status: match ok {
+                    true => ReadingStatus::Ok,
+                    false => ReadingStatus::Failed,
+                },
+                err: String::new(),
+                windows: vec![],
+                credits: vec![],
+                available_credits: 0,
+                newer_err: String::new(),
+                login: login.into(),
+                plan: String::new(),
+            })
+            .unwrap();
+            let r = s.view(|tx| tx.latest_readings()).unwrap()["claude"].clone();
+            let age = r.taken_at.duration_since(t0()).as_mins();
+            (r.status == ReadingStatus::Ok).then_some((age, r.login))
+        };
+        assert_eq!(save(0, "", true), Some((0, String::new())));
+        // Nobody knows whose the first one is.
+        assert_eq!(save(1, "a", false), None);
+        assert_eq!(save(2, "a", true), Some((2, "a".into())));
+        assert_eq!(save(3, "b", true), Some((3, "b".into())));
+        assert_eq!(save(4, "a", false), Some((2, "a".into())));
+        assert_eq!(save(5, "c", false), None);
+        assert!(save(6, "", false).is_some());
     }
 }

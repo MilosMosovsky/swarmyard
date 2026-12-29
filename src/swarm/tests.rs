@@ -191,6 +191,7 @@ fn fresh(provider: &str, at: Timestamp, five_hour: f64, weekly: f64) -> Reading 
         credits: Vec::new(),
         available_credits: 0,
         newer_err: String::new(),
+        login: String::new(),
         plan: String::new(),
     }
 }

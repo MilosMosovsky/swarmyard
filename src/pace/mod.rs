@@ -82,6 +82,19 @@ pub struct AccountPace {
     pub inactive: bool,
 }
 
+impl AccountPace {
+    /// The next reset. An old reading can name one that has passed.
+    pub(crate) fn next_reset(&self, now: Timestamp) -> Timestamp {
+        let past = now.duration_since(self.resets_at).as_secs();
+        let length = self.length.as_secs();
+        if past < 0 || length <= 0 {
+            return self.resets_at;
+        }
+        let ahead = SignedDuration::from_secs((past / length + 1) * length);
+        self.resets_at.checked_add(ahead).unwrap_or(self.resets_at)
+    }
+}
+
 /// How long a swarm goes by the last good reading while newer reads fail.
 pub(crate) const LAST_READING_LASTS: SignedDuration = SignedDuration::from_hours(24);
 
@@ -106,7 +119,9 @@ pub struct QuotaPace {
 impl QuotaPace {
     /// Whether it was measured recently enough for a swarm to go by it.
     pub(crate) fn usable(&self, now: Timestamp) -> bool {
-        self.known && (self.read_at).is_some_and(|at| now.duration_since(at) <= LAST_READING_LASTS)
+        let fresh = self.accounts.iter().any(|a| a.pooled && !a.stale);
+        let recent = |at| now.duration_since(at) <= LAST_READING_LASTS;
+        self.known && (fresh || self.read_at.is_some_and(recent))
     }
 
     pub fn depleted(&self) -> bool {
@@ -122,11 +137,11 @@ impl QuotaPace {
 
     /// When a quota that is at its limit resets. With several accounts in the pool
     /// nobody knows which one a step will use, so one full account is enough.
-    pub fn stopped_until(&self) -> Option<Timestamp> {
+    pub fn stopped_until(&self, now: Timestamp) -> Option<Timestamp> {
         self.accounts
             .iter()
             .filter(|a| a.pooled && a.used + self.pending >= STOP_AT_PCT)
-            .map(|a| a.resets_at)
+            .map(|a| a.next_reset(now))
             .max()
     }
 
@@ -146,12 +161,7 @@ impl QuotaPace {
                     at = t;
                 }
             }
-            let mut reset = a.resets_at;
-            if reset <= now
-                && let Ok(t) = reset.checked_add(a.length)
-            {
-                reset = t;
-            }
+            let reset = a.next_reset(now);
             if at > reset {
                 at = reset;
             }
@@ -246,7 +256,7 @@ impl Assessment {
                         || q.quota == QUOTA_FIVE_HOUR
                         || id.contains(&q.quota))
             })
-            .filter_map(|q| Some((q.quota.as_str(), q.stopped_until()?)))
+            .filter_map(|q| Some((q.quota.as_str(), q.stopped_until(self.now)?)))
             .max_by_key(|&(_, until)| until)
     }
 
@@ -788,6 +798,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         };
         let reading_codex_unknown = Reading {
@@ -799,6 +810,7 @@ mod tests {
             credits: vec![],
             available_credits: 0,
             newer_err: String::new(),
+            login: String::new(),
             plan: String::new(),
         };
         let mut readings = BTreeMap::new();
@@ -817,5 +829,41 @@ mod tests {
         assert!(q.known);
         close(q.speed, 1.866_667, 1e-4, "best pooled fresh account");
         assert!(as_state.quota("codex", "weekly").is_none());
+    }
+
+    #[test]
+    fn a_reset_that_has_passed_is_never_the_one_to_wait_for() {
+        let now: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
+        let hours = SignedDuration::from_hours;
+        let account = |resets_at| AccountPace {
+            account: String::new(),
+            used: 0.0,
+            line: 0.0,
+            ahead: 0.0,
+            speed: 0.0,
+            resets_at,
+            length: hours(5),
+            stale: true,
+            pooled: true,
+            inactive: false,
+        };
+        for (reset, next) in [(1, 1), (0, 5), (-1, 4), (-5, 5), (-23, 2)] {
+            let account = account(now + hours(reset));
+            assert_eq!(account.next_reset(now), now + hours(next));
+        }
+        // Estimates after a reset can fill a window that nobody could read again.
+        let full = QuotaPace {
+            provider: "claude".into(),
+            quota: "five_hour".into(),
+            target: 90.0,
+            known: true,
+            read_at: Some(now - hours(3)),
+            accounts: vec![account(now - hours(1))],
+            pending: 96.0,
+            ahead: 96.0,
+            speed: 0.0,
+            slack: 2.0,
+        };
+        assert_eq!(full.stopped_until(now), Some(now + hours(4)));
     }
 }

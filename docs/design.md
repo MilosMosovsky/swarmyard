@@ -11,7 +11,7 @@ Swarmyard is a single-binary CLI + stdio MCP server (`swarmyard`) split into a r
 | `internal/store` | `src/store/{mod.rs,schema.sql}` | Unified v1 SQLite schema, `rusqlite` WAL writer + reader pool |
 | `internal/chooser` | `src/chooser.rs` | `agy -p` JSON-schema chooser with `SWARMYARD_ADVISOR=1` |
 | `internal/provider` | `src/provider/mod.rs` | `Reading`, `Window`, `Credit`, `ProviderReader` |
-| `internal/provider/claude` | `src/provider/claude.rs` | Built-in Keychain + `.credentials.json` OAuth reader (no `cswap`) |
+| `internal/provider/claude` | `src/provider/claude.rs` | Asks `claude` for the usage of its login (`get_usage` over stdio) |
 | `internal/provider/codex` | `src/provider/codex.rs` | `codex app-server` JSON-RPC (`read`, `redeem`, `hook_hash`) |
 | `internal/provider/antigravity` | `src/provider/antigravity.rs` | `agy usage --json` Gemini weekly bucket reader |
 | `internal/advice` | `src/advice/{mod,notify}.rs` | Free reset advice + macOS `terminal-notifier` / `osascript` |
@@ -30,7 +30,7 @@ Swarmyard is a single-binary CLI + stdio MCP server (`swarmyard`) split into a r
 - `schemars` (`derive`, `jiff02`): JSON Schema 2020-12 generation for MCP tool input/output types.
 - `tokio` (`full`): Async runtime required by `rmcp`, `reqwest`, concurrent provider collection, and `inbox`/`advice` long-polling.
 - `rusqlite` (`bundled`): In-process SQLite 3 with WAL, `BEGIN IMMEDIATE`, `RETURNING`, and zero external `libsqlite3` version drift.
-- `reqwest` (`json`, default `rustls`): Read-only HTTPS `GET /api/oauth/usage` calls for built-in Claude accounts.
+- `reqwest` (`json`, default `rustls`): Update checks and the local model servers. Provider usage always comes from the provider’s CLI.
 - `jiff` (`serde`): Active timezone-aware timestamps (`Timestamp`, `SignedDuration`, system TZ formatting) replacing unmaintained `chrono`.
 - `serde`, `serde_json` (`raw_value`), `serde_yaml_ng`, `toml`: Config YAML, Codex TOML verification, and order/raw-preserving JSON edits.
 - `cap-std`: Capability-based `Dir` handles matching Go's `os.Root` for symlink-safe evidence snapshotting and config installation.
@@ -52,7 +52,7 @@ Swarmyard is a single-binary CLI + stdio MCP server (`swarmyard`) split into a r
 
 ## Config Format
 
-Keep YAML at `~/.config/swarmyard/config.yaml` (`SWARMYARD_CONFIG` overrides). YAML preserves inline flow maps/lists for compact routing tables (`config/default.yaml`). `providers.claude.accounts` adds optional `{name, config_dir}` entries (`CLAUDE_CONFIG_DIR` style); empty/omitted reads `~/.claude`. Active account is whichever account's canonical `config_dir` or stored OAuth credential matches `~/.claude`; `ClaudeReader` never refreshes tokens (expired = unmeasured `ok: false` window).
+Keep YAML at `~/.config/swarmyard/config.yaml` (`SWARMYARD_CONFIG` overrides). YAML preserves inline flow maps/lists for compact routing tables (`config/default.yaml`). `providers.claude.accounts` adds optional `{name, config_dir}` entries (`CLAUDE_CONFIG_DIR` style); empty/omitted reads `~/.claude`. Active account is whichever account's canonical `config_dir` or signed-in account matches `~/.claude`. `ClaudeReader` never opens credentials; Claude Code renews its own sign-in.
 
 ## Pacing
 
