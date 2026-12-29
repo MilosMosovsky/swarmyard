@@ -260,7 +260,7 @@ function outputTarget(data) {
 }
 
 function shortTarget(value) {
-  return '≈' + value.toLocaleString('en', { notation: 'compact', maximumSignificantDigits: 3 }) + '/h';
+  return '≈' + shortCount(value) + '/h';
 }
 
 function drawOutput(panel, data) {
@@ -1306,6 +1306,7 @@ const settingsShown = () => JSON.stringify([snapshot?.config, snapshot?.swarm?.l
 function outdated() {
   if (view === 'pace') return snapshot !== shownPace;
   if (view === 'swarm') return JSON.stringify(snapshot?.swarm) !== shownSwarm;
+  if (view === 'stats') return statsOutdated();
   return settingsShown() !== shownConfig;
 }
 
@@ -2255,6 +2256,7 @@ function controlFor(key) {
 
 function editPage() {
   if (view === 'pace') return activity;
+  if (view === 'stats') return statsPage;
   return view === 'swarm' ? place : at;
 }
 
@@ -2275,7 +2277,7 @@ function showIssue() {
   const issue = editPage().issue;
   if (!issue) return;
   const control = controlFor(issue.key);
-  const target = control?.closest('.task-field, .model-setting, .task-row, .ai-switch, .choice, .cfg-row, .row, .subhead') || control;
+  const target = control?.closest('.task-field, .model-setting, .task-row, .ai-switch, .choice, .cfg-row, .row, .subhead, .stats-head') || control;
   const error = fieldError(issue.message);
   error.classList.add('edit-error');
   error.id = 'edit-error';
@@ -2402,7 +2404,8 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
     } else if (view === 'swarm') {
       shownSwarm = JSON.stringify(snapshot.swarm);
       renderSwarm();
-    } else {
+    } else if (view === 'stats') renderStats();
+    else {
       shownConfig = settingsShown();
       renderConfig();
     }
@@ -2424,6 +2427,7 @@ function render(focus = document.activeElement?.dataset.key, position = main.scr
         && b.closest('.picked')?.dataset.entry === entry);
       const target = named(focus) || sameModel() || (view === 'pace' ? named('keep-records') || named('back') || heirs(focus).map(named).find(Boolean)
         : view === 'swarm' ? heirs(focus).map(named).find(Boolean)
+        : view === 'stats' ? named(statsHeir(focus))
         : at.page === 'advisor' ? named('enable-advisor') || named('back')
         : named('new-model') || named('back'));
       (target || main).focus({ preventScroll: true });
@@ -2439,6 +2443,7 @@ function fieldActive() {
 }
 
 function accept(data) {
+  const refreshed = snapshot?.refreshing && !data?.refreshing;
   snapshot = { ...data, config: editorConfig(data?.config) };
   applyTheme(snapshot.config?.theme);
   syncClock(snapshot.status?.now);
@@ -2451,6 +2456,7 @@ function accept(data) {
     if (view === 'swarm') updateTimes();
     resize();
   } else render();
+  if (refreshed && view === 'stats') loadStats();
 }
 
 // Shows what accept() held back.
@@ -2499,6 +2505,7 @@ function selectTab(tab) {
   tab.setAttribute('aria-pressed', 'true');
   main.setAttribute('aria-label', tab.textContent);
   render(null, 0);
+  if (view === 'stats') loadStats();
 }
 
 for (const tab of document.querySelectorAll('nav button')) {
@@ -2507,7 +2514,7 @@ for (const tab of document.querySelectorAll('nav button')) {
     const direction = $('#' + view).compareDocumentPosition(tab) & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : -1;
     selectTab(tab);
     if (!event.isTrusted || reduce.matches) return;
-    const rows = content.querySelectorAll('.usage-plan, .cfg-row, .run-step, .run-recent, .model-row');
+    const rows = content.querySelectorAll('.usage-plan, .cfg-row, .run-step, .run-recent, .model-row, .stats-run');
     for (const child of content.children) {
       motion(child, { opacity: .65, transform: 'translateX(' + direction * 6 + 'px)' },
         { opacity: 1, transform: 'none' }, 160);
@@ -2535,6 +2542,7 @@ function popupHidden() {
   choosingBurn = false;
   usageDetail = null;
   activity = null;
+  resetStats();
   place = { page: 'overview' };
   if (!saving && !at.draft && !trail.some(page => page.draft)) {
     at = { page: 'home' };
@@ -2631,7 +2639,7 @@ function resize() {
     : content.getBoundingClientRect().height;
   const height = Math.ceil($('#panel').getBoundingClientRect().height -
     main.getBoundingClientRect().height + (reader ? 650 :
-      view === 'swarm' && place.page === 'overview' ? Math.min(desired, 620) : desired));
+      view === 'stats' || (view === 'swarm' && place.page === 'overview') ? Math.min(desired, 620) : desired));
   Promise.resolve(bridge.core.invoke('resize', { height, wide })).catch(() => {});
 }
 
@@ -2729,7 +2737,7 @@ document.addEventListener('keydown', event => {
       activityBack();
       return;
     }
-    if (view === 'swarm' ? swarmEscape() : view === 'pace' && closeRow()) return;
+    if (view === 'stats' ? closeStatsRun() : view === 'swarm' ? swarmEscape() : view === 'pace' && closeRow()) return;
     if (outputPanel) return $('.output-toggle').click();
     if (view !== 'config') action('hide');
     else if (at.page === 'task' && at.draft) cancelDescription();
@@ -2764,6 +2772,7 @@ async function start() {
   setInterval(() => {
     if (document.hidden || !snapshot?.status) return;
     if (view === 'pace' && !activity && !pressed && !fieldActive()) render();
+    else if (view === 'stats') loadStats();
     else {
       tick();
       bankNotice();

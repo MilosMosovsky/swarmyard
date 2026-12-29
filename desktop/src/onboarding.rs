@@ -652,6 +652,7 @@ pub fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::tests::{calls_of, permission_of};
     use swarmyard::config::DEFAULT_YAML;
     use swarmyard::provider::ReadingStatus;
 
@@ -870,23 +871,6 @@ mod tests {
         assert_eq!((limits.at_once, limits.agents), (4, 14));
         let half = r#"{"at_once":2,"agents":6,"hours":0.5,"weekly_share":5}"#;
         assert!(serde_json::from_str::<Limits>(half).is_ok());
-    }
-
-    /// The names in `call('name'` or `invoke('name'` of a page.
-    fn calls_of(page: &str) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        for opener in ["call('", "invoke('"] {
-            for part in page.split(opener).skip(1) {
-                if let Some(name) = part.split('\'').next() {
-                    out.insert(name.to_string());
-                }
-            }
-        }
-        out
-    }
-
-    fn permission_of(command: &str) -> String {
-        format!("allow-{}", command.replace('_', "-"))
     }
 
     #[test]

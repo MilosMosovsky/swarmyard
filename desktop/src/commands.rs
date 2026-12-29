@@ -7,6 +7,7 @@ use crate::model_offer;
 use crate::onboarding;
 use crate::popup;
 use crate::provider_offer;
+use crate::stats_view;
 use crate::swarm_view::{self, SetupCard};
 use crate::tray::{self, Snapshot};
 use crate::update;
@@ -16,6 +17,7 @@ use swarmyard::config_edit::{self, ConfigEdit};
 use swarmyard::instructions_check::Check;
 use swarmyard::live::GroupKind;
 use swarmyard::profiles::Limits;
+use swarmyard::stats::report::{Cursor, Page, Report};
 use tauri::AppHandle;
 
 #[tauri::command]
@@ -170,6 +172,27 @@ pub fn clear_usage(app: AppHandle) -> Result<(), String> {
     usage_view::clear()?;
     tray::reread(&app);
     Ok(())
+}
+
+/// What Stats shows for one period. `provider` limits only the list of runs.
+#[tauri::command(async)]
+pub fn stats_report(period: String, provider: Option<String>) -> Result<Report, String> {
+    stats_view::load(&period, provider.as_deref())
+}
+
+/// The next page of that list.
+#[tauri::command(async)]
+pub fn stats_earlier(
+    period: String,
+    provider: Option<String>,
+    before: Cursor,
+) -> Result<Page, String> {
+    stats_view::earlier(&period, provider.as_deref(), before)
+}
+
+#[tauri::command(async)]
+pub fn stats_compare_with(model: String) -> Result<(), String> {
+    stats_view::compare_with(&model)
 }
 
 #[tauri::command]
@@ -352,4 +375,46 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn quit(app: AppHandle) {
     app.exit(0);
+}
+
+#[cfg(test)]
+pub mod tests {
+    use std::collections::BTreeSet;
+
+    /// The names in `call('name'`, `invoke('name'` or `action('name'` of a page.
+    pub fn calls_of(page: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for opener in ["call('", "invoke('", "action('"] {
+            for part in page.split(opener).skip(1) {
+                if let Some(name) = part.split('\'').next() {
+                    out.insert(name.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn permission_of(command: &str) -> String {
+        format!("allow-{}", command.replace('_', "-"))
+    }
+
+    #[test]
+    fn the_popup_may_make_every_call_of_its_pages() {
+        let build = include_str!("../build.rs");
+        let capability = include_str!("../capabilities/popup.json");
+        let pages = [
+            include_str!("../dist/popup.js"),
+            include_str!("../dist/report.js"),
+            include_str!("../dist/stats.js"),
+        ];
+        let calls: BTreeSet<_> = pages.into_iter().flat_map(calls_of).collect();
+        for command in ["stats_report", "stats_earlier", "stats_compare_with"] {
+            assert!(calls.contains(command), "{command} is called");
+        }
+        for command in calls {
+            assert!(build.contains(&format!("\"{command}\"")), "{command}");
+            let permission = format!("\"{}\"", permission_of(&command));
+            assert!(capability.contains(&permission), "{command} is allowed");
+        }
+    }
 }
