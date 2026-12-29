@@ -135,6 +135,32 @@ impl Reading {
     }
 }
 
+/// A child process may start helpers of its own; they end with it.
+pub(crate) struct KillGroup(Option<i32>);
+
+impl KillGroup {
+    pub fn new(pgid: i32) -> Self {
+        Self(Some(pgid))
+    }
+
+    pub fn kill_now(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            // SAFETY: a plain signal to a group whose leader is not collected yet.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 /// How big a subscription is: 0 free, 1 an ordinary plan or not known, 2 and 3 the
 /// large ones. For comparing providers, not prices.
 pub fn plan_size(provider: &str, plan: &str) -> u8 {

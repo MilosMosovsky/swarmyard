@@ -5,8 +5,9 @@ use crate::BoxFuture;
 use crate::provider::claude::{FIVE_HOURS, QUOTA_FIVE_HOUR};
 use crate::provider::fallback::{self, CliFailure, RawError};
 use crate::provider::{
-    Credit, Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window,
+    Credit, KillGroup, Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window,
 };
+use crate::runner::lockdown::exec_env_removals;
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use std::ffi::OsStr;
@@ -66,11 +67,17 @@ impl CodexClient {
         let command: AppServerCommand = Arc::new(|extra_args| {
             let mut cmd = tokio::process::Command::new("codex");
             cmd.arg("app-server").args(extra_args);
+            // The subscription counts here, as it does for workers.
+            for key in exec_env_removals() {
+                cmd.env_remove(key);
+            }
+            cmd.env_remove("OPENAI_BASE_URL");
             cmd
         });
         Self::with_command(
             args,
-            Duration::from_secs(120),
+            // With the fallback, still below the time that one reading may take.
+            Duration::from_secs(90),
             command,
             Arc::new(Timestamp::now),
         )
@@ -128,11 +135,7 @@ impl CodexClient {
     async fn read_cli_usage(&self, now: Timestamp) -> Result<Reading, CliFailure> {
         let raw = match self.call(READ_METHOD, None).await {
             Ok(v) => v,
-            Err(CodexError::Rpc { code, message }) if is_final_rpc_error(&message) => {
-                return Err(CliFailure::Final(
-                    CodexError::Rpc { code, message }.to_string(),
-                ));
-            }
+            Err(e @ CodexError::Rpc { .. }) => return Err(CliFailure::answered(e.to_string())),
             Err(e) => return Err(CliFailure::Retryable(e.to_string())),
         };
 
@@ -149,6 +152,11 @@ impl CodexClient {
                 RawError::Other("Codex fallback skipped: no Codex home directory".into())
             })?,
         };
+        if !keeps_login_in_file(&path.with_file_name("config.toml")) {
+            return Err(RawError::Other(
+                "Codex fallback skipped: the login is not in auth.json".into(),
+            ));
+        }
         let creds = load_raw_credentials(&path).await?;
         let auth_header = format!("Bearer {}", creds.access_token);
         let mut headers = vec![
@@ -243,9 +251,16 @@ impl CodexClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .kill_on_drop(true);
 
         let mut child = cmd.spawn()?;
+        // After `child`, so that it is dropped first: the group dies while its
+        // leader is not collected, and its number cannot belong to anyone else.
+        let pid = child
+            .id()
+            .ok_or_else(|| CodexError::Other("missing child pid".into()))?;
+        let mut group = KillGroup::new(pid as i32);
         let mut stdin = child
             .stdin
             .take()
@@ -299,6 +314,7 @@ impl CodexClient {
         .await;
 
         if let Err(err) = write_res {
+            group.kill_now();
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(err);
@@ -307,6 +323,7 @@ impl CodexClient {
         let response = tokio::time::timeout(self.timeout, await_response(stdout, 2)).await;
 
         drop(stdin);
+        group.kill_now();
         let _ = child.kill().await;
         let _ = child.wait().await;
 
@@ -467,13 +484,15 @@ struct RawResetCredit {
     expires_at: i64,
 }
 
-fn is_final_rpc_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("chatgpt authentication required")
-        || lower.contains("not logged in")
-        || lower.contains("not signed in")
-        || lower.contains("api key")
-        || lower.contains("apikey")
+/// With another store, a leftover `auth.json` may hold an older login.
+fn keeps_login_in_file(config: &Path) -> bool {
+    let text = match std::fs::read_to_string(config) {
+        Ok(text) => text,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    toml::from_str::<toml::Table>(&text).is_ok_and(|config| {
+        (config.get("cli_auth_credentials_store")).is_none_or(|v| v.as_str() == Some("file"))
+    })
 }
 
 fn default_auth_path() -> Option<PathBuf> {
@@ -1398,5 +1417,22 @@ done
         let req: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(req["method"], "hooks/list");
         assert!(req["params"].is_object());
+    }
+
+    #[test]
+    fn a_login_outside_auth_json_is_not_read_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        assert!(keeps_login_in_file(&config));
+        for (text, in_file) in [
+            ("model = \"x\"", true),
+            ("cli_auth_credentials_store = \"file\"", true),
+            ("cli_auth_credentials_store = \"keyring\"", false),
+            ("cli_auth_credentials_store = \"auto\"", false),
+            ("not toml", false),
+        ] {
+            std::fs::write(&config, text).unwrap();
+            assert_eq!(keeps_login_in_file(&config), in_file, "{text}");
+        }
     }
 }

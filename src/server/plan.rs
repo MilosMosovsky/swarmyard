@@ -950,13 +950,14 @@ mod tests {
     fn a_refusal_keeps_the_last_measurement_and_its_original_time() {
         let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
         let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
-        let good = week_reading(
+        let mut good = week_reading(
             "claude",
             QUOTA_WEEKLY,
             51.0,
             3.0,
             now - SignedDuration::from_mins(14),
         );
+        good.login = "a".into();
         let refused = Reading {
             status: ReadingStatus::Failed,
             err: "GET example returned HTTP 429 Too Many Requests".into(),

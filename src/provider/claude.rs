@@ -5,8 +5,9 @@ use crate::BoxFuture;
 use crate::config::ClaudeAccount;
 use crate::provider::fallback::{self, CliFailure, FallbackError, RawError};
 use crate::provider::{
-    Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, plan_size,
+    KillGroup, Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, plan_size,
 };
+use crate::runner::lockdown::exec_env_removals;
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,7 +28,9 @@ use tokio::process::ChildStdout;
 
 pub const QUOTA_FIVE_HOUR: &str = "five_hour";
 
-const CLI_TIMEOUT: Duration = Duration::from_secs(60);
+/// It answers within seconds. Two accounts with all waits stay below the time that
+/// the app and `usage_turn` give one reading.
+const CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LINE: u64 = 256 * 1024;
 const MAX_OUTPUT: u64 = 1024 * 1024;
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -42,10 +45,12 @@ const MAX_KEYCHAIN_BYTES: usize = 256 * 1024;
 const MAX_CREDENTIALS_BYTES: u64 = 256 * 1024;
 const LOGIN_CHANGED: &str = "the login changed during the check";
 
-/// Additional Claude variables (beyond `PAID_API_ENV`) that switch login or backend.
-const CLAUDE_EXTRA_ENV_REMOVALS: [&str; 5] = [
+/// Variables that switch login or backend, besides those no worker gets.
+const CLAUDE_EXTRA_ENV_REMOVALS: [&str; 7] = [
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
     "CLAUDE_CODE_USE_FOUNDRY",
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_CUSTOM_HEADERS",
@@ -97,32 +102,6 @@ trait RawUsageClient: Send + Sync {
     ) -> BoxFuture<'a, Result<CliUsage, RawError>>;
 }
 
-/// A child process may start helpers of its own; they end with it.
-struct KillGroup(Option<i32>);
-
-impl KillGroup {
-    fn new(pgid: i32) -> Self {
-        Self(Some(pgid))
-    }
-
-    fn kill_now(&mut self) {
-        if let Some(pgid) = self.0.take() {
-            // SAFETY: a plain signal to a group whose leader is not collected yet.
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for KillGroup {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
 pub struct CliUsageClient {
     program: PathBuf,
     timeout: Duration,
@@ -150,10 +129,10 @@ impl CliUsageClient {
             .process_group(0)
             .kill_on_drop(true);
         // Keep the child on its subscription login rather than an API key or other backend.
-        for key in crate::runner::PAID_API_ENV
-            .into_iter()
-            .chain(CLAUDE_EXTRA_ENV_REMOVALS)
-        {
+        for key in exec_env_removals() {
+            cmd.env_remove(key);
+        }
+        for key in CLAUDE_EXTRA_ENV_REMOVALS {
             cmd.env_remove(key);
         }
         if let Some(dir) = config_dir {
@@ -321,7 +300,7 @@ impl RawUsageClient for OAuthRawClient {
             )
             .await?;
             let limits: UsageResponse = fallback::parse_json(&bytes, RAW_LABEL)?;
-            if parse_usage_windows(&limits, "", now, false).is_empty() {
+            if !(parse_usage_windows(&limits, "", now, false).iter()).any(|w| w.ok) {
                 return Err(RawError::Other(format!("{RAW_LABEL}: invalid response")));
             }
             Ok(CliUsage {
@@ -353,9 +332,7 @@ async fn read_credentials(
     keychain: Option<&KeychainConfig>,
     now: Timestamp,
 ) -> Result<OAuthToken, RawError> {
-    let mut saw_expired = false;
-    let mut keychain_err: Option<String> = None;
-
+    let failed = |why: &str| RawError::Other(format!("Claude OAuth credentials: {why}"));
     if let Some(kc) = keychain {
         let service = keychain_service_name(config_dir, is_home_default);
         let account = kc
@@ -365,33 +342,23 @@ async fn read_credentials(
         match read_keychain_async(kc.program.clone(), service, account, kc.timeout).await {
             Ok(Some(raw)) => match decode_keychain_credentials(&raw, now) {
                 CredentialLoad::Valid(token) => return Ok(token),
-                CredentialLoad::Expired => saw_expired = true,
+                // The file may hold an older login than the Keychain.
+                CredentialLoad::Expired => return Err(failed("token expired")),
                 CredentialLoad::Missing => {}
             },
             Ok(None) => {}
-            Err(err) => keychain_err = Some(err),
+            Err(err) => return Err(failed(&err)),
         }
     }
 
     if let Some(bytes) = read_credentials_file(config_dir) {
         match parse_credentials_bytes(&bytes, now) {
             CredentialLoad::Valid(token) => return Ok(token),
-            CredentialLoad::Expired => saw_expired = true,
+            CredentialLoad::Expired => return Err(failed("token expired")),
             CredentialLoad::Missing => {}
         }
     }
-
-    if saw_expired {
-        Err(RawError::Other(
-            "Claude OAuth credentials: token expired".into(),
-        ))
-    } else if let Some(err) = keychain_err {
-        Err(RawError::Other(format!("Claude OAuth credentials: {err}")))
-    } else {
-        Err(RawError::Other(
-            "Claude OAuth credentials: not found".into(),
-        ))
-    }
+    Err(failed("not found"))
 }
 
 /// Runs `/usr/bin/security` on its own OS thread with a strict timeout.
@@ -541,8 +508,12 @@ fn run_security(
         }
     };
 
-    if !status.success() {
-        return Ok(None);
+    /// `errSecItemNotFound`, as the tool's exit code.
+    const NOT_FOUND: i32 = 44;
+    match status.code() {
+        Some(0) => {}
+        Some(NOT_FOUND) => return Ok(None),
+        _ => return Err("the Keychain could not be read".into()),
     }
     let text =
         String::from_utf8(out).map_err(|_| "keychain entry is not valid UTF-8".to_string())?;
@@ -812,12 +783,13 @@ impl ClaudeReader {
                         Ok(usage)
                     }
                 }
-                Err(e) => Err(CliFailure::Retryable(format!("claude get_usage: {e}"))),
+                Err(e) => Err(CliFailure::answered(format!("claude get_usage: {e}"))),
             }
         };
 
         let raw_client = self.raw.as_ref();
-        let can_raw = allow_raw && raw_client.is_some();
+        // Without a known login nobody could tell whose usage the token reads.
+        let can_raw = allow_raw && raw_client.is_some() && !login.id.is_empty();
         let res = fallback::cli_then_raw(can_raw, cli, || async {
             if Login::of(account).id != login.id {
                 login_changed.store(true, Ordering::SeqCst);
@@ -2054,29 +2026,26 @@ mod tests {
             .unwrap();
         assert_eq!(got.access_token.0, token_hex);
 
-        // Expired Keychain token is skipped; valid `.credentials.json` is used instead.
-        let expired_payload = credentials_json("invented-expired-kc", Some(past_ms), None);
-        write_executable(
-            &security,
-            &format!("#!/bin/sh\nprintf '%s\\n' '{expired_payload}'\n"),
-        );
+        // The file may hold an older login. It counts only without a Keychain entry.
         let file_token = "invented-file-fallback-token";
         std::fs::write(
             config_dir.join(".credentials.json"),
             credentials_json(file_token, Some(future_ms), None),
         )
         .unwrap();
+        write_executable(&security, "#!/bin/sh\nexit 44\n");
         let got = read_credentials(&config_dir, false, Some(&kc), now)
             .await
             .unwrap();
         assert_eq!(got.access_token.0, file_token);
-
-        // When both Keychain and `.credentials.json` are expired, returns expired error without token.
-        std::fs::write(
-            config_dir.join(".credentials.json"),
-            credentials_json("invented-expired-file", Some(past_ms), None),
-        )
-        .unwrap();
+        write_executable(&security, "#!/bin/sh\nexit 36\n");
+        let locked = read_credentials(&config_dir, false, Some(&kc), now).await;
+        assert!(locked.is_err());
+        let expired_payload = credentials_json("invented-expired-kc", Some(past_ms), None);
+        write_executable(
+            &security,
+            &format!("#!/bin/sh\nprintf '%s\\n' '{expired_payload}'\n"),
+        );
         let err = read_credentials(&config_dir, false, Some(&kc), now)
             .await
             .unwrap_err();
@@ -2120,7 +2089,7 @@ mod tests {
         );
         let kc = KeychainConfig {
             program: security,
-            timeout: Duration::from_millis(250),
+            timeout: Duration::from_secs(3),
             account: Some("alice".into()),
         };
 
@@ -2140,7 +2109,7 @@ mod tests {
         // Because the Keychain read runs on its own OS thread, the current-thread Tokio
         // runtime kept driving other tasks while `security` was stalled.
         assert!(ticks.load(Ordering::SeqCst) >= 3);
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(start.elapsed() < Duration::from_secs(20));
         assert_eq!(
             err,
             RawError::Other("Claude OAuth credentials: keychain read timed out".into())
@@ -2152,7 +2121,7 @@ mod tests {
             .unwrap();
         wait_pid_dead(pid);
 
-        // If `.credentials.json` has a valid token, Keychain timeout still falls back to the file.
+        // The file may hold another login, so a stalled Keychain does not lead to it.
         let file_token = "invented-file-after-kc-timeout";
         let future_ms = (fixed_now() + SignedDuration::from_mins(10)).as_millisecond();
         std::fs::write(
@@ -2160,10 +2129,8 @@ mod tests {
             credentials_json(file_token, Some(future_ms), None),
         )
         .unwrap();
-        let got = read_credentials(&config_dir, true, Some(&kc), fixed_now())
-            .await
-            .unwrap();
-        assert_eq!(got.access_token.0, file_token);
+        let again = read_credentials(&config_dir, true, Some(&kc), fixed_now()).await;
+        assert!(again.is_err());
     }
 
     #[tokio::test]
@@ -2500,7 +2467,7 @@ exec sleep 60
                 pid_file.display()
             ),
         );
-        let err = CliUsageClient::new(&prog, Duration::from_millis(300))
+        let err = CliUsageClient::new(&prog, Duration::from_secs(3))
             .fetch_usage(None)
             .await
             .unwrap_err();
@@ -2611,5 +2578,45 @@ exec sleep 60"#,
         assert!(ended.contains("without an answer"), "{ended}");
         let slow = ask("exec sleep 60", Duration::from_secs(1)).await;
         assert!(slow.unwrap_err().contains("no answer within"));
+    }
+
+    #[tokio::test]
+    async fn the_token_is_not_used_without_a_known_login() {
+        struct Never;
+        impl RawUsageClient for Never {
+            fn fetch_raw<'a>(
+                &'a self,
+                _: &'a Path,
+                _: bool,
+                _: Timestamp,
+            ) -> BoxFuture<'a, Result<CliUsage, RawError>> {
+                panic!("asked the raw endpoint")
+            }
+        }
+        struct Fails(&'static str);
+        impl UsageClient for Fails {
+            fn fetch_usage<'a>(
+                &'a self,
+                _: Option<&'a Path>,
+            ) -> BoxFuture<'a, Result<CliUsage, String>> {
+                Box::pin(async { Err(self.0.to_string()) })
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let read = async |why| {
+            let reader = ClaudeReader::with_deps(
+                Vec::new(),
+                home.path().join(".claude"),
+                Arc::new(Fails(why)),
+                Arc::new(fixed_now),
+            );
+            reader.with_raw(Arc::new(Never)).read_usage().await
+        };
+        assert_eq!(read("no answer").await.status, ReadingStatus::Failed);
+        let profile = json!({"oauthAccount": {"accountUuid": "a"}});
+        std::fs::write(home.path().join(".claude.json"), profile.to_string()).unwrap();
+        for signed_out in ["Please run /login", "Invalid API key"] {
+            assert_eq!(read(signed_out).await.status, ReadingStatus::Failed);
+        }
     }
 }

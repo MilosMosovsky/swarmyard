@@ -5,10 +5,9 @@ use jiff::civil::DateTime;
 use jiff::fmt::rfc2822;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
-use reqwest::{Client, Method, StatusCode, redirect};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use reqwest::{Client, StatusCode, redirect};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use std::fmt;
 use std::future::Future;
 use std::time::Duration;
@@ -26,6 +25,28 @@ pub enum CliFailure {
 }
 
 impl CliFailure {
+    /// Sorts an error that the CLI itself answered with. Without a subscription
+    /// login, a token that is still on disk may belong to somebody else.
+    pub fn answered(message: String) -> Self {
+        const NO_LOGIN: [&str; 9] = [
+            "authentication required",
+            "not logged in",
+            "not signed in",
+            "/login",
+            "unauthorized",
+            "api key",
+            "api-key",
+            "api_key",
+            "apikey",
+        ];
+        let lower = message.to_ascii_lowercase();
+        if NO_LOGIN.iter().any(|words| lower.contains(words)) {
+            Self::Final(message)
+        } else {
+            Self::Retryable(message)
+        }
+    }
+
     pub fn message(&self) -> &str {
         match self {
             Self::Retryable(msg) | Self::Final(msg) => msg,
@@ -116,37 +137,7 @@ fn http_client_with_timeout(timeout: Duration) -> Result<Client, RawError> {
 
 /// Perform an HTTP GET against a raw usage endpoint. `label` must not contain secrets or accounts.
 pub async fn get(url: &str, label: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, RawError> {
-    send(
-        &http_client()?,
-        Method::GET,
-        url,
-        label,
-        headers,
-        None,
-        MAX_BODY_BYTES,
-    )
-    .await
-}
-
-/// Perform an HTTP POST with a JSON body against a raw usage endpoint.
-pub async fn post_json(
-    url: &str,
-    label: &str,
-    headers: &[(&str, &str)],
-    body: &Value,
-) -> Result<Vec<u8>, RawError> {
-    let bytes = serde_json::to_vec(body)
-        .map_err(|_| RawError::Other(format!("POST {label}: encode request")))?;
-    send(
-        &http_client()?,
-        Method::POST,
-        url,
-        label,
-        headers,
-        Some(bytes),
-        MAX_BODY_BYTES,
-    )
-    .await
+    send(&http_client()?, url, label, headers, MAX_BODY_BYTES).await
 }
 
 /// Decode JSON without quoting the response body in errors.
@@ -156,67 +147,51 @@ pub fn parse_json<T: DeserializeOwned>(bytes: &[u8], label: &str) -> Result<T, R
 
 async fn send(
     client: &Client,
-    method: Method,
     url: &str,
     label: &str,
     headers: &[(&str, &str)],
-    body: Option<Vec<u8>>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, RawError> {
-    let mut req = client.request(method.clone(), url);
-    if let Some(bytes) = body {
-        req = req.header(CONTENT_TYPE, "application/json").body(bytes);
-    }
+    let mut req = client.get(url);
     for (name, value) in headers {
         let name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| RawError::Other(format!("{method} {label}: invalid header")))?;
+            .map_err(|_| RawError::Other(format!("GET {label}: invalid header")))?;
         let mut value = HeaderValue::from_str(value)
-            .map_err(|_| RawError::Other(format!("{method} {label}: invalid header")))?;
+            .map_err(|_| RawError::Other(format!("GET {label}: invalid header")))?;
         value.set_sensitive(true);
         req = req.header(name, value);
     }
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| send_error(&method, label, &e))?;
+    let mut resp = req.send().await.map_err(|e| send_error(label, &e))?;
     let status = resp.status();
     if status == StatusCode::TOO_MANY_REQUESTS {
         let limited = parse_limited(resp.headers(), Timestamp::now());
         return Err(RawError::Limited(
             limited,
-            format!("{method} {label} returned HTTP {status}"),
+            format!("GET {label} returned HTTP {status}"),
         ));
     }
     if !status.is_success() {
         return Err(RawError::Other(format!(
-            "{method} {label} returned HTTP {status}"
+            "GET {label} returned HTTP {status}"
         )));
     }
     if resp
         .content_length()
         .is_some_and(|len| len > max_bytes as u64)
     {
-        return Err(RawError::Other(format!(
-            "{method} {label}: response too large"
-        )));
+        return Err(RawError::Other(format!("GET {label}: response too large")));
     }
     let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| send_error(&method, label, &e))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| send_error(label, &e))? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(RawError::Other(format!(
-                "{method} {label}: response too large"
-            )));
+            return Err(RawError::Other(format!("GET {label}: response too large")));
         }
         out.extend_from_slice(&chunk);
     }
     Ok(out)
 }
 
-fn send_error(method: &Method, label: &str, err: &reqwest::Error) -> RawError {
+fn send_error(label: &str, err: &reqwest::Error) -> RawError {
     let why = if err.is_timeout() {
         "timed out"
     } else if err.is_redirect() {
@@ -226,7 +201,7 @@ fn send_error(method: &Method, label: &str, err: &reqwest::Error) -> RawError {
     } else {
         "request failed"
     };
-    RawError::Other(format!("{method} {label}: {why}"))
+    RawError::Other(format!("GET {label}: {why}"))
 }
 
 /// Parse `Retry-After` and common rate-limit headers from an HTTP 429 response.
@@ -323,6 +298,7 @@ fn parse_reset(raw: &str, now: Timestamp) -> Option<Timestamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -569,27 +545,6 @@ mod tests {
             serde_json::json!({"ok": 1})
         );
 
-        let (url, task) = serve_once(
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
-        )
-        .await;
-        let bytes = post_json(
-            &url,
-            "test usage",
-            &[("Authorization", &format!("Bearer {secret}"))],
-            &serde_json::json!({"hello": "world"}),
-        )
-        .await
-        .unwrap();
-        let req = task.await.unwrap();
-        assert!(req.starts_with("POST / HTTP/1.1"));
-        assert!(
-            req.to_ascii_lowercase()
-                .contains("content-type: application/json")
-        );
-        assert!(req.contains("{\"hello\":\"world\"}"));
-        assert_eq!(bytes, b"{}");
-
         let bad_json = parse_json::<Value>(
             format!("{{secret:{secret} account:{account}").as_bytes(),
             "test usage",
@@ -697,17 +652,9 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n".into(),
         )
         .await;
-        let err = send(
-            &http_client().unwrap(),
-            Method::GET,
-            &url,
-            "test usage",
-            &[],
-            None,
-            64,
-        )
-        .await
-        .unwrap_err();
+        let err = send(&http_client().unwrap(), &url, "test usage", &[], 64)
+            .await
+            .unwrap_err();
         let _ = task.await;
         assert_eq!(
             err,
@@ -746,11 +693,9 @@ mod tests {
         });
         let err = send(
             &http_client().unwrap(),
-            Method::GET,
             &format!("http://{addr}"),
             "test usage",
             &[],
-            None,
             64,
         )
         .await
@@ -775,16 +720,29 @@ mod tests {
         let fast = http_client_with_timeout(Duration::from_millis(100)).unwrap();
         let err = send(
             &fast,
-            Method::GET,
             &format!("http://{addr}/?token={secret}"),
             "test usage",
             &[],
-            None,
             MAX_BODY_BYTES,
         )
         .await
         .unwrap_err();
         task.abort();
         assert_eq!(err, RawError::Other("GET test usage: timed out".into()));
+    }
+
+    #[test]
+    fn a_missing_login_is_final_and_a_failure_is_not() {
+        for message in [
+            "codex app-server error -32600: codex account authentication required to read rate limits",
+            "Not logged in",
+            "Please run /login",
+            "Invalid API key",
+        ] {
+            let failure = CliFailure::answered(message.into());
+            assert!(matches!(failure, CliFailure::Final(_)), "{message}");
+        }
+        let failure = CliFailure::answered("failed to fetch codex rate limits".into());
+        assert!(matches!(failure, CliFailure::Retryable(_)));
     }
 }
