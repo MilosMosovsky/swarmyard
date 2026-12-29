@@ -70,7 +70,7 @@ For a single question or a small edit, skip the swarm. Your agent is faster alon
 Each worker edits its own copy of the project. The engine merges the copies one after another into a local branch, `swarmyard/swarm-<id>`, and runs your `checks` on the merged result.
 
 - Nothing is pushed or merged, and no pull request is opened.
-- Your files, your branches and your uncommitted work stay as they are.
+- The engine leaves your files, your branches and your uncommitted work as they are. A worker is told to stay in its copy, but it can change files elsewhere if your CLI’s settings allow it. Swarmyard does not undo that.
 - If two changes do not fit together, the second worker does its step again on top of the first. If that fails too, its version stays on a branch of its own and the result says so.
 - If tests could not run, the result says "not tested".
 
@@ -149,7 +149,7 @@ Workers are models, and what they write can be wrong. The result marks their tex
 - Grok can take read-only and editing steps after you [add it](configuration.md#providers). xAI receives its prompts and project files. Grok uses its own [sandbox](../SECURITY.md).
 - After you [add a local model](configuration.md#local-models), OpenCode can use it for light, read-only steps such as looking up a function or summarizing a log. The model runs through Ollama or LM Studio on this computer. It can read, list and search files in its copy and use the mailbox. It cannot run commands or edit files. With only a local model available, a research step fails under the default settings.
 - Claude, Codex and Antigravity start as you set them up: your settings, permission mode, sandbox, MCP servers, connectors, hooks, and the environment of the Swarmyard that starts it (your CLI session's, or the app's, which has fewer variables when it was opened from the Finder). What your setup allows, a worker may do, the web and your servers included. In Claude's `default` mode nobody is there to approve an edit or a command, so set `defaultMode` (for example `auto` or `acceptEdits`) if workers should edit; Codex needs a sandbox that may write.
-- Swarmyard takes away the tools for agents, swarms, schedules and other worktrees, since a worker ends with its step. A command it runs could still start a CLI of its own. Antigravity runs its shell commands in agy’s sandbox, and Swarmyard’s own files stay off the branch with its edits.
+- Swarmyard takes away the tools for agents, swarms, schedules and other worktrees, since a worker ends with its step. A command it runs could still start a CLI of its own. Antigravity may read any file and open any website unless your agy rules say otherwise, and Swarmyard’s own files stay off the branch with its edits.
 - The plan's checks run as plain commands in the merged copy, with the same environment.
 
 [SECURITY.md](../SECURITY.md) has the details and what is not covered.

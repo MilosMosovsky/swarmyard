@@ -137,7 +137,7 @@ pub struct AgentRunInput {
     pub choice: AgentChoiceInput,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(
-        description = "true when the agent is to change files (default false). The changes come back on a local branch; the user's own files stay as they are."
+        description = "true when the agent is to change files (default false). The changes in its copy of the project come back on a local branch."
     )]
     pub edits: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

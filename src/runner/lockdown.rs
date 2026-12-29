@@ -1,5 +1,6 @@
 //! Worker settings shared by `swarmyard exec` and swarms.
 
+use crate::runner::user_mcp::AgyRules;
 use crate::runner::{RunnerError, hook_command};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -85,19 +86,21 @@ pub(super) const GROK_OFF: &[&str] = &[
 /// agy has no list of allowed tools. A hook refuses these.
 pub(crate) const AGY_AGENT_TOOLS: &str = "^(invoke_subagent|define_subagent|manage_subagents|browser_subagent|run_workflow|schedule|swarm)$";
 
-/// agy's settings for one worker: it stays in its folders, its commands run in
-/// agy's sandbox without a question nobody would answer, and rules for our
-/// server's tools come on top of the user's own. Its usual mode, `auto`, decides by
-/// itself to add files outside the folder, to edit other repositories and to run
-/// commands without the sandbox, whatever the other settings say. The flags
-/// `--sandbox` and `--mode` would refuse normal commands.
-pub(crate) fn agy_settings(allow: &[String], deny: &[String]) -> Value {
+/// Any file and any website. agy usually asks before it opens a website, also
+/// for a command in its sandbox, and nobody is there to answer. The user's own rules
+/// to deny or ask win over these.
+const AGY_READS: [&str; 2] = ["read_file(*)", "read_url(*)"];
+
+/// agy's settings for one worker: only rules. The mode, the sandbox and access to
+/// other folders stay as the user has them. One refused call ends the whole worker,
+/// so a fence of ours would cost its work.
+pub(crate) fn agy_settings(rules: &AgyRules) -> Value {
+    let AgyRules { allow, ask, deny } = rules;
+    let allow: Vec<&str> = (AGY_READS.into_iter())
+        .chain(allow.iter().map(String::as_str))
+        .collect();
     json!({
-        "agentMode": "accept-edits",
-        "allowNonWorkspaceAccess": false,
-        "enableTerminalSandbox": true,
-        "toolPermission": "proceed-in-sandbox",
-        "permissions": { "allow": allow, "deny": deny },
+        "permissions": { "allow": allow, "ask": ask, "deny": deny },
     })
 }
 
@@ -106,9 +109,15 @@ pub(crate) const AGY_PROJECT_DIRS: &[&str] = &[".agents", "_agents", ".agent", "
 
 /// agy's rules that refuse every MCP server except ours. It knows no "all
 /// others", so each one is named, with and without the name of its plugin.
-pub(crate) fn agy_other_servers(home: &Path, project: &Path) -> Result<Vec<String>, RunnerError> {
+/// `folders` are all that agy opens.
+pub(crate) fn agy_other_servers(
+    home: &Path,
+    folders: &[&Path],
+) -> Result<Vec<String>, RunnerError> {
     let mut roots = vec![home.join(".gemini/config")];
-    roots.extend(AGY_PROJECT_DIRS.iter().map(|dir| project.join(dir)));
+    for folder in folders {
+        roots.extend(AGY_PROJECT_DIRS.iter().map(|dir| folder.join(dir)));
+    }
     let mut servers = BTreeSet::new();
     for root in roots {
         servers.extend(agy_servers(&root.join("mcp_config.json"))?);
@@ -228,7 +237,8 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         };
-        let deny = || agy_other_servers(home.path(), project.path());
+        let added = tempfile::tempdir().unwrap();
+        let deny = || agy_other_servers(home.path(), &[project.path(), added.path()]);
         assert!(deny().unwrap().is_empty());
 
         let config = home.path().join(".gemini/config");
@@ -242,7 +252,7 @@ mod tests {
         );
         write(config.join("plugins/notes.txt"), "not a plugin");
         write(
-            project.path().join("_agents/mcp_config.json"),
+            added.path().join("_agents/mcp_config.json"),
             r#"{"mcpServers":{"local":{}}}"#,
         );
         write(
