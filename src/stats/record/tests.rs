@@ -438,6 +438,32 @@ fn a_hook_finds_no_row_of_another_way_of_running() {
 }
 
 #[test]
+fn a_worker_ends_only_its_own_open_row_of_a_swarm() {
+    let store = Store::open_memory().unwrap();
+    let ended = add(&store, SWARM);
+    write(&store, |tx| end(tx, ended, Outcome::TimedOut, at(1)));
+    let planned = add(&store, PLAN);
+    let open = add(&store, SWARM);
+    let of = |agent| {
+        write(&store, |tx| {
+            end_open(tx, OpenRows::Worker { agent }, Outcome::Done, at(2));
+        });
+    };
+    of(AGENT + 1);
+    assert_eq!(state(&store, open), is("swarm", None, None, None));
+    of(AGENT);
+    assert_eq!(
+        state(&store, open),
+        is("swarm", None, Some(2), Some("done"))
+    );
+    assert_eq!(
+        state(&store, ended),
+        is("swarm", None, Some(1), Some("timed_out"))
+    );
+    assert_eq!(state(&store, planned), is("plan", None, None, None));
+}
+
+#[test]
 fn the_reason_and_the_comparison_model_read_back() {
     let store = Store::open_memory().unwrap();
     add(&store, SWARM);

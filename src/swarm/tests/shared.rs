@@ -3,7 +3,7 @@
 use super::*;
 use std::thread::JoinHandle;
 
-fn at_once(env: &TestEnv, at_once: usize) {
+pub(super) fn at_once(env: &TestEnv, at_once: usize) {
     env.config.lock().unwrap().swarm.limits.at_once = at_once;
 }
 
@@ -13,7 +13,7 @@ fn engine(env: &TestEnv, id: i64) -> JoinHandle<SwarmView> {
     std::thread::spawn(move || run_engine(&deps, id).unwrap())
 }
 
-fn until(what: &str, mut is_so: impl FnMut() -> bool) {
+pub(super) fn until(what: &str, mut is_so: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !is_so() {
         assert!(Instant::now() < end, "never: {what}");

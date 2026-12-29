@@ -88,11 +88,20 @@ pub struct Native {
     pub ended: bool,
 }
 
-/// The rows of one run that one owner may end together.
+/// The open rows that one owner may end together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenRows {
-    Swarm { run: i64 },
-    Native { run: i64 },
+    Swarm {
+        run: i64,
+    },
+    /// The one of a swarm's worker. A swarm that goes on after a kill knows only
+    /// the agent.
+    Worker {
+        agent: i64,
+    },
+    Native {
+        run: i64,
+    },
 }
 
 /// Runs `f` in a short transaction of its own, for live counts and hooks. `None`
@@ -355,17 +364,25 @@ pub fn end(tx: &Tx<'_>, id: AttemptId, outcome: Outcome, at: Timestamp) {
     });
 }
 
-/// Ends every open row of a swarm, or every open native row of a run.
+/// Ends every open row of a swarm or of one of its workers, or every open native
+/// row of a run.
 pub fn end_open(tx: &Tx<'_>, rows: OpenRows, outcome: Outcome, at: Timestamp) {
-    let (source, run) = match rows {
-        OpenRows::Swarm { run } => (Source::Swarm, run),
-        OpenRows::Native { run } => (Source::Native, run),
+    let (source, run, agent) = match rows {
+        OpenRows::Swarm { run } => (Source::Swarm, Some(run), None),
+        OpenRows::Worker { agent } => (Source::Swarm, None, Some(agent)),
+        OpenRows::Native { run } => (Source::Native, Some(run), None),
     };
     apart(tx, |conn| {
         conn.execute(
-            "UPDATE attempts SET outcome = ?3, ended_at = ?4 \
-             WHERE run_id = ?1 AND source = ?2 AND outcome IS NULL",
-            params![run, source.as_str(), outcome.as_str(), at.as_millisecond()],
+            "UPDATE attempts SET outcome = ?4, ended_at = ?5 \
+             WHERE (run_id = ?1 OR agent_id = ?2) AND source = ?3 AND outcome IS NULL",
+            params![
+                run,
+                agent,
+                source.as_str(),
+                outcome.as_str(),
+                at.as_millisecond()
+            ],
         )?;
         Ok(())
     });
