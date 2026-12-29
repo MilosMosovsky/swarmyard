@@ -305,13 +305,14 @@ fn refresh_from(
     now: Timestamp,
 ) -> Result<(), StoreError> {
     let names = [NAME.to_string()];
-    if usage_turn::take(store, &names, need, now)?.is_empty() {
+    let request = usage_turn::Request::new(need, now);
+    if request.take(store, &names)?.is_empty() {
         return usage_turn::wait_for_others(store, &names, now, 2 * TOOL);
     }
     let choice = reader.choice();
     let reading = block(choice.read()).unwrap_or_else(|why| reading(Err(why)));
     store.save_reading(&reading)?;
-    usage_turn::finish(store, &reading, &[], false, now)
+    request.finish(store, &reading, &[], false, now)
 }
 
 #[derive(Debug, Clone, Default)]

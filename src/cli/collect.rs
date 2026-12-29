@@ -26,6 +26,7 @@ trait CollectStore: Claimer {
 
 struct StoreAndHub<'a> {
     store: &'a Store,
+    request: usage_turn::Request,
     log_enabled: bool,
     now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
@@ -51,7 +52,8 @@ impl CollectStore for StoreAndHub<'_> {
         limited: &[Limited],
         now: Timestamp,
     ) -> Result<(), StoreError> {
-        usage_turn::finish(self.store, reading, limited, self.log_enabled, now)
+        self.request
+            .finish(self.store, reading, limited, self.log_enabled, now)
     }
 
     fn expire_hub(&self) -> Result<(), String> {
@@ -99,11 +101,12 @@ pub fn run_once(env: &mut CliEnv, need: Need) -> i32 {
     }
     let backend = StoreAndHub {
         store: &store,
+        request: usage_turn::Request::new(need, (env.now)()),
         log_enabled: cfg.usage.enabled,
         now: Arc::clone(&env.now),
     };
     let names = names(&cfg);
-    let mine = match usage_turn::take(&store, &names, need, (env.now)()) {
+    let mine = match backend.request.take(&store, &names) {
         Ok(mine) => mine,
         Err(e) => {
             let _ = writeln!(env.stderr, "collect: {e}");
@@ -112,12 +115,12 @@ pub fn run_once(env: &mut CliEnv, need: Need) -> i32 {
     };
     for name in names.iter().filter(|name| !mine.contains(name)) {
         let now = (env.now)();
-        let why = match usage_turn::refused_until(&store, name, now) {
+        let why = match usage_turn::refused_until(&store, name, need, now) {
             Ok(Some(until)) => format!(
-                "asked too often, next look after {}",
+                "next usage check after {}",
                 until.to_zoned(TimeZone::system()).strftime("%H:%M")
             ),
-            _ => "read a moment ago".into(),
+            _ => "using the recent reading".into(),
         };
         let now = now.to_zoned(TimeZone::system()).strftime("%Y-%m-%d %H:%M");
         let _ = writeln!(env.stdout, "{now} {name} kept: {why}");
@@ -165,14 +168,22 @@ fn collect_with(
     names: Vec<String>,
     cfg: &Config,
     readers: &HashMap<String, Arc<dyn ProviderReader>>,
-    store: &dyn CollectStore,
+    store: &StoreAndHub<'_>,
     notifier: &dyn Notifier,
     now_fn: &(dyn Fn() -> Timestamp + Send + Sync),
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), String> {
     let mut errs = Vec::new();
-    let readings = read_all_concurrent(&names, readers, &mut errs)?;
+    let readings = read_all_concurrent(&names, readers, &mut errs);
+    if let Err(e) = store.request.give_back_missing(
+        store.store,
+        &names,
+        readings.as_deref().unwrap_or_default(),
+    ) {
+        errs.push(format!("return unused readings: {e}"));
+    }
+    let readings = readings?;
 
     let now = now_fn();
     collect_readings(

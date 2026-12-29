@@ -19,6 +19,7 @@ use swarmyard::usage_turn;
 pub enum Trigger {
     Refresh,
     Timer,
+    Setup,
 }
 
 impl Trigger {
@@ -26,6 +27,7 @@ impl Trigger {
         match self {
             Self::Refresh => "--collect-once",
             Self::Timer => "--collect-due",
+            Self::Setup => "--collect-plans",
         }
     }
 
@@ -34,6 +36,8 @@ impl Trigger {
             Some(usage_turn::Need::AppRefresh)
         } else if arg == Self::Timer.arg() {
             Some(usage_turn::Need::Schedule)
+        } else if arg == Self::Setup.arg() {
+            Some(usage_turn::Need::Setup)
         } else {
             None
         }
@@ -137,6 +141,10 @@ mod tests {
         assert!(matches!(
             Trigger::need(Trigger::Refresh.arg().as_ref()),
             Some(usage_turn::Need::AppRefresh)
+        ));
+        assert!(matches!(
+            Trigger::need(Trigger::Setup.arg().as_ref()),
+            Some(usage_turn::Need::Setup)
         ));
         assert!(Trigger::need("--help".as_ref()).is_none());
     }

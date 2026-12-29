@@ -486,7 +486,7 @@ fn load_with_plans() -> Result<(Config, BTreeMap<String, Reading>), String> {
     if !again || !plans_missing(&cfg, &readings) {
         return Ok((cfg, readings));
     }
-    if let Err(err) = refresh::collect_once(refresh::Trigger::Refresh) {
+    if let Err(err) = refresh::collect_once(refresh::Trigger::Setup) {
         eprintln!("swarmyard-desktop: ask the providers for their plans: {err}");
     }
     *asked = Some(Instant::now());

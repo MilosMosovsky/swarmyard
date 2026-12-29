@@ -165,7 +165,8 @@ pub(super) fn ask_usage(
         .filter(|p| !is_local(p) && cfg.enabled(p) && deps.readers.contains_key(*p) && wanted(p))
         .cloned()
         .collect();
-    let mine = usage_turn::take(&deps.store, &names, need, (deps.now)())?;
+    let request = usage_turn::Request::new(need, (deps.now)());
+    let mine = request.take(&deps.store, &names)?;
     if mine.is_empty() {
         return Ok(());
     }
@@ -178,17 +179,11 @@ pub(super) fn ask_usage(
             .join()
     });
     let read = read.ok().and_then(Result::ok).unwrap_or_default();
-    // Nobody else asks a provider while its turn is open.
-    for name in mine
-        .iter()
-        .filter(|m| !read.iter().any(|(r, _)| r.provider == **m))
-    {
-        usage_turn::give_back(&deps.store, name)?;
-    }
+    request.give_back_missing(&deps.store, &mine, &read)?;
     for (reading, limits) in read {
         // Waiters may use the saved reading as soon as the turn finishes.
         let saved = deps.store.save_reading(&reading);
-        usage_turn::finish(
+        request.finish(
             &deps.store,
             &reading,
             &limits,

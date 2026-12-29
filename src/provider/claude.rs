@@ -165,7 +165,7 @@ impl UsageClient for HttpUsageClient {
                 .map_err(|e| format!("request {}: {e}", self.url))?;
             let status = resp.status();
             let limited = (status == reqwest::StatusCode::TOO_MANY_REQUESTS).then(|| {
-                let header = |name: &str| resp.headers().get(name)?.to_str().ok();
+                let header = |name: &str| resp.headers().get(name)?.to_str().ok().map(str::trim);
                 Limited {
                     retry_after: header("retry-after")
                         .and_then(|s| retry_after(s, Timestamp::now())),
