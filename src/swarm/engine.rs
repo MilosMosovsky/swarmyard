@@ -90,6 +90,8 @@ struct Engine<'a> {
     /// They get no more work from this engine. A resume starts a new one, which
     /// asks them again.
     not_starting: NotStarting,
+    /// Tasks whose last try ran out of time, as stored.
+    timed_out: BTreeSet<i64>,
     /// After a refusal, so that the chooser is not asked at every turn.
     choose_again: Instant,
     queue_again: Instant,
@@ -214,6 +216,7 @@ impl<'a> Engine<'a> {
                 .build()?,
             active: Vec::new(),
             not_starting: NotStarting::new(),
+            timed_out: BTreeSet::new(),
             choose_again: Instant::now(),
             queue_again: Instant::now(),
             others: BTreeMap::new(),
@@ -474,6 +477,7 @@ impl<'a> Engine<'a> {
             local::refresh(&self.deps.store, &self.cfg, now)?;
         }
         self.others = (self.deps.store).view(|tx| store::spent_by_others(tx, swarm))?;
+        self.timed_out = (self.deps.store).view(|tx| store::timed_out(tx, swarm.id))?;
         let input = self.input()?;
         let state = pace::assess(&input);
         let budget = self.budget(&input, &state, &swarm.spent);
@@ -552,7 +556,8 @@ impl<'a> Engine<'a> {
     }
 
     /// Where another provider is free, a second try does not go to the one that
-    /// failed, and nobody judges what the same provider found.
+    /// failed, and nobody judges what the same provider found. Running out of time
+    /// says nothing against the provider the user put first, so it keeps the task.
     fn preferred(
         &self,
         tasks: &[Task],
@@ -569,7 +574,11 @@ impl<'a> Engine<'a> {
                 t.item == task.item || answer::items(&t.output).iter().any(|i| i.key == task.item)
             })
         });
-        let failed = (task.attempt > 0 && task.conflicts == 0).then_some(task.provider.as_str());
+        let provider = task.provider.as_str();
+        let keeps = self.timed_out.contains(&task.id)
+            && (step.cell(&self.cfg))
+                .is_ok_and(|cell| crate::priority::provider(&self.cfg, &cell) == Some(provider));
+        let failed = (task.attempt > 0 && task.conflicts == 0 && !keeps).then_some(provider);
         for avoid in failed
             .into_iter()
             .chain(finder.map(|t| t.provider.as_str()))
@@ -860,6 +869,7 @@ impl<'a> Engine<'a> {
         let task = &attempt.task;
         let step = self.plan.step(&task.step);
         let minutes = self.limits.worker_deadline_ms / 60_000;
+        let late = matches!(end, WorkerEnd::TimedOut);
         let result = match end {
             WorkerEnd::Done { text, structured } => {
                 (answer::check(step.returns, &text, structured.as_ref()))
@@ -903,6 +913,9 @@ impl<'a> Engine<'a> {
                 let now = (self.deps.now)();
                 self.deps.store.write_tx(|tx| {
                     let why = reason_to_store(&why, &attempt.token);
+                    if late {
+                        store::note_timeout(tx, task.id)?;
+                    }
                     store::end_task(tx, id, task.id, state, &why)?;
                     store::note_progress(tx, id, now)
                 })?;

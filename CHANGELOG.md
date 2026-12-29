@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A step that ran out of time stays with the provider you put first.** Its second try went to another provider, as if the first one had failed.
+
 ## 0.8.5
 
 ### Added
