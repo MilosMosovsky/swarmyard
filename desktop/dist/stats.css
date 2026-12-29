@@ -154,11 +154,11 @@ main:has(.stats-periods) { scroll-padding: 56px 0 10px; }
   user-select: text;
 }
 .stats-details h3 { font-size: 12px; }
-.stats-details > * + :is(h3, dl) { margin-top: 10px; }
 .stats-details ul { margin: 4px 0 0; padding: 0; list-style: none; }
 .stats-details li { display: flex; gap: 8px; padding: 2px 0; }
 .stats-details .logo { width: 14px; height: 14px; margin-top: 1px; }
 .stats-details dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 14px; margin: 0; }
+.stats-details > * + :is(h3, dl) { margin-top: 10px; }
 .stats-details dt { color: var(--secondary); }
 .stats-details dd { margin: 0; }
 .stats-earlier { justify-content: center; margin-top: 4px; color: var(--accent); font-weight: 550; }
