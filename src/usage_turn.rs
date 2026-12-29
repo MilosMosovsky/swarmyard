@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 pub enum Need {
     /// The app keeps the reading fresh for all others.
     Schedule,
-    /// `swarmyard collect` and the refresh button.
+    ScheduledJob,
+    AppRefresh,
+    SwarmStart,
+    /// `swarmyard collect` (also used by older scheduled jobs).
     Collect,
     /// An agent failed; perhaps its quota is used up.
     AgentFailed,
@@ -23,6 +26,18 @@ pub enum Need {
 }
 
 impl Need {
+    fn source(self) -> &'static str {
+        match self {
+            Self::Schedule => "app_timer",
+            Self::ScheduledJob => "scheduled_job",
+            Self::AppRefresh => "app_refresh",
+            Self::Collect => "cli_collect",
+            Self::AgentFailed => "agent_failed",
+            Self::SwarmStart => "swarm_start",
+            Self::Swarm => "swarm",
+        }
+    }
+
     fn age(self, good: bool, provider: &str) -> SignedDuration {
         // Check local availability more often than subscription usage.
         if is_local(provider) {
@@ -32,11 +47,20 @@ impl Need {
                 _ => SignedDuration::from_secs(15),
             };
         }
+        // The same Claude usage budget can be consumed outside this process.
+        // Older scheduled jobs use plain collect, so include those here too.
+        if provider == "claude" && !matches!(self, Self::AppRefresh) {
+            return SignedDuration::from_mins(20);
+        }
         match self {
-            Self::Schedule => SignedDuration::from_mins(10),
+            Self::Schedule | Self::ScheduledJob => SignedDuration::from_mins(10),
             // Somebody who has just signed in should not have to wait.
-            Self::Collect if !good => SignedDuration::from_secs(15),
-            Self::Collect | Self::AgentFailed => SignedDuration::from_mins(2),
+            Self::Collect | Self::AppRefresh | Self::SwarmStart if !good => {
+                SignedDuration::from_secs(15)
+            }
+            Self::Collect | Self::AppRefresh | Self::SwarmStart | Self::AgentFailed => {
+                SignedDuration::from_mins(2)
+            }
             Self::Swarm => SignedDuration::from_mins(15),
         }
     }
@@ -59,14 +83,29 @@ struct Turn {
     /// The provider refused to answer before this.
     until: Option<Timestamp>,
     refusals: u32,
+    #[serde(default)]
+    source: String,
+    /// Successful checks still needed before the normal automatic cadence resumes.
+    #[serde(default)]
+    recovery: u8,
 }
 
 impl Turn {
     fn is_over(&self, need: Need, now: Timestamp, provider: &str) -> bool {
+        let mut age = need.age(self.good || !self.done, provider);
+        if !self.done && !is_local(provider) {
+            age = READING_TAKES;
+        }
+        if self.recovery > 0 && !matches!(need, Need::AppRefresh) {
+            age = age.max(if self.recovery == 1 {
+                SignedDuration::from_mins(30)
+            } else {
+                LONGEST_WAIT
+            });
+        }
         // A clock that was set back must not stop the readings.
         self.at > now
-            || (self.until.is_none_or(|until| until <= now)
-                && now.duration_since(self.at) >= need.age(self.good || !self.done, provider))
+            || (self.until.is_none_or(|until| until <= now) && now.duration_since(self.at) >= age)
     }
 }
 
@@ -97,6 +136,8 @@ pub fn take(
                 done: false,
                 good: false,
                 until: None,
+                source: need.source().into(),
+                recovery: last.as_ref().map_or(0, |turn| turn.recovery),
                 refusals: last.map_or(0, |turn| turn.refusals),
             };
             modes::write(tx, &key(name), &turn)?;
@@ -119,30 +160,77 @@ pub fn give_back(store: &Store, name: &str) -> Result<(), StoreError> {
 pub fn finish(
     store: &Store,
     reading: &Reading,
-    limited: Option<Limited>,
+    limits: &[Limited],
+    log_enabled: bool,
     now: Timestamp,
 ) -> Result<(), StoreError> {
     let key = key(&reading.provider);
     store.write_tx(|tx| {
         let last: Option<Turn> = modes::read(tx, &key)?;
-        let refusals = match limited {
-            Some(_) => last.as_ref().map_or(0, |turn| turn.refusals) + 1,
-            None => 0,
-        };
-        let turn = Turn {
-            at: last.map_or(now, |turn| turn.at),
-            done: true,
-            good: reading.status == ReadingStatus::Ok
-                && (reading.windows.iter().any(|w| w.ok) || is_local(&reading.provider)),
-            until: limited.map(|limited| now + wait(limited, refusals)),
-            refusals,
-        };
+        let mut turn = last.unwrap_or(Turn {
+            at: now,
+            done: false,
+            good: false,
+            until: None,
+            refusals: 0,
+            source: String::new(),
+            recovery: 0,
+        });
+        turn.done = true;
+        turn.good = reading.status == ReadingStatus::Ok
+            && (reading.windows.iter().any(|w| w.ok) || is_local(&reading.provider));
+        if limits.is_empty() {
+            turn.refusals = 0;
+            turn.until = None;
+            if turn.good {
+                turn.recovery = turn.recovery.saturating_sub(1);
+            }
+        } else {
+            // Several accounts can refuse in a single turn. Keep every hint,
+            // but advance the backoff just once and honor the longest wait.
+            turn.refusals = turn.refusals.saturating_add(1);
+            if reading.provider == "claude" {
+                turn.recovery = turn.recovery.saturating_add(1).min(2);
+            }
+            turn.until = limits
+                .iter()
+                .map(|limit| {
+                    let until = now + wait(*limit, turn.refusals);
+                    match (limit.requests_remaining, limit.requests_reset) {
+                        (Some(0), Some(reset)) => until.max(reset.min(now + LONGEST_ASKED)),
+                        _ => until,
+                    }
+                })
+                .max();
+            if log_enabled {
+                for limit in limits {
+                    tx.conn().execute(
+                        "INSERT INTO usage_refusals(provider, at, source, retry_after_s, retry_at,
+                            request_limit, requests_remaining, requests_reset)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        rusqlite::params![
+                            reading.provider,
+                            now.as_millisecond(),
+                            turn.source,
+                            limit.retry_after.map(|d| d.as_secs()),
+                            turn.until.map(|t| t.as_millisecond()),
+                            limit.request_limit,
+                            limit.requests_remaining,
+                            limit.requests_reset.map(|t| t.as_millisecond())
+                        ],
+                    )?;
+                }
+            }
+        }
         modes::write(tx, &key, &turn)
     })
 }
 
 fn wait(limited: Limited, refusals: u32) -> SignedDuration {
-    match limited.retry_after {
+    match limited
+        .retry_after
+        .filter(|delay| *delay > SignedDuration::ZERO)
+    {
         Some(asked) => asked.clamp(Need::Schedule.age(true, ""), LONGEST_ASKED),
         None => (FIRST_WAIT * 2_i32.pow(refusals.saturating_sub(1).min(2))).min(LONGEST_WAIT),
     }
@@ -247,7 +335,141 @@ mod tests {
             .is_empty()
     }
 
-    const REFUSED: Option<Limited> = Some(Limited { retry_after: None });
+    const REFUSED: &[Limited] = &[Limited {
+        retry_after: None,
+        request_limit: None,
+        requests_remaining: None,
+        requests_reset: None,
+    }];
+
+    #[test]
+    fn another_provider_being_due_does_not_refresh_claude() {
+        let (_dir, store) = store();
+        let names = ["codex".to_owned(), "claude".to_owned()];
+        assert!(may(&store, Need::AppRefresh, t(0)));
+        finish(&store, &reading(true), &[], true, t(0)).unwrap();
+        assert!(due(&store, &names, t(3)).unwrap());
+        assert_eq!(
+            take(&store, &names, Need::Schedule, t(3)).unwrap(),
+            ["codex"]
+        );
+        assert!(!may(&store, Need::ScheduledJob, t(4)));
+        assert!(!may(&store, Need::Collect, t(5)));
+        assert!(may(&store, Need::AppRefresh, t(5)));
+    }
+
+    #[test]
+    fn every_refusal_keeps_its_source_and_hint_but_the_longest_wait_wins() {
+        let (_dir, store) = store();
+        let limits = [
+            Limited {
+                retry_after: Some(SignedDuration::from_secs(1800)),
+                ..Default::default()
+            },
+            REFUSED[0],
+        ];
+        for (i, need) in [
+            Need::Schedule,
+            Need::ScheduledJob,
+            Need::AppRefresh,
+            Need::Collect,
+            Need::SwarmStart,
+            Need::Swarm,
+            Need::AgentFailed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = t(120 * i as i64);
+            assert!(may(&store, need, at));
+            finish(&store, &reading(true), &limits, true, at).unwrap();
+            let until = at + SignedDuration::from_mins(30);
+            assert_eq!(refused_until(&store, "claude", at).unwrap(), Some(until));
+            let hints = store
+                .view(|tx| -> Result<Vec<Option<i64>>, StoreError> {
+                    let mut stmt = tx.conn().prepare(
+                        "SELECT retry_after_s FROM usage_refusals WHERE provider='claude'
+                     AND source=?1 AND at=?2 AND retry_at=?3 ORDER BY rowid",
+                    )?;
+                    let rows = stmt.query_map(
+                        rusqlite::params![
+                            need.source(),
+                            at.as_millisecond(),
+                            until.as_millisecond()
+                        ],
+                        |row| row.get(0),
+                    )?;
+                    Ok(rows.collect::<Result<_, _>>()?)
+                })
+                .unwrap();
+            assert_eq!(hints, [Some(1800), None]);
+            assert!(may(&store, Need::AppRefresh, until));
+            finish(&store, &reading(true), &[], true, until).unwrap();
+        }
+        let count = || {
+            store
+                .view(|tx| -> Result<i64, StoreError> {
+                    Ok(tx
+                        .conn()
+                        .query_row("SELECT count(*) FROM usage_refusals", [], |row| row.get(0))?)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(), 14);
+        crate::usage::prune(&store, t(1441), 1).unwrap();
+        assert_eq!(count(), 12);
+        crate::usage::clear(&store).unwrap();
+        assert!(may(&store, Need::Schedule, t(1500)));
+        finish(&store, &reading(false), REFUSED, false, t(1500)).unwrap();
+        assert_eq!(count(), 0);
+        assert!(!may(&store, Need::AppRefresh, t(1501)));
+    }
+
+    #[test]
+    fn spent_request_budget_blocks_the_button_too_until_reset() {
+        let (_dir, store) = store();
+        let limits = [Limited {
+            request_limit: Some(17),
+            requests_remaining: Some(0),
+            requests_reset: Some(t(53)),
+            ..Default::default()
+        }];
+        assert!(may(&store, Need::Schedule, t(0)));
+        finish(&store, &reading(false), &limits, true, t(0)).unwrap();
+        assert!(!may(&store, Need::AppRefresh, t(52)));
+        assert!(may(&store, Need::AppRefresh, t(53)));
+    }
+
+    #[test]
+    fn repeated_short_hints_slow_automatic_checks_until_two_good_readings() {
+        let (_dir, store) = store();
+        let short = [Limited {
+            retry_after: Some(SignedDuration::from_secs(60)),
+            ..Default::default()
+        }];
+        for (start, next) in [(0, 30), (30, 90)] {
+            assert!(may(&store, Need::Schedule, t(start)));
+            finish(&store, &reading(false), &short, true, t(start)).unwrap();
+            assert!(!may(&store, Need::AppRefresh, t(start + 9)));
+            for need in [
+                Need::Schedule,
+                Need::ScheduledJob,
+                Need::AgentFailed,
+                Need::SwarmStart,
+                Need::Swarm,
+                Need::Collect,
+            ] {
+                assert!(!may(&store, need, t(next - 1)));
+            }
+        }
+        assert!(may(&store, Need::Schedule, t(90)));
+        finish(&store, &reading(true), &[], true, t(90)).unwrap();
+        assert!(!may(&store, Need::Schedule, t(119)));
+        assert!(may(&store, Need::Schedule, t(120)));
+        finish(&store, &reading(true), &[], true, t(120)).unwrap();
+        assert!(!may(&store, Need::Schedule, t(139)));
+        assert!(may(&store, Need::Schedule, t(140)));
+    }
 
     #[test]
     fn many_swarms_at_once_ask_one_time() {
@@ -264,26 +486,26 @@ mod tests {
     #[test]
     fn swarms_live_on_the_scheduled_reading_and_step_in_when_it_stops() {
         let (_dir, store) = store();
-        for mins in [0, 10, 20] {
+        for mins in [0, 20, 40] {
             assert!(may(&store, Need::Schedule, t(mins)));
-            finish(&store, &reading(true), None, t(mins)).unwrap();
+            finish(&store, &reading(true), &[], true, t(mins)).unwrap();
             assert!(!may(&store, Need::Schedule, t(mins + 9)));
             assert!(!may(&store, Need::Swarm, t(mins + 10)));
         }
-        assert!(!may(&store, Need::Swarm, t(34)));
-        assert!(may(&store, Need::Swarm, t(35)));
+        assert!(!may(&store, Need::Swarm, t(59)));
+        assert!(may(&store, Need::Swarm, t(60)));
     }
 
     #[test]
     fn a_refresh_after_a_failure_does_not_have_to_wait() {
         let (_dir, store) = store();
         assert!(may(&store, Need::Collect, t(0)));
-        finish(&store, &reading(true), None, t(0)).unwrap();
-        assert!(!may(&store, Need::Collect, t(1)) && !may(&store, Need::AgentFailed, t(1)));
-        assert!(may(&store, Need::Collect, t(2)));
-        finish(&store, &reading(false), None, t(2)).unwrap();
+        finish(&store, &reading(true), &[], true, t(0)).unwrap();
+        assert!(!may(&store, Need::AppRefresh, t(1)) && !may(&store, Need::AgentFailed, t(1)));
+        assert!(may(&store, Need::AppRefresh, t(2)));
+        finish(&store, &reading(false), &[], true, t(2)).unwrap();
         assert!(!may(&store, Need::AgentFailed, t(3)));
-        assert!(may(&store, Need::Collect, t(3)));
+        assert!(may(&store, Need::AppRefresh, t(3)));
     }
 
     #[test]
@@ -308,7 +530,7 @@ mod tests {
                             provider,
                             ..reading(true)
                         };
-                        finish(&store, &there, None, now).unwrap();
+                        finish(&store, &there, &[], true, now).unwrap();
                     }
                     mine
                 };
@@ -322,7 +544,7 @@ mod tests {
                 }
                 if due(&store, &names, now).unwrap() {
                     started.push(secs);
-                    let mine = read(take(&store, &names, Need::Collect, now).unwrap());
+                    let mine = read(take(&store, &names, Need::Schedule, now).unwrap());
                     if mine.contains(&"claude".to_string()) {
                         asked.push(secs);
                     }
@@ -331,7 +553,7 @@ mod tests {
             (started, asked)
         }
         let without = times(&["claude"]);
-        assert_eq!(without.0, [0, 600, 1200, 1800, 2400]);
+        assert_eq!(without.0, [0, 1200, 2400]);
         assert_eq!(without.0, without.1);
         assert_eq!(times(&["claude", providers::OPENCODE.name]), without);
         assert!(times(&[providers::OPENCODE.name]).0.is_empty());
@@ -342,13 +564,14 @@ mod tests {
         let (_dir, store) = store();
         let mut now = t(0);
         for mins in [15, 30, 60, 60] {
-            assert!(may(&store, Need::Collect, now));
-            finish(&store, &reading(false), REFUSED, now).unwrap();
+            assert!(may(&store, Need::AppRefresh, now));
+            finish(&store, &reading(false), REFUSED, true, now).unwrap();
             let until = now + SignedDuration::from_mins(mins);
             assert_eq!(refused_until(&store, "claude", now).unwrap(), Some(until));
             let before = until - SignedDuration::from_secs(1);
             for need in [
                 Need::Collect,
+                Need::AppRefresh,
                 Need::AgentFailed,
                 Need::Schedule,
                 Need::Swarm,
@@ -358,12 +581,17 @@ mod tests {
             assert!(!due(&store, &["claude".into()], before).unwrap());
             now = until;
         }
-        assert!(may(&store, Need::Collect, now));
-        finish(&store, &reading(true), None, now).unwrap();
+        assert!(may(&store, Need::AppRefresh, now));
+        finish(&store, &reading(true), &[], true, now).unwrap();
         assert_eq!(refused_until(&store, "claude", now).unwrap(), None);
-        now += SignedDuration::from_mins(10);
+        assert!(!may(
+            &store,
+            Need::Schedule,
+            now + SignedDuration::from_mins(10)
+        ));
+        now += SignedDuration::from_mins(30);
         assert!(may(&store, Need::Schedule, now));
-        finish(&store, &reading(false), REFUSED, now).unwrap();
+        finish(&store, &reading(false), REFUSED, true, now).unwrap();
         let again = now + SignedDuration::from_mins(15);
         assert_eq!(refused_until(&store, "claude", now).unwrap(), Some(again));
     }
@@ -372,10 +600,18 @@ mod tests {
     fn the_wait_a_provider_asks_for_counts() {
         let asks = |secs| {
             let retry_after = Some(SignedDuration::from_secs(secs));
-            wait(Limited { retry_after }, 3).as_secs()
+            wait(
+                Limited {
+                    retry_after,
+                    ..Default::default()
+                },
+                3,
+            )
+            .as_secs()
         };
         assert_eq!(asks(1200), 1200);
         assert_eq!(asks(5), 600);
+        assert_eq!(asks(0), 3600);
         assert_eq!(asks(i64::MAX), 24 * 3600);
     }
 

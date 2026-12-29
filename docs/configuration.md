@@ -174,6 +174,8 @@ Swarmyard logs every call of its MCP tools in its database on your Mac, so you c
 - **With `text` on (the default):** what each call asked and answered, and its error, such as a plan's steps and prompts or a question to the advisor and its answer. Tokens are hidden before anything is written: values of keys such as `token` or `job_id`, and `token=` inside a text. A text longer than 100,000 characters is cut.
 - **Kept for `keep_days` days** (90 by default, 1 to 3650). Older calls, and finished questions to the advisor, are deleted when `swarmyard collect` runs. Swarms and their results are not part of this.
 
+With logging enabled, Swarmyard also records each refused usage check locally. It keeps the provider, time, caller, earliest retry and any wait, request count or reset time the provider supplied. Older jobs that run plain `swarmyard collect` appear as command-line checks. Use `swarmyard collect --scheduled` to identify scheduled jobs. These records follow the same retention and deletion settings and stay out of exports.
+
 A log entry that cannot be written never makes a tool call fail or wait.
 
 ```sh

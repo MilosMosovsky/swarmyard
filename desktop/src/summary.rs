@@ -673,6 +673,7 @@ pub(crate) mod fixtures {
             provider: name.to_string(),
             state: state.to_string(),
             reason: String::new(),
+            usage_limited: false,
             reading_taken_at: Some(now()),
             quotas,
             credits: vec![],

@@ -1,7 +1,7 @@
 //! `swarmyard collect` command: snapshot enabled providers, expire old hub messages, notify advice.
 
 use crate::advice::{self, Claimer, Notifier};
-use crate::cli::{CliEnv, parse_flags};
+use crate::cli::{CliEnv, Flag, parse_flags};
 use crate::config::{Config, ResetAdviceConfig};
 use crate::hub::Hub;
 use crate::provider::{Limited, ProviderReader, Reading, ReadingStatus};
@@ -18,7 +18,7 @@ trait CollectStore: Claimer {
     fn finish_turn(
         &self,
         reading: &Reading,
-        limited: Option<Limited>,
+        limited: &[Limited],
         now: Timestamp,
     ) -> Result<(), StoreError>;
     fn expire_hub(&self) -> Result<(), String>;
@@ -26,6 +26,7 @@ trait CollectStore: Claimer {
 
 struct StoreAndHub<'a> {
     store: &'a Store,
+    log_enabled: bool,
     now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
 
@@ -47,10 +48,10 @@ impl CollectStore for StoreAndHub<'_> {
     fn finish_turn(
         &self,
         reading: &Reading,
-        limited: Option<Limited>,
+        limited: &[Limited],
         now: Timestamp,
     ) -> Result<(), StoreError> {
-        usage_turn::finish(self.store, reading, limited, now)
+        usage_turn::finish(self.store, reading, limited, self.log_enabled, now)
     }
 
     fn expire_hub(&self) -> Result<(), String> {
@@ -61,15 +62,30 @@ impl CollectStore for StoreAndHub<'_> {
 }
 
 pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
-    match parse_flags(env, args, true, &[]) {
-        Ok((pos, _)) if pos.is_empty() => {}
-        Ok(_) => {
-            let _ = writeln!(env.stderr, "usage: {} collect", crate::APP_NAME);
-            return 2;
+    match parse_flags(env, args, true, &[Flag::Bool("scheduled")]) {
+        Ok((pos, flags)) if pos.is_empty() => {
+            let need = if flags.contains_key("scheduled") {
+                Need::ScheduledJob
+            } else {
+                Need::Collect
+            };
+            run_once(env, need)
         }
-        Err(code) => return code,
+        Ok(_) => {
+            let _ = writeln!(
+                env.stderr,
+                "usage: {} collect [--scheduled]",
+                crate::APP_NAME
+            );
+            2
+        }
+        Err(code) => code,
     }
+}
 
+/// The app passes the trigger directly so its timer cannot act as a manual refresh.
+pub fn run_once(env: &mut CliEnv, need: Need) -> i32 {
+    env.ensure_default_paths();
     let (cfg, store) = match env.open() {
         Ok(pair) => pair,
         Err(e) => {
@@ -83,10 +99,11 @@ pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     }
     let backend = StoreAndHub {
         store: &store,
+        log_enabled: cfg.usage.enabled,
         now: Arc::clone(&env.now),
     };
     let names = names(&cfg);
-    let mine = match usage_turn::take(&store, &names, Need::Collect, (env.now)()) {
+    let mine = match usage_turn::take(&store, &names, need, (env.now)()) {
         Ok(mine) => mine,
         Err(e) => {
             let _ = writeln!(env.stderr, "collect: {e}");
@@ -158,12 +175,6 @@ fn collect_with(
     let readings = read_all_concurrent(&names, readers, &mut errs)?;
 
     let now = now_fn();
-    for reading in &readings {
-        let limited = readers[&reading.provider].limited();
-        if let Err(e) = store.finish_turn(reading, limited, now) {
-            errs.push(format!("note the {} reading: {e}", reading.provider));
-        }
-    }
     collect_readings(
         &cfg.reset_advice,
         readings,
@@ -190,7 +201,7 @@ pub(crate) fn read_all_concurrent(
     names: &[String],
     readers: &HashMap<String, Arc<dyn ProviderReader>>,
     errs: &mut Vec<String>,
-) -> Result<Vec<Reading>, String> {
+) -> Result<Vec<(Reading, Vec<Limited>)>, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -204,11 +215,11 @@ pub(crate) fn read_all_concurrent(
         }
     }
 
-    let mut ordered: Vec<Option<Reading>> = vec![None; names.len()];
+    let mut ordered: Vec<Option<(Reading, Vec<Limited>)>> = vec![None; names.len()];
     rt.block_on(async {
         let mut set = tokio::task::JoinSet::new();
         for (i, reader) in selected {
-            set.spawn(async move { (i, reader.read().await) });
+            set.spawn(async move { (i, reader.read_with_limits().await) });
         }
         while let Some(res) = set.join_next().await {
             match res {
@@ -224,7 +235,7 @@ pub(crate) fn read_all_concurrent(
 #[allow(clippy::too_many_arguments)]
 fn collect_readings(
     reset_advice: &ResetAdviceConfig,
-    readings: Vec<Reading>,
+    readings: Vec<(Reading, Vec<Limited>)>,
     store: &dyn CollectStore,
     notifier: &dyn Notifier,
     now: Timestamp,
@@ -232,8 +243,12 @@ fn collect_readings(
     stderr: &mut dyn Write,
     errs: &mut Vec<String>,
 ) {
-    for r in readings {
-        if let Err(e) = store.save_reading(&r) {
+    for (r, limits) in readings {
+        let saved = store.save_reading(&r);
+        if let Err(e) = store.finish_turn(&r, &limits, now) {
+            errs.push(format!("note the {} reading: {e}", r.provider));
+        }
+        if let Err(e) = saved {
             errs.push(format!("save {} reading: {e}", r.provider));
             continue;
         }
@@ -482,7 +497,7 @@ done
         fn finish_turn(
             &self,
             _reading: &Reading,
-            _limited: Option<Limited>,
+            _limited: &[Limited],
             _now: Timestamp,
         ) -> Result<(), StoreError> {
             Ok(())

@@ -110,7 +110,7 @@ swarmyard collect
 swarmyard status
 ```
 
-Pacing is only as good as the last reading. While the macOS app is open, it takes one every 10 minutes and stores it in Swarmyard’s database, where every swarm reads it. Without the app, run `swarmyard collect` every 10 minutes. On macOS, save this as `~/Library/LaunchAgents/local.swarmyard.collect.plist` and run `launchctl load` on it:
+The macOS app checks Claude usage every 20 minutes and other subscriptions every 10 minutes. Swarms share these readings. After Claude limits a check, automatic checks wait 30 minutes, then an hour if it happens again. A longer wait from Claude takes precedence. Without the app, run `swarmyard collect --scheduled` every 10 minutes. On macOS, save this as `~/Library/LaunchAgents/local.swarmyard.collect.plist` and run `launchctl load` on it:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -119,7 +119,7 @@ Pacing is only as good as the last reading. While the macOS app is open, it take
 <dict>
   <key>Label</key><string>local.swarmyard.collect</string>
   <key>ProgramArguments</key>
-  <array><string>/Users/you/.local/bin/swarmyard</string><string>collect</string></array>
+  <array><string>/Users/you/.local/bin/swarmyard</string><string>collect</string><string>--scheduled</string></array>
   <key>StartInterval</key><integer>600</integer>
   <key>RunAtLoad</key><true/>
 </dict>
@@ -129,7 +129,7 @@ Pacing is only as good as the last reading. While the macOS app is open, it take
 On Linux, a cron line does the same:
 
 ```sh
-*/10 * * * * $HOME/.local/bin/swarmyard collect
+*/10 * * * * $HOME/.local/bin/swarmyard collect --scheduled
 ```
 
 ### The app (macOS)
@@ -144,7 +144,7 @@ Click the item to open a popup under it, with each provider's usage, pace, reset
 
 In the popup, the refresh button takes one reading, **Open at login** starts the app when you log in, and **Quit** closes it. If the menu bar is full, macOS keeps the item behind the arrow for hidden items; opening the app again also shows the popup.
 
-The app rereads the swarmyard database every minute. Once there is a first reading, it also takes a new one every 10 minutes. You can keep the `swarmyard collect` job from above for the time when the app is closed; the two never ask twice.
+The app reads the local database every minute. The app and scheduled job check each subscription only when its reading is due.
 
 The **Usage** page forecasts the next seven days using each plan’s own usage history and resets. A provider can reach its limit while you still have access through another plan. Only overlapping outages trigger an access warning. If you move work to another provider, the forecast adjusts when that provider reports the new usage.
 

@@ -191,6 +191,9 @@ pub struct ProviderStatus {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reading_taken_at: Option<Timestamp>,
+    /// The latest usage request was rate limited. Cached quotas can still be shown.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub usage_limited: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotas: Vec<QuotaStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -623,12 +626,14 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                 provider: name.clone(),
                 state,
                 reason,
+                usage_limited: false,
                 reading_taken_at: None,
                 quotas: Vec::new(),
                 credits: Vec::new(),
                 available_credits: 0,
             };
             if let Some(r) = in_p.readings.get(name) {
+                ps.usage_limited = r.usage_limited();
                 ps.reading_taken_at = Some(r.taken_at);
                 ps.available_credits = r.available_credits;
                 ps.credits = r.credits.clone();
@@ -938,6 +943,45 @@ mod tests {
                 .reason
                 .contains("was not an option")
         );
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_last_measurement_and_its_original_time() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let good = week_reading(
+            "claude",
+            QUOTA_WEEKLY,
+            51.0,
+            3.0,
+            now - SignedDuration::from_mins(14),
+        );
+        let refused = Reading {
+            status: ReadingStatus::Failed,
+            err: "GET example returned HTTP 429 Too Many Requests".into(),
+            taken_at: now,
+            windows: vec![],
+            ..good.clone()
+        };
+        let latest = |readings| {
+            status(&test_deps(cfg.clone(), now, readings, None))
+                .unwrap()
+                .providers
+                .into_iter()
+                .find(|p| p.provider == "claude")
+                .unwrap()
+        };
+        let cached = latest(vec![good.clone(), refused.clone()]);
+        assert!(cached.usage_limited);
+        assert_eq!(cached.reading_taken_at, Some(good.taken_at));
+        assert_eq!(cached.quotas[0].accounts[0].used_pct, 51.0);
+        let cold = latest(vec![refused.clone()]);
+        assert!(cold.usage_limited && cold.quotas.is_empty());
+        let mixed = Reading {
+            err: format!("{}; account b: sign in again", refused.err),
+            ..refused
+        };
+        assert!(!latest(vec![good, mixed]).usage_limited);
     }
 
     #[test]

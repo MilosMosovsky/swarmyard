@@ -245,7 +245,7 @@ pub fn start(deps: &SwarmDeps, request: StartRequest, by: Starter) -> Result<Sta
                     .get(p)
                     .is_some_and(|r| !crate::provider::grok::signed_in(r))
         };
-        engine::ask_usage(deps, &cfg, usage_turn::Need::Collect, failed)?;
+        engine::ask_usage(deps, &cfg, usage_turn::Need::SwarmStart, failed)?;
         // Somebody else may be asking right now.
         let names: Vec<String> = readings.keys().filter(|p| failed(p)).cloned().collect();
         usage_turn::wait_for_others(&deps.store, &names, now, WAIT_FOR_USAGE)?;

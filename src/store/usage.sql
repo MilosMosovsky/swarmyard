@@ -48,3 +48,16 @@ CREATE TABLE IF NOT EXISTS call_unknown_kinds (
   kind    TEXT    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS call_unknown_kinds_call ON call_unknown_kinds(call_id);
+
+-- One row per refused account request. Never store account or request details.
+-- A NULL retry_after_s means the server supplied no usable wait.
+CREATE TABLE IF NOT EXISTS usage_refusals (
+  provider      TEXT NOT NULL,
+  at            INTEGER NOT NULL,
+  source        TEXT NOT NULL,
+  retry_after_s INTEGER,
+  retry_at      INTEGER NOT NULL,
+  request_limit INTEGER,
+  requests_remaining INTEGER,
+  requests_reset INTEGER
+);

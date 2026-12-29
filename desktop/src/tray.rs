@@ -408,7 +408,11 @@ fn update(app: &AppHandle, change: impl FnOnce(&mut Tray) + Send + 'static) {
 
 /// Starts one collection unless one is running; progress arrives as snapshots.
 pub fn start_refresh(app: &AppHandle) {
-    on_main(app, |app| {
+    start_collection(app, refresh::Trigger::Refresh);
+}
+
+fn start_collection(app: &AppHandle, trigger: refresh::Trigger) {
+    on_main(app, move |app| {
         {
             let mut tray = lock(app);
             if tray.refreshing {
@@ -421,7 +425,7 @@ pub fn start_refresh(app: &AppHandle) {
         }
         let app = app.clone();
         std::thread::spawn(move || {
-            let outcome = refresh::collect_once();
+            let outcome = refresh::collect_once(trigger);
             model_offer::look(&app);
             let epoch = lock(&app).reads.begin();
             let reading = Reading::take_and_tell(&app);
@@ -600,7 +604,7 @@ fn poll(app: AppHandle) {
                 last_poll = Instant::now();
                 last_swarm = Instant::now();
                 if refresh::is_due() {
-                    start_refresh(&app);
+                    start_collection(&app, refresh::Trigger::Timer);
                 }
             } else if open_swarm && last_swarm.elapsed() >= SWARM_INTERVAL {
                 let swarms = swarm_view::load_swarms();
@@ -726,6 +730,7 @@ mod tests {
                 provider: "claude".into(),
                 state: "fresh".into(),
                 reason: String::new(),
+                usage_limited: false,
                 reading_taken_at: Some(now),
                 quotas: vec![QuotaStatus {
                     monthly: false,

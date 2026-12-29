@@ -181,14 +181,21 @@ pub(super) fn ask_usage(
     // Nobody else asks a provider while its turn is open.
     for name in mine
         .iter()
-        .filter(|m| !read.iter().any(|r| r.provider == **m))
+        .filter(|m| !read.iter().any(|(r, _)| r.provider == **m))
     {
         usage_turn::give_back(&deps.store, name)?;
     }
-    for reading in read {
-        deps.store.save_reading(&reading)?;
-        let limited = deps.readers[&reading.provider].limited();
-        usage_turn::finish(&deps.store, &reading, limited, (deps.now)())?;
+    for (reading, limits) in read {
+        // Waiters may use the saved reading as soon as the turn finishes.
+        let saved = deps.store.save_reading(&reading);
+        usage_turn::finish(
+            &deps.store,
+            &reading,
+            &limits,
+            cfg.usage.enabled,
+            (deps.now)(),
+        )?;
+        saved?;
     }
     Ok(())
 }
@@ -221,7 +228,7 @@ impl<'a> Engine<'a> {
             clock_ms: (deps.awake_ms)(),
         };
         let state = pace::assess(&engine.input()?).providers;
-        engine.read_usage(Need::Collect, |p| {
+        engine.read_usage(Need::SwarmStart, |p| {
             state.get(p) != Some(&pace::ProviderState::Fresh)
         })?;
         let names: Vec<String> = engine

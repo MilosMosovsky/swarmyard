@@ -311,7 +311,7 @@ fn refresh_from(
     let choice = reader.choice();
     let reading = block(choice.read()).unwrap_or_else(|why| reading(Err(why)));
     store.save_reading(&reading)?;
-    usage_turn::finish(store, &reading, None, now)
+    usage_turn::finish(store, &reading, &[], false, now)
 }
 
 #[derive(Debug, Clone, Default)]

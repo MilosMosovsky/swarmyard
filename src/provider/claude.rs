@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 const CREDENTIALS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -133,6 +133,18 @@ impl Default for HttpUsageClient {
     }
 }
 
+fn retry_after(value: &str, now: Timestamp) -> Option<SignedDuration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<i64>() {
+        return (seconds >= 0).then(|| SignedDuration::from_secs(seconds));
+    }
+    let retry = jiff::fmt::rfc2822::parse(value).ok()?.timestamp();
+    let remaining = retry.duration_since(now);
+    Some(SignedDuration::from_secs(
+        remaining.as_secs().max(0) + i64::from(remaining.subsec_nanos() > 0),
+    ))
+}
+
 impl UsageClient for HttpUsageClient {
     fn fetch_usage<'a>(
         &'a self,
@@ -152,22 +164,29 @@ impl UsageClient for HttpUsageClient {
                 .await
                 .map_err(|e| format!("request {}: {e}", self.url))?;
             let status = resp.status();
-            let limited = (status == reqwest::StatusCode::TOO_MANY_REQUESTS).then(|| Limited {
-                retry_after: (resp.headers().get(reqwest::header::RETRY_AFTER))
-                    .and_then(|value| value.to_str().ok()?.trim().parse().ok())
-                    .filter(|secs| *secs > 0)
-                    .map(SignedDuration::from_secs),
+            let limited = (status == reqwest::StatusCode::TOO_MANY_REQUESTS).then(|| {
+                let header = |name: &str| resp.headers().get(name)?.to_str().ok();
+                Limited {
+                    retry_after: header("retry-after")
+                        .and_then(|s| retry_after(s, Timestamp::now())),
+                    request_limit: header("anthropic-ratelimit-requests-limit")
+                        .and_then(|s| s.parse().ok()),
+                    requests_remaining: header("anthropic-ratelimit-requests-remaining")
+                        .and_then(|s| s.parse().ok()),
+                    requests_reset: header("anthropic-ratelimit-requests-reset")
+                        .and_then(|s| s.parse().ok()),
+                }
             });
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("read {} response: {e}", self.url))?;
             if !status.is_success() {
                 return Err(FetchError {
                     text: format!("GET {} returned HTTP {status}", self.url),
                     limited,
                 });
             }
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("read {} response: {e}", self.url))?;
             serde_json::from_slice(&body)
                 .map_err(|e| format!("parse {} response: {e}", self.url).into())
         })
@@ -181,8 +200,6 @@ pub struct ClaudeReader {
     creds: Arc<dyn CredentialStore>,
     client: Arc<dyn UsageClient>,
     now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
-    /// Of the last read.
-    limited: Mutex<Option<Limited>>,
 }
 
 impl ClaudeReader {
@@ -210,7 +227,6 @@ impl ClaudeReader {
             creds,
             client,
             now,
-            limited: Mutex::default(),
         }
     }
 
@@ -245,6 +261,10 @@ impl ClaudeReader {
     }
 
     pub async fn read_usage(&self) -> Reading {
+        self.read_accounts().await.0
+    }
+
+    async fn read_accounts(&self) -> (Reading, Vec<Limited>) {
         let now = (self.now)();
         let resolved = self.resolve_accounts();
         let any_dir_is_default = resolved.iter().any(|a| a.is_default);
@@ -270,7 +290,7 @@ impl ClaudeReader {
         let mut hard_errors = Vec::new();
         let mut any_success = false;
         let mut plan = String::new();
-        let mut limited = None;
+        let mut limits = Vec::new();
 
         for (acct, creds_res) in resolved.iter().zip(loaded_creds) {
             let active = acct.is_default
@@ -327,7 +347,7 @@ impl ClaudeReader {
                     windows.extend(parse_usage_windows(&resp, &acct.label, now, active));
                 }
                 Err(err) => {
-                    limited = err.limited.or(limited);
+                    limits.extend(err.limited);
                     hard_errors.push(format_account_error(&acct.label, &err.text));
                     windows.push(unmeasured_window(
                         QUOTA_WEEKLY,
@@ -339,37 +359,42 @@ impl ClaudeReader {
                 }
             }
         }
-        *self.limited.lock().unwrap_or_else(|e| e.into_inner()) = limited;
 
         // A real error fails the reading unless some account was measured; an
         // account without a usable token is unmeasured, not a failure. Errors
         // on other accounts stay visible in `err` either way.
         let err = hard_errors.join("; ");
         if !any_success && !hard_errors.is_empty() {
-            return Reading {
+            return (
+                Reading {
+                    provider: self.name().to_string(),
+                    taken_at: now,
+                    status: ReadingStatus::Failed,
+                    err,
+                    windows: Vec::new(),
+                    credits: Vec::new(),
+                    available_credits: 0,
+                    newer_err: String::new(),
+                    plan: String::new(),
+                },
+                limits,
+            );
+        }
+
+        (
+            Reading {
                 provider: self.name().to_string(),
                 taken_at: now,
-                status: ReadingStatus::Failed,
+                status: ReadingStatus::Ok,
                 err,
-                windows: Vec::new(),
+                windows,
                 credits: Vec::new(),
                 available_credits: 0,
                 newer_err: String::new(),
-                plan: String::new(),
-            };
-        }
-
-        Reading {
-            provider: self.name().to_string(),
-            taken_at: now,
-            status: ReadingStatus::Ok,
-            err,
-            windows,
-            credits: Vec::new(),
-            available_credits: 0,
-            newer_err: String::new(),
-            plan,
-        }
+                plan,
+            },
+            limits,
+        )
     }
 
     fn resolve_accounts(&self) -> Vec<ResolvedAccount> {
@@ -421,8 +446,8 @@ impl ProviderReader for ClaudeReader {
         *self.accounts.write().unwrap_or_else(|e| e.into_inner()) = cfg.claude_accounts();
     }
 
-    fn limited(&self) -> Option<Limited> {
-        *self.limited.lock().unwrap_or_else(|e| e.into_inner())
+    fn read_with_limits(&self) -> BoxFuture<'_, (Reading, Vec<Limited>)> {
+        Box::pin(self.read_accounts())
     }
 }
 
@@ -858,18 +883,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn retry_after_also_accepts_an_http_date() {
+        let header = "Mon, 07 Dec 2026 17:51:00 GMT";
+        assert_eq!(
+            retry_after(header, fixed_now()),
+            Some(SignedDuration::from_mins(20))
+        );
+        assert_eq!(retry_after("-3", fixed_now()), None);
+    }
+
     #[tokio::test]
     async fn a_refusal_says_how_long_to_wait() {
         use std::io::{Read, Write};
         for (header, asked) in [
             ("retry-after: 1200\r\n", Some(1200)),
-            ("retry-after: 0\r\n", None),
+            ("retry-after: 0\r\n", Some(0)),
+            ("retry-after: broken\r\n", None),
             ("", None),
         ] {
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/usage", server.local_addr().unwrap());
             let answer = format!(
-                "HTTP/1.1 429 Too Many Requests\r\n{header}content-length: 0\r\nconnection: close\r\n\r\n"
+                "HTTP/1.1 429 Too Many Requests\r\n{header}anthropic-ratelimit-requests-limit: 17\r\nanthropic-ratelimit-requests-remaining: 0\r\nanthropic-ratelimit-requests-reset: 2026-12-07T17:31:00Z\r\ncontent-length: 12\r\nconnection: close\r\n\r\n"
             );
             std::thread::spawn(move || {
                 let (mut conn, _) = server.accept().unwrap();
@@ -879,7 +915,15 @@ mod tests {
             let err = (HttpUsageClient::with_url(url).fetch_usage("t").await).unwrap_err();
             assert!(err.text.contains("429"), "{}", err.text);
             let retry_after = asked.map(SignedDuration::from_secs);
-            assert_eq!(err.limited, Some(Limited { retry_after }));
+            assert_eq!(
+                err.limited,
+                Some(Limited {
+                    retry_after,
+                    request_limit: Some(17),
+                    requests_remaining: Some(0),
+                    requests_reset: Some(fixed_now())
+                })
+            );
         }
     }
 
@@ -1267,6 +1311,49 @@ mod tests {
             refresh_token: None,
             expires_at: Some("2026-12-20T00:00:00Z".parse().unwrap()),
         }))
+    }
+
+    #[tokio::test]
+    async fn one_success_does_not_hide_two_refused_accounts() {
+        struct Mixed;
+        impl UsageClient for Mixed {
+            fn fetch_usage<'a>(
+                &'a self,
+                token: &'a str,
+            ) -> BoxFuture<'a, Result<UsageResponse, FetchError>> {
+                Box::pin(async move {
+                    if token == "ok" {
+                        return Ok(read_fixture_usage("usage-partial.json"));
+                    }
+                    Err(FetchError {
+                        text: "GET example returned HTTP 429".into(),
+                        limited: Some(Limited {
+                            retry_after: Some(SignedDuration::from_secs(token.parse().unwrap())),
+                            ..Default::default()
+                        }),
+                    })
+                })
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = ["one", "two", "three"].map(|name| tmp.path().join(name));
+        let reader = ClaudeReader::with_deps(
+            dirs.iter().map(|dir| account("", dir)).collect(),
+            dirs[0].clone(),
+            Arc::new(FakeCredStore {
+                entries: dirs
+                    .into_iter()
+                    .zip(["3233", "ok", "0"].map(valid_creds))
+                    .collect(),
+            }),
+            Arc::new(Mixed),
+            Arc::new(fixed_now),
+        );
+        let (reading, limits) = reader.read_with_limits().await;
+        assert_eq!(reading.status, ReadingStatus::Ok);
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0].retry_after, Some(SignedDuration::from_secs(3233)));
+        assert_eq!(limits[1].retry_after, Some(SignedDuration::ZERO));
     }
 
     #[tokio::test]

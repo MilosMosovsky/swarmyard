@@ -317,6 +317,7 @@ mod tests {
                 provider: "claude".into(),
                 state: "fresh".into(),
                 reason: String::new(),
+                usage_limited: false,
                 reading_taken_at: Some(ts(now)),
                 credits: Vec::new(),
                 available_credits: 0,
