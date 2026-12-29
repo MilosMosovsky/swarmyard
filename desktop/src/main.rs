@@ -62,7 +62,6 @@ fn main() {
             commands::clear_usage,
             commands::export_usage,
             commands::stats_report,
-            commands::stats_earlier,
             commands::stats_compare_with,
             commands::live_snapshot,
             commands::live_resize,

@@ -594,28 +594,17 @@ impl<'a> Tx<'a> {
         Ok(out)
     }
 
-    /// Every reading taken from `from` to `until`, also the failed ones, oldest
-    /// first, with its windows and the login it names. In one query, for graphs.
+    /// Every reading of `provider` taken from `from` to `until`, also the failed ones,
+    /// oldest first, with its windows and the login it names. In one query, for graphs.
     pub(crate) fn readings_between(
         &self,
+        provider: &str,
         from: Timestamp,
         until: Timestamp,
     ) -> Result<Vec<Reading>, StoreError> {
-        let (login, logins) = if has_table(self.conn, "reading_logins")? {
-            (
-                "COALESCE(l.login, '')",
-                "LEFT JOIN reading_logins l ON l.reading_id = r.id",
-            )
-        } else {
-            ("''", "")
-        };
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT r.id, r.provider, r.taken_at, r.status, {login}, w.reading_id IS NOT NULL, \
-                    w.quota, w.account, w.used_pct, w.resets_at, w.length_ms, w.read_at, w.ok, w.active \
-             FROM readings r {logins} LEFT JOIN windows w ON w.reading_id = r.id \
-             WHERE r.taken_at BETWEEN ?1 AND ?2 ORDER BY r.taken_at, r.id, w.rowid"
-        ))?;
-        let mut rows = stmt.query(params![to_ms(from), to_ms(until)])?;
+        let sql = readings_between_sql(has_table(self.conn, "reading_logins")?);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![provider, to_ms(from), to_ms(until)])?;
         let mut out: Vec<Reading> = Vec::new();
         let mut last = None;
         while let Some(row) = rows.next()? {
@@ -811,6 +800,26 @@ fn absolutize(path: &Path) -> Result<PathBuf, StoreError> {
     }
 }
 
+/// The index `readings_provider_taken` finds and orders these rows, so the time it
+/// takes does not grow with the history.
+fn readings_between_sql(with_logins: bool) -> String {
+    let (login, logins) = if with_logins {
+        (
+            "COALESCE(l.login, '')",
+            "LEFT JOIN reading_logins l ON l.reading_id = r.id",
+        )
+    } else {
+        ("''", "")
+    };
+    format!(
+        "SELECT r.id, r.provider, r.taken_at, r.status, {login}, w.reading_id IS NOT NULL, \
+                w.quota, w.account, w.used_pct, w.resets_at, w.length_ms, w.read_at, w.ok, w.active \
+         FROM readings r {logins} LEFT JOIN windows w ON w.reading_id = r.id \
+         WHERE r.provider = ?1 AND r.taken_at BETWEEN ?2 AND ?3 \
+         ORDER BY r.taken_at, r.id, w.rowid"
+    )
+}
+
 fn windows_of(conn: &Connection, id: i64) -> Result<Vec<Window>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT quota, account, used_pct, resets_at, length_ms, read_at, ok, active \
@@ -982,6 +991,28 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let s = Store::open(dir.path().join("swarmyard.db")).unwrap();
         (dir, s)
+    }
+
+    #[test]
+    fn readings_for_graphs_are_found_and_ordered_by_the_index() {
+        let store = Store::open_memory().unwrap();
+        for with_logins in [true, false] {
+            let sql = format!("EXPLAIN QUERY PLAN {}", readings_between_sql(with_logins));
+            let steps = store
+                .read_tx(|tx| {
+                    let mut stmt = tx.conn().prepare(&sql)?;
+                    let mut rows = stmt.raw_query();
+                    let mut steps = String::new();
+                    while let Some(row) = rows.next()? {
+                        steps += &(row.get::<_, String>(3)? + "\n");
+                    }
+                    Ok::<_, StoreError>(steps)
+                })
+                .unwrap();
+            let range = "readings_provider_taken (provider=? AND taken_at>? AND taken_at<?)";
+            assert!(steps.contains(range), "{steps}");
+            assert!(!steps.contains("TEMP B-TREE"), "{steps}");
+        }
     }
 
     #[test]

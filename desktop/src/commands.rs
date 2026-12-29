@@ -17,7 +17,7 @@ use swarmyard::config_edit::{self, ConfigEdit};
 use swarmyard::instructions_check::Check;
 use swarmyard::live::GroupKind;
 use swarmyard::profiles::Limits;
-use swarmyard::stats::report::{Cursor, Page, Report};
+use swarmyard::stats::report::Report;
 use tauri::AppHandle;
 
 #[tauri::command]
@@ -174,20 +174,14 @@ pub fn clear_usage(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// What Stats shows for one period. `provider` limits only the list of runs.
+/// What Stats shows for one period. `provider` and `pages` limit only the list of runs.
 #[tauri::command(async)]
-pub fn stats_report(period: String, provider: Option<String>) -> Result<Report, String> {
-    stats_view::load(&period, provider.as_deref())
-}
-
-/// The next page of that list.
-#[tauri::command(async)]
-pub fn stats_earlier(
+pub fn stats_report(
     period: String,
     provider: Option<String>,
-    before: Cursor,
-) -> Result<Page, String> {
-    stats_view::earlier(&period, provider.as_deref(), before)
+    pages: u32,
+) -> Result<Report, String> {
+    stats_view::load(&period, provider.as_deref(), pages)
 }
 
 #[tauri::command(async)]
@@ -408,7 +402,7 @@ pub mod tests {
             include_str!("../dist/stats.js"),
         ];
         let calls: BTreeSet<_> = pages.into_iter().flat_map(calls_of).collect();
-        for command in ["stats_report", "stats_earlier", "stats_compare_with"] {
+        for command in ["stats_report", "stats_compare_with"] {
             assert!(calls.contains(command), "{command} is called");
         }
         for command in calls {

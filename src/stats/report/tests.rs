@@ -168,7 +168,7 @@ impl Data {
     }
 
     fn report_at(&self, period: Period, now: &str) -> Report {
-        report(&self.0, &config(), period, None, &local(now)).unwrap()
+        report(&self.0, &config(), period, None, 1, &local(now)).unwrap()
     }
 }
 
@@ -253,6 +253,12 @@ fn each_period_has_its_buckets_and_days_of_23_and_25_hours_are_one() {
             .collect();
         assert_eq!(changed, [hours], "{now}");
     }
+
+    // West of UTC it can still be the day before.
+    let new_york = TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+    let evening = at("2027-01-01T03:30:00Z").to_zoned(new_york);
+    let seen = report(&data.0, &config(), Period::Week, None, 1, &evening).unwrap();
+    assert_eq!(seen.buckets[6], at("2026-12-31T05:00:00Z"));
 }
 
 #[test]
@@ -353,6 +359,21 @@ fn a_reset_is_marked_and_another_login_breaks_the_line() {
 }
 
 #[test]
+fn a_reset_of_one_login_is_not_one_of_the_next() {
+    let data = Data::new();
+    let read = |minutes, used, resets, login: &str| {
+        let w = window("weekly", "", used, ago(minutes), resets);
+        data.read("claude", ago(minutes), login, &[w]);
+    };
+    read(29, 80.0, "2026-12-29T14:05:00Z", "a");
+    read(20, 1.0, "2027-01-05T14:05:00Z", "a");
+    let mark = || line(&data.report(Period::Day), "claude", "")[0].reset;
+    assert!(mark());
+    read(10, 60.0, RESET, "b");
+    assert!(!mark());
+}
+
+#[test]
 fn a_quota_that_nobody_uses_is_not_reset_all_the_time() {
     let data = Data::new();
     for (minutes, resets) in [(30, "2027-01-05T14:00:00Z"), (10, "2027-01-05T14:20:00Z")] {
@@ -399,6 +420,24 @@ fn a_provider_without_a_reading_is_named() {
 }
 
 #[test]
+fn a_provider_that_is_off_shows_only_what_it_used() {
+    let data = Data::new();
+    let off = config().with_missing(["claude", "codex"].map(String::from).into());
+    let named = || {
+        let seen = report(&data.0, &off, Period::Day, None, 1, &local(NOW)).unwrap();
+        let names = seen.limits.into_iter().map(|l| l.provider);
+        names.collect::<Vec<_>>()
+    };
+    data.read("codex", ago(30), "", &[]);
+    // Read in the period, but measured long before it.
+    let old = window("weekly", "", 20.0, ago(3000), RESET);
+    data.read("claude", ago(20), "", &[old]);
+    assert_eq!(named(), ["antigravity"]);
+    weekly(&data, ago(10), 30.0);
+    assert_eq!(named(), ["codex", "antigravity"]);
+}
+
+#[test]
 fn a_row_is_open_only_while_its_job_is() {
     let data = Data::new();
     data.swarm(1, "Audit", "stopped", "{}");
@@ -429,7 +468,7 @@ fn a_period_beyond_the_retention_time_names_the_boundary() {
     data.started("sol", 60 * 24 * 10);
     let mut cfg = config();
     cfg.usage.keep_days = 7;
-    let read = |period| report(&data.0, &cfg, period, None, &local(NOW)).unwrap();
+    let read = |period| report(&data.0, &cfg, period, None, 1, &local(NOW)).unwrap();
     let month = read(Period::Month);
     assert_eq!(month.kept_from, Some(ago(60 * 24 * 7)));
     assert_eq!(month.work.unwrap().page.runs.len(), 1);
@@ -500,31 +539,80 @@ fn the_saved_comparison_model_is_used() {
 }
 
 #[test]
-fn runs_with_one_start_time_are_each_on_one_page() {
+fn more_pages_only_add_runs_until_all_that_are_counted_are_listed() {
     let data = Data::new();
     data.swarm(1, "Audit", "running", "{}");
+    // All start at the edge of the period, where a later answer would lose them.
     for i in 0..121 {
-        data.started(if i == 60 { "opus" } else { "sol" }, 5);
+        data.started(if i == 60 { "opus" } else { "sol" }, 59);
     }
-    let cfg = config();
-    let first = report(&data.0, &cfg, Period::Hour, Some("codex"), &local(NOW)).unwrap();
-    // The totals do not follow the filter.
-    let work = first.work.unwrap();
-    assert_eq!(work.started.iter().map(|s| s.runs).sum::<usize>(), 121);
-    let mut page = work.page;
-    let (mut ids, mut sizes) = (Vec::new(), Vec::new());
-    loop {
-        assert!(page.runs.iter().all(|r| r.provider == "codex"));
-        sizes.push(page.runs.len());
-        ids.extend(page.runs.iter().map(|r| r.id));
-        let Some(next) = page.next else { break };
-        // As the app sends it back, a minute later.
-        let next = serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap();
-        let later = local("2026-12-29T14:31:30Z");
-        page = earlier(&data.0, &cfg, Period::Hour, Some("codex"), next, &later).unwrap();
+    let read = |pages, now| {
+        let codex = Some("codex");
+        let seen = report(&data.0, &config(), Period::Hour, codex, pages, &local(now)).unwrap();
+        let work = seen.work.unwrap();
+        // The totals do not follow the filter.
+        let runs: usize = work.started.iter().map(|s| s.runs).sum();
+        assert_eq!(runs, work.providers.iter().map(|p| p.runs).sum::<usize>());
+        assert!(work.page.runs.iter().all(|r| r.provider == "codex"));
+        let ids: Vec<i64> = work.page.runs.iter().map(|r| r.id).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] > pair[1]));
+        (runs, ids, work.page.more)
+    };
+    let (runs, all, more) = read(3, NOW);
+    assert_eq!((runs, all.len(), more), (121, 120, false));
+    for (pages, listed) in [(0, 50), (1, 50), (2, 100)] {
+        let (_, ids, more) = read(pages, NOW);
+        assert_eq!((ids.as_slice(), more), (&all[..listed], true), "{pages}");
     }
-    assert_eq!(sizes, [50, 50, 20]);
-    assert!(ids.windows(2).all(|pair| pair[0] > pair[1]));
+    // Two minutes later they are gone from the sums and the list alike.
+    assert_eq!(read(3, "2026-12-29T14:32:30Z"), (0, vec![], false));
+}
+
+#[test]
+fn the_job_of_a_run_that_ended_is_not_looked_up() {
+    let data = Data::new();
+    data.swarm(1, "Audit", "running", "{}");
+    let id = data.started("sol", 30);
+    data.end(id, Outcome::Done, 20);
+    // From here on, whoever reads the state of a swarm fails.
+    data.sql("ALTER TABLE swarms RENAME TO real_swarms", []);
+    data.sql(
+        "CREATE VIEW swarms AS SELECT run_id, plan_json, \
+         abs(run_id - 9223372036854775807 - 2) AS state FROM real_swarms",
+        [],
+    );
+    let read = || report(&data.0, &config(), Period::Hour, None, 1, &local(NOW));
+    let run = &read().unwrap().work.unwrap().page.runs[0];
+    assert_eq!((run.open, run.outcome), (false, Some(Outcome::Done)));
+    data.started("sol", 10);
+    assert!(read().is_err());
+}
+
+/// The steps with which SQLite answers a query.
+fn steps(data: &Data, sql: &str) -> String {
+    data.write(|tx| {
+        let sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = tx.conn().prepare(&sql).unwrap();
+        let mut rows = stmt.raw_query();
+        let mut steps = String::new();
+        while let Some(row) = rows.next().unwrap() {
+            steps += &(row.get::<_, String>(3).unwrap() + "\n");
+        }
+        steps
+    })
+}
+
+#[test]
+fn the_queries_of_runs_read_only_the_period_and_sort_nothing() {
+    let data = Data::new();
+    for sql in [page_sql(), model_rows_sql()] {
+        let steps = steps(&data, &sql);
+        assert!(
+            steps.contains("INDEX attempts_period (<expr>>? AND <expr><?)"),
+            "{steps}"
+        );
+        assert!(!steps.contains("TEMP B-TREE"), "{steps}");
+    }
 }
 
 #[test]
@@ -539,9 +627,6 @@ fn a_database_without_the_tables_still_shows_agents_and_limits() {
     assert_eq!(report.work, None);
     assert!(report.agents[59].is_some());
     assert_eq!(line(&report, "codex", "").len(), 1);
-    let before = Cursor { at: ago(0), id: 1 };
-    let page = earlier(&data.0, &config(), Period::Hour, None, before, &local(NOW));
-    assert_eq!(page.unwrap(), Page::default());
 
     data.sql("DROP TABLE swarm_pressure", []);
     assert!(data.report(Period::Hour).agents.iter().all(Option::is_none));

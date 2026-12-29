@@ -21,7 +21,7 @@ use crate::usage::{or_empty, since};
 use jiff::civil::Date;
 use jiff::{SignedDuration, Span, Timestamp, Zoned};
 use rusqlite::{OptionalExtension, Row, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Runs in one page.
@@ -31,12 +31,13 @@ const PAGE: usize = 50;
 /// worker that was refused are none; one that failed before its start cost a try.
 const IS_RUN: &str = "a.source != 'plan' AND (a.started_at IS NOT NULL OR a.outcome = 'failed')";
 
-/// Whether nobody works on an open row any more, by the job it belongs to. An
-/// older version, or an engine that died, can end a job without its rows.
-const JOB_ENDED: &str = "CASE a.source \
-     WHEN 'swarm' THEN NOT EXISTS (SELECT 1 FROM swarms s \
+/// Whether nobody works on a row any more: it ended, or the job it belongs to did.
+/// An older version, or an engine that died, can end a job without its rows. The
+/// job is looked up only for a row without an outcome, because that is slow.
+const ENDED: &str = "CASE WHEN a.outcome IS NOT NULL THEN 1 \
+     WHEN a.source = 'swarm' THEN NOT EXISTS (SELECT 1 FROM swarms s \
          WHERE s.run_id = a.run_id AND s.state IN ('running', 'paused')) \
-     WHEN 'advice' THEN NOT EXISTS (SELECT 1 FROM advise_jobs j \
+     WHEN a.source = 'advice' THEN NOT EXISTS (SELECT 1 FROM advise_jobs j \
          WHERE j.id = a.advice_id AND j.state IN ('queued', 'running')) \
      ELSE NOT EXISTS (SELECT 1 FROM runs r \
          WHERE r.id = a.run_id AND r.closed_at IS NULL) END";
@@ -131,7 +132,7 @@ pub struct Work {
     pub started: Vec<Started>,
     pub providers: Vec<ProviderUse>,
     pub comparison: Comparison,
-    /// The newest runs.
+    /// The newest runs, as many pages as were asked for.
     pub page: Page,
 }
 
@@ -198,15 +199,8 @@ impl From<&Model> for Choice {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Page {
     pub runs: Vec<Run>,
-    /// For [`earlier`]; `null` when these are all of the period.
-    pub next: Option<Cursor>,
-}
-
-/// The last run of a page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Cursor {
-    at: Timestamp,
-    id: i64,
+    /// Whether the period has earlier ones.
+    pub more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -241,12 +235,14 @@ pub struct Run {
 }
 
 /// The report up to `now`, whose time zone says where days begin. `provider`
-/// limits only the list of runs.
+/// limits only the list of runs, of which the newest `pages` pages are read. All of it
+/// is one state at one time, so the list always fits the numbers above it.
 pub fn report(
     store: &Store,
     cfg: &Config,
     period: Period,
     provider: Option<&str>,
+    pages: u32,
     now: &Zoned,
 ) -> Result<Report, StoreError> {
     let span = Covered::new(cfg, period, now)?;
@@ -259,23 +255,10 @@ pub fn report(
             agents: agents(tx, &span)?,
             limits: limits(tx, cfg, &span)?,
             // `None` without the tables.
-            work: or_empty(work(tx, cfg, &span, provider).map(Some))?,
+            work: or_empty(work(tx, cfg, &span, provider, pages).map(Some))?,
             buckets: span.buckets.clone(),
         })
     })
-}
-
-/// The page after the one that gave `before`, with the same period and provider.
-pub fn earlier(
-    store: &Store,
-    cfg: &Config,
-    period: Period,
-    provider: Option<&str>,
-    before: Cursor,
-    now: &Zoned,
-) -> Result<Page, StoreError> {
-    let span = Covered::new(cfg, period, now)?;
-    store.read_tx(|tx| or_empty(page(tx, cfg, &span, provider, Some(before))))
 }
 
 /// The time that a report covers.
@@ -349,41 +332,38 @@ fn agents(tx: &Tx<'_>, span: &Covered) -> Result<Vec<Option<Agents>>, StoreError
 }
 
 fn limits(tx: &Tx<'_>, cfg: &Config, span: &Covered) -> Result<Vec<Limit>, StoreError> {
-    let mut readings: BTreeMap<String, Vec<Reading>> = (cfg.providers.keys())
-        .filter(|p| cfg.enabled(p))
-        .map(|p| (p.clone(), Vec::new()))
-        .collect();
-    for reading in tx.readings_between(span.buckets[0], span.now)? {
-        readings
-            .entry(reading.provider.clone())
-            .or_default()
-            .push(reading);
+    let mut out = Vec::new();
+    for provider in providers::PROVIDERS {
+        let (name, Some(quota)) = (provider.name, provider.default_quota) else {
+            continue;
+        };
+        let readings = tx.readings_between(name, span.buckets[0], span.now)?;
+        let accounts: BTreeSet<&str> = good_windows(&readings, quota)
+            .map(|w| w.account.as_str())
+            .collect();
+        let stale_after = SignedDuration::from_mins(cfg.stale_minutes(name) as i64);
+        let line = |account: &str| Line {
+            account: account.to_string(),
+            points: points(
+                &readings,
+                |w| w.quota == quota && w.account == account,
+                cfg.target(name),
+                stale_after,
+                span,
+            ),
+        };
+        let limit = Limit {
+            provider: name.to_string(),
+            lines: accounts.into_iter().map(line).collect(),
+            five_hour_peak: five_hour_peak(&readings, span),
+        };
+        // One that is off or not installed is there only for what it used before.
+        let seen =
+            limit.five_hour_peak.is_some() || limit.lines.iter().any(|l| !l.points.is_empty());
+        if seen || cfg.enabled(name) {
+            out.push(limit);
+        }
     }
-    let mut out: Vec<Limit> = readings
-        .into_iter()
-        .filter_map(|(provider, readings)| {
-            let quota = providers::get(&provider)?.default_quota?;
-            let accounts: BTreeSet<&str> = good_windows(&readings, quota)
-                .map(|w| w.account.as_str())
-                .collect();
-            let stale_after = SignedDuration::from_mins(cfg.stale_minutes(&provider) as i64);
-            let line = |account: &str| Line {
-                account: account.to_string(),
-                points: points(
-                    &readings,
-                    |w| w.quota == quota && w.account == account,
-                    cfg.target(&provider),
-                    stale_after,
-                    span,
-                ),
-            };
-            Some(Limit {
-                lines: accounts.into_iter().map(line).collect(),
-                five_hour_peak: five_hour_peak(&readings, span),
-                provider,
-            })
-        })
-        .collect();
     out.sort_by_key(|l| provider_rank(&l.provider));
     Ok(out)
 }
@@ -471,7 +451,8 @@ fn points(
             && let Some(replaced) = out.pop()
         {
             point.joined &= replaced.joined;
-            point.reset |= replaced.reset;
+            // What another login did before says nothing about this one.
+            point.reset |= replaced.reset && !other_login;
         }
         out.push(point);
         last = Some((bucket, window));
@@ -511,6 +492,7 @@ fn work(
     cfg: &Config,
     span: &Covered,
     provider: Option<&str>,
+    pages: u32,
 ) -> Result<Work, StoreError> {
     let runs = tallies(tx, span)?;
     let prices = prices::all();
@@ -527,8 +509,18 @@ fn work(
         started,
         providers: by_provider(&runs, prices),
         comparison: comparison(&runs, prices.comparison(picked.as_deref()), prices),
-        page: page(tx, cfg, span, provider, None)?,
+        page: page(tx, cfg, span, provider, pages)?,
     })
+}
+
+/// In no order, because sorting them all takes long and the sums need none.
+fn model_rows_sql() -> String {
+    format!(
+        "SELECT a.id, t.model_id, t.input, t.cache_read, t.cache_write, t.cache_write_long, \
+                t.output, t.largest_prompt \
+         FROM attempts a JOIN attempt_tokens t ON t.attempt_id = a.id \
+         WHERE {PERIOD_TIME} BETWEEN ?1 AND ?2"
+    )
 }
 
 fn tallies(tx: &Tx<'_>, span: &Covered) -> Result<Vec<Tally>, StoreError> {
@@ -537,12 +529,7 @@ fn tallies(tx: &Tx<'_>, span: &Covered) -> Result<Vec<Tally>, StoreError> {
         span.now.as_millisecond()
     ];
     let mut tokens: HashMap<i64, Vec<ModelRow>> = HashMap::new();
-    let mut stmt = tx.conn().prepare(&format!(
-        "SELECT a.id, t.model_id, t.input, t.cache_read, t.cache_write, t.cache_write_long, \
-                t.output, t.largest_prompt \
-         FROM attempts a JOIN attempt_tokens t ON t.attempt_id = a.id \
-         WHERE {PERIOD_TIME} BETWEEN ?1 AND ?2 ORDER BY t.model_id"
-    ))?;
+    let mut stmt = tx.conn().prepare(&model_rows_sql())?;
     let rows = stmt.query_map(period, |r| {
         let row = ModelRow {
             cli_model_id: r.get(1)?,
@@ -557,7 +544,7 @@ fn tallies(tx: &Tx<'_>, span: &Covered) -> Result<Vec<Tally>, StoreError> {
     }
     let mut stmt = tx.conn().prepare(&format!(
         "SELECT a.id, a.provider, {PERIOD_TIME}, a.started_at IS NOT NULL, a.outcome, a.tokens, \
-                {JOB_ENDED} \
+                {ENDED} \
          FROM attempts a WHERE {PERIOD_TIME} BETWEEN ?1 AND ?2 AND {IS_RUN}"
     ))?;
     let rows = stmt.query_map(period, |r| {
@@ -566,7 +553,7 @@ fn tallies(tx: &Tx<'_>, span: &Covered) -> Result<Vec<Tally>, StoreError> {
             provider: r.get(1)?,
             at: time_at(r, 2)?,
             started: r.get(3)?,
-            open: outcome.is_none() && !r.get::<_, bool>(6)?,
+            open: !r.get::<_, bool>(6)?,
             outcome: outcome.and_then(|word| Outcome::from_word(&word)),
             coverage: coverage_at(r, 5)?,
             models: tokens.remove(&r.get(0)?).unwrap_or_default(),
@@ -645,32 +632,33 @@ fn comparison(runs: &[Tally], with: &Model, prices: &Prices) -> Comparison {
     }
 }
 
+fn page_sql() -> String {
+    format!(
+        "SELECT a.id, a.source, a.number, a.kind, a.difficulty, a.provider, a.model, a.effort, \
+                a.why_json, a.started_at, a.ended_at, a.outcome, a.tokens, {ENDED}, \
+                a.run_id, a.agent_id \
+         FROM attempts a \
+         WHERE {PERIOD_TIME} BETWEEN ?1 AND ?2 AND {IS_RUN} AND (?3 IS NULL OR a.provider = ?3) \
+         ORDER BY {PERIOD_TIME} DESC, a.id DESC LIMIT ?4"
+    )
+}
+
+/// The newest `pages` pages as one.
 fn page(
     tx: &Tx<'_>,
     cfg: &Config,
     span: &Covered,
     provider: Option<&str>,
-    before: Option<Cursor>,
+    pages: u32,
 ) -> Result<Page, StoreError> {
-    let (last_at, last_id) = before.map_or((span.now.as_millisecond(), i64::MAX), |c| {
-        (c.at.as_millisecond(), c.id)
-    });
-    let mut stmt = tx.conn().prepare(&format!(
-        "SELECT a.id, a.source, a.number, a.kind, a.difficulty, a.provider, a.model, a.effort, \
-                a.why_json, a.started_at, a.ended_at, a.outcome, a.tokens, {JOB_ENDED}, \
-                {PERIOD_TIME}, a.run_id, a.agent_id \
-         FROM attempts a \
-         WHERE {PERIOD_TIME} >= ?1 AND ({PERIOD_TIME}, a.id) < (?2, ?3) AND {IS_RUN} \
-           AND (?4 IS NULL OR a.provider = ?4) \
-         ORDER BY {PERIOD_TIME} DESC, a.id DESC LIMIT ?5"
-    ))?;
+    let wanted = pages.max(1) as usize * PAGE;
+    let mut stmt = tx.conn().prepare(&page_sql())?;
     let limits = params![
         span.records_from().as_millisecond(),
-        last_at,
-        last_id,
+        span.now.as_millisecond(),
         provider,
-        // One more tells whether there is another page.
-        PAGE as i64 + 1
+        // One more tells whether there are others.
+        wanted as i64 + 1
     ];
     let rows = stmt.query_map(limits, |r| {
         let outcome: Option<String> = r.get(11)?;
@@ -689,31 +677,26 @@ fn page(
             why: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
             started_at: maybe_time_at(r, 9)?,
             ended_at: maybe_time_at(r, 10)?,
-            open: outcome.is_none() && !r.get::<_, bool>(13)?,
+            open: !r.get::<_, bool>(13)?,
             outcome: outcome.and_then(|word| Outcome::from_word(&word)),
             counted: coverage_at(r, 12)?,
             tokens: None,
         };
-        let cursor = Cursor {
-            at: time_at(r, 14)?,
-            id: run.id,
-        };
-        let owner: (Option<i64>, Option<i64>) = (r.get(15)?, r.get(16)?);
-        Ok((run, cursor, owner))
+        let owner: (Option<i64>, Option<i64>) = (r.get(14)?, r.get(15)?);
+        Ok((run, owner))
     })?;
     let mut rows: Vec<_> = rows.collect::<Result<_, _>>()?;
-    let more = rows.len() > PAGE;
-    rows.truncate(PAGE);
-    let next = rows.last().filter(|_| more).map(|(_, cursor, _)| *cursor);
+    let more = rows.len() > wanted;
+    rows.truncate(wanted);
     let mut runs = Vec::with_capacity(rows.len());
-    for (mut run, _, (run_id, agent_id)) in rows {
+    for (mut run, (run_id, agent_id)) in rows {
         (run.job, run.step) = names(tx, run_id, agent_id)?;
         if run.counted != Coverage::Unknown {
             run.tokens = Some(tokens_of(tx, run.id)?);
         }
         runs.push(run);
     }
-    Ok(Page { runs, next })
+    Ok(Page { runs, more })
 }
 
 fn tokens_of(tx: &Tx<'_>, id: i64) -> Result<Counts, StoreError> {

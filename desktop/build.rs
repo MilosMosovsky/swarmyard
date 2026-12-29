@@ -20,7 +20,6 @@ const COMMANDS: &[&str] = &[
     "clear_usage",
     "export_usage",
     "stats_report",
-    "stats_earlier",
     "stats_compare_with",
     "live_snapshot",
     "live_resize",

@@ -23,28 +23,31 @@ const statsOutdated = () => statsPage.version !== statsPage.drawn;
 const statsChoice = () => ({ period: statsPage.period, provider: statsPage.provider });
 
 function resetStats() {
-  Object.assign(statsPage, { provider: null, pages: 1, open: null, cursors: {}, turn: statsPage.turn + 1 });
+  Object.assign(statsPage, { provider: null, pages: 1, open: null, cursors: {}, loading: false, turn: statsPage.turn + 1 });
   delete statsPage.issue;
 }
 
-// Reads the loaded pages of runs again too, because their runs go on. `failed` can
-// show an error where the user asked.
+// Reads the open pages of runs again too, because their runs go on. All come in one
+// answer, so none is there twice or missing. `failed` can show an error where the
+// user asked.
 async function loadStats(failed) {
   const turn = ++statsPage.turn;
   const choice = statsChoice();
-  const { pages } = statsPage;
   const stale = () => turn !== statsPage.turn;
   statsPage.loading = true;
   try {
-    const report = await bridge.core.invoke('stats_report', choice);
-    const page = report.work?.page;
-    for (let i = 1; i < pages && page?.next && !stale(); i++) {
-      const more = await bridge.core.invoke('stats_earlier', { ...choice, before: page.next });
-      page.runs.push(...more.runs);
-      page.next = more.next;
+    const read = () => bridge.core.invoke('stats_report', { ...choice, pages: statsPage.pages });
+    const hasOpen = () => report.work?.page.runs.some(run => run.id === statsPage.open);
+    let report = await read();
+    // Newer runs can push the opened one to the next page.
+    if (!stale() && statsPage.open !== null && !hasOpen() && report.work?.page.more) {
+      statsPage.pages++;
+      report = await read();
     }
     if (stale()) return;
     Object.assign(statsPage, { report, asked: choice, error: '' });
+    // It can also be older than the period by now.
+    if (!hasOpen()) statsPage.open = null;
   } catch (error) {
     if (stale()) return;
     // What another period showed must not stand under this one.
@@ -76,7 +79,7 @@ async function compareStatsWith(model) {
 }
 
 async function showEarlierRuns() {
-  const before = statsPage.report.work.page.runs.length;
+  const last = statsPage.report.work.page.runs.at(-1).id;
   delete statsPage.issue;
   statsPage.pages++;
   await loadStats(message => {
@@ -85,8 +88,9 @@ async function showEarlierRuns() {
   });
   // Without more to show, the button is gone. Go on where it was.
   const { page } = statsPage.report?.work || {};
-  if (view === 'stats' && page?.runs[before] && !page.next && document.activeElement === main) {
-    controlFor('stats-run-' + page.runs[before].id)?.focus({ preventScroll: true });
+  const next = page?.runs[page.runs.findIndex(run => run.id === last) + 1];
+  if (view === 'stats' && next && !page.more && document.activeElement === main) {
+    controlFor('stats-run-' + next.id)?.focus({ preventScroll: true });
   }
 }
 
@@ -124,7 +128,7 @@ const statsCauses = {
   most_unused: run => label(run.provider) + ' had the most unused quota',
   rotation: () => 'Its turn among equal models',
   chooser: () => 'Pacer AI picked it from equal models',
-  all_ahead_of_pace: () => 'All were ahead of pace, this one the least',
+  all_ahead_of_pace: () => 'All were ahead of pace, this one had the most quota left for its time',
   usage_unknown: () => 'Usage unknown, so the first in line ran',
   unknown: () => 'A newer version of Swarmyard chose it',
 };
@@ -145,12 +149,14 @@ const statsReasons = {
   swarm_share_used: (name, { share }) => name + ' had used the swarm’s weekly share of ' + statsShare(share),
   step_above_share: (name, { share }) => name + ' would need more than the swarm’s weekly share of ' + statsShare(share),
   use_rose_too_much: (name, { points }) => name + '’s usage rose by ' + statsShare(points) + ', more than the swarm explains',
+  not_prioritized: name => name + ' did not have priority',
   lower_choice: name => name + ' comes later in your settings',
   less_unused: name => name + ' had less unused quota',
   not_its_turn: name => name + ' was equal, but not next in turn',
   chooser_picked_other: name => name + ' was equal, but Pacer AI picked another',
   found_it: name => name + ' found what this run checks',
   failed_before: name => name + ' failed the try before',
+  used_last_time: name => name + ' had the last try, which was cut off',
   did_not_start: name => name + ' did not start',
   askers_company: name => name + ' is from the company of the model that asked',
   askers_model: name => name + ' has only the model that asked',
@@ -188,7 +194,7 @@ function shortReason(run) {
   if (['other_company', 'other_model', 'same_company'].includes(scope)) return asked;
   const decided = statsSentence(statsCauses, cause, run);
   if (['priority', 'first_choice'].includes(cause)) return decided;
-  const gone = lost('failed_before', 'did_not_start')
+  const gone = lost('failed_before', 'used_last_time', 'did_not_start')
     || (['only_option', 'next_choice'].includes(cause) && lost(...statsBlocked));
   return gone ? because(gone) : asked || decided;
 }
@@ -211,10 +217,19 @@ function furtherReason(run) {
 
 // --- Graphs. One bucket is one unit wide, and 0 to 100 goes from the bottom up.
 
-const statsStep = i => {
-  const starts = statsPage.report.buckets.map(Date.parse);
-  return [starts[i], starts[i + 1] ?? starts[i] + (starts[i] - starts[i - 1])];
-};
+const statsStarts = () => statsPage.report.buckets.map(Date.parse);
+
+// When a bucket begins and ends. Today ends at midnight, also when the clocks change.
+function statsStep(i) {
+  const starts = statsStarts();
+  const from = starts[i];
+  if (i + 1 < starts.length) return [from, starts[i + 1]];
+  if (!statsByDay()) return [from, from + (from - starts[i - 1])];
+  const day = new Date(from);
+  return [from, new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime()];
+}
+
+const statsByDay = () => ['week', 'month'].includes(statsPage.report.period);
 
 function statsBucket(i) {
   const [from, until] = statsStep(i);
@@ -223,12 +238,11 @@ function statsBucket(i) {
     : period === 'day' ? clock.format(from) + ' – ' + clock.format(until) : calendarDay(from);
 }
 
-// Where a time is on the graph. Days can be an hour shorter or longer.
+// The bucket of a time and where it is on the graph. Days can be an hour shorter or longer.
 function statsPlace(time) {
-  const starts = statsPage.report.buckets.map(Date.parse);
-  const i = Math.max(0, starts.findLastIndex(start => start <= time));
-  const [from, until] = statsStep(i);
-  return i + Math.min(1, (time - from) / (until - from));
+  const bucket = Math.max(0, statsStarts().findLastIndex(start => start <= time));
+  const [from, until] = statsStep(bucket);
+  return { bucket, x: bucket + Math.min(1, (time - from) / (until - from)) };
 }
 
 function statsWhen(time) {
@@ -239,7 +253,7 @@ function statsWhen(time) {
 // `show(i)` writes the numbers of a bucket, or those at rest without one, and
 // returns them as a sentence.
 function statsGraph({ key, name, top, lines, dots = [], show }) {
-  const { buckets, period } = statsPage.report;
+  const { buckets } = statsPage.report;
   const n = buckets.length;
   const drawing = svg('svg', { viewBox: '0 0 ' + n + ' 100', preserveAspectRatio: 'none', 'aria-hidden': true });
   for (const [classes, d] of lines) if (d) drawing.append(svg('path', { class: classes, d }));
@@ -282,7 +296,7 @@ function statsGraph({ key, name, top, lines, dots = [], show }) {
     inspect(chosen());
   });
   inspect();
-  const days = period === 'week' || period === 'month';
+  const days = statsByDay();
   const stamp = i => (days ? calendarDay : clock.format)(Date.parse(buckets[i]));
   const scale = group('stats-scale', el('span', '', top), el('span', '', '0'));
   scale.setAttribute('aria-hidden', 'true');
@@ -368,7 +382,7 @@ function statsLimit({ provider, lines: all, five_hour_peak: peak }) {
   const table = group('stats-values');
   const rows = lines.map(({ account, points }, index) => {
     const kind = 'stats-account-' + index % 4;
-    const placed = points.map(p => ({ ...p, x: statsPlace(Date.parse(p.at)) }));
+    const placed = points.map(p => ({ ...p, ...statsPlace(Date.parse(p.at)) }));
     const path = key => placed.map((p, i) => (p.joined && i ? 'L' : 'M') + p.x.toFixed(3) + ' ' + (100 - Math.min(100, p[key]))).join('');
     paths.push(['stats-dashed ' + kind, path('pace')], ['stats-line ' + kind, path('used')]);
     placed.forEach((p, i) => {
@@ -385,7 +399,7 @@ function statsLimit({ provider, lines: all, five_hour_peak: peak }) {
   const show = i => {
     heading.textContent = i === undefined ? statsWhen(latest) : statsBucket(i);
     const texts = rows.map(({ placed, used, pace, account }) => {
-      const p = i === undefined ? placed.at(-1) : placed.findLast(q => Math.min(q.x, statsPage.report.buckets.length - .001) >= i && q.x < i + 1);
+      const p = i === undefined ? placed.at(-1) : placed.find(q => q.bucket === i);
       used.textContent = p ? percent.format(p.used) + '%' : '—';
       pace.textContent = p ? percent.format(p.pace) + '%' : '—';
       return (several ? (account || 'Default') + ' ' : '')
@@ -395,7 +409,7 @@ function statsLimit({ provider, lines: all, five_hour_peak: peak }) {
   };
   box.append(statsGraph({ key: 'stats-limit-' + provider, name: label(provider) + ' limit', top: '100%', lines: paths, dots, show }), table);
   if (peak) {
-    const text = el('span', 'stats-peak', 'Highest 5-hour use' + (several ? ', ' + (peak.account || 'Default') : ''));
+    const text = el('span', 'stats-peak', 'Highest 5-hour use' + (several || peak.account !== lines[0].account ? ', ' + (peak.account || 'Default') : ''));
     table.append(text, el('strong', '', percent.format(peak.used) + '%'), el('span', 'stats-at', statsWhen(Date.parse(peak.at))));
   }
   return box;
@@ -444,11 +458,14 @@ function statsEstimate() {
   return section;
 }
 
+// A day without a time is the same day everywhere.
+const statsRateDay = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+
 function aboutEstimate({ with: chosen, rates_from: read, estimate, left_out: left }) {
   usageDialog('About this estimate', 'info', dialog => {
     const say = text => dialog.append(el('p', '', text));
     say('It shows what the same tokens would have been worth on ' + chosen.name + '. That model might have needed more or fewer.');
-    say('Each token counts at the published rate of its model, as of ' + date.format(Date.parse(read)) + ' ' + read.slice(0, 4)
+    say('Each token counts at the published rate of its model, as of ' + statsRateDay.format(Date.parse(read))
       + '. Some models have a higher rate for long prompts.');
     if (!left.runs && !estimate?.maybe_higher) return;
     dialog.append(el('h3', '', 'What it leaves out'));
@@ -471,7 +488,7 @@ function statsTokens() {
   const sum = rows => rows.reduce((all, row) => all.map((n, i) => n + row[i]), [0, 0, 0]);
   const total = sum(used.flatMap(p => p.models.map(kinds))).reduce((a, b) => a + b);
   const missing = used.some(p => p.open || p.partial || p.uncounted);
-  const amount = el('strong', 'stats-total', total ? (missing ? 'At least ' : '') + shortCount(total) : 'Not counted');
+  const amount = el('strong', 'stats-total', total ? (missing ? 'At least ' : '') + shortCount(total) : missing ? 'Not counted' : 'None');
   amount.title = total ? total.toLocaleString('en') : '';
   const section = statsSection('Tokens', amount);
   const table = el('table', 'stats-tokens');
@@ -607,11 +624,13 @@ function statsRuns() {
   if (provider && !ids.includes(provider)) ids.push(provider);
   const menu = modelMenu(select('stats-provider', 'Provider', [['', 'All providers'], ...ids.map(id => [id, label(id)])],
     provider || '', id => changeStats({ provider: id || null })));
-  const count = used.reduce((sum, p) => sum + (!provider || p.provider === provider ? p.runs : 0), 0);
+  // Until the answer to a new choice is there, the list is that of the one before.
+  const listed = statsPage.asked.provider;
+  const count = used.reduce((sum, p) => sum + (!listed || p.provider === listed ? p.runs : 0), 0);
   const section = statsSection('Runs', el('span', 'stats-quiet', count.toLocaleString('en')), menu);
   section.append(...page.runs.map(statsRun));
-  if (!page.runs.length) section.append(el('p', 'stats-none', 'No ' + label(provider) + ' runs in this period'));
-  if (page.next) section.append(button('stats-earlier', 'stats-row stats-earlier', 'Show earlier runs', showEarlierRuns));
+  if (!page.runs.length) section.append(el('p', 'stats-none', 'No ' + (listed ? label(listed) + ' ' : '') + 'runs in this period'));
+  if (page.more) section.append(button('stats-earlier', 'stats-row stats-earlier', 'Show earlier runs', showEarlierRuns));
   return section;
 }
 

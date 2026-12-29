@@ -9,12 +9,13 @@ Run scripts/check-stats.py [folder] to also keep a picture of each state.
 """
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import json
 import re
 import runpy
 import sys
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -22,26 +23,23 @@ pictures = runpy.run_path(str(Path(__file__).with_name("readme-pictures.py")))
 SHOTS = Path(sys.argv[1]) if len(sys.argv) > 1 else None
 EXAMPLE = json.loads((pictures["ROOT"] / "tests/fixtures/stats/report.json").read_text())
 NOW = datetime.fromisoformat(EXAMPLE["now"])
-# Answers like the app: the provider limits only the runs, and a page has 50 of them.
+HOME = "Europe/Bratislava"
+# Answers like the app: the provider and the pages, of 50 each, limit only the runs.
 APP = """{
   const data = %s;
   const calls = window.calls = [];
-  const pageOf = (runs, provider, before) => {
+  const pageOf = (runs, provider, pages) => {
     const mine = runs.filter(r => !provider || r.provider === provider);
-    const from = before ? mine.findIndex(r => r.id === before.id) + 1 : 0;
-    const page = mine.slice(from, from + 50);
-    return {runs: page, next: from + 50 < mine.length ? {at: page.at(-1).started_at, id: page.at(-1).id} : null};
+    return {runs: mine.slice(0, 50 * pages), more: mine.length > 50 * pages};
   };
   const answers = {
     snapshot: () => data.snapshot,
-    stats_report: ({period, provider}) => {
+    stats_report: ({period, provider, pages}) => {
       const report = structuredClone(data.reports[period] || data.reports.day);
-      if (report.work) report.work.page = pageOf(report.work.page.runs, provider);
+      if (report.work) report.work.page = pageOf(report.work.page.runs, provider, pages);
       if (report.work && window.picked) report.work.comparison.with = report.work.comparison.choices.find(c => c.id === picked);
       return report;
     },
-    stats_earlier: ({period, provider, before}) =>
-      structuredClone(pageOf((data.reports[period] || data.reports.day).work.page.runs, provider, before)),
     stats_compare_with: ({model}) => { window.picked = model; return null; },
   };
   window.data = data;
@@ -63,10 +61,11 @@ def ago(**time):
     return (NOW - timedelta(**time)).isoformat()
 
 
-def days(count):
-    """The buckets of a view by day, in Bratislava."""
-    today = datetime.fromisoformat("2026-12-28T23:00:00+00:00")
-    return [(today - timedelta(days=back)).isoformat() for back in reversed(range(count))]
+def days(count, now=NOW, zone=HOME):
+    """The buckets of a view by day."""
+    today = now.astimezone(ZoneInfo(zone)).replace(hour=0, minute=0, second=0, microsecond=0)
+    # In local time, so the days when the clocks change are shorter or longer.
+    return [(today - timedelta(days=back)).astimezone(UTC).isoformat() for back in reversed(range(count))]
 
 
 def by_day(report, period, count):
@@ -108,7 +107,7 @@ def quiet():
     """Runs exist, but none in this period, and older ones were deleted."""
     report = nothing()
     report["work"] = example()["work"]
-    report["work"].update(providers=[], page=dict(runs=[], next=None))
+    report["work"].update(providers=[], page=dict(runs=[], more=False))
     report["work"]["comparison"].update(estimate=None, left_out=dict(runs=0, tokens=0, unknown_models=[]))
     return report
 
@@ -222,9 +221,49 @@ def reasons():
     return report
 
 
+def not_started():
+    """The only run failed before its start."""
+    report = single()
+    work = report["work"]
+    work["providers"] = [dict(provider="codex", runs=1, open=0, partial=0, uncounted=0, models=[])]
+    work["page"]["runs"] = [dict(work["page"]["runs"][0], provider="codex", started_at=None, outcome="failed",
+                                 counted="unknown", tokens=None)]
+    work["comparison"].update(estimate=None, left_out=dict(runs=1, tokens=0, unknown_models=[]))
+    return report
+
+
+def other_peak():
+    """One account has the only line, and another one the highest 5-hour use."""
+    report = single()
+    report["limits"][0]["five_hour_peak"]["account"] = "work"
+    return report
+
+
+def late_today(zone, now):
+    """A week whose last reading is from 15 minutes ago, shortly before midnight."""
+    report = example()
+    now = datetime.fromisoformat(now).replace(tzinfo=ZoneInfo(zone)).astimezone(UTC)
+    report.update(period="week", now=now.isoformat(), buckets=days(7, now, zone), agents=[None] * 7, work=None)
+    point = dict(at=(now - timedelta(minutes=15)).isoformat(), used=42, pace=60, joined=False, reset=False)
+    report["limits"] = [dict(report["limits"][1], lines=[dict(account="", points=[point])])]
+    return report
+
+
+def new_reasons():
+    report = example()
+    runs = report["work"]["page"]["runs"] = report["work"]["page"]["runs"][3:6]
+    whys = [dict(cause="only_option", passed_over=[dict(provider="claude", reason={"is": "used_last_time"})]),
+            dict(cause="priority", passed_over=[dict(provider="codex", reason={"is": "not_prioritized"})]),
+            dict(cause="all_ahead_of_pace", pace=dict(speed=.8, ahead=15),
+                 passed_over=[dict(provider="claude", reason={"is": "ahead_of_pace", "points": 10})])]
+    for run, provider, why in zip(runs, ("codex", "claude", "codex"), whys):
+        run.update(provider=provider, why=dict(why, scope="any"))
+    return report
+
+
 def open_stats(context, report, reports=None, theme="plum"):
     snapshot = pictures["popup"](dict(pictures["settings"](), theme=theme))
-    snapshot["status"]["now"] = EXAMPLE["now"]
+    snapshot["status"]["now"] = report["now"]
     page = context.new_page()
     page.set_default_timeout(18000)
     page.on("pageerror", lambda error: problems.append(str(error)))
@@ -318,7 +357,7 @@ def check_failures(context, theme):
     page.locator('[data-key="stats-model"]').select_option("sol")
     expect(page.locator(".stats-head + .edit-error")).to_be_visible()
     shoot(page, "failed-model", name)
-    page.evaluate("window.failing = 'stats_earlier'")
+    page.evaluate("window.failing = 'stats_report'")
     page.locator('[data-key="stats-earlier"]').press("Enter")
     expect(page.locator(".edit-error")).to_be_visible()
     page.locator(".edit-error").scroll_into_view_if_needed()
@@ -523,11 +562,14 @@ def check_runs(context, _):
         more.press("Enter")
         expect(rows).to_have_count(count)
         expect(more).to_be_focused()
-    page.evaluate("loadStats()")
+    asked_for = "calls.filter(c => c[0].startsWith('stats_'))"
+    # One question for all open pages, so that no run moves between two answers.
+    page.evaluate("calls.length = 0; loadStats()")
     page.wait_for_function("!statsPage.loading")
+    assert page.evaluate(asked_for) == [["stats_report", {"period": "day", "provider": None, "pages": 3}]]
     expect(rows).to_have_count(150)
     assert len(set(rows.evaluate_all(keys))) == 150
-    page.evaluate("window.failing = 'stats_earlier'")
+    page.evaluate("window.failing = 'stats_report'")
     more.click()
     expect(page.locator(".edit-error")).to_contain_text("The database is locked")
     page.evaluate("window.failing = null")
@@ -547,7 +589,7 @@ def check_runs(context, _):
     page.locator('[data-key="stats-earlier"]').click()
     expect(rows).to_have_count(100)
     assert page.evaluate("statsPage.report.work.page.runs.every(r => r.provider === 'codex')")
-    assert page.evaluate("calls.filter(c => c[0] === 'stats_earlier').at(-1)[1].provider") == "codex"
+    assert page.evaluate(asked_for)[-1] == ["stats_report", {"period": "day", "provider": "codex", "pages": 2}]
     # One unexpected run, found without leaving the page.
     provider.select_option("antigravity")
     expect(rows).to_have_count(1)
@@ -568,6 +610,125 @@ def check_reasons(context):
     if SHOTS:
         SHOTS.mkdir(parents=True, exist_ok=True)
         (SHOTS / "reasons.txt").write_text("\n\n".join("\n".join(texts) for texts in seen) + "\n")
+    page.close()
+
+
+def elsewhere(context, zone):
+    return context.browser.new_context(viewport={"width": 408, "height": 2400}, timezone_id=zone, reduced_motion="reduce",
+                                       color_scheme="dark", device_scale_factor=2 if SHOTS else 1)
+
+
+def check_dates(context, _):
+    """The same days everywhere, and a whole Today when the clocks change."""
+    for zone in (HOME, "America/New_York", "Pacific/Honolulu", "Pacific/Kiritimati"):
+        there = elsewhere(context, zone)
+        for day, text in (("2026-12-29", "29 Dec 2026"), ("2027-01-01", "1 Jan 2027")):
+            report = example()
+            report["work"]["comparison"]["rates_from"] = day
+            page = open_stats(there, report)
+            page.locator('[data-key="stats-about"]').click()
+            expect(page.get_by_role("dialog")).to_contain_text(f"as of {text}.")
+            shoot(page, f"about-{day}", zone.split("/")[1])
+            page.close()
+        there.close()
+    # So many hours of Today are over at the reading, and so many it has.
+    for zone, now, over, hours in ((HOME, "2026-10-25T23:45", 24.5, 25), (HOME, "2026-03-30T23:45", 23.5, 24),
+                                   (HOME, "2026-03-29T23:45", 22.5, 23),
+                                   ("America/New_York", "2026-11-01T23:45", 24.5, 25),
+                                   ("America/New_York", "2026-03-09T23:45", 23.5, 24),
+                                   ("America/New_York", "2026-12-29T23:45", 23.5, 24)):
+        there = elsewhere(context, zone)
+        report = late_today(zone, now)
+        page = open_stats(there, report, {"week": report})
+        page.locator('[data-key="stats-week"]').click()
+        plot = page.locator('[data-key="stats-limit-codex"]')
+        page.wait_for_function("statsPage.report.period === 'week' && !statsPage.loading")
+        left = float(plot.locator(".stats-dot").evaluate("d => d.style.left").rstrip("%"))
+        assert abs(left - 100 * (6 + over / hours) / 7) < .01, (zone, now, left)
+        plot.press("End")
+        expect(plot).to_have_attribute("aria-valuetext", re.compile("42% used, pace 60%$"))
+        shoot(page, f"late-{now[:10]}", zone.split("/")[1], hover='[data-key="stats-limit-codex"] .stats-dot')
+        page.close()
+        there.close()
+
+
+def check_edges(context, mode):
+    page = open_stats(context, not_started())
+    expect(page.locator(".stats-total")).to_have_text("None")
+    shoot(page, "not-started", mode)
+    page.close()
+
+    page = open_stats(context, other_peak())
+    expect(page.locator(".stats-peak").first).to_have_text("Highest 5-hour use, work")
+    shoot(page, "other-peak", mode)
+    page.close()
+    page = open_stats(context, single())
+    expect(page.locator(".stats-peak").first).to_have_text("Highest 5-hour use")
+    page.close()
+
+    page = open_stats(context, new_reasons())
+    rows = page.locator(".stats-run")
+    expect(rows.nth(0)).to_contain_text("Claude had the last try, which was cut off")
+    for i, texts in ((1, ["Codex did not have priority"]),
+                     (2, ["All were ahead of pace, this one had the most quota left for its time", "Codex was 15% ahead of pace",
+                          "Claude was 10% ahead of pace"])):
+        rows.nth(i).click()
+        for text in texts:
+            expect(page.locator(".stats-entry").nth(i)).to_contain_text(text)
+        shoot(page, f"new-reason-{i}", mode)
+    page.close()
+
+    # Codex has no run. The list of a filter keeps its words until the next answer.
+    report = single()
+    report["work"]["page"]["runs"][0]["provider"] = "claude"
+    report["work"]["providers"][0]["provider"] = "claude"
+    page = open_stats(context, report)
+    page.evaluate("changeStats({ provider: 'codex' })")
+    page.wait_for_function("!statsPage.loading")
+    runs = page.locator(".stats-section").last
+    expect(runs).to_contain_text("No Codex runs in this period")
+    shoot(page, "no-codex-runs", mode)
+    page.evaluate("window.wait = new Promise(resolve => { window.go = resolve; }); changeStats({ provider: null })")
+    expect(page.get_by_role("combobox", name="Provider")).to_have_value("")
+    expect(runs).to_contain_text("No Codex runs in this period")
+    expect(runs.locator(".stats-head > .stats-quiet")).to_have_text("0")
+    shoot(page, "filter-waits", mode)
+    # Hidden while it waits: that answer never comes, so nothing is loading.
+    page.evaluate("popupHidden()")
+    assert not page.evaluate("statsPage.loading")
+    page.evaluate("window.wait = null; go()")
+    page.locator("#stats").click()
+    expect(page.locator(".stats-run")).to_have_count(1)
+    page.close()
+
+    # The opened run is older than the period by now, so Escape hides the popup.
+    page = open_stats(context, example())
+    page.locator('[data-key="stats-run-3"]').click()
+    expect(page.locator(".stats-details")).to_be_visible()
+    page.evaluate("""() => {
+        const { page } = data.reports.day.work;
+        page.runs = page.runs.filter(r => r.id !== 3);
+        loadStats();
+    }""")
+    page.wait_for_function("!statsPage.loading")
+    expect(page.locator(".stats-details")).to_have_count(0)
+    page.keyboard.press("Escape")
+    page.wait_for_function("calls.some(c => c[0] === 'hide')")
+    page.close()
+
+    # Newer runs push the opened one to the next page, and it stays open.
+    page = open_stats(context, many())
+    rows = page.locator(".stats-run")
+    page.locator('[data-key="stats-run-951"]').click()
+    page.evaluate("""() => {
+        const { runs } = data.reports.day.work.page;
+        runs.unshift(...[1003, 1002, 1001].map(id => ({ ...runs[0], id })));
+        loadStats();
+    }""")
+    page.wait_for_function("!statsPage.loading")
+    expect(rows.first).to_have_attribute("data-key", "stats-run-1003")
+    expect(page.locator('[data-key="stats-run-951"]')).to_have_attribute("aria-expanded", "true")
+    assert page.evaluate("statsPage.report.work.page.runs.every((r, i) => r.id === 1003 - i)")
     page.close()
 
 
@@ -596,7 +757,7 @@ def run(job):
         # High enough to show the whole page in one picture.
         context = browser.new_context(viewport={"width": 408, "height": 2400}, color_scheme=mode,
                                       device_scale_factor=2 if SHOTS else 1,
-                                      timezone_id="Europe/Bratislava", reduced_motion="reduce")
+                                      timezone_id=HOME, reduced_motion="reduce")
         part(context, mode)
         browser.close()
     assert not problems, problems
@@ -604,6 +765,6 @@ def run(job):
 
 if __name__ == "__main__":
     pictures["settings"]()  # built once, before the parts start
-    parts = (plum, blue, behaviour, check_keyboard, check_runs)
+    parts = (plum, blue, behaviour, check_keyboard, check_runs, check_edges)
     with ProcessPoolExecutor(3) as pool:
-        list(pool.map(run, [(mode, part) for part in parts for mode in ("light", "dark")]))
+        list(pool.map(run, [("dark", check_dates)] + [(mode, part) for part in parts for mode in ("light", "dark")]))
