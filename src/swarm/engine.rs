@@ -90,6 +90,8 @@ struct Engine<'a> {
     /// They get no more work from this engine. A resume starts a new one, which
     /// asks them again.
     not_starting: NotStarting,
+    /// Tasks whose last worker ran out of time.
+    timed_out: BTreeSet<i64>,
     /// After a refusal, so that the chooser is not asked at every turn.
     choose_again: Instant,
     queue_again: Instant,
@@ -214,6 +216,7 @@ impl<'a> Engine<'a> {
                 .build()?,
             active: Vec::new(),
             not_starting: NotStarting::new(),
+            timed_out: BTreeSet::new(),
             choose_again: Instant::now(),
             queue_again: Instant::now(),
             others: BTreeMap::new(),
@@ -552,7 +555,8 @@ impl<'a> Engine<'a> {
     }
 
     /// Where another provider is free, a second try does not go to the one that
-    /// failed, and nobody judges what the same provider found.
+    /// failed, and nobody judges what the same provider found. Running out of time
+    /// says nothing against the provider the user put first, so it keeps the task.
     fn preferred(
         &self,
         tasks: &[Task],
@@ -569,7 +573,11 @@ impl<'a> Engine<'a> {
                 t.item == task.item || answer::items(&t.output).iter().any(|i| i.key == task.item)
             })
         });
-        let failed = (task.attempt > 0 && task.conflicts == 0).then_some(task.provider.as_str());
+        let provider = task.provider.as_str();
+        let keeps = self.timed_out.contains(&task.id)
+            && (step.cell(&self.cfg))
+                .is_ok_and(|cell| crate::priority::provider(&self.cfg, &cell) == Some(provider));
+        let failed = (task.attempt > 0 && task.conflicts == 0 && !keeps).then_some(provider);
         for avoid in failed
             .into_iter()
             .chain(finder.map(|t| t.provider.as_str()))
@@ -860,6 +868,11 @@ impl<'a> Engine<'a> {
         let task = &attempt.task;
         let step = self.plan.step(&task.step);
         let minutes = self.limits.worker_deadline_ms / 60_000;
+        if matches!(end, WorkerEnd::TimedOut) {
+            self.timed_out.insert(task.id);
+        } else {
+            self.timed_out.remove(&task.id);
+        }
         let result = match end {
             WorkerEnd::Done { text, structured } => {
                 (answer::check(step.returns, &text, structured.as_ref()))

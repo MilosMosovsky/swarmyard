@@ -89,6 +89,11 @@ Inside the winning weight band, the eligible model with the highest needed speed
 
 Choose a provider under **Usage → Priority** to use it first, even when it’s ahead of pace. It gets work in the first available level or from the task’s custom list until it reaches your reserve. Named models and providers take precedence.
 
+Two kinds of work can still go to another provider:
+
+- **Checks:** in a swarm, a check goes to another provider than the one that made the finding whenever there is one.
+- **Second tries:** when a worker fails, the second try goes to another provider if one is free. A worker that only ran out of time tries again at the provider you put first.
+
 Choose **Automatic** to turn priority off. If you disable the provider or uninstall its CLI, priority pauses until it’s available again. You can clear the priority while it’s paused.
 
 When a provider fails a usage check, planning and swarms go on with the last good reading. For Claude Code and Codex, that reading must come from the same login. If Codex keeps its login outside `auth.json`, Swarmyard cannot tell logins apart. It cannot for Antigravity and Grok either. They reuse their latest good reading. A swarm uses a last good reading for up to 24 hours, then waits for a new one. A limit that was reached stays reached until its reset.
