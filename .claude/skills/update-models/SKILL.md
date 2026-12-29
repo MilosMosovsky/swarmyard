@@ -65,6 +65,7 @@ Go through `config/default.yaml` from top to bottom. Each part gets a verdict: k
 - Does it fit its level? Suggest a move when a model in a higher level is both weaker and dearer than one of the same provider in a lower level, or when an entry in `light` costs more per task than most of `standard`.
 - Is there a cheaper model or effort of the same provider that still does the work of that level? Say how much weaker it is.
 - Does each level still have a model of each provider? Whoever has only one subscription needs all three levels.
+- `frontier` has one model of each provider, its strongest. Two of them share a quota, so pace would give the weaker one half of the work.
 
 **Task groups** (`kinds`, `descriptions`, `cells`). A group is worth having when it sends work somewhere else than its neighbours do, or when agents would put the work in the wrong group without it.
 

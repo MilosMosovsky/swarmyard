@@ -3469,9 +3469,9 @@ cells:
                 .collect::<Vec<_>>(),
             ["astra", "sol"]
         );
-        for (difficulty, level) in [("low", "standard"), ("ultrahard", "frontier")] {
+        for (difficulty, level, models) in [("low", "standard", 2), ("ultrahard", "frontier", 1)] {
             let fallback = ui(&cfg, difficulty, "antigravity");
-            assert_eq!(fallback.entries.len(), 2);
+            assert_eq!(fallback.entries.len(), models);
             assert!(
                 fallback
                     .entries

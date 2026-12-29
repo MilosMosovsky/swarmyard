@@ -589,7 +589,7 @@ kinds:
                     candidate_cell_with(&cfg, caller, "", difficulty, &RealConfigOps).unwrap();
                 let (want, effort) = match (provider, difficulty) {
                     ("claude", "ultrahard") => ("fable", "xhigh"),
-                    ("antigravity", _) => ("helium", "xhigh"),
+                    ("antigravity", _) => ("helium", "high"),
                     _ => (expected, crate::config::difficulty_effort(difficulty)),
                 };
                 assert_eq!(cell.entries.len(), 1);
