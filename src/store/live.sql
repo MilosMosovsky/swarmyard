@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS run_task (
   project    TEXT    NOT NULL,            -- absolute path of the project folder
   name       TEXT    NOT NULL
 );
+CREATE INDEX IF NOT EXISTS run_task_name ON run_task(project, name);
 
 -- Agents that were started one by one for the same job, which the card shows as one.
 CREATE TABLE IF NOT EXISTS agent_groups (
@@ -25,3 +26,6 @@ CREATE TABLE IF NOT EXISTS agent_groups (
   name       TEXT    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS agent_groups_job ON agent_groups(starter, name);
+
+-- The card reads every second, so it finds open runs without looking at all of them.
+CREATE INDEX IF NOT EXISTS runs_closed ON runs(closed_at);

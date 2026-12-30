@@ -1030,22 +1030,10 @@ def check_tokens(context, view, card, output):
             expect(page.locator(row)).to_be_focused()
         swarm["tokens"] = None
         send(page, dict(live, card=style))
-        expect(tokens).to_have_count(0)
+        expect(tokens).to_be_hidden()
         swarm["tokens"] = dict(known="at_end")
         send(page, dict(live, card=style))
-        expect(tokens).to_have_count(1)
-    # A number that grows during a press does not take the click away.
-    bubble.evaluate("""() => { const host = __TAURI__.core, send = host.invoke; window.calls = [];
-      host.invoke = (name, args) => { calls.push({name, args}); return send(name, args); }; }""")
-    for tokens in (10_000, 20_000):
-        swarm["tokens"] = dict(known="at_least", tokens=tokens)
-        send(bubble, dict(live, card=bubble_card))
-        expect(bubble.locator(".tokens")).to_have_text(f"At least {tokens // 1000}K tokens")
-        if tokens == 10_000:
-            bubble.locator(".agent").first.hover()
-            bubble.mouse.down()
-    bubble.mouse.up()
-    assert latest(bubble, "live_open") == dict(kind="swarm", id=18)
+        expect(tokens).to_be_visible()
     bubble.close()
 
     # The longest names, folded, with a state and a progress at the right.
@@ -1065,6 +1053,94 @@ def check_tokens(context, view, card, output):
     }""")
     screenshot(dock, output / "tokens.png")
     dock.close()
+
+
+def check_token_press(context, view, card):
+    """A press lasts while a number comes, changes and goes, and the card makes room for it."""
+    swarm = pictures["swarm"](view, 3, "running")
+    plain = dict(pictures["swarm"](view, 1, "running"), id=40, kind="run", name="")
+    plain["agents"][0]["id"] = 41
+    numbers = [None, dict(known="at_end"), dict(known="at_least", tokens=140_000),
+               dict(known="exactly", tokens=1_300_000), None, dict(known="at_least", tokens=2_000)]
+
+    def press(page, live, target, item):
+        """Holds the button down on `target` through all the numbers of `item`."""
+        item["tokens"] = numbers[-1]
+        send(page, live)
+        expect(target).to_be_visible()
+        box = target.bounding_box()
+        page.mouse.move(box["x"] + 6, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        for minutes, tokens in enumerate(numbers):
+            item["tokens"] = tokens
+            # The time goes on too.
+            send(page, dict(live, now=pictures["timestamp"](minutes / 2)))
+            shown = page.locator(".tokens").filter(has_text=re.compile("."))
+            expect(shown).to_have_count(1 if tokens else 0)
+            page.wait_for_timeout(30)
+        page.mouse.up()
+
+    dock = live_page(context, dict(now=pictures["NOW"], groups=[swarm], card=card))
+    dock.locator(".dock-handle").click()
+    dock.locator(".pin").click()
+    toggle = dock.locator(".group-toggle")
+    live = dict(now=pictures["NOW"], groups=[swarm], card=card)
+    for part in (".project-title", ".project-folder", ".tokens"):
+        before = toggle.get_attribute("aria-expanded")
+        press(dock, live, dock.locator(part), swarm)
+        expect(toggle).to_have_attribute("aria-expanded", "false" if before == "true" else "true")
+
+    docked, card = card, dict(card, card_style="bubble")
+    bubble = pictures["page_for"](context, "live.html", {
+        "live_snapshot": dict(live, card=card), "live_pointed": True})
+    bubble.evaluate("""() => { const host = __TAURI__.core, send = host.invoke; window.calls = [];
+      host.invoke = (name, args) => { calls.push({name, args}); return send(name, args); }; }""")
+    bubble.locator(".pill").click()
+
+    def opens(live, target, item):
+        bubble.evaluate("calls.length = 0")
+        press(bubble, live, target, item)
+        assert latest(bubble, "live_open") == dict(kind=item["kind"], id=item["id"])
+
+    live = dict(live, card=card)
+    for part in (".task-name", ".goal .tokens", ".agent .task"):
+        opens(live, bubble.locator(part).first, swarm)
+    # Two in one project: each has its number beside its name, also one without a name.
+    live = dict(live, groups=[swarm, plain])
+    swarm["tokens"] = None
+    send(bubble, live)
+    expect(bubble.locator(".name-text")).to_have_text(["Audit the login", "Run"])
+    for part in (".name-text", ".name .tokens"):
+        opens(live, bubble.locator(".work").last.locator(part), plain)
+    plain["tokens"] = dict(known="at_least", tokens=5_000)
+    send(bubble, live)
+    expect(bubble.locator(".work").last.locator(".name")).to_contain_text("At least 5K tokens")
+
+    # A number that needs another line: the window was as large as the card before.
+    agents = swarm["agents"]
+    swarm["agents"] = [dict(agents[i % 3], id=100 + i, state=state) for i, state in
+                       enumerate(["running"] * 24 + ["done"] * 24 + ["failed"] * 24)]
+    swarm["project_name"] = "a-very-long-project-folder-name-for-the-shop"
+    swarm["tokens"] = None
+    for page, style, line in ((bubble, card, ".summary"), (dock, docked, ".project-place")):
+        if page is dock:
+            swarm["agents"] = agents
+        live = dict(live, groups=[swarm], card=style)
+        send(page, live)
+        page.wait_for_timeout(600)
+        page.locator(".group-toggle, .goal").focus()
+        before = latest(page, "live_resize")
+        page.set_viewport_size(before)
+        height = page.locator(line).bounding_box()["height"]
+        send(page, dict(live, groups=[dict(swarm, tokens=dict(known="at_least", tokens=999_000_000))]))
+        expect(page.locator(".tokens")).to_be_visible()
+        page.wait_for_timeout(100)
+        after = latest(page, "live_resize")
+        grown = page.locator(line).bounding_box()["height"] - height
+        assert grown > 10 and after["height"] >= before["height"] + grown - 1, (before, after, grown)
+        page.set_viewport_size(after)
+        assert page.locator(".sheet").evaluate("node => node.scrollHeight <= node.clientHeight")
+        page.close()
 
 
 def check_card_actions(context, view, card, output):
@@ -1146,6 +1222,7 @@ if __name__ == "__main__":
         check_threshold(context, config, preferences, output)
         check_groups(context, config, preferences, output)
         check_tokens(context, config, preferences, output)
+        check_token_press(context, config, preferences)
         check_seeding(context, config, preferences)
         check_feed(context, config, preferences)
         check_card_actions(context, config, preferences, output)

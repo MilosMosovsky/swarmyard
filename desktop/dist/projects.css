@@ -53,6 +53,7 @@
   min-width: 0;
   overflow: hidden;
 }
+.project-place:has(> .tokens:only-child:empty) { display: none; }
 .project-place > * { position: relative; }
 .project-place > * + *::before { content: '·'; position: absolute; left: -9px; }
 .project-place .tokens { font-size: 12px; line-height: 17px; }

@@ -8,7 +8,7 @@
 use crate::advisor::jobs::still_working;
 use crate::config::origin_provider;
 use crate::stats::Source;
-use crate::stats::so_far::{self, RunUse, SoFar};
+use crate::stats::so_far::{self, SoFar};
 use crate::store::{Store, StoreError, Tx};
 use crate::swarm::{self, Checking, SwarmState, SwarmView, TaskState};
 use crate::usage::or_empty;
@@ -29,6 +29,9 @@ const LIMIT: usize = 5;
 /// An agent that starts later than this after the others of its group ended is the
 /// start of another job of the same name.
 const NEW_JOB_MS: i64 = 10 * 60_000;
+/// How long before the last start of a name its earlier runs can have begun to count
+/// with it. The card reads every second, and a name can be years old.
+const LOOK_BACK_MS: i64 = 24 * 3_600_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Live {
@@ -364,7 +367,7 @@ fn load_since(
         let active = groups.partition_point(|group| group.finished_at.is_none());
         groups.truncate(active.max(LIMIT));
         add_activity(tx, &mut groups, now)?;
-        add_tokens(tx, &mut groups)?;
+        add_tokens(tx, &mut groups, now, started_up)?;
         Ok(Live { now, groups })
     })
 }
@@ -417,87 +420,97 @@ fn in_place(groups: Vec<Group>) -> Vec<Group> {
 }
 
 /// Gives each group what its runs used, with one reading for all of them.
-fn add_tokens(tx: &Tx<'_>, groups: &mut [Group]) -> Result<(), StoreError> {
-    add_earlier_runs(tx, groups)?;
+fn add_tokens(
+    tx: &Tx<'_>,
+    groups: &mut [Group],
+    now: Timestamp,
+    started_up: Option<Timestamp>,
+) -> Result<(), StoreError> {
+    or_empty(add_earlier_runs(tx, groups, now, started_up))?;
     let runs: Vec<i64> = groups.iter().flat_map(|g| g.runs.iter().copied()).collect();
     let used = so_far::by_run(tx, &runs)?;
     for group in groups {
-        let mut sum = RunUse::default();
-        for run in &group.runs {
-            sum += used.get(run).copied().unwrap_or_default();
-        }
-        group.tokens = sum.so_far(group.finished_at.is_none());
+        group.tokens = so_far::of_group(&used, &group.runs, group.finished_at.is_none());
     }
     Ok(())
 }
 
 /// Adds the runs that were started again under the same name and are no longer
 /// told about. Without them the number would fall a minute after a new start.
-fn add_earlier_runs(tx: &Tx<'_>, groups: &mut [Group]) -> Result<(), StoreError> {
+fn add_earlier_runs(
+    tx: &Tx<'_>,
+    groups: &mut [Group],
+    now: Timestamp,
+    started_up: Option<Timestamp>,
+) -> Result<(), StoreError> {
     let mut taken: HashSet<i64> = groups.iter().flat_map(|g| g.runs.iter().copied()).collect();
-    let is_named = |g: &Group| !g.grouped && !g.name.is_empty();
-    let names: BTreeSet<&str> = (groups.iter().filter(|g| is_named(g)))
-        .map(|g| g.name.as_str())
+    let mut named: Vec<&mut Group> = (groups.iter_mut())
+        .filter(|g| !g.grouped && !g.name.is_empty())
         .collect();
-    if names.is_empty() {
-        return Ok(());
-    }
-    let named = or_empty(named_runs(tx, &names))?;
-    // With several of one name side by side, the newest has the earlier ones.
-    for group in groups.iter_mut().filter(|g| is_named(g)) {
-        let same = named.iter().filter(|r| {
-            r.span.id <= group.id
-                && (r.kind, &r.project, &r.name) == (group.kind, &group.project, &group.name)
-        });
-        for id in since_the_pause(same.map(|r| r.span)) {
-            if taken.insert(id) {
-                group.runs.push(id);
-            }
-        }
+    // With several of one name side by side, the newest has the earlier ones, also
+    // when it ends first.
+    named.sort_by_key(|g| std::cmp::Reverse((g.started_at, g.id)));
+    for group in named {
+        let earlier = same_name(tx, group, now, started_up)?;
+        let earlier = since_the_pause(earlier).into_iter();
+        group.runs.extend(earlier.filter(|&id| taken.insert(id)));
     }
     Ok(())
 }
 
-struct NamedRun {
-    kind: GroupKind,
-    project: String,
-    name: String,
-    span: Span,
-}
+/// The run of a group and those of its name before it, newest first.
+const SAME_NAME: &str = "SELECT t.run_id, COALESCE(s.started_at, MIN(w.began_at)), \
+            s.run_id IS NOT NULL, s.finished_at, r.closed_at, {MOVED}, \
+            MAX(w.began_at NOTNULL AND w.ended_at IS NULL) \
+     FROM run_task t JOIN runs r ON r.id = t.run_id \
+     LEFT JOIN swarms s ON s.run_id = t.run_id \
+     LEFT JOIN agents a ON a.run_id = t.run_id AND a.role = 'worker' \
+     LEFT JOIN agent_work w ON w.agent_id = a.id \
+     WHERE t.project = ?1 AND t.name = ?2 AND t.run_id <= ?3 \
+       AND NOT EXISTS (SELECT 1 FROM agent_groups g WHERE g.run_id = t.run_id) \
+     GROUP BY t.run_id ORDER BY t.run_id DESC";
 
-/// The runs with one of these names that began and belong to no job, oldest first.
-fn named_runs(tx: &Tx<'_>, names: &BTreeSet<&str>) -> Result<Vec<NamedRun>, StoreError> {
-    // Nobody closes some planned runs, so those end when they last moved.
-    let mut stmt = tx.conn().prepare_cached(&format!(
-        "SELECT t.run_id, t.project, t.name, s.run_id IS NOT NULL, \
-                COALESCE(s.started_at, MIN(w.began_at)) AS began, \
-                CASE WHEN s.run_id IS NULL THEN COALESCE(r.closed_at, {MOVED}) \
-                     ELSE s.finished_at END \
-         FROM run_task t JOIN runs r ON r.id = t.run_id \
-         LEFT JOIN swarms s ON s.run_id = t.run_id \
-         LEFT JOIN agents a ON a.run_id = t.run_id AND a.role = 'worker' \
-         LEFT JOIN agent_work w ON w.agent_id = a.id \
-         WHERE t.name IN (SELECT value FROM json_each(?1)) \
-           AND NOT EXISTS (SELECT 1 FROM agent_groups g WHERE g.run_id = t.run_id) \
-         GROUP BY t.run_id HAVING began NOTNULL ORDER BY began, t.run_id"
-    ))?;
-    let rows = stmt.query_map([serde_json::json!(names).to_string()], |r| {
-        Ok(NamedRun {
-            kind: if r.get(3)? {
-                GroupKind::Swarm
-            } else {
-                GroupKind::Run
-            },
-            project: r.get(1)?,
-            name: r.get(2)?,
-            span: Span {
-                id: r.get(0)?,
-                began: r.get(4)?,
-                ended: r.get(5)?,
-            },
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+/// The runs that a group of this kind and name can go on from, oldest first.
+fn same_name(
+    tx: &Tx<'_>,
+    group: &Group,
+    now: Timestamp,
+    started_up: Option<Timestamp>,
+) -> Result<Vec<Span>, StoreError> {
+    let sql = SAME_NAME.replace("{MOVED}", MOVED);
+    let mut stmt = tx.conn().prepare_cached(&sql)?;
+    let mut rows = stmt.query(params![group.project, group.name, group.id])?;
+    let oldest = group.started_at.as_millisecond() - LOOK_BACK_MS;
+    let mut out = Vec::new();
+    // The index gives them one by one, so what is older is never read.
+    while let Some(r) = rows.next()? {
+        // Nobody joined it.
+        let Some(began) = r.get::<_, Option<i64>>(1)? else {
+            continue;
+        };
+        if began < oldest {
+            break;
+        }
+        let is_swarm: bool = r.get(2)?;
+        if is_swarm != (group.kind == GroupKind::Swarm) {
+            continue;
+        }
+        let ended = if is_swarm {
+            r.get(3)?
+        } else {
+            // Nobody closes some planned runs. Those end when they last moved.
+            let (closed, moved): (Option<i64>, i64) = (r.get(4)?, r.get(5)?);
+            let working = r.get(6)? && !forgotten(moved, now, started_up);
+            closed.or((!working).then_some(moved))
+        };
+        out.push(Span {
+            id: r.get(0)?,
+            began,
+            ended,
+        });
+    }
+    out.reverse();
+    Ok(out)
 }
 
 /// Gives each group what its agents do with each other and with the advisor.
@@ -964,6 +977,17 @@ pub(crate) fn forgotten_native_runs(
     Ok(out)
 }
 
+/// The newest runs without a swarm that are open or were closed after a time. The
+/// cross join and the two lists of runs keep SQLite from reading all there ever were.
+const RECENT_RUNS: &str = "SELECT r.id, r.closed_at, COALESCE(r.workspace_root, ''), \
+            MIN(w.began_at), {MOVED} \
+     FROM runs r CROSS JOIN agents a ON a.run_id = r.id JOIN agent_work w ON w.agent_id = a.id \
+     WHERE a.role = 'worker' AND w.began_at NOTNULL \
+       AND NOT EXISTS (SELECT 1 FROM swarms s WHERE s.run_id = r.id) \
+       AND r.id IN (SELECT id FROM runs WHERE closed_at IS NULL \
+                    UNION ALL SELECT id FROM runs WHERE closed_at > ?1) \
+     GROUP BY r.id ORDER BY r.id DESC LIMIT ?2";
+
 fn run_groups(
     tx: &Tx<'_>,
     home: Option<&Path>,
@@ -973,14 +997,9 @@ fn run_groups(
     if !has_table(tx, "agent_work")? {
         return Ok(Vec::new());
     }
-    let mut stmt = tx.conn().prepare(&format!(
-        "SELECT r.id, r.closed_at, COALESCE(r.workspace_root, ''), MIN(w.began_at), {MOVED} \
-         FROM runs r JOIN agents a ON a.run_id = r.id JOIN agent_work w ON w.agent_id = a.id \
-         WHERE a.role = 'worker' AND w.began_at NOTNULL \
-           AND NOT EXISTS (SELECT 1 FROM swarms s WHERE s.run_id = r.id) \
-           AND (r.closed_at IS NULL OR r.closed_at > ?1) \
-         GROUP BY r.id ORDER BY r.id DESC LIMIT ?2"
-    ))?;
+    let mut stmt = tx
+        .conn()
+        .prepare_cached(&RECENT_RUNS.replace("{MOVED}", MOVED))?;
     let now_ms = now.as_millisecond();
     let rows = stmt.query_map(params![now_ms - TELL_END_MS, LIMIT as i64], |r| {
         Ok((
@@ -1974,10 +1993,20 @@ mod tests {
         Owner::Swarm { run, agent }
     }
 
+    /// The engine counts a try of the only task of a swarm.
+    fn count_try(tx: &Tx<'_>, owner: Owner) -> Result<(), StoreError> {
+        if let Owner::Swarm { run, .. } = owner {
+            let sql = "UPDATE swarm_tasks SET attempt = attempt + 1 WHERE run_id = ?1";
+            tx.conn().execute(sql, [run])?;
+        }
+        Ok(())
+    }
+
     /// A try that started and is at work.
     fn tries(store: &Store, owner: Owner, provider: &str) -> AttemptId {
         let mut id = None;
         write(store, |tx| {
+            count_try(tx, owner)?;
             let new = add_attempt(tx, owner);
             let last =
                 "UPDATE attempts SET provider = ?1 WHERE id = (SELECT MAX(id) FROM attempts)";
@@ -2107,16 +2136,17 @@ mod tests {
         };
         let first = start(100);
         // The only step of the first run is done again, so none of its agents shows.
+        // Nobody counts the tries of a planned step, so the number is never exact.
         start(200);
         let g = only_group(&store);
-        assert_eq!((g.agents.len(), g.tokens), (1, exactly(600)));
+        assert_eq!((g.agents.len(), g.tokens), (1, at_least(600)));
         write(&store, |tx| {
             let sql = "UPDATE runs SET closed_at = ?1 WHERE id = ?2";
             tx.conn()
                 .execute(sql, params![now_ms() - 2 * TELL_END_MS, first])?;
             Ok(())
         });
-        assert_eq!(only_group(&store).tokens, exactly(600), "still added");
+        assert_eq!(only_group(&store).tokens, at_least(600), "still added");
     }
 
     #[test]
@@ -2140,6 +2170,7 @@ mod tests {
         let run = solo(&store, ALONE, LOGIN, SwarmState::Done, (-90, Some(-5)));
         let owner = in_swarm(&store, run);
         write(&store, |tx| {
+            count_try(tx, owner)?;
             let id = add_attempt(tx, owner);
             record::end(tx, id, Outcome::Failed, Timestamp::now());
             Ok(())
@@ -2198,6 +2229,138 @@ mod tests {
         };
         tries(&store, owner, "codex");
         assert_eq!(only_group(&store).tokens, exactly(1_100));
+
+        // Cleared or never recorded: the job is still there.
+        forget(&store, "source = 'advice'");
+        assert_eq!(only_group(&store).tokens, at_least(100));
+    }
+
+    /// Takes records away, as a clear does, or a lock that they waited for in vain.
+    fn forget(store: &Store, which: &str) {
+        write(store, |tx| {
+            let sql = format!("DELETE FROM attempts WHERE {which}");
+            assert!(tx.conn().execute(&sql, [])? > 0);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_number_is_never_exact_when_a_try_was_not_recorded() {
+        use SwarmState::{Done, Failed};
+        // One of two tries of the same swarm.
+        let store = Store::open_memory().unwrap();
+        let run = solo(&store, ALONE, LOGIN, Done, (-90, Some(-5)));
+        counted(&store, run, 50);
+        counted(&store, run, 70);
+        assert_eq!(only_group(&store).tokens, exactly(240));
+        forget(&store, "id = 1");
+        assert_eq!(only_group(&store).tokens, at_least(140));
+        forget(&store, "id = 2");
+        assert_eq!(only_group(&store).tokens, None);
+
+        // A whole run of the group: one of a job, and one started again.
+        for starter in [JOB, ALONE] {
+            let store = Store::open_memory().unwrap();
+            let first = solo(&store, starter, LOGIN, Failed, (-300, Some(-200)));
+            let last = solo(&store, starter, LOGIN, Done, (-90, Some(-5)));
+            counted(&store, first, 50);
+            counted(&store, last, 70);
+            assert_eq!(only_group(&store).tokens, exactly(240), "{starter:?}");
+            forget(&store, "id = 1");
+            assert_eq!(only_group(&store).tokens, at_least(140), "{starter:?}");
+        }
+    }
+
+    #[test]
+    fn a_planned_run_that_is_at_work_makes_no_pause() {
+        let store = Store::open_memory().unwrap();
+        let start = |from: i64, to: Option<i64>, sent| {
+            let dir = tempfile::tempdir().unwrap();
+            let (run, ids) = at_work(&store, dir.path(), 1);
+            let (run, agent) = (run.run_id, ids[0]);
+            let id = tries(&store, Owner::Plan { run, agent }, "claude");
+            write(&store, |tx| {
+                name_run(tx, run, Path::new("/tmp/a"), "Audit")?;
+                record::start_planned(tx, agent, Starter::Exec, Timestamp::now());
+                let at = |secs| later(secs).as_millisecond();
+                let sql = "UPDATE agent_work SET began_at = ?2, ended_at = ?3 WHERE agent_id = ?1";
+                tx.conn()
+                    .execute(sql, params![agent, at(from), to.map(at)])?;
+                tx.conn().execute(
+                    "UPDATE runs SET closed_at = ?2 WHERE id = ?1",
+                    params![run, to.map(at)],
+                )?;
+                Ok(())
+            });
+            save(&store, id, &Tokens::complete(used(sent)));
+            run
+        };
+        start(-900, Some(-720), 100);
+        let long = start(-660, None, 200);
+        start(0, None, 300);
+        assert_eq!(only_group(&store).tokens, at_least(1_200));
+
+        // Had it ended right away, that was more than ten minutes before the last start.
+        write(&store, |tx| {
+            let sql = "UPDATE agent_work SET ended_at = began_at WHERE agent_id IN \
+                       (SELECT id FROM agents WHERE run_id = ?1)";
+            tx.conn().execute(sql, [long])?;
+            Ok(())
+        });
+        assert_eq!(only_group(&store).tokens, at_least(600));
+    }
+
+    #[test]
+    fn earlier_runs_stay_with_the_newest_of_a_name_when_it_ends_first() {
+        use SwarmState::{Failed, Running};
+        let store = Store::open_memory().unwrap();
+        let add = |state, at, sent| {
+            let run = solo(&store, ALONE, LOGIN, state, at);
+            counted(&store, run, sent);
+            run
+        };
+        add(Failed, (-900, Some(-500)), 100);
+        let older = add(Running, (-20, None), 200);
+        let newest = add(Running, (-10, None), 300);
+        let shown = || -> HashMap<i64, _> {
+            let groups = load(&store, None, later(1)).unwrap().groups;
+            groups.iter().map(|g| (g.id, g.tokens)).collect()
+        };
+        assert_eq!(shown()[&newest], at_least(800));
+        write(&store, |tx| {
+            let sql = "UPDATE swarms SET state = 'done', finished_at = ?1 WHERE run_id = ?2";
+            tx.conn().execute(sql, params![now_ms(), newest])?;
+            Ok(())
+        });
+        assert_eq!(shown()[&newest], exactly(800));
+        assert_eq!(shown()[&older], at_least(400));
+    }
+
+    #[test]
+    fn the_earlier_runs_are_found_without_reading_the_history() {
+        let store = long_history(true);
+        // One a minute for two weeks, and a day of them counts.
+        assert_eq!(only_group(&store).tokens, at_least(10 * (24 * 60 + 1)));
+
+        let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            let read = |tx: &Tx<'_>| {
+                let sql = format!("EXPLAIN QUERY PLAN {}", sql.replace("{MOVED}", MOVED));
+                let mut stmt = tx.conn().prepare(&sql)?;
+                let rows = stmt.query_map(params, |r| r.get(3))?;
+                Ok::<_, StoreError>(rows.collect::<Result<_, _>>()?)
+            };
+            store.view(read).unwrap()
+        };
+        let named = plan(SAME_NAME, params!["", "", 1]);
+        assert!(named[0].contains("run_task_name (project=? AND name=? AND rowid<?)"));
+        // It reads one by one, so nothing may be sorted first.
+        assert!(
+            !named.iter().any(|s| s.contains("TEMP B-TREE")),
+            "{named:#?}"
+        );
+        for plan in [named, plan(RECENT_RUNS, params![1, 5])] {
+            assert!(!plan.iter().any(|s| s.starts_with("SCAN")), "{plan:#?}");
+        }
     }
 
     #[test]
@@ -2226,6 +2389,58 @@ mod tests {
         assert_eq!(shown[&beside], at_least(2 * (100 + 200 + 400)));
         assert_eq!(shown[&newest], at_least(600));
         assert_eq!(shown[&elsewhere], at_least(1_000));
+    }
+
+    /// 20,000 swarms that ended, one a minute, and one at work. `same` gives all the
+    /// name of the last one.
+    fn long_history(same: bool) -> Store {
+        let store = Store::open_memory().unwrap();
+        write(&store, |tx| {
+            let other = if same { "'Audit'" } else { "'Job ' || i" };
+            tx.conn().execute_batch(&format!(
+                "CREATE TEMP TABLE n AS WITH RECURSIVE c(i) AS \
+                   (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 20001) \
+                   SELECT i, {now} - (20001 - i) * 60000 AS at, i = 20001 AS last FROM c; \
+                 INSERT INTO runs(id, created_at, closed_at, workspace_root) \
+                   SELECT i, at, iif(last, NULL, at + 30000), '/code/shop' FROM n; \
+                 INSERT INTO agents(id, run_id, step, model, origin, token_hash, role) \
+                   SELECT i, i, '1', 'opus', '', i, 'worker' FROM n; \
+                 INSERT INTO agent_work(agent_id, began_at, ended_at) \
+                   SELECT i, at, iif(last, NULL, at + 30000) FROM n; \
+                 INSERT INTO run_task(run_id, project, name) \
+                   SELECT i, '/code/shop', iif(last, 'Audit', {other}) FROM n; \
+                 INSERT INTO swarms(run_id, goal, project, plan_json, weekly_share, state, \
+                     progress_at, started_at, finished_at) \
+                   SELECT i, '', '/code/shop', '{{}}', 1, iif(last, 'running', 'done'), at, at, \
+                     iif(last, NULL, at + 30000) FROM n; \
+                 INSERT INTO swarm_tasks(run_id, step, round, agent_id, state, attempt) \
+                   SELECT i, 'a', 1, i, iif(last, 'running', 'done'), 1 FROM n; \
+                 INSERT INTO attempts(source, run_id, agent_id, number, kind, difficulty, \
+                     provider, model, cli_model_id, effort, why_json, chosen_at, started_at, \
+                     ended_at, outcome, tokens) \
+                   SELECT 'swarm', i, i, 1, '', '', 'claude', '', '', '', '{{}}', at, at, \
+                     iif(last, NULL, at + 30000), iif(last, NULL, 'done'), 'complete' FROM n; \
+                 INSERT INTO attempt_tokens SELECT id, 'm', 10, 0, 0, 0, 0, NULL FROM attempts; \
+                 DROP TABLE n;",
+                now = now_ms(),
+            ))?;
+            Ok(())
+        });
+        store
+    }
+
+    /// Prints what docs cannot promise: how long the card's reading takes here.
+    #[test]
+    #[ignore = "a measurement"]
+    fn time_a_long_history() {
+        for same in [false, true] {
+            let store = long_history(same);
+            let begun = std::time::Instant::now();
+            for _ in 0..20 {
+                load(&store, None, later(1)).unwrap();
+            }
+            println!("same name: {same}, one load: {:?}", begun.elapsed() / 20);
+        }
     }
 
     #[test]
