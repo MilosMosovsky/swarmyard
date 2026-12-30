@@ -1681,7 +1681,10 @@ mod tests {
     }
 
     fn only_group(store: &Store) -> Group {
-        let mut groups = load(store, None, later(1)).unwrap().groups;
+        // Whenever this computer started: the runs of the tests began before now.
+        let mut groups = load_since(store, None, later(1), None, true)
+            .unwrap()
+            .groups;
         assert_eq!(groups.len(), 1);
         groups.remove(0)
     }
