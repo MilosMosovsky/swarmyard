@@ -686,7 +686,7 @@ def check_edges(context, mode):
     rows = page.locator(".stats-run")
     expect(rows.nth(0)).to_contain_text("Claude had the previous try")
     for i, texts in ((1, ["Codex did not have priority"]),
-                     (2, ["All were ahead of pace, this one had the most quota left for its time", "Codex was 15% ahead of pace",
+                     (2, ["Most quota left for its time", "Codex was 15% ahead of pace",
                           "Claude was 10% ahead of pace"])):
         rows.nth(i).click()
         for text in texts:

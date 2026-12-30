@@ -130,7 +130,7 @@ const statsCauses = {
   most_unused: run => label(run.provider) + ' had the most unused quota',
   rotation: () => 'Its turn among equal models',
   chooser: () => 'Pacer AI picked it from equal models',
-  all_ahead_of_pace: () => 'All were ahead of pace, this one had the most quota left for its time',
+  all_ahead_of_pace: () => 'Most quota left for its time',
   usage_unknown: () => 'Usage unknown, so the first in line ran',
   unknown: () => 'A newer version of Swarmyard chose it',
 };
