@@ -1,6 +1,6 @@
 //! MCP `join`, `post`, `inbox`, and `run_close` tool implementations.
 
-use crate::hub::{Hub, JoinInput, Message};
+use crate::hub::{Hub, JoinInput, Message, StartedBy};
 use crate::server::ServerError;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -131,7 +131,9 @@ where
 
 pub(crate) fn handle_join(hub: &Hub, input: JoinInput) -> Result<JoinResult, ServerError> {
     let a = hub.resolve(&input.token)?;
-    hub.mark_joined(&a)?;
+    // A worker's CLI starts this server with the worker's own environment.
+    let token = std::env::var(crate::TOKEN_ENV).unwrap_or_default();
+    hub.mark_joined(&a, StartedBy::of(&token))?;
     Ok(JoinResult {
         run_id: a.run_id(),
         step: a.step().to_string(),
@@ -177,4 +179,52 @@ pub(crate) fn handle_run_close(
 ) -> Result<RunCloseResult, ServerError> {
     let unread = hub.close(&input.coordinator_token)?;
     Ok(RunCloseResult { unread })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::Participant;
+    use crate::hub::test_support::{add_attempt, attempts};
+    use crate::runner::test_support::ProcessGuard;
+    use crate::stats::record::Owner;
+    use crate::store::{Store, StoreError};
+
+    #[test]
+    fn a_join_starts_the_row_of_a_session_s_own_agent_and_never_that_of_a_worker() {
+        let mut guard = ProcessGuard::acquire();
+        let store = Store::open_memory().unwrap();
+        let hub = Hub::with_system_clock(store.clone());
+        let nobody = Participant::default();
+        let run = hub
+            .create_run(&nobody, std::slice::from_ref(&nobody))
+            .unwrap();
+        let token = run.step_tokens[0].clone();
+        let agent = hub.resolve(&token).unwrap();
+        store
+            .write_tx(|tx| {
+                let (run, agent) = (agent.run_id(), agent.id());
+                add_attempt(tx, Owner::Plan { run, agent });
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+        let join = || {
+            let token = token.clone();
+            handle_join(&hub, JoinInput { token }).unwrap();
+            store.view(attempts).unwrap()
+        };
+
+        guard.set_env(crate::TOKEN_ENV, &token);
+        let planned = join();
+        assert_eq!(
+            (planned[0].source.as_str(), planned[0].started),
+            ("plan", None)
+        );
+
+        guard.remove_env(crate::TOKEN_ENV);
+        let native = join();
+        assert_eq!((native.len(), native[0].source.as_str()), (1, "native"));
+        assert!(native[0].started.is_some());
+        assert_eq!(join(), native, "joining twice starts once");
+    }
 }

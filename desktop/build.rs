@@ -19,6 +19,8 @@ const COMMANDS: &[&str] = &[
     "open_result",
     "clear_usage",
     "export_usage",
+    "stats_report",
+    "stats_compare_with",
     "live_snapshot",
     "live_resize",
     "live_hide",

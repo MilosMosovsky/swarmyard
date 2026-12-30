@@ -569,6 +569,99 @@ fn an_export_is_one_line_each_with_the_home_folder_as_a_tilde() {
     assert_eq!(bare[1]["picks"][0]["kind"], "docs", "what was chosen stays");
 }
 
+#[test]
+fn attempts_follow_the_retention_the_clear_and_the_export() {
+    use crate::pace::why::{Cause, Reason, Why};
+    use crate::runner::tokens::{Counts, Tokens};
+    use crate::stats::{Outcome, record};
+
+    let store = Store::open_memory().unwrap();
+    let mut chosen = crate::pace::Assignment {
+        kind: "docs".into(),
+        difficulty: "low".into(),
+        cell: String::new(),
+        model: "sol".into(),
+        cli_model_id: "gpt-6.2-sol".into(),
+        effort: "medium".into(),
+        wrapper: String::new(),
+        provider: "codex".into(),
+        reason: "a sentence".into(),
+        warning: String::new(),
+        fallback: false,
+        unavailable: false,
+        why: Why {
+            cause: Cause::MostUnused,
+            ..Why::default()
+        },
+    };
+    chosen.why.pass_over("claude", Reason::CannotEdit);
+    let days_ago = |days: i64| now() - SignedDuration::from_hours(24 * days);
+    let add = |chosen_at, started: Option<Timestamp>| {
+        store
+            .write_tx::<_, _, StoreError>(|tx| {
+                let new = record::NewAttempt {
+                    owner: record::Owner::Plan { run: 7, agent: 9 },
+                    number: 1,
+                    chosen: &chosen,
+                    at: chosen_at,
+                };
+                record::create(tx, &crate::config::UsageConfig::default(), &new).unwrap();
+                if let Some(at) = started {
+                    let id = record::start_planned(tx, 9, record::Starter::Exec, at).unwrap();
+                    let used = Counts {
+                        input: 5,
+                        output: 2,
+                        ..Counts::default()
+                    };
+                    let tokens = Tokens::complete([("gpt-6.2-sol".to_string(), used)].into());
+                    record::save_tokens(tx, id, &tokens, at);
+                    record::end(tx, id, Outcome::Done, at);
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    add(days_ago(40), Some(days_ago(40)));
+    // Its start counts, not its choice.
+    add(days_ago(31), Some(days_ago(29)));
+    // Never started.
+    add(days_ago(35), None);
+    add(days_ago(1), None);
+
+    let lines = exported(&store, false);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let run = &lines[1];
+    assert_eq!(run["type"], "attempt");
+    assert_eq!(
+        (&run["source"], &run["outcome"]),
+        (&json!("exec"), &json!("done"))
+    );
+    assert_eq!(run["why"]["cause"], "most_unused");
+    assert_eq!(run["why"]["passed_over"][0]["reason"]["is"], "cannot_edit");
+    assert_eq!(run["counted"], "complete");
+    assert_eq!(
+        run["tokens"],
+        json!([{"model_id": "gpt-6.2-sol", "input": 5, "cache_read": 0, "cache_write": 0,
+                "cache_write_long": 0, "output": 2, "largest_prompt": null}])
+    );
+    assert_eq!(
+        (&lines[2]["started_at"], &lines[2]["source"]),
+        (&Value::Null, &json!("plan"))
+    );
+    assert!(
+        !serde_json::to_string(&lines)
+            .unwrap()
+            .contains("a sentence")
+    );
+
+    prune(&store, now(), 30).unwrap();
+    assert_eq!(count(&store, "attempts"), 2);
+    assert_eq!(count(&store, "attempt_tokens"), 1);
+    clear(&store).unwrap();
+    assert_eq!(count(&store, "attempts"), 0);
+    assert_eq!(count(&store, "attempt_tokens"), 0);
+}
+
 /// The first look after an update, before anything of the new version wrote.
 #[test]
 fn a_database_of_the_version_before_is_exported_pruned_and_cleared() {
@@ -581,8 +674,10 @@ fn a_database_of_the_version_before_is_exported_pruned_and_cleared() {
         log.record(call("status", 24 * 60, None));
         store
             .write_tx(|tx| -> Result<_, StoreError> {
-                tx.conn()
-                    .execute_batch("DROP TABLE call_texts; DROP TABLE call_unknown_kinds;")?;
+                tx.conn().execute_batch(
+                    "DROP TABLE call_texts; DROP TABLE call_unknown_kinds; \
+                     DROP TABLE attempt_tokens; DROP TABLE attempts;",
+                )?;
                 Ok(())
             })
             .unwrap();

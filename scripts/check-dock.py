@@ -1004,6 +1004,145 @@ def check_groups(context, view, card, output):
     page.close()
 
 
+def check_tokens(context, view, card, output):
+    """The number grows in the open card and takes no room from the state."""
+    swarm = dict(pictures["swarm"](view, 3, "running"), tokens=dict(known="at_end"))
+    live = dict(now=pictures["NOW"], groups=[swarm], card=card)
+    dock = live_page(context, live)
+    dock.locator(".dock-handle").click()
+    dock.locator(".pin").click()
+    bubble_card = dict(card, card_style="bubble")
+    bubble = pictures["page_for"](context, "live.html", {
+        "live_snapshot": dict(live, card=bubble_card), "live_pointed": True})
+    bubble.locator(".pill").click()
+    for page, style, row in ((dock, card, ".group-toggle"), (bubble, bubble_card, ".goal")):
+        tokens = page.locator(".tokens")
+        expect(tokens).to_have_text("Counted at end")
+        page.locator(row).focus()
+        for used, text in (
+            (dict(known="at_least", tokens=140_000), "At least 140K tokens"),
+            (dict(known="at_least", tokens=1_236_000), "At least 1.24M tokens"),
+            (dict(known="exactly", tokens=1_300_000), "1.3M tokens"),
+        ):
+            swarm["tokens"] = used
+            send(page, dict(live, card=style))
+            expect(tokens).to_have_text(text)
+            expect(page.locator(row)).to_be_focused()
+        swarm["tokens"] = None
+        send(page, dict(live, card=style))
+        expect(tokens).to_be_hidden()
+        swarm["tokens"] = dict(known="at_end")
+        send(page, dict(live, card=style))
+        expect(tokens).to_be_visible()
+    bubble.close()
+
+    # The longest names, folded, with a state and a progress at the right.
+    swarm.update(name="Review the calendar, the post editor and keyboard navigation", planned=12,
+                 project_name="a-very-long-project-folder-name-for-the-shop",
+                 tokens=dict(known="at_least", tokens=999_000_000))
+    swarm["agents"][0].update(state="done", confirmed=True, finished_at=live["now"])
+    send(dock, live)
+    dock.locator(".group-toggle").click()
+    expect(dock.locator(".project-progress")).to_have_text("1 of 12 done")
+    assert dock.locator(".group-toggle").evaluate("""row => {
+        const box = name => row.querySelector(name).getBoundingClientRect();
+        const [phase, progress, tokens, title] = ['.project-phase', '.project-progress', '.tokens', '.project-title'].map(box);
+        const edge = row.getBoundingClientRect().right;
+        return phase.right <= edge && progress.right <= edge && title.right <= phase.left
+            && tokens.right <= progress.left && row.scrollWidth <= row.clientWidth;
+    }""")
+    screenshot(dock, output / "tokens.png")
+    dock.close()
+
+
+def check_token_press(context, view, card):
+    """A press lasts while a number comes, changes and goes, and the card makes room for it."""
+    swarm = pictures["swarm"](view, 3, "running")
+    plain = dict(pictures["swarm"](view, 1, "running"), id=40, kind="run", name="")
+    plain["agents"][0]["id"] = 41
+    numbers = [None, dict(known="at_end"), dict(known="at_least", tokens=140_000),
+               dict(known="exactly", tokens=1_300_000), None, dict(known="at_least", tokens=2_000)]
+
+    def press(page, live, target, item):
+        """Holds the button down on `target` through all the numbers of `item`."""
+        item["tokens"] = numbers[-1]
+        send(page, live)
+        expect(target).to_be_visible()
+        box = target.bounding_box()
+        page.mouse.move(box["x"] + 6, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        for minutes, tokens in enumerate(numbers):
+            item["tokens"] = tokens
+            # The time goes on too.
+            send(page, dict(live, now=pictures["timestamp"](minutes / 2)))
+            shown = page.locator(".tokens").filter(has_text=re.compile("."))
+            expect(shown).to_have_count(1 if tokens else 0)
+            page.wait_for_timeout(30)
+        page.mouse.up()
+
+    dock = live_page(context, dict(now=pictures["NOW"], groups=[swarm], card=card))
+    dock.locator(".dock-handle").click()
+    dock.locator(".pin").click()
+    toggle = dock.locator(".group-toggle")
+    live = dict(now=pictures["NOW"], groups=[swarm], card=card)
+    for part in (".project-title", ".project-folder", ".tokens"):
+        before = toggle.get_attribute("aria-expanded")
+        press(dock, live, dock.locator(part), swarm)
+        expect(toggle).to_have_attribute("aria-expanded", "false" if before == "true" else "true")
+
+    docked, card = card, dict(card, card_style="bubble")
+    bubble = pictures["page_for"](context, "live.html", {
+        "live_snapshot": dict(live, card=card), "live_pointed": True})
+    bubble.evaluate("""() => { const host = __TAURI__.core, send = host.invoke; window.calls = [];
+      host.invoke = (name, args) => { calls.push({name, args}); return send(name, args); }; }""")
+    bubble.locator(".pill").click()
+
+    def opens(live, target, item):
+        bubble.evaluate("calls.length = 0")
+        press(bubble, live, target, item)
+        assert latest(bubble, "live_open") == dict(kind=item["kind"], id=item["id"])
+
+    live = dict(live, card=card)
+    for part in (".task-name", ".goal .tokens", ".agent .task"):
+        opens(live, bubble.locator(part).first, swarm)
+    # Two in one project: each has its number beside its name, also one without a name.
+    live = dict(live, groups=[swarm, plain])
+    swarm["tokens"] = None
+    send(bubble, live)
+    expect(bubble.locator(".name-text")).to_have_text(["Audit the login", "Run"])
+    for part in (".name-text", ".name .tokens"):
+        opens(live, bubble.locator(".work").last.locator(part), plain)
+    plain["tokens"] = dict(known="at_least", tokens=5_000)
+    send(bubble, live)
+    expect(bubble.locator(".work").last.locator(".name")).to_contain_text("At least 5K tokens")
+
+    # A number that needs another line: the window was as large as the card before.
+    agents = swarm["agents"]
+    swarm["agents"] = [dict(agents[i % 3], id=100 + i, state=state) for i, state in
+                       enumerate(["running"] * 24 + ["done"] * 24 + ["failed"] * 24)]
+    swarm["project_name"] = "a-very-long-project-folder-name-for-the-shop"
+    swarm["tokens"] = None
+    for page, style, line in ((bubble, card, ".summary"), (dock, docked, ".project-place")):
+        if page is dock:
+            swarm["agents"] = agents
+        live = dict(live, groups=[swarm], card=style)
+        send(page, live)
+        page.wait_for_timeout(600)
+        page.locator(".group-toggle, .goal").focus()
+        before = latest(page, "live_resize")
+        page.set_viewport_size(before)
+        height = page.locator(line).bounding_box()["height"]
+        send(page, dict(live, groups=[dict(swarm, tokens=dict(known="at_least", tokens=999_000_000))]))
+        expect(page.locator(".tokens")).to_be_visible()
+        page.wait_for_timeout(100)
+        after = latest(page, "live_resize")
+        grown = page.locator(line).bounding_box()["height"] - height
+        assert grown > 10 and after["height"] >= before["height"] + grown - 1, (before, after, grown)
+        page.set_viewport_size(after)
+        assert page.locator(".sheet").evaluate("node => node.scrollHeight <= node.clientHeight")
+        page.close()
+
+
 def check_card_actions(context, view, card, output):
     group = pictures["swarm"](view, 2, "running")
     live = dict(now=pictures["NOW"], groups=[group], card=card)
@@ -1082,6 +1221,8 @@ if __name__ == "__main__":
         check_capacity(context, config, preferences)
         check_threshold(context, config, preferences, output)
         check_groups(context, config, preferences, output)
+        check_tokens(context, config, preferences, output)
+        check_token_press(context, config, preferences)
         check_seeding(context, config, preferences)
         check_feed(context, config, preferences)
         check_card_actions(context, config, preferences, output)

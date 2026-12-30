@@ -1,6 +1,8 @@
 //! MCP `advise` and `advice` tool implementations.
 
+use crate::advisor::request::AdvisorPlan;
 use crate::advisor::{AdvisorError, AdvisorResult, Jobs, Request, prepare};
+use crate::config::Config;
 use crate::hub::Hub;
 use crate::pace::PaceError;
 use crate::server::hub::{poll, validate_wait};
@@ -46,33 +48,7 @@ pub(crate) async fn handle_advise<C: Future<Output = ()>>(
         ));
     };
 
-    let mut receipt = AdvisorResult::default();
-    loop {
-        let result = assign(
-            deps,
-            &cfg,
-            std::slice::from_ref(&prepared.step),
-            std::slice::from_ref(&prepared.cell),
-            |tx, in_p, out, _| {
-                receipt = prepared.enqueue(tx, in_p.now, &out.assignments[0])?;
-                Ok(())
-            },
-        )
-        .await;
-        match result {
-            Ok(()) => break,
-            Err(ServerError::Pace(PaceError::AtLimit { .. } | PaceError::NoneLeft { .. }))
-                if prepared.use_fallback() =>
-            {
-                continue;
-            }
-            Err(ServerError::Pace(PaceError::NoneLeft { .. })) => {
-                return Err(AdvisorError::NoAdvisor.into());
-            }
-            Err(e) => return Err(ServerError::Message(format!("request advisor: {e}"))),
-        }
-    }
-
+    let receipt = request(deps, &cfg, &mut prepared).await?;
     let jobs = Jobs::new(deps.store.clone(), deps.now.clone());
     jobs.launch(&receipt.job_id, |id| start_advisor(id))?;
 
@@ -88,6 +64,41 @@ pub(crate) async fn handle_advise<C: Future<Output = ()>>(
         Ok(result)
     } else {
         Ok(receipt)
+    }
+}
+
+/// Records a job for the first route that has a free model, the caller's own
+/// company last.
+async fn request(
+    deps: &Deps,
+    cfg: &Config,
+    prepared: &mut AdvisorPlan,
+) -> Result<AdvisorResult, ServerError> {
+    let mut receipt = AdvisorResult::default();
+    loop {
+        let result = assign(
+            deps,
+            cfg,
+            std::slice::from_ref(&prepared.step),
+            std::slice::from_ref(&prepared.cell),
+            |tx, in_p, out, _| {
+                receipt = prepared.enqueue(tx, in_p.now, &out.assignments[0])?;
+                Ok(())
+            },
+        )
+        .await;
+        match result {
+            Ok(()) => return Ok(receipt),
+            Err(ServerError::Pace(
+                PaceError::AtLimit { passed_over, .. } | PaceError::NoneLeft { passed_over, .. },
+            )) if prepared.use_fallback(&passed_over) => {
+                continue;
+            }
+            Err(ServerError::Pace(PaceError::NoneLeft { .. })) => {
+                return Err(AdvisorError::NoAdvisor.into());
+            }
+            Err(e) => return Err(ServerError::Message(format!("request advisor: {e}"))),
+        }
     }
 }
 
@@ -110,8 +121,9 @@ pub(crate) async fn handle_advice<C: Future<Output = ()>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, DEFAULT_YAML};
+    use crate::config::DEFAULT_YAML;
     use crate::hub::Participant;
+    use crate::pace::why::{Reason, Scope, Why};
     use crate::provider::ReadingStatus;
     use crate::server::test_support::{dec7_now, dec7_readings, shipped_config};
     use crate::server::{ToolMode, fixed_config};
@@ -285,5 +297,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The reason of the route that [`request`] settled on.
+    async fn why_of(deps: &Deps, hub: &Hub, input: AdviseInput) -> Why {
+        let cfg = (deps.config)().unwrap();
+        let check = deps.codex_advisor_available.as_ref();
+        let mut prepared = prepare(hub, &cfg, input.request, check).await.unwrap();
+        request(deps, &cfg, &mut prepared).await.unwrap();
+        let (step, cell) = (prepared.step.clone(), prepared.cell.clone());
+        let mut why = Why::default();
+        assign(deps, &cfg, &[step], &[cell], |_, _, out, _| {
+            why.clone_from(&out.assignments[0].why);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        why
+    }
+
+    #[tokio::test]
+    async fn the_reason_names_the_skipped_company_and_after_the_fallback_the_others() {
+        let reasons = |why: &Why| -> Vec<(String, Reason)> {
+            (why.passed_over.iter())
+                .map(|p| (p.provider.clone(), p.reason))
+                .collect()
+        };
+        let (mut deps, hub, input) = setup(two_providers(), "opus");
+        let why = why_of(&deps, &hub, input.clone()).await;
+        assert_eq!(why.scope, Scope::OtherCompany);
+        let claude = ("claude".to_string(), Reason::AskersCompany);
+        assert!(reasons(&why).contains(&claude), "{why:?}");
+
+        for reading in dec7_readings() {
+            deps.store.save_reading(&reading).unwrap();
+        }
+        let why = why_of(&deps, &hub, input.clone()).await;
+        assert_eq!(why.scope, Scope::SameCompany);
+        let [missing, codex] = &reasons(&why)[..] else {
+            panic!("{why:?}");
+        };
+        assert_eq!(*missing, ("antigravity".into(), Reason::NotInstalled));
+        assert_eq!(codex.0, "codex");
+        assert!(matches!(codex.1, Reason::AtLimit { until: Some(_) }));
+
+        deps.codex_advisor_available = Some(Arc::new(|| Box::pin(async { false })));
+        let why = why_of(&deps, &hub, input).await;
+        assert_eq!(why.scope, Scope::SameCompany);
+        assert_eq!(reasons(&why)[1], ("codex".into(), Reason::CannotAdvise));
     }
 }

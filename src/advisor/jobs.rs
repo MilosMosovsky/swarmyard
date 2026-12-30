@@ -5,13 +5,16 @@ use crate::advisor::{AdvisorError, Prepared, evidence};
 use crate::config::provider_origin;
 use crate::hub::{Participant, post_advice_tx};
 use crate::pace::Assignment;
+use crate::runner::tokens::{Coverage, Tokens};
+use crate::stats::Outcome;
+use crate::stats::record::{self, AttemptId, NewAttempt, Owner};
 use crate::store::{Store, StoreError, Tx};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::Timestamp;
 use rand::TryRng;
 use rand::rngs::SysRng;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -74,12 +77,14 @@ pub(crate) fn insert_job_with_note(
     let run_id = p.agent.as_ref().map_or(0, |ag| ag.run_id);
     let requester = p.agent.as_ref().map_or(0, |ag| ag.id);
 
-    tx.conn()
-        .execute(
+    let row: i64 = tx
+        .conn()
+        .query_row(
             "INSERT INTO advise_jobs(\
                 job_key, run_id, requester, model, cli_model_id, effort, wrapper, provider, \
                 state, question, rationale, evidence, created_at, note\
-            ) VALUES (?1, NULLIF(?2, 0), NULLIF(?3, 0), ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13)",
+            ) VALUES (?1, NULLIF(?2, 0), NULLIF(?3, 0), ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13) \
+             RETURNING id",
             params![
                 job_id,
                 run_id,
@@ -95,8 +100,20 @@ pub(crate) fn insert_job_with_note(
                 now.as_millisecond(),
                 note,
             ],
+            |r| r.get(0),
         )
         .map_err(|e| AdvisorError::Execution(format!("queue advisor: {e}")))?;
+    let asked = NewAttempt {
+        owner: Owner::Advice {
+            job: row,
+            run: p.agent.as_ref().map(|a| a.run_id),
+            asker: p.agent.as_ref().map(|a| a.id),
+        },
+        number: 1,
+        chosen: a,
+        at: now,
+    };
+    record::create(tx, &p.log, &asked);
 
     Ok(AdvisorResult {
         job_id,
@@ -119,20 +136,47 @@ pub(crate) struct ClaimedJob {
     pub(crate) note: String,
 }
 
+/// The row in Stats of a job whose advisor surely ran, because it answered or
+/// used something. Its start could not be saved if the database was busy then.
+fn attempt_that_ran(tx: &Tx<'_>, job: i64) -> Option<AttemptId> {
+    let attempt = record::of_advice(tx, job)?;
+    let sql = "SELECT started_at FROM advise_jobs WHERE id = ?1";
+    let claimed = tx.conn().query_row(sql, [job], |r| r.get(0)).ok()?;
+    record::start(tx, attempt, Timestamp::from_millisecond(claimed).ok()?);
+    Some(attempt)
+}
+
+/// The row of a job by its key.
+fn row_of(tx: &Tx<'_>, id: &str) -> Option<i64> {
+    let sql = "SELECT id FROM advise_jobs WHERE job_key = ?1";
+    tx.conn().query_row(sql, [id], |r| r.get(0)).ok()
+}
+
+fn end_attempt(tx: &Tx<'_>, job: Option<i64>, outcome: Outcome, now: Timestamp) {
+    if let Some(attempt) = job.and_then(|job| record::of_advice(tx, job)) {
+        record::end(tx, attempt, outcome, now);
+    }
+}
+
 pub(crate) fn fail_job_tx(
     tx: &Tx<'_>,
     now: Timestamp,
     id: &str,
     from_state: &str,
+    outcome: Outcome,
     cause: &str,
 ) -> Result<(), AdvisorError> {
-    tx.conn()
-        .execute(
+    let failed = tx
+        .conn()
+        .query_row(
             "UPDATE advise_jobs SET state = 'failed', error = ?1, finished_at = ?2 \
-             WHERE job_key = ?3 AND state = ?4",
+             WHERE job_key = ?3 AND state = ?4 RETURNING id",
             params![cause, now.as_millisecond(), id, from_state],
+            |r| r.get(0),
         )
+        .optional()
         .map_err(StoreError::from)?;
+    end_attempt(tx, failed, outcome, now);
     Ok(())
 }
 
@@ -141,15 +185,21 @@ pub(crate) fn worker_exited_tx(
     now: Timestamp,
     id: &str,
     pid: i32,
+    outcome: Outcome,
     cause: &str,
 ) -> Result<(), AdvisorError> {
-    tx.conn()
-        .execute(
+    let failed = tx
+        .conn()
+        .query_row(
             "UPDATE advise_jobs SET state = 'failed', error = ?1, finished_at = ?2 \
-             WHERE job_key = ?3 AND (state = 'queued' OR (state = 'running' AND worker_pid = ?4))",
+             WHERE job_key = ?3 AND (state = 'queued' OR (state = 'running' AND worker_pid = ?4)) \
+             RETURNING id",
             params![cause, now.as_millisecond(), id, pid],
+            |r| r.get(0),
         )
+        .optional()
         .map_err(StoreError::from)?;
+    end_attempt(tx, failed, outcome, now);
     Ok(())
 }
 
@@ -188,6 +238,7 @@ pub(crate) fn claim_job_tx(
                         warning: String::new(),
                         fallback: false,
                         unavailable: false,
+                        why: Default::default(),
                     },
                     question: row.get("question")?,
                     rationale: row.get("rationale")?,
@@ -220,6 +271,9 @@ pub(crate) fn complete_job_tx(
         return Err(AdvisorError::Execution(
             "advisor job is no longer running".to_string(),
         ));
+    }
+    if let Some(attempt) = attempt_that_ran(tx, claimed.row_id) {
+        record::end(tx, attempt, Outcome::Done, now);
     }
     if let (Some(run_id), Some(requester)) = (claimed.run_id, claimed.requester) {
         post_advice_tx(
@@ -348,7 +402,7 @@ impl Jobs {
             let now = (self.now)();
             if let Err(db_err) = self
                 .store
-                .write_tx(|tx| fail_job_tx(tx, now, id, "queued", &failure))
+                .write_tx(|tx| fail_job_tx(tx, now, id, "queued", Outcome::Failed, &failure))
             {
                 return Err(AdvisorError::Execution(format!("{failure}; {db_err}")));
             }
@@ -357,10 +411,41 @@ impl Jobs {
         Ok(())
     }
 
-    pub fn worker_exited(&self, id: &str, pid: i32, cause: &str) -> Result<(), AdvisorError> {
+    /// The worker ended without saying so itself. `outcome` is how.
+    pub fn worker_exited(
+        &self,
+        id: &str,
+        pid: i32,
+        outcome: Outcome,
+        cause: &str,
+    ) -> Result<(), AdvisorError> {
         let now = (self.now)();
         self.store
-            .write_tx(|tx| worker_exited_tx(tx, now, id, pid, cause))
+            .write_tx(|tx| worker_exited_tx(tx, now, id, pid, outcome, cause))
+    }
+
+    /// Notes for Stats that the advisor's process runs.
+    pub fn note_started(&self, id: &str) {
+        let now = (self.now)();
+        record::briefly(&self.store, |tx| {
+            if let Some(attempt) = row_of(tx, id).and_then(|job| record::of_advice(tx, job)) {
+                record::start(tx, attempt, now);
+            }
+        });
+    }
+
+    /// Saves for Stats what the advisor used, however it ended.
+    pub fn save_tokens(&self, id: &str, tokens: &Tokens) {
+        if tokens.coverage() == Coverage::Unknown {
+            return;
+        }
+        let now = (self.now)();
+        let _ = self.store.write_tx(|tx| {
+            if let Some(attempt) = row_of(tx, id).and_then(|job| attempt_that_ran(tx, job)) {
+                record::save_tokens(tx, attempt, tokens, now);
+            }
+            Ok::<_, StoreError>(())
+        });
     }
 
     pub async fn run(
@@ -377,8 +462,11 @@ impl Jobs {
         let exec_res =
             match tokio::time::timeout(JOB_TIMEOUT, exec(claimed.assignment.clone(), prompt)).await
             {
-                Ok(res) => res,
-                Err(_) => Err("advisor job deadline exceeded".to_string()),
+                Ok(res) => res.map_err(|e| (Outcome::Failed, AdvisorError::Execution(e))),
+                Err(_) => Err((
+                    Outcome::TimedOut,
+                    AdvisorError::Execution("advisor job deadline exceeded".to_string()),
+                )),
             };
 
         let result = match exec_res {
@@ -387,16 +475,17 @@ impl Jobs {
                 let origin = provider_origin(&claimed.assignment.provider).unwrap_or("");
                 self.store
                     .write_tx(|tx| complete_job_tx(tx, finish_now, id, &claimed, origin, &answer))
+                    .map_err(|e| (Outcome::Failed, e))
             }
-            Err(e) => Err(AdvisorError::Execution(e)),
+            Err(e) => Err(e),
         };
 
-        if let Err(err) = result {
+        if let Err((outcome, err)) = result {
             let err_str = err.to_string();
             let finish_now = (self.now)();
             let fail_res = self
                 .store
-                .write_tx(|tx| fail_job_tx(tx, finish_now, id, "running", &err_str));
+                .write_tx(|tx| fail_job_tx(tx, finish_now, id, "running", outcome, &err_str));
             return match fail_res {
                 Ok(()) => Err(AdvisorError::Execution(format!(
                     "complete advisor job: {err_str}"
@@ -419,6 +508,7 @@ impl Jobs {
                     now,
                     id,
                     &raw.result.state,
+                    Outcome::Interrupted,
                     "advisor worker did not finish before its deadline",
                 )
             })?;
@@ -453,7 +543,7 @@ pub(crate) mod test_support {
                 let now = (self.now)();
                 let _ = self
                     .db
-                    .write_tx(|tx| fail_job_tx(tx, now, id, "queued", &failure));
+                    .write_tx(|tx| fail_job_tx(tx, now, id, "queued", Outcome::Failed, &failure));
                 return Err(AdvisorError::Execution(failure));
             }
             Ok(())
@@ -463,11 +553,12 @@ pub(crate) mod test_support {
             &self,
             id: &str,
             pid: i32,
+            outcome: Outcome,
             cause: &str,
         ) -> Result<(), AdvisorError> {
             let now = (self.now)();
             self.db
-                .write_tx(|tx| worker_exited_tx(tx, now, id, pid, cause))
+                .write_tx(|tx| worker_exited_tx(tx, now, id, pid, outcome, cause))
         }
 
         pub(crate) async fn run_with_timeout(
@@ -485,27 +576,32 @@ pub(crate) mod test_support {
             let exec_res =
                 match tokio::time::timeout(timeout, exec(claimed.assignment.clone(), prompt)).await
                 {
-                    Ok(res) => res,
-                    Err(_) => Err("advisor job deadline exceeded".to_string()),
+                    Ok(res) => res.map_err(|e| (Outcome::Failed, AdvisorError::Execution(e))),
+                    Err(_) => Err((
+                        Outcome::TimedOut,
+                        AdvisorError::Execution("advisor job deadline exceeded".to_string()),
+                    )),
                 };
 
             let result = match exec_res {
                 Ok(answer) => {
                     let finish_now = (self.now)();
                     let origin = fake_provider_origin(&claimed.assignment.provider).unwrap_or("");
-                    self.db.write_tx(|tx| {
-                        complete_job_tx(tx, finish_now, id, &claimed, origin, &answer)
-                    })
+                    self.db
+                        .write_tx(|tx| {
+                            complete_job_tx(tx, finish_now, id, &claimed, origin, &answer)
+                        })
+                        .map_err(|e| (Outcome::Failed, e))
                 }
-                Err(e) => Err(AdvisorError::Execution(e)),
+                Err(e) => Err(e),
             };
 
-            if let Err(err) = result {
+            if let Err((outcome, err)) = result {
                 let err_str = err.to_string();
                 let finish_now = (self.now)();
                 let _ = self
                     .db
-                    .write_tx(|tx| fail_job_tx(tx, finish_now, id, "running", &err_str));
+                    .write_tx(|tx| fail_job_tx(tx, finish_now, id, "running", outcome, &err_str));
                 return Err(AdvisorError::Execution(format!(
                     "complete advisor job: {err_str}"
                 )));
@@ -523,6 +619,7 @@ pub(crate) mod test_support {
                         now,
                         id,
                         &raw.result.state,
+                        Outcome::Interrupted,
                         "advisor worker did not finish before its deadline",
                     )
                 })?;
@@ -578,6 +675,7 @@ mod tests {
             question: "Which option?".to_string(),
             rationale: "Compare costs.".to_string(),
             evidence: "file contents".to_string(),
+            log: Default::default(),
         };
         let a = Assignment {
             kind: "advise".to_string(),
@@ -592,6 +690,7 @@ mod tests {
             warning: String::new(),
             fallback: false,
             unavailable: false,
+            why: Default::default(),
         };
         (p, a)
     }
@@ -692,6 +791,52 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_answer_is_saved_as_a_whole_or_not_at_all() {
+        let store = Store::open_memory().unwrap();
+        let now: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(base_time);
+        let hub = Hub::new(store.clone(), Arc::clone(&now));
+        let asker = Participant {
+            model: "astra".to_string(),
+            origin: "openai".to_string(),
+            ..Participant::default()
+        };
+        let run = hub.create_run(&Participant::default(), &[asker]).unwrap();
+        let agent = hub.resolve(&run.step_tokens[0]).unwrap();
+        let (p, a) = job(Some(agent));
+        let queued = store
+            .write_tx(|tx| {
+                let queued = p.enqueue(tx, base_time(), &a)?;
+                tx.conn()
+                    .execute_batch(
+                        "CREATE TRIGGER broken BEFORE UPDATE OF outcome ON attempts \
+                         BEGIN SELECT RAISE(ROLLBACK, 'disk full'); END",
+                    )
+                    .map_err(StoreError::from)?;
+                Ok::<_, AdvisorError>(queued)
+            })
+            .unwrap();
+        let count = |table: &str| {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            let count = store.view::<_, i64, StoreError>(|tx| {
+                Ok(tx.conn().query_row(&sql, [], |r| r.get(0))?)
+            });
+            count.unwrap()
+        };
+        let agents = count("agents");
+        let ran = Jobs::new(store.clone(), now)
+            .run(&queued.job_id, |_, _| {
+                Box::pin(async { Ok("an answer".to_string()) })
+            })
+            .await;
+        assert!(ran.is_err());
+        // Its state, its answer, its place in the run and the message go together.
+        let raw = (store.view(|tx| lookup_raw_tx(tx, &queued.job_id))).unwrap();
+        assert_eq!(raw.result.state, "running");
+        assert!(raw.result.answer.is_empty());
+        assert_eq!((count("agents"), count("messages")), (agents, 0));
+    }
+
     #[test]
     fn advisor_spawn_failure_and_abandoned_jobs() {
         for state in ["spawn error", "queued", "running"] {
@@ -749,11 +894,105 @@ mod tests {
     fn worker_exited_reconciles_queued_and_matching_pid() {
         let (j, _) = make_jobs();
         let job = queue_job(&j, None);
-        j.worker_exited(&job.job_id, 12345, "signal killed")
+        j.worker_exited(&job.job_id, 12345, Outcome::Interrupted, "signal killed")
             .unwrap();
         let r = j.lookup(&job.job_id).unwrap();
         assert_eq!(r.state, "failed");
         assert_eq!(r.error, "signal killed");
+    }
+
+    #[tokio::test]
+    async fn each_end_of_an_advisor_is_the_outcome_of_its_row() {
+        use crate::hub::test_support::attempts;
+        for (how, outcome, started) in [
+            ("finished", "done", true),
+            ("failed", "failed", false),
+            ("timed out", "timed_out", false),
+            ("not started", "failed", false),
+            ("stopped", "stopped", false),
+            ("lost", "interrupted", false),
+        ] {
+            let (j, clock) = make_jobs();
+            let id = queue_job(&j, None).job_id;
+            let row = || j.db.view(attempts).unwrap().remove(0);
+            let open = row();
+            assert_eq!(
+                (open.source.as_str(), open.kind.as_str()),
+                ("advice", "advise")
+            );
+            assert_eq!((open.started, open.outcome.as_str()), (None, ""));
+            let answer = |after: u64, answer: Result<&str, &str>| {
+                let answer = answer.map(String::from).map_err(String::from);
+                j.run_with_timeout(&id, Duration::from_millis(50), move |_, _| {
+                    Box::pin(async move {
+                        tokio::time::sleep(Duration::from_millis(after)).await;
+                        answer
+                    })
+                })
+            };
+            match how {
+                "finished" => answer(0, Ok("yes")).await.unwrap(),
+                "failed" => drop(answer(0, Err("no")).await.unwrap_err()),
+                "timed out" => drop(answer(5000, Ok("late")).await.unwrap_err()),
+                "not started" => drop(j.launch(&id, |_| Err("x".into())).unwrap_err()),
+                "stopped" => (j.worker_exited(&id, 1, Outcome::Stopped, "signal")).unwrap(),
+                _ => {
+                    let later = base_time() + jiff::SignedDuration::from_mins(12);
+                    *clock.lock().unwrap() = later;
+                    assert_eq!(j.lookup(&id).unwrap().state, "failed");
+                }
+            }
+            let ended = row();
+            assert_eq!(ended.outcome, outcome, "{how}");
+            assert_eq!(ended.started.is_some(), started, "{how}");
+            assert!(ended.ended.is_some());
+            // What comes later changes nothing.
+            j.worker_exited(&id, 1, Outcome::TimedOut, "late").unwrap();
+            assert_eq!(row(), ended);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_advisor_that_failed_keeps_its_start_and_what_it_used() {
+        use crate::hub::test_support::attempts;
+        use crate::runner::tokens::Counts;
+        for busy_at_start in [false, true] {
+            let clock = Arc::new(Mutex::new(base_time()));
+            let turned = Arc::clone(&clock);
+            let now = Arc::new(move || *turned.lock().unwrap());
+            let jobs = Jobs::new(Store::open_memory().unwrap(), now);
+            let (p, a) = job(None);
+            let id = jobs
+                .store
+                .write_tx(|tx| p.enqueue(tx, base_time(), &a))
+                .unwrap()
+                .job_id;
+            let (watch, key) = (jobs.clone(), id.clone());
+            jobs.run(&id, move |_, _| {
+                Box::pin(async move {
+                    if !busy_at_start {
+                        watch.note_started(&key);
+                    }
+                    *clock.lock().unwrap() = base_time() + jiff::SignedDuration::from_secs(9);
+                    let used = Counts {
+                        input: 3,
+                        ..Counts::default()
+                    };
+                    let used = Tokens::complete([("opus".to_string(), used)].into());
+                    watch.save_tokens(&key, &used);
+                    Err("over quota".to_string())
+                })
+            })
+            .await
+            .unwrap_err();
+            let row = jobs.store.view(attempts).unwrap().remove(0);
+            let zero = base_time().as_millisecond();
+            assert_eq!((row.started, row.ended), (Some(zero), Some(zero + 9000)));
+            assert_eq!(
+                (row.outcome.as_str(), row.tokens.as_str()),
+                ("failed", "complete")
+            );
+        }
     }
 
     #[tokio::test]

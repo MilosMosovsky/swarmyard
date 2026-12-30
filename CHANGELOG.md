@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- **Stats shows how your agents worked.** The new tab has running and waiting agents, limits and pace, and tokens by model for the last hour, day, 7 or 30 days. An estimate compares your runs with one model that you choose.
+- **Every run says why it went to its provider.** Open a run in Stats to see who was not chosen and why.
+- **The live card shows tokens** of each swarm or group while it works. Runs from before this version have no counts.
+
 ### Fixed
 
 - **A step that ran out of time stays with the provider you put first.** Its second try went to another provider, as if the first one had failed.

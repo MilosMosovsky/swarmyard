@@ -6,12 +6,14 @@
 //! kinds a call named that the config did not have. While texts are kept too
 //! (`usage.text`): what the call asked and answered and its error, as JSON. A
 //! token never gets in. The log stays in the local database, is kept
-//! `usage.keep_days` days, and can be switched off, cleared or exported.
+//! `usage.keep_days` days, and can be switched off, cleared or exported. The same
+//! switch and rules cover the attempts of [`crate::stats`].
 //!
 //! A record is written after the answer has gone out, on a connection of its
 //! own that gives up quickly, so it can never fail or slow the call.
 
 use crate::config::UsageConfig;
+use crate::stats::PERIOD_TIME;
 use crate::store::{Store, StoreError, Tx};
 use crate::trigger::Host;
 use jiff::{SignedDuration, Timestamp};
@@ -28,7 +30,7 @@ use std::time::Duration;
 pub const DEFAULT_DAYS: u32 = 7;
 const MAX_PICKS: usize = 50;
 /// A background write that cannot get the database lock in this time is dropped.
-const WRITE_PATIENCE: Duration = Duration::from_millis(250);
+pub(crate) const WRITE_PATIENCE: Duration = Duration::from_millis(250);
 /// A value from the plan answer is cut here, so nothing long gets in.
 const SHORT: usize = 80;
 /// Characters of one request, answer or error. A longer one is cut.
@@ -558,7 +560,7 @@ pub fn db_bytes(store: &Store) -> u64 {
 }
 
 /// A database that was never given the table has no records.
-fn or_empty<T: Default>(result: Result<T, StoreError>) -> Result<T, StoreError> {
+pub(crate) fn or_empty<T: Default>(result: Result<T, StoreError>) -> Result<T, StoreError> {
     match result {
         Err(StoreError::Sql(rusqlite::Error::SqliteFailure(_, Some(msg))))
             if msg.contains("no such table") =>
@@ -569,7 +571,8 @@ fn or_empty<T: Default>(result: Result<T, StoreError>) -> Result<T, StoreError> 
     }
 }
 
-fn since(now: Timestamp, days: u32) -> i64 {
+/// The start of the last `days` days, in unix ms: how far back the log is kept.
+pub(crate) fn since(now: Timestamp, days: u32) -> i64 {
     (now - SignedDuration::from_hours(24 * i64::from(days))).as_millisecond()
 }
 
@@ -686,6 +689,8 @@ pub fn clear(store: &Store) -> Result<(), StoreError> {
         }
         delete(tx, "DELETE FROM swarm_pressure", [])?;
         delete(tx, "DELETE FROM usage_refusals", [])?;
+        // Their token counts go with them.
+        delete(tx, "DELETE FROM attempts", [])?;
         delete(tx, "DELETE FROM tool_calls", [])
     })
 }
@@ -711,6 +716,12 @@ pub fn prune(store: &Store, now: Timestamp, keep_days: u32) -> Result<(), StoreE
             tx,
             "DELETE FROM swarm_pressure WHERE minute < ?1",
             params![crate::swarm::pressure::oldest(now, keep_days)],
+        )?;
+        // Their token counts go with them.
+        delete(
+            tx,
+            &format!("DELETE FROM attempts WHERE {PERIOD_TIME} < ?1"),
+            params![cutoff],
         )?;
         delete(
             tx,

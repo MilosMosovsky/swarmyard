@@ -167,6 +167,29 @@ Click the sky to see each target and the actual counts for the last minute and h
 
 Each bar shows one minute of reported output, with the most recent minute on the right. Counts can arrive in batches. Input and cached input are excluded. The app keeps counters and identifiers in memory, sends only totals to the popup and stops polling when you leave the Usage overview or close the popup. This feature does not write to the local activity log or affect routing.
 
+## Stats
+
+**Stats** shows the last hour, day, 7 days or 30 days. A run counts in the period in which it started.
+
+- **Compared with** estimates how much your runs saved or cost extra against one model that you choose. The unit is input tokens of that model. It uses the providers’ public rates for input, cached input and output, not what your subscription costs. Another model might have needed more or fewer tokens.
+- **Agents** shows the most agents of swarms and `agent_run` that ran and waited at the same time, sampled once a minute.
+- **Limits and pace** shows each provider’s long limit against its pace line, with one line per account. Lines break where readings are missing or the login changed.
+- **Tokens** counts input, cached input and output by model. Cache writes count as input.
+- **Runs** lists each run with the reason for its provider. Open one to see who was not chosen and why.
+
+The estimate covers only finished runs with complete counts and a known rate for every model. Stats says how many it leaves out. Some models cost more for long prompts. If any request of a run was over that limit, the whole run counts at the higher rate. If nobody knows, Stats says so.
+
+Some runs have no token counts:
+
+- subagents that Claude Code, Codex or Antigravity started themselves
+- Codex runs that were stopped or ran out of time
+- `swarmyard exec` with Codex without `--json`, or with Claude and `--output-format text`
+- runs from before this version
+
+Grok and OpenCode may report only a part. Missing counts never show as zero.
+
+Stats needs the local log. Its runs follow the log’s retention, and deleting the log deletes them. The readings behind **Limits and pace** stay.
+
 ## Agent limits and queue history
 
 **Config → Agent limits** shows the peak queue and how often steps waited while every slot was in use. The counts cover up to seven days since the last observed change to the limit. An active minute has at least one running agent or a step ready to start. A step waiting for a dependency or quota does not count toward the queue. A queue can also appear while agents are starting or when an older engine still uses a lower limit.
@@ -185,6 +208,8 @@ Swarmyard logs every call of its MCP tools in its database on your Mac, so you c
 
 With logging enabled, Swarmyard also records each refused usage check locally. It keeps the provider, time, caller, earliest retry and any wait, request count or reset time the provider supplied. Older jobs that run plain `swarmyard collect` appear as command-line checks. Use `swarmyard collect --scheduled` to identify scheduled jobs. These records follow the same retention and deletion settings and stay out of exports.
 
+For **Stats**, it also keeps one record per run of an agent: its kind of work, model, provider, times, result, the reason for its provider from a fixed list, and its token counts. It holds no prompt, answer, title or path. The export contains these records.
+
 A log entry that cannot be written never makes a tool call fail or wait.
 
 ```sh
@@ -195,7 +220,7 @@ swarmyard usage export          # write it to swarmyard-log-<date>.jsonl
 swarmyard usage export --days 14 --no-text --note "plan picked haiku for reviews"
 ```
 
-The export is one JSON object per line. The first line (`"type":"meta"`) has the version, the period, the task kinds of your config, with `"own": true` on those you added, and your note. Then one line per tool call (`call`), question to the advisor (`advice`) and swarm (`swarm`), oldest first. Your home folder reads as `~`. With `--no-text`, lines hold only what was chosen and how it ended. Read the file before you send it: with texts it holds your prompts.
+The export is one JSON object per line. The first line (`"type":"meta"`) has the version, the period, the task kinds of your config, with `"own": true` on those you added, and your note. Then one line per tool call (`call`), question to the advisor (`advice`), swarm (`swarm`) and run of an agent (`attempt`), oldest first. Your home folder reads as `~`. With `--no-text`, lines hold only what was chosen and how it ended. Read the file before you send it: with texts it holds your prompts.
 
 ```yaml
 usage:

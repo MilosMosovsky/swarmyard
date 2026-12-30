@@ -4,16 +4,17 @@ use crate::BoxFuture;
 use crate::advisor::{AdvisorResult, evidence, jobs};
 use crate::config::{
     AdvisorWho, Cell, Config, ConfigError, DIFFICULTIES, Entry, ModelConfig, ModelUse,
-    ULTRAHARD_TIER,
+    ULTRAHARD_TIER, UsageConfig,
 };
 use crate::hub::{ADVISOR_ROLE, Agent, COORDINATOR, Hub, HubError, check_advisor_limit};
+use crate::pace::why::{PassedOver, Reason, Scope, Why};
 use crate::pace::{Assignment, Step};
 use crate::providers::{self, CHOOSER_PROVIDERS};
 use crate::store::{StoreError, Tx};
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -70,6 +71,8 @@ pub struct Prepared {
     pub question: String,
     pub rationale: String,
     pub evidence: String,
+    /// Whether to keep a row in Stats.
+    pub log: UsageConfig,
 }
 
 /// Keep the alternate route separate from the evidence and job payload.
@@ -90,12 +93,18 @@ impl std::ops::Deref for AdvisorPlan {
 }
 
 impl AdvisorPlan {
-    pub(crate) fn use_fallback(&mut self) -> bool {
+    /// `passed_over` says why none of the models before could answer.
+    pub(crate) fn use_fallback(&mut self, passed_over: &[PassedOver]) -> bool {
         let Some(cell) = self.fallbacks.pop_front() else {
             return false;
         };
         self.job.cell = cell;
         self.same_company = true;
+        let why = &mut self.job.step.why;
+        why.scope = Scope::SameCompany;
+        for p in passed_over {
+            why.pass_over(&p.provider, p.reason);
+        }
         true
     }
 
@@ -242,7 +251,8 @@ pub(crate) async fn prepare_with(
         ));
     }
 
-    let (mut cell, mut fallbacks) = candidates(cfg, &model, &origin, &req.difficulty, ops)?;
+    let (mut cell, mut fallbacks, mut why) =
+        candidates(cfg, &model, &origin, &req.difficulty, ops)?;
     hub.can_advise(agent.as_ref())?;
     let evidence = evidence::snapshot(&root, &identity, &cwd, &req.paths)?;
 
@@ -258,6 +268,9 @@ pub(crate) async fn prepare_with(
             .any(is_codex)
         && !check().await
     {
+        for e in cell.entries.iter().filter(|e| is_codex(e)) {
+            why.pass_over(&cfg.models[&e.model].provider, Reason::CannotAdvise);
+        }
         cell.entries.retain(|e| !is_codex(e));
         for fallback in &mut fallbacks {
             fallback.entries.retain(|e| !is_codex(e));
@@ -270,31 +283,35 @@ pub(crate) async fn prepare_with(
         step: Step {
             kind: "advise".to_string(),
             difficulty: req.difficulty,
+            why,
             ..Step::default()
         },
         agent,
         question: req.question,
         rationale: req.rationale,
         evidence,
+        log: cfg.usage.clone(),
     };
     let mut plan = AdvisorPlan {
         job,
         fallbacks,
         same_company: false,
     };
-    if plan.cell.entries.is_empty() && !plan.use_fallback() {
+    if plan.cell.entries.is_empty() && !plan.use_fallback(&[]) {
         return Err(AdvisorError::NoAdvisor);
     }
     Ok(plan)
 }
 
+/// The models of other companies, then those of the caller's own, and why each
+/// provider without a model in the first cell has none there.
 fn candidates(
     cfg: &Config,
     model: &str,
     origin: &str,
     difficulty: &str,
     ops: &dyn AdvisorConfigOps,
-) -> Result<(Cell, VecDeque<Cell>), AdvisorError> {
+) -> Result<(Cell, VecDeque<Cell>, Why), AdvisorError> {
     if !DIFFICULTIES.contains(&difficulty) {
         return Err(AdvisorError::InvalidRequest(format!(
             "unknown difficulty {difficulty:?}"
@@ -354,7 +371,9 @@ fn candidates(
         entries: Vec::new(),
     };
     let mut fallback = Vec::new();
+    let mut listed: BTreeSet<&str> = BTreeSet::new();
     for e in ops.advisor_entries(cfg, difficulty) {
+        listed.extend(cfg.models.get(&e.model).map(|m| m.provider.as_str()));
         let Some(m) = cfg.models.get(&e.model).filter(|m| eligible(&e.model, m)) else {
             continue;
         };
@@ -367,6 +386,34 @@ fn candidates(
         } else if allow_fallback && same_company(m) {
             fallback.push(e);
         }
+    }
+    let mut why = Why {
+        scope: match cfg.advisor.who {
+            AdvisorWho::OtherCompany => Scope::OtherCompany,
+            AdvisorWho::AnyOtherModel => Scope::OtherModel,
+        },
+        ..Why::default()
+    };
+    let askers_company = |provider: &str| {
+        cfg.advisor.who == AdvisorWho::OtherCompany
+            && (cfg.models.values()).any(|m| m.provider == provider && same_company(m))
+    };
+    for provider in cfg.providers.keys().map(String::as_str) {
+        if (cell.entries.iter()).any(|e| cfg.models[&e.model].provider == provider) {
+            continue;
+        }
+        let reason = if let Some(reason) = cfg.out_of_use(provider) {
+            reason
+        } else if !CHOOSER_PROVIDERS.contains(&provider) {
+            Reason::CannotAdvise
+        } else if askers_company(provider) {
+            Reason::AskersCompany
+        } else if !listed.contains(provider) {
+            Reason::NoAdvisor
+        } else {
+            Reason::AskersModel
+        };
+        why.pass_over(provider, reason);
     }
     // The last resort may be at its limit, so a lower level comes after it.
     let mut lower = Vec::new();
@@ -399,7 +446,7 @@ fn candidates(
             stand_in: false,
             entries,
         });
-    Ok((cell, fallbacks.collect()))
+    Ok((cell, fallbacks.collect(), why))
 }
 
 fn lower_level_advisors(
@@ -439,7 +486,7 @@ pub(crate) fn candidate_cell_with(
     difficulty: &str,
     ops: &dyn AdvisorConfigOps,
 ) -> Result<Cell, AdvisorError> {
-    let (primary, mut fallbacks) = candidates(cfg, model, origin, difficulty, ops)?;
+    let (primary, mut fallbacks, _) = candidates(cfg, model, origin, difficulty, ops)?;
     if primary.entries.is_empty() {
         fallbacks.pop_front().ok_or(AdvisorError::NoAdvisor)
     } else {
@@ -618,7 +665,7 @@ kinds:
     #[test]
     fn a_lower_level_stands_behind_the_last_resort() {
         let cfg = only("claude", "");
-        let (none, routes) = candidates(&cfg, "opus", "", "ultrahard", &RealConfigOps).unwrap();
+        let (none, routes, _) = candidates(&cfg, "opus", "", "ultrahard", &RealConfigOps).unwrap();
         assert!(none.entries.is_empty());
         let models: Vec<Vec<&str>> = (routes.iter())
             .map(|c| c.entries.iter().map(|e| e.model.as_str()).collect())
@@ -752,5 +799,51 @@ kinds:
             ask("novel-9"),
             Err(AdvisorError::InvalidRequest(_))
         ));
+    }
+
+    #[test]
+    fn each_provider_that_cannot_advise_has_its_reason() {
+        let mut cfg = crate::providers::test_support::added(crate::config::DEFAULT_YAML, "grok");
+        let why = |cfg: &Config, caller: &str| {
+            let (_, _, why) = candidates(cfg, caller, "", "medium", &RealConfigOps).unwrap();
+            let reasons: Vec<_> = (why.passed_over.into_iter())
+                .map(|p| (p.provider, p.reason))
+                .collect();
+            (why.scope, reasons)
+        };
+        let of = |provider: &str, reason| (provider.to_string(), reason);
+        let grok = of("grok", Reason::CannotAdvise);
+        assert_eq!(
+            why(&cfg, "opus"),
+            (
+                Scope::OtherCompany,
+                vec![of("claude", Reason::AskersCompany), grok.clone()]
+            )
+        );
+
+        cfg.advisor.who = AdvisorWho::AnyOtherModel;
+        cfg.advisor.automatic = false;
+        cfg.advisor.normal = ["opus", "astra"]
+            .map(|model| ModelEntry {
+                prioritize: false,
+                model: model.into(),
+                effort: "auto".into(),
+            })
+            .into();
+        cfg.advisor.last_resort = Vec::new();
+        assert_eq!(
+            why(&cfg, "opus"),
+            (
+                Scope::OtherModel,
+                vec![
+                    of("antigravity", Reason::NoAdvisor),
+                    of("claude", Reason::AskersModel),
+                    grok.clone()
+                ]
+            )
+        );
+        cfg.providers.get_mut("antigravity").unwrap().enabled = Some(false);
+        let (_, reasons) = why(&cfg, "opus");
+        assert_eq!(reasons[0], of("antigravity", Reason::SwitchedOff));
     }
 }

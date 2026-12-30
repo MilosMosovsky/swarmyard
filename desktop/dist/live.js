@@ -646,6 +646,40 @@ function pill(entries, burn) {
   return button;
 }
 
+// What a swarm or group used so far. Empty and not seen when nobody knows, so that
+// a number that comes or goes is only another text.
+function tokensUsed(item) {
+  const used = item.tokens;
+  const node = el('span', 'tokens');
+  node.title = '';
+  if (used?.known === 'at_end') {
+    node.textContent = 'Counted at end';
+    node.title = 'Tokens are counted when the work ends';
+  } else if (used) {
+    node.textContent = tokenCount(used.tokens, used.known === 'exactly') + ' tokens';
+    node.title = used.tokens.toLocaleString('en') + ' tokens';
+  }
+  return node;
+}
+
+function copyTokens(node, next) {
+  node.textContent = next.textContent;
+  node.title = next.title;
+}
+
+// Token counts change every few seconds. A face with nothing else new keeps its
+// buttons, so that none loses a press. Says whether it did.
+function onlyTokensChanged(shown, next) {
+  const copyAll = face => {
+    const found = next.querySelectorAll('.tokens');
+    face.querySelectorAll('.tokens').forEach((node, i) => found[i] && copyTokens(node, found[i]));
+    return face;
+  };
+  if (!copyAll(shown.cloneNode(true)).isEqualNode(next)) return false;
+  copyAll(shown);
+  return true;
+}
+
 function summary(items) {
   const agents = items.flatMap(item => item.agents);
   const state = ['running', 'paused', 'failed', 'stopped', 'done'].find(s => items.some(item => item.state === s));
@@ -760,10 +794,10 @@ function taskFor({ item }, limit, named) {
   const task = group('work');
   const key = runKey(item);
   task.dataset.key = key;
-  if (named && item.name) {
+  if (named) {
     const name = action('name', open);
-    name.title = projectText(item, item.name);
-    name.append(el('span', '', name.title));
+    name.title = projectText(item, item.name) || label(item.kind);
+    name.append(el('span', 'name-text', name.title), tokensUsed(item));
     task.append(name);
   }
   const priority = { failed: 0, running: 1, done: 2 };
@@ -785,7 +819,10 @@ function sectionFor(tasks, folded) {
   const [only, ...others] = items.map(item => projectText(item, item.name));
   goal.append(group('brand', el('span', 'mark'), el('span', 'folder', goal.title)));
   if (only && !others.length) goal.append(el('span', 'task-name', only));
-  goal.append(summary(items));
+  const line = summary(items);
+  // Several in one project each have it beside their name.
+  if (!others.length) line.append(tokensUsed(items[0]));
+  goal.append(line);
   const close = closeAction(() => {
     const runs = new Set(items.map(runKey));
     for (const current of entries.values()) if (runs.has(runKey(current.item))) current.closed = true;
@@ -917,6 +954,8 @@ async function resize(width, height) {
 
 async function change(face) {
   let old = content.firstElementChild;
+  // The new face has the time of now, and a second that passed is no change.
+  updateTimes();
   if (face?.dock) {
     hidden = false;
     return drawDock(face);
@@ -942,7 +981,16 @@ async function change(face) {
     return;
   }
   hidden = false;
-  if (old?.lastElementChild.isEqualNode(face)) return resize(old.offsetWidth, old.offsetHeight);
+  if (old && onlyTokensChanged(old.lastElementChild, face)) {
+    // A longer number can need another line, which the window has no room for yet.
+    const shown = old.lastElementChild;
+    const scroll = shown.scrollTop;
+    old.classList.add('sizing');
+    const { offsetWidth, offsetHeight } = old;
+    old.classList.remove('sizing');
+    shown.scrollTop = scroll;
+    return resize(offsetWidth, offsetHeight);
+  }
   const oldHeight = old?.firstElementChild.offsetHeight;
 
   const back = group('panel');

@@ -3,6 +3,7 @@
 
 use crate::config::{Cell, CellSource, Config, SwarmConfig};
 use crate::forecast::SAME_WINDOW;
+use crate::pace::why::{PassedOver, Reason, Why};
 use crate::pace::{self, ProviderState};
 use crate::provider::claude::QUOTA_FIVE_HOUR;
 use crate::provider::{Reading, ReadingStatus, Window, product_name};
@@ -91,18 +92,31 @@ pub(crate) type NotStarting = BTreeMap<String, String>;
 /// When a provider may be free again, as far as that is known, and why it is not.
 pub(crate) type Blocked = (Option<Timestamp>, String);
 
+/// Why a provider gets no work now: for people, and for the record of the run.
+pub(crate) struct Denied {
+    pub why: String,
+    pub reason: Reason,
+}
+
+impl Denied {
+    fn new(reason: Reason, why: impl Into<String>) -> Self {
+        let why = why.into();
+        Self { why, reason }
+    }
+}
+
 /// What stands between a step and one provider.
 pub(crate) enum Standing {
     Free,
     /// Waiting helps.
-    Later(Option<Timestamp>, String),
+    Later(Option<Timestamp>, Denied),
     /// The swarm has used its share.
-    Used(String),
+    Used(Denied),
     /// Disabled, not installed or not made for this step.
-    Out(String),
-    /// An unreadable or blocked backup, or one that would not start. Waiting for
-    /// a quota reset won't help, and a swarm that waits still names it.
-    Unread(String),
+    Out(Denied),
+    /// An unreadable or blocked backup. Waiting for a quota reset won't help, and
+    /// a swarm that waits still names it.
+    Unread(Denied),
 }
 
 /// What a step can do.
@@ -145,15 +159,15 @@ impl Budget<'_> {
         let (mut free, mut later, mut blocked) = (BTreeSet::new(), Vec::new(), Vec::new());
         let mut unread = Vec::new();
         for provider in providers {
-            let standing = match not_starting.get(provider) {
-                Some(why) => Standing::Unread(why.clone()),
-                None => self.standing_in(step, provider, &cell),
-            };
-            match standing {
+            if let Some(why) = not_starting.get(provider) {
+                unread.push(why.clone());
+                continue;
+            }
+            match self.standing_in(step, provider, &cell) {
                 Standing::Free => drop(free.insert(provider.clone())),
-                Standing::Later(at, why) => later.push((at, why)),
-                Standing::Used(why) | Standing::Out(why) => blocked.push(why),
-                Standing::Unread(why) => unread.push(why),
+                Standing::Later(at, no) => later.push((at, no.why)),
+                Standing::Used(no) | Standing::Out(no) => blocked.push(no.why),
+                Standing::Unread(no) => unread.push(no.why),
             }
         }
         if !free.is_empty() {
@@ -166,6 +180,45 @@ impl Budget<'_> {
             blocked.extend(unread);
             Options::Never(blocked.join("; "))
         }
+    }
+
+    /// The providers that cannot start a step now, each with its reason; first
+    /// those in `not_starting`. One that the swarm avoids is not among them.
+    pub fn passed_over(&self, step: &PlanStepSpec, not_starting: &NotStarting) -> Vec<PassedOver> {
+        let cfg = self.input.config;
+        let Ok(cell) = step.cell(cfg) else {
+            return Vec::new();
+        };
+        let mut found = Why::default();
+        for e in &cell.entries {
+            let provider = &cfg.models[&e.model].provider;
+            if not_starting.contains_key(provider) {
+                found.pass_over(provider, Reason::DidNotStart);
+            }
+        }
+        // The cell holds only providers that can do the step, so it does not name
+        // one that is in use but cannot edit.
+        if cell.source != CellSource::Named
+            && let Ok(listed) = cfg.listed_cell(&step.kind, &step.difficulty)
+        {
+            for e in &listed.entries {
+                let provider = &cfg.models[&e.model].provider;
+                if cfg.enabled(provider) && step.edit_problem(provider).is_some() {
+                    found.pass_over(provider, Reason::CannotEdit);
+                }
+            }
+        }
+        for e in &cell.entries {
+            let provider = &cfg.models[&e.model].provider;
+            match self.standing_in(step, provider, &cell) {
+                Standing::Free => {}
+                Standing::Later(_, no)
+                | Standing::Used(no)
+                | Standing::Out(no)
+                | Standing::Unread(no) => found.pass_over(provider, no.reason),
+            }
+        }
+        found.passed_over
     }
 
     /// The providers that can do a step, now or later.
@@ -209,21 +262,24 @@ impl Budget<'_> {
     pub fn standing(&self, step: &PlanStepSpec, provider: &str) -> Standing {
         match step.cell(self.input.config) {
             Ok(cell) => self.standing_in(step, provider, &cell),
-            Err(e) => Standing::Out(e.to_string()),
+            Err(e) => Standing::Out(Denied::new(Reason::NoModelForStep, e.to_string())),
         }
     }
 
     fn standing_in(&self, step: &PlanStepSpec, provider: &str, cell: &Cell) -> Standing {
         let cfg = self.input.config;
         let name = product_name(provider);
-        if let Some(why) = cfg.provider_problem(provider) {
-            return Standing::Out(why);
+        if let (Some(reason), Some(why)) =
+            (cfg.out_of_use(provider), cfg.provider_problem(provider))
+        {
+            return Standing::Out(Denied::new(reason, why));
         }
         if let Some(why) = step.edit_problem(provider) {
-            return Standing::Out(why);
+            return Standing::Out(Denied::new(Reason::CannotEdit, why));
         }
         if Cli::from_provider(provider).is_none() {
-            return Standing::Out(format!("{name} is not used for this step"));
+            let why = format!("{name} is not used for this step");
+            return Standing::Out(Denied::new(Reason::NoWorkers, why));
         }
         let local = crate::providers::is_local(provider);
         if !local
@@ -231,17 +287,18 @@ impl Budget<'_> {
             && let Some(r) = self.input.readings.get(provider)
         {
             if let Some(why) = crate::provider::grok::cannot_run(r) {
-                return Standing::Unread(why.into());
+                return Standing::Unread(Denied::new(Reason::Unavailable, why));
             }
             if r.status == ReadingStatus::Unavailable {
-                return Standing::Unread(r.err.clone());
+                return Standing::Unread(Denied::new(Reason::Unavailable, r.err.as_str()));
             }
             if !crate::provider::grok::signed_in(r) {
                 let why = format!("could not confirm that {name} is signed in");
+                let no = Denied::new(Reason::SignInUnconfirmed, why);
                 // It was, so this check may only have failed.
                 return match r.status {
-                    ReadingStatus::Ok => Standing::Later(None, why),
-                    _ => Standing::Unread(why),
+                    ReadingStatus::Ok => Standing::Later(None, no),
+                    _ => Standing::Unread(no),
                 };
             }
         }
@@ -252,7 +309,8 @@ impl Budget<'_> {
             && !pace::select::may_run_unread(cfg, &self.input.readings, provider)
             && let Some(why) = unread
         {
-            return Standing::Unread(why);
+            let reason = pace::select::unread_reason(&self.input.readings, provider);
+            return Standing::Unread(Denied::new(reason, why));
         }
         self.by_use(step, provider, cell, unread.is_some())
     }
@@ -261,25 +319,33 @@ impl Budget<'_> {
     fn by_use(&self, step: &PlanStepSpec, provider: &str, cell: &Cell, unread: bool) -> Standing {
         let cfg = self.input.config;
         let name = product_name(provider);
+        let no_model = || {
+            let why = format!("{name} has no model for this step");
+            Denied::new(Reason::NoModelForStep, why)
+        };
+        let unreadable = |what: &str| {
+            let why = format!("{name}: its {what} could not be read");
+            Standing::Later(None, Denied::new(Reason::UsageUnread, why))
+        };
         if crate::providers::is_local(provider) {
             return if cell.entries.iter().any(|e| cfg.local_model(&e.model)) {
                 // unread_backup already checked that this server has the model.
                 Standing::Free
             } else {
-                Standing::Out(format!("{name} has no model for this step"))
+                Standing::Out(no_model())
             };
         }
         let share = self.limits.weekly_share;
         let spent = self.spent.get(provider).copied().unwrap_or_default();
         if spent + estimate(cfg, step) > share + 1e-9 {
             if spent == 0.0 {
-                return Standing::Used(format!(
+                let why = format!(
                     "{name}: this step alone would exceed the swarm's share, {share}% of the week"
-                ));
+                );
+                return Standing::Used(Denied::new(Reason::StepAboveShare { share }, why));
             }
-            return Standing::Used(format!(
-                "{name}: the swarm used its share, {share}% of the week"
-            ));
+            let why = format!("{name}: the swarm used its share, {share}% of the week");
+            return Standing::Used(Denied::new(Reason::SwarmShareUsed { share }, why));
         }
         let risen = match (self.usage.get(provider), self.input.readings.get(provider)) {
             (Some(before), Some(reading)) => risen(before, reading, self.input.now),
@@ -287,36 +353,38 @@ impl Budget<'_> {
         };
         let others = self.others.get(provider).copied().unwrap_or_default();
         if risen - others >= 2.0 * share {
-            return Standing::Used(format!(
-                "{name}: usage rose by {risen:.0}% of a week, twice the swarm's share"
-            ));
+            let why =
+                format!("{name}: usage rose by {risen:.0}% of a week, twice the swarm's share");
+            let points = risen;
+            return Standing::Used(Denied::new(Reason::UseRoseTooMuch { points, share }, why));
         }
         if unread {
             return Standing::Free;
         }
         if self.state.providers.get(provider) == Some(&ProviderState::Unavailable) {
-            return Standing::Out(format!("{name} is not set up on this Mac"));
+            let why = format!("{name} is not set up on this Mac");
+            return Standing::Out(Denied::new(Reason::Unavailable, why));
         }
         if !self.state.usage_known(provider) {
-            return Standing::Later(None, format!("{name}: its usage could not be read"));
+            return unreadable("usage");
         }
         // The short window alone says nothing about the share of the week.
         let mut long = (self.state.quotas.values())
             .filter(|q| q.provider == provider && q.quota != QUOTA_FIVE_HOUR);
         if !long.any(|q| q.usable(self.input.now)) {
-            let why = format!("{name}: its use of the week could not be read");
-            return Standing::Later(None, why);
+            return unreadable("use of the week");
         }
         if let Some(window) = self.state.quota(provider, QUOTA_FIVE_HOUR) {
             if !window.usable(self.input.now) {
-                let why = format!("{name}: its 5-hour window could not be read");
-                return Standing::Later(None, why);
+                return unreadable("5-hour window");
             }
             let limit = self.limits.five_hour_limit_pct;
             let full = (window.accounts.iter()).filter(|a| a.pooled && a.used >= limit);
             if let Some(reset) = full.map(|a| a.next_reset(self.input.now)).max() {
                 let why = format!("{name}: its 5-hour window is at {limit}% or more");
-                return Standing::Later(Some(reset), why);
+                let until = Some(reset);
+                let no = Denied::new(Reason::FiveHourWindow { limit, until }, why);
+                return Standing::Later(until, no);
             }
         }
         let prioritized = crate::priority::provider(cfg, cell) == Some(provider);
@@ -329,14 +397,15 @@ impl Budget<'_> {
                 let m = &cfg.models[&e.model];
                 self.state
                     .limit_reached(cfg, provider, &m.quotas, &m.cli_model_id)
-                    .map(|(_, until)| until)
+                    .map(|(_, until)| (until, Reason::AtLimit { until: Some(until) }))
             })
-            .min();
+            .min_by_key(|hold| hold.map(|(until, _)| until));
         match full {
-            None => Standing::Out(format!("{name} has no model for this step")),
+            None => Standing::Out(no_model()),
             Some(None) => Standing::Free,
-            Some(Some(until)) => {
-                Standing::Later(Some(until), format!("{name} is at its usage limit"))
+            Some(Some((until, reason))) => {
+                let why = format!("{name} is at its usage limit");
+                Standing::Later(Some(until), Denied::new(reason, why))
             }
         }
     }
@@ -751,5 +820,183 @@ mod tests {
                 assert!(matches!(free, Standing::Free), "{choice}");
             }
         });
+    }
+
+    fn use_at(now: Timestamp, provider: &str, windows: &[(&str, f64)]) -> (String, Reading) {
+        let windows = windows.iter().map(|&(quota, used_pct)| Window {
+            quota: quota.into(),
+            account: String::new(),
+            used_pct,
+            resets_at: now + SignedDuration::from_hours(2),
+            length: SignedDuration::from_hours(if quota == QUOTA_FIVE_HOUR { 5 } else { 168 }),
+            read_at: now,
+            ok: true,
+            active: false,
+        });
+        let reading = Reading {
+            provider: provider.into(),
+            taken_at: now,
+            status: ReadingStatus::Ok,
+            err: String::new(),
+            windows: windows.collect(),
+            credits: Vec::new(),
+            available_credits: 0,
+            newer_err: String::new(),
+            login: String::new(),
+            plan: String::new(),
+        };
+        (provider.into(), reading)
+    }
+
+    #[test]
+    fn each_limit_of_a_swarm_has_its_reason() {
+        let now: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
+        let config = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+        let codex_first = crate::priority::applied(&config, "codex");
+        let mut reserved = codex_first.clone();
+        reserved.providers.get_mut("codex").unwrap().reserve = Some(20.0);
+        let share = SwarmLimits::new(&config.swarm, None).weekly_share;
+        let until = Some(now + SignedDuration::from_hours(2));
+        let limit = SwarmLimits::FIVE_HOUR_LIMIT_PCT;
+        let points = 2.0 * share + 1.0;
+        let low = 1.0;
+        for (cfg, windows, before, spent, reason) in [
+            (&config, vec![("weekly", low)], low, 0.0, None),
+            (
+                &config,
+                vec![("weekly", 96.0)],
+                96.0,
+                0.0,
+                Some(Reason::AtLimit { until }),
+            ),
+            (
+                &reserved,
+                vec![("weekly", 85.0)],
+                85.0,
+                0.0,
+                Some(Reason::OnlyReserveLeft { until }),
+            ),
+            (
+                &config,
+                vec![("weekly", low), (QUOTA_FIVE_HOUR, 70.0)],
+                low,
+                0.0,
+                Some(Reason::FiveHourWindow { limit, until }),
+            ),
+            (
+                &config,
+                vec![("weekly", low)],
+                low,
+                share,
+                Some(Reason::SwarmShareUsed { share }),
+            ),
+            (
+                &config,
+                vec![("weekly", points)],
+                0.0,
+                0.0,
+                Some(Reason::UseRoseTooMuch { points, share }),
+            ),
+            (
+                &config,
+                vec![(QUOTA_FIVE_HOUR, low)],
+                low,
+                0.0,
+                Some(Reason::UsageUnread),
+            ),
+        ] {
+            let others = [("claude", "weekly"), ("antigravity", "gemini")];
+            let mut readings: BTreeMap<_, _> =
+                (others.map(|(p, quota)| use_at(now, p, &[(quota, low)]))).into();
+            readings.extend([use_at(now, "codex", &windows)]);
+            let input = pace::Input {
+                config: cfg,
+                now,
+                readings,
+                pending: Vec::new(),
+                cursors: Default::default(),
+                prefer: Vec::new(),
+                exclude: BTreeSet::new(),
+            };
+            let (_, first) = use_at(now, "codex", &[("weekly", before)]);
+            let budget = Budget {
+                input: &input,
+                state: &pace::assess(&input),
+                limits: SwarmLimits::new(&config.swarm, None),
+                usage: &BTreeMap::from([("codex".into(), first.windows)]),
+                spent: &BTreeMap::from([("codex".into(), spent)]),
+                others: &BTreeMap::new(),
+            };
+            let step = PlanStepSpec {
+                kind: "docs".into(),
+                difficulty: "low".into(),
+                ..Default::default()
+            };
+            let expected: Vec<PassedOver> = (reason.into_iter())
+                .map(|reason| PassedOver {
+                    provider: "codex".into(),
+                    reason,
+                })
+                .collect();
+            assert_eq!(budget.passed_over(&step, &NotStarting::new()), expected);
+            let Options::Start(free) = budget.options(&step) else {
+                panic!("others are free");
+            };
+            assert_eq!(free.contains("codex"), expected.is_empty());
+
+            // The share is too small for the step from the start.
+            let limits = SwarmLimits {
+                weekly_share: 0.01,
+                ..budget.limits
+            };
+            let tight = Budget { limits, ..budget };
+            let Standing::Used(no) = tight.standing(&step, "claude") else {
+                panic!("it needs more than the share");
+            };
+            assert_eq!(no.reason, Reason::StepAboveShare { share: 0.01 });
+        }
+    }
+
+    #[test]
+    fn a_provider_that_cannot_edit_is_named_for_a_step_with_edits() {
+        let yaml = crate::providers::test_support::LOCAL
+            .replace("providers: {", "providers: {claude: {}, ")
+            .replace(
+                "models:\n",
+                "models:\n  other: {provider: claude, cli_model_id: other}\n",
+            )
+            .replace("[{model: toy}]", "[{model: toy}, {model: other}]");
+        let config = Config::from_yaml(&yaml, "local").unwrap();
+        let now: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
+        let input = pace::Input {
+            config: &config,
+            now,
+            readings: [use_at(now, "claude", &[("weekly", 1.0)])].into(),
+            pending: Vec::new(),
+            cursors: Default::default(),
+            prefer: Vec::new(),
+            exclude: BTreeSet::new(),
+        };
+        let budget = Budget {
+            input: &input,
+            state: &pace::assess(&input),
+            limits: SwarmLimits::new(&SwarmConfig::default(), None),
+            usage: &Usage::new(),
+            spent: &BTreeMap::new(),
+            others: &BTreeMap::new(),
+        };
+        // Without edits only its server is missing.
+        for (edits, reason) in [(true, Reason::CannotEdit), (false, Reason::Unavailable)] {
+            let step = PlanStepSpec {
+                kind: "triage".into(),
+                difficulty: "low".into(),
+                edits,
+                ..Default::default()
+            };
+            let found = budget.passed_over(&step, &NotStarting::new());
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].provider, "opencode");
+            assert_eq!(found[0].reason, reason);
+        }
     }
 }

@@ -31,6 +31,8 @@ Run both, from the root of the repository:
 - For each candidate, read what its maker says (release notes, model page): what it is for, its price, whether it is a preview or about to be retired. Search the web for it. Use the maker's own page as the source.
 - Claude's names (`haiku`, `sonnet`, `opus`) follow the newest model by themselves. When one moved, change its `name` in `config/default.yaml`; saved configs then show the new name too. Tell the users with an entry in `config/model-news.json`: `id` (never used twice), `company`, `models` (their names in the default config) and `why`, one or two plain sentences that also say from which version of Claude Code on. One entry for models that came out together; take out entries that are no longer news.
 
+- Stats compares runs by the makers' list prices in `config/prices.json`. For each new or renamed model, add every ID that its CLI reports, its prices and its limit for long prompts, all from the maker's own page. Check the other prices too, and set `read_on` to that day. A model without an entry is left out of the comparison.
+
 ## 2. Is it better
 
 Compare a candidate with the model it would replace: same provider, and the place it has in the config (level and effort; for `auto`, compare medium and high). It replaces that model when one of these is true:

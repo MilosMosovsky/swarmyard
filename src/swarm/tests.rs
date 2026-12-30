@@ -5,6 +5,7 @@ use crate::config::DEFAULT_YAML;
 use crate::hub::Hub;
 use crate::provider::claude::QUOTA_FIVE_HOUR;
 use crate::provider::{QUOTA_WEEKLY, Reading, ReadingStatus, Window};
+use crate::runner::tokens::Tokens;
 use crate::runner::worker::{Access, Cli, RunningWorker, WorkerEnd, WorkerSpec};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -14,6 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst};
 
 mod agents;
+mod attempts;
 mod edits;
 mod proofs;
 mod shared;
@@ -67,7 +69,9 @@ fn verdict(v: &str) -> Value {
 }
 
 struct FakeWorker {
+    number: usize,
     fake: Fake,
+    counts: Arc<Counts>,
     process: ProcessId,
     stopped: bool,
     active: Arc<AtomicUsize>,
@@ -105,14 +109,22 @@ impl RunningWorker for FakeWorker {
     fn stop(&mut self) {
         self.stopped = true;
     }
+
+    fn tokens(&self) -> Tokens {
+        (self.counts)(self.number)
+    }
 }
 
 const REFUSAL: &str = "Codex: disable extra MCP servers before running a worker";
+
+/// What a worker has used so far, by the number of its start.
+type Counts = dyn Fn(usize) -> Tokens + Send + Sync;
 
 type Handler = dyn Fn(usize, &WorkerSpec) -> Fake + Send + Sync;
 
 struct FakeWorkers {
     handler: Mutex<Arc<Handler>>,
+    counts: Mutex<Arc<Counts>>,
     started: Mutex<Vec<WorkerSpec>>,
     active: Arc<AtomicUsize>,
     most_active: AtomicUsize,
@@ -133,7 +145,9 @@ impl Workers for FakeWorkers {
         let active = self.active.fetch_add(1, SeqCst) + 1;
         self.most_active.fetch_max(active, SeqCst);
         Ok(Box::new(FakeWorker {
+            number,
             fake,
+            counts: Arc::clone(&self.counts.lock().unwrap()),
             process: ProcessId {
                 group: 1000 + number as i32,
                 started: 7,
@@ -254,6 +268,7 @@ impl TestEnv {
                 .collect(),
             workers: Arc::new(FakeWorkers {
                 handler: Mutex::new(Arc::new(handler)),
+                counts: Mutex::new(Arc::new(|_| Tokens::default())),
                 started: Mutex::default(),
                 active: Arc::default(),
                 most_active: AtomicUsize::default(),
@@ -266,6 +281,11 @@ impl TestEnv {
     /// Changes what workers do, for handlers that need the environment.
     fn on(&self, handler: impl Fn(usize, &WorkerSpec) -> Fake + Send + Sync + 'static) {
         *self.workers.handler.lock().unwrap() = Arc::new(handler);
+    }
+
+    /// What workers that start from now on say they have used.
+    fn counts(&self, counts: impl Fn(usize) -> Tokens + Send + Sync + 'static) {
+        *self.workers.counts.lock().unwrap() = Arc::new(counts);
     }
 
     fn deps(&self) -> SwarmDeps {

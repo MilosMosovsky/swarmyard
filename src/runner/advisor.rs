@@ -6,7 +6,10 @@ use crate::runner::agy::{AGY_HOOKS, agy_hook};
 use crate::runner::agystream::{AGY_STREAM_ARGS, agy_input, agy_result};
 use crate::runner::args::is_agy_model;
 use crate::runner::codex::create_dir_all_0700;
-use crate::runner::{CommandSpec, Runner, RunnerError, TempDir, hook_command};
+use crate::runner::metered::Metered;
+use crate::runner::tokens::{Meter, Tokens};
+use crate::runner::worker::Cli;
+use crate::runner::{CommandSpec, OnStart, Runner, RunnerError, TempDir, hook_command};
 use serde::Deserialize;
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read, Write};
@@ -236,6 +239,7 @@ pub(crate) fn claude_toolless_invocation(
             env_removals,
             set_pgid,
             wait_delay: Some(Duration::from_secs(1)),
+            on_start: OnStart::default(),
         },
         stdin: prompt.as_bytes().to_vec(),
         output_file: None,
@@ -304,6 +308,7 @@ pub(crate) fn codex_toolless_invocation(
             env_removals,
             set_pgid,
             wait_delay: Some(Duration::from_secs(1)),
+            on_start: OnStart::default(),
         },
         stdin: prompt.as_bytes().to_vec(),
         output_file: Some(output),
@@ -317,7 +322,8 @@ impl Runner {
         assignment: &Assignment,
         prompt: &str,
     ) -> Result<String, RunnerError> {
-        let invocation = match assignment.wrapper.as_str() {
+        self.tokens = Tokens::default();
+        let mut invocation = match assignment.wrapper.as_str() {
             "claude-agent" => claude_toolless_invocation(
                 &assignment.cli_model_id,
                 Some(&assignment.effort),
@@ -331,14 +337,17 @@ impl Runner {
                         "Codex exec lacks a native tool allowlist".into(),
                     ));
                 }
-                codex_toolless_invocation(
+                let mut codex = codex_toolless_invocation(
                     &assignment.cli_model_id,
                     Some(&assignment.effort),
                     prompt,
                     None,
                     "swarmyard-advisor-",
                     !self.supervised,
-                )?
+                )?;
+                // Only its events say what it used. The answer is in the file.
+                codex.spec.args.insert(1, "--json".into());
+                codex
             }
             "agy-wrapper" => {
                 if !is_agy_model(&assignment.cli_model_id) {
@@ -374,6 +383,7 @@ impl Runner {
                         env_removals,
                         set_pgid: !self.supervised,
                         wait_delay: Some(Duration::from_secs(1)),
+                        on_start: OnStart::default(),
                     },
                     stdin: agy_input(prompt.as_bytes())?,
                     output_file: None,
@@ -387,25 +397,19 @@ impl Runner {
             }
         };
 
+        invocation.spec.on_start = self.on_start.clone();
         let cli = invocation.spec.program.clone();
         let mut stdout_buf = Vec::new();
+        let (to, events): (&mut dyn Write, _) = match cli.as_str() {
+            "codex" => (&mut *self.stdout, Cli::Codex),
+            "agy" => (&mut stdout_buf, Cli::Agy),
+            _ => (&mut stdout_buf, Cli::Claude),
+        };
+        let mut out = Metered::new(to, Some(Meter::new(events, &assignment.cli_model_id)));
         let mut reader = Cursor::new(invocation.stdin);
-        let status = if cli == "codex" {
-            (self.exec)(
-                invocation.spec,
-                &mut reader,
-                &mut *self.stdout,
-                &mut *self.stderr,
-            )
-        } else {
-            (self.exec)(
-                invocation.spec,
-                &mut reader,
-                &mut stdout_buf,
-                &mut *self.stderr,
-            )
-        }
-        .map_err(|e| RunnerError::Invalid(format!("run {cli} advisor: {e}")))?;
+        let status = (self.exec)(invocation.spec, &mut reader, &mut out, &mut *self.stderr);
+        self.tokens = out.tokens();
+        let status = status.map_err(|e| RunnerError::Invalid(format!("run {cli} advisor: {e}")))?;
 
         if !status.success() {
             return Err(RunnerError::Exit {
@@ -508,6 +512,8 @@ mod tests {
             stdout: Box::new(SharedBuf::new()),
             stderr: Box::new(SharedBuf::new()),
             exec: Arc::new(|_, _, _, _| Ok(ok_status())),
+            on_start: OnStart::default(),
+            tokens: Tokens::default(),
         };
         (r, tmp)
     }
@@ -526,6 +532,7 @@ mod tests {
             warning: String::new(),
             fallback: false,
             unavailable: false,
+            why: Default::default(),
         }
     }
 
@@ -632,6 +639,7 @@ mod tests {
                         vec![
                             "codex",
                             "exec",
+                            "--json",
                             "--tools",
                             "",
                             "-m",
@@ -699,6 +707,54 @@ mod tests {
             assert_eq!(answer.trim(), "A second opinion.");
             let cwd = cwd_holder.lock().unwrap().clone();
             assert!(!cwd.exists(), "workspace retained: {cwd:?}");
+        }
+    }
+
+    #[test]
+    fn an_advisor_says_when_it_started_and_what_it_used_also_when_it_fails() {
+        use crate::runner::tokens::{Coverage, samples};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let claude = format!(
+            "[{},{}]",
+            r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}"#,
+            samples::CLAUDE_FINISHED.lines().last().unwrap()
+        );
+        for (wrapper, model, printed) in [
+            ("claude-agent", "opus", claude.as_str()),
+            ("codex-wrapper", "gpt-6.3-astra", samples::CODEX_FINISHED),
+            ("agy-wrapper", "gemini-helium-medium", samples::AGY_FINISHED),
+        ] {
+            let mut guard = ProcessGuard::acquire();
+            guard.set_env("GIT_CONFIG_GLOBAL", "/dev/null");
+            guard.set_env("GIT_CONFIG_NOSYSTEM", "1");
+            let _codex_dir = fake_codex_help(&mut guard);
+            for code in [0, 1] {
+                let (mut r, _tmp) = advisor_runner();
+                let starts = Arc::new(AtomicUsize::new(0));
+                let seen = Arc::clone(&starts);
+                r.on_start = OnStart::new(move || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                });
+                let printed = printed.to_string();
+                r.exec = Arc::new(move |spec, _, stdout, _| {
+                    spec.on_start.call();
+                    if let Some(at) = spec.args.iter().position(|a| a == "-o") {
+                        fs::write(&spec.args[at + 1], "answer")?;
+                    }
+                    stdout.write_all(printed.as_bytes())?;
+                    Ok(match code {
+                        0 => ok_status(),
+                        code => crate::runner::test_support::exit_code_status(code),
+                    })
+                });
+                let answer = r.advise(&make_assignment(wrapper, model, "high"), "q");
+                match code {
+                    0 => assert_eq!(answer.unwrap(), "answer"),
+                    _ => assert!(answer.is_err()),
+                }
+                assert_eq!(r.tokens.coverage(), Coverage::Complete, "{wrapper} {code}");
+                assert_eq!(starts.load(Ordering::SeqCst), 1);
+            }
         }
     }
 

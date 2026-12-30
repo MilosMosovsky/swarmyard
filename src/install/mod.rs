@@ -365,6 +365,8 @@ fn real_runner(bin: &Path, db_path: &Path) -> Runner {
         stdout: Box::new(std::io::sink()),
         stderr: Box::new(std::io::sink()),
         exec: Runner::default_exec(),
+        on_start: Default::default(),
+        tokens: Default::default(),
     }
 }
 

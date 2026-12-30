@@ -125,6 +125,8 @@ Open **Usage** to see whether you’ll have AI access over the next seven days. 
 
 **Track banked resets.** The gold strip at the top of Usage shows how many free Codex resets you have and which expires first. Click it for exact expiry times and any advice. In Config and Swarm, a badge on the Usage tab keeps the count visible. Swarmyard never redeems a reset automatically.
 
+**See how your agents worked.** **Stats** shows agents, limits, tokens and every run of the last hour, day, week or month. Open a run to see why it went to its provider. [Read how Stats counts](docs/configuration.md#stats).
+
 **See live output.** The number over the sky on **Usage** shows average output tokens per hour across the last three hours of local Codex and Claude Code activity. It updates every second and includes work outside Swarmyard. When enough readings match, **Target** estimates how many output tokens per hour would stretch your remaining quota to reset. Click the sky for actual totals and each provider’s target. [How it’s counted →](docs/configuration.md#live-output)
 
 **Track Grok usage.** With a personal plan, **Usage** shows the percentage used, forecast and local reset time. You can keep Grok on **Monitor only** or turn monitoring off. Once you enable Grok for work, its quota counts toward your combined access forecast. [Grok setup and limits →](docs/install.md#grok-usage)

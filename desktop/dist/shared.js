@@ -297,6 +297,13 @@ function when(time) {
   return day + ' at ' + clock.format(time);
 }
 
+// Three digits tell enough about a number of tokens.
+function shortCount(value) {
+  return value.toLocaleString('en', { notation: 'compact', maximumSignificantDigits: 3 });
+}
+
+const tokenCount = (tokens, whole) => (whole ? '' : 'At least ') + shortCount(tokens);
+
 // Hours, never days, so that the limit and the reset can be compared at a glance.
 function inHours(ms) {
   const minutes = Math.max(1, Math.round(ms / 60000));

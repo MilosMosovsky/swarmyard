@@ -7,6 +7,7 @@
 //! higher mode raises what a swarm may use.
 
 use crate::config::{Config, TIERS};
+use crate::pace::why::Mode;
 use crate::profiles::{self, Limits, Profile};
 use crate::store::{Store, StoreError, Tx};
 use jiff::{SignedDuration, Timestamp};
@@ -120,6 +121,7 @@ pub fn applied(cfg: &Config, id: &str) -> Config {
     limits.hours = pick(up, limits.hours, mode.limits.hours);
     out.swarm.weekly_share = pick(up, out.swarm.weekly_share, mode.limits.weekly_share);
     out.think_less(!up);
+    out.mode = Mode::from_id(id);
     out
 }
 

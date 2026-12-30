@@ -20,6 +20,8 @@
     "allow-open-result",
     "allow-clear-usage",
     "allow-export-usage",
+    "allow-stats-report",
+    "allow-stats-compare-with",
     "allow-set-mode",
     "allow-set-priority",
     "allow-extend-burn",

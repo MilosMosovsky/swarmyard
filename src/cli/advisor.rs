@@ -2,7 +2,8 @@
 
 use crate::advisor::{JOB_TIMEOUT, Jobs};
 use crate::cli::{CliEnv, abs_path, executable_path, parse_common_flags};
-use crate::runner::{Runner, block_on_async};
+use crate::runner::{OnStart, Runner, block_on_async};
+use crate::stats::Outcome;
 use crate::store::Store;
 use crate::supervise::{self, Wake};
 use std::io::{Read, Write};
@@ -104,7 +105,7 @@ fn advisor_process(env: &mut CliEnv, args: &[String], supervise: bool) -> i32 {
         if let Err(sup_err) = outcome.result {
             let cause = sup_err.to_string();
             let pid = outcome.pid.unwrap_or(0);
-            if let Err(reconcile_err) = jobs.worker_exited(&id, pid, &cause) {
+            if let Err(reconcile_err) = jobs.worker_exited(&id, pid, outcome.attempt, &cause) {
                 let _ = writeln!(env.stderr, "{cause}; {reconcile_err}");
             } else {
                 let _ = writeln!(env.stderr, "{cause}");
@@ -120,9 +121,14 @@ fn advisor_process(env: &mut CliEnv, args: &[String], supervise: bool) -> i32 {
             return 1;
         }
         runner.supervised = true;
+        runner.on_start = {
+            let (jobs, id) = (jobs.clone(), id.clone());
+            OnStart::new(move || jobs.note_started(&id))
+        };
         let holder: Arc<Mutex<Option<Runner>>> = Arc::new(Mutex::new(Some(runner)));
         let holder_for_exec = Arc::clone(&holder);
         let id_clone = id.clone();
+        let stats = jobs.clone();
 
         let run_res = block_on_async(async move {
             jobs.run(&id_clone, move |assignment, prompt| {
@@ -134,7 +140,9 @@ fn advisor_process(env: &mut CliEnv, args: &[String], supervise: bool) -> i32 {
                         let r = guard
                             .as_mut()
                             .ok_or_else(|| "missing advisor runner".to_string())?;
-                        r.advise(&assignment, &prompt).map_err(|e| e.to_string())
+                        let answer = r.advise(&assignment, &prompt);
+                        stats.save_tokens(&id, &r.tokens);
+                        answer.map_err(|e| e.to_string())
                     })
                     .await
                     .map_err(|e| format!("advisor worker join error: {e}"))?
@@ -170,6 +178,8 @@ struct SuperviseOutcome {
     pub status: Option<ExitStatus>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub timed_out: bool,
+    /// What Stats says of a worker that could not say it itself.
+    pub attempt: Outcome,
     pub result: Result<(), String>,
 }
 
@@ -214,6 +224,13 @@ fn supervise_advisor_with(
         pid: outcome.pid,
         status: outcome.status,
         timed_out: outcome.timed_out,
+        attempt: if outcome.timed_out {
+            Outcome::TimedOut
+        } else if outcome.signalled {
+            Outcome::Stopped
+        } else {
+            Outcome::Interrupted
+        },
         result: if errs.is_empty() {
             Ok(())
         } else {
@@ -260,6 +277,7 @@ mod tests {
             |_| {},
         );
         assert!(outcome.timed_out, "expected timeout: {outcome:?}");
+        assert_eq!(outcome.attempt, Outcome::TimedOut);
         assert!(outcome.result.is_err());
         let status = outcome.status.expect("reaped child status");
         assert_eq!(
@@ -295,6 +313,7 @@ mod tests {
             started.elapsed()
         );
         assert!(!outcome.timed_out);
+        assert_eq!(outcome.attempt, Outcome::Stopped);
         let err = outcome.result.expect_err("a signal must fail the job");
         assert!(err.contains("stopped by signal"), "{err}");
         assert_eq!(outcome.status.and_then(|s| s.signal()), Some(libc::SIGKILL));
@@ -334,6 +353,7 @@ mod tests {
             |_| {},
         );
         assert!(!outcome.timed_out);
+        assert_eq!(outcome.attempt, Outcome::Interrupted);
         assert!(outcome.result.is_err(), "crashed worker should fail");
 
         let pid_str = std::fs::read_to_string(&child_pid_file).expect("provider pid recorded");

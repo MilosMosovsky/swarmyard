@@ -2,12 +2,13 @@
 
 use crate::advice::{self, Advice};
 use crate::chooser::{self, ChooserStep};
-use crate::config::{self, Cell, Config};
-use crate::hub::{Participant, create_run_tx};
+use crate::config::{self, Cell, Config, UsageConfig};
+use crate::hub::{Participant, agent_by_token, create_run_tx};
 use crate::pace::{self, Assignment, Choice, Input, Output, Step, Use};
 use crate::provider::claude::QUOTA_FIVE_HOUR;
 use crate::provider::{Credit, Reading};
 use crate::server::{Deps, ServerError};
+use crate::stats::record::{self, NewAttempt, Owner};
 use crate::store::{Pending, StoreError, Tx};
 use crate::trigger::Host;
 use jiff::Timestamp;
@@ -278,7 +279,14 @@ pub async fn plan(deps: &Deps, input: PlanInput) -> Result<PlanResult, ServerErr
         res.stale_providers = out.stale;
         res.reset_advice = advice_for(&cfg, &in_p.readings, in_p.now);
         if let Some(names) = &names {
-            create_plan_run(tx, in_p.now, &mut res, names, config::provider_origin)?;
+            create_plan_run(
+                tx,
+                in_p.now,
+                &mut res,
+                names,
+                &cfg.usage,
+                config::provider_origin,
+            )?;
         }
         Ok(())
     })
@@ -355,6 +363,7 @@ pub(crate) fn create_plan_run(
     now: Timestamp,
     res: &mut PlanResult,
     names: &RunNames,
+    log: &UsageConfig,
     origin_fn: fn(&str) -> Option<&'static str>,
 ) -> Result<(), ServerError> {
     let mut participants = Vec::with_capacity(res.steps.len());
@@ -380,9 +389,21 @@ pub(crate) fn create_plan_run(
     crate::live::name_run(tx, run.run_id, &names.project, &names.name)?;
     let steps = res.steps.iter_mut().zip(run.step_tokens);
     for (i, ((step, token), title)) in steps.zip(&names.titles).enumerate() {
+        let (agent, _) = agent_by_token(tx, &token)
+            .map_err(|e| ServerError::Message(format!("create plan run: {e}")))?;
         step.token = token;
         let (number, effort) = ((i + 1).to_string(), &step.assignment.effort);
         crate::live::describe_step(tx, run.run_id, &number, title, effort)?;
+        let planned = NewAttempt {
+            owner: Owner::Plan {
+                run: agent.run_id,
+                agent: agent.id,
+            },
+            number: 1,
+            chosen: &step.assignment,
+            at: now,
+        };
+        record::create(tx, log, &planned);
     }
     Ok(())
 }
@@ -712,12 +733,12 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                             || pace::select::unread_backup(&as_p, &cfg, id).is_none()
                             || pace::select::may_run_unread(&cfg, &in_p.readings, name)
                     })
-                    .map(|(id, _)| pace::select::priority_hold(&as_p, &cfg, id))
+                    .map(|(id, _)| pace::select::priority_hold(&as_p, &cfg, id).is_some())
                     .min();
                 match hold {
                     None => PriorityState::Unavailable,
-                    Some(None) => PriorityState::Active,
-                    Some(Some(_)) => PriorityState::Spent,
+                    Some(false) => PriorityState::Active,
+                    Some(true) => PriorityState::Spent,
                 }
             }),
             prioritized: cfg.prioritized.clone(),
@@ -1256,6 +1277,55 @@ mod tests {
             "codex claude antigravity"
         );
     }
+
+    #[tokio::test]
+    async fn a_planned_step_has_a_row_with_its_reason_and_is_no_run_until_it_starts() {
+        use crate::hub::test_support::attempts;
+        use crate::pace::why::{Cause, Why};
+        let now = Timestamp::now();
+        let dir = tempfile::tempdir().unwrap();
+        for (run, enabled) in [(true, true), (false, true), (true, false)] {
+            let mut cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
+            cfg.usage.enabled = enabled;
+            let deps = test_deps(cfg, now, vec![], None);
+            let step = |model: &str| Step {
+                kind: "review".into(),
+                difficulty: "medium".into(),
+                model: model.into(),
+                ..Step::default()
+            };
+            let mut input = plan_only(vec![step("opus"), step("sol")]);
+            for step in &mut input.steps {
+                step.title = "Look".into();
+            }
+            input.project = dir.path().to_string_lossy().into();
+            (input.name, input.run) = ("Look at it".into(), run);
+            let planned = plan(&deps, input).await.unwrap();
+            let rows = deps.store.view(attempts).unwrap();
+            assert_eq!(rows.len(), if run && enabled { 2 } else { 0 });
+            for (row, step) in rows.iter().zip(&planned.steps) {
+                let hub = crate::hub::Hub::with_system_clock(deps.store.clone());
+                assert_eq!(row.agent, Some(hub.resolve(&step.token).unwrap().id()));
+                assert_eq!((row.source.as_str(), row.number), ("plan", 1));
+                assert_eq!((row.kind.as_str(), row.started), ("review", None));
+                assert_eq!(row.outcome, "");
+            }
+            let whys: Vec<String> = deps
+                .store
+                .view(|tx| {
+                    let mut stmt = tx.conn().prepare("SELECT why_json FROM attempts")?;
+                    let whys = stmt.query_map([], |r| r.get(0))?;
+                    Ok::<_, StoreError>(whys.collect::<Result<_, _>>()?)
+                })
+                .unwrap();
+            for (why, step) in whys.iter().zip(&planned.steps) {
+                let why: Why = serde_json::from_str(why).unwrap();
+                assert_eq!(why, step.assignment.why);
+                assert_ne!(why.cause, Cause::Unrecorded);
+            }
+        }
+    }
+
     #[test]
     fn a_starred_local_model_that_was_not_checked_yet_is_not_paused() {
         let (cfg, _server) = crate::providers::test_support::with_local_server();

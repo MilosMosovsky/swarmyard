@@ -256,6 +256,8 @@ impl CliEnv {
             stdout,
             stderr,
             exec: Runner::default_exec(),
+            on_start: Default::default(),
+            tokens: Default::default(),
         })
     }
 

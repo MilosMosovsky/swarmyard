@@ -33,6 +33,7 @@ pub mod server;
 pub mod session;
 pub mod settings;
 pub mod skills;
+pub mod stats;
 pub mod store;
 pub mod supervise;
 pub mod swarm;

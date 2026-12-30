@@ -8,7 +8,7 @@ use crate::swarm::store::Task;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
-fn edit(id: &str) -> PlanStepSpec {
+pub(super) fn edit(id: &str) -> PlanStepSpec {
     PlanStepSpec {
         edits: true,
         ..step(id)
@@ -285,7 +285,7 @@ fn steps_that_run_together_are_merged_one_after_the_other() {
 }
 
 /// Each worker appends its step to the same line.
-fn same_line(spec: &WorkerSpec) -> Fake {
+pub(super) fn same_line(spec: &WorkerSpec) -> Fake {
     let step = ["a", "b", "c"]
         .into_iter()
         .find(|s| is_step(spec, s))

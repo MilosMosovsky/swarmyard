@@ -596,6 +596,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use swarmyard::live::{Advice, Chat};
+    use swarmyard::stats::so_far::SoFar;
 
     /// The fields that a page reads from what it calls `object`.
     fn read_from(page: &str, object: &str) -> BTreeSet<String> {
@@ -612,6 +613,7 @@ mod tests {
     fn group(id: i64, state: SwarmState) -> Group {
         Group {
             id,
+            runs: vec![id],
             kind: GroupKind::Run,
             project: String::new(),
             project_name: String::new(),
@@ -626,6 +628,7 @@ mod tests {
             queued: Some(0),
             checking: None,
             agents: Vec::new(),
+            tokens: None,
             chat: None,
             advising: Vec::new(),
         }
@@ -729,6 +732,21 @@ mod tests {
             })
         );
 
+        assert!(group["tokens"].is_null());
+        for (used, expected) in [
+            (
+                SoFar::Exactly { tokens: 7 },
+                serde_json::json!({"known": "exactly", "tokens": 7}),
+            ),
+            (
+                SoFar::AtLeast { tokens: 7 },
+                serde_json::json!({"known": "at_least", "tokens": 7}),
+            ),
+            (SoFar::AtEnd, serde_json::json!({"known": "at_end"})),
+        ] {
+            assert_eq!(serde_json::to_value(used).unwrap(), expected);
+        }
+
         // What the pages read has to be there, and the events have to read this much.
         let dock = include_str!("../dist/dock.js");
         let card = include_str!("../dist/live.js");
@@ -752,7 +770,7 @@ mod tests {
                 card,
                 "item",
                 group,
-                &["id", "kind", "state", "grouped", "folders"],
+                &["id", "kind", "state", "grouped", "folders", "tokens"],
             ),
             (projects, "item", group, &["solo", "grouped", "planned"]),
             (card, "agent", agent, &["id", "state", "model"]),

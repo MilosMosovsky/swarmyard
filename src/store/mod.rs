@@ -2,14 +2,17 @@
 
 use crate::provider::{Credit, Reading, ReadingStatus, Window};
 use jiff::{SignedDuration, Timestamp};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub const SCHEMA_VERSION: i32 = 1;
@@ -18,9 +21,12 @@ pub const SWARM_SCHEMA_SQL: &str = include_str!("swarm.sql");
 pub const USAGE_SCHEMA_SQL: &str = include_str!("usage.sql");
 pub const LIVE_SCHEMA_SQL: &str = include_str!("live.sql");
 pub const STATE_SCHEMA_SQL: &str = include_str!("state.sql");
+pub const STATS_SCHEMA_SQL: &str = include_str!("stats.sql");
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(10_000);
 const MAX_READER_POOL: usize = 8;
+/// How often `write_tx_within` looks whether another thread is done.
+const WRITER_TURN: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -30,6 +36,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("database schema version {found}, need {expected}")]
     SchemaVersion { found: i32, expected: i32 },
+    #[error("the database gave up the whole transaction, so nothing of it was saved")]
+    Lost,
     #[error("{0}")]
     Invalid(String),
 }
@@ -52,11 +60,64 @@ pub struct Store {
 
 struct StoreInner {
     path: PathBuf,
-    writer: Mutex<Connection>,
+    writer: Mutex<Writer>,
     readers: Mutex<Vec<Connection>>,
     in_memory: bool,
     /// How long a statement waits for another process's lock.
     busy_timeout: Duration,
+}
+
+/// The one connection of a store that writes. SQLite itself refuses every commit
+/// on it but the one at the end of [`Writer::run`]. Some failures, such as a full
+/// disk, end the whole transaction; whoever passes over one would otherwise save
+/// each later write on its own.
+struct Writer {
+    conn: Connection,
+    may_commit: Arc<AtomicBool>,
+    /// The transaction is over before its end, whatever was begun after it.
+    lost: Arc<AtomicBool>,
+}
+
+impl Writer {
+    fn new(mut conn: Connection) -> Result<Self, StoreError> {
+        let may_commit = Arc::new(AtomicBool::new(false));
+        let lost = Arc::new(AtomicBool::new(false));
+        let (allowed, refused) = (Arc::clone(&may_commit), Arc::clone(&lost));
+        conn.commit_hook(Some(move || {
+            let refuse = !allowed.load(Relaxed);
+            refused.fetch_or(refuse, Relaxed);
+            refuse
+        }))?;
+        let ended = Arc::clone(&lost);
+        conn.rollback_hook(Some(move || ended.store(true, Relaxed)))?;
+        Ok(Self {
+            conn,
+            may_commit,
+            lost,
+        })
+    }
+
+    /// Runs `f` in `tx`, a transaction of this connection that just began. Rolls
+    /// back when `f` fails, and also when a failure that `f` passed over took the
+    /// transaction with it. That one is told first: whatever `f` says went wrong
+    /// may only follow from it.
+    fn run<F, T, E>(&self, tx: Transaction<'_>, f: F) -> Result<T, E>
+    where
+        F: FnOnce(&Tx<'_>) -> Result<T, E>,
+        E: From<StoreError>,
+    {
+        self.lost.store(false, Relaxed);
+        let res = f(&Tx::new(&tx));
+        if self.lost.load(Relaxed) {
+            return Err(StoreError::Lost.into());
+        }
+        let res = res?;
+        self.may_commit.store(true, Relaxed);
+        let committed = tx.commit();
+        self.may_commit.store(false, Relaxed);
+        committed.map_err(StoreError::from)?;
+        Ok(res)
+    }
 }
 
 impl Store {
@@ -101,7 +162,7 @@ impl Store {
         Ok(Self {
             inner: Arc::new(StoreInner {
                 path: abs,
-                writer: Mutex::new(conn),
+                writer: Mutex::new(Writer::new(conn)?),
                 readers: Mutex::new(Vec::new()),
                 in_memory: false,
                 busy_timeout: BUSY_TIMEOUT,
@@ -119,7 +180,7 @@ impl Store {
         Ok(Self {
             inner: Arc::new(StoreInner {
                 path: PathBuf::from(":memory:"),
-                writer: Mutex::new(conn),
+                writer: Mutex::new(Writer::new(conn)?),
                 readers: Mutex::new(Vec::new()),
                 in_memory: true,
                 busy_timeout: BUSY_TIMEOUT,
@@ -146,7 +207,7 @@ impl Store {
         Ok(Self {
             inner: Arc::new(StoreInner {
                 path: abs,
-                writer: Mutex::new(conn),
+                writer: Mutex::new(Writer::new(conn)?),
                 readers: Mutex::new(Vec::new()),
                 in_memory: false,
                 busy_timeout: wait,
@@ -180,7 +241,7 @@ impl Store {
         Ok(Self {
             inner: Arc::new(StoreInner {
                 path: abs,
-                writer: Mutex::new(conn),
+                writer: Mutex::new(Writer::new(conn)?),
                 readers: Mutex::new(Vec::new()),
                 in_memory: false,
                 busy_timeout: BUSY_TIMEOUT,
@@ -274,18 +335,65 @@ impl Store {
     }
 
     /// Run `f` in an immediate write transaction that serializes concurrent writers.
+    /// All that `f` writes is saved, or nothing, also when it passes over a failure.
     pub fn write_tx<F, T, E>(&self, f: F) -> Result<T, E>
     where
         F: FnOnce(&Tx<'_>) -> Result<T, E>,
         E: From<StoreError>,
     {
-        let mut conn = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        let writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = Transaction::new_unchecked(&writer.conn, TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
-        let res = f(&Tx::new(&tx))?;
-        tx.commit().map_err(StoreError::from)?;
-        Ok(res)
+        writer.run(tx, f)
+    }
+
+    /// Like `write_tx`, but gives up when it cannot begin within `wait`, whether
+    /// another process or another thread holds it up.
+    pub fn write_tx_within<F, T, E>(&self, wait: Duration, f: F) -> Result<T, E>
+    where
+        F: FnOnce(&Tx<'_>) -> Result<T, E>,
+        E: From<StoreError>,
+    {
+        let deadline = Instant::now() + wait;
+        let writer = loop {
+            match self.inner.writer.try_lock() {
+                Ok(writer) => break writer,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(WRITER_TURN);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(StoreError::Invalid("another write takes too long".into()).into());
+                }
+            }
+        };
+        let conn = &writer.conn;
+        let usual = self.inner.busy_timeout;
+        let left = deadline.saturating_duration_since(Instant::now());
+        conn.busy_timeout(left.min(usual))
+            .map_err(StoreError::from)?;
+        // Only the beginning waits for others.
+        let begun = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+        conn.busy_timeout(usual).map_err(StoreError::from)?;
+        let tx = begun.map_err(StoreError::from)?;
+        writer.run(tx, f)
+    }
+
+    /// Run read-only `f` on one state of the database, however many statements it
+    /// has. Nothing it does stays, also when it fails or panics.
+    pub fn read_tx<F, T, E>(&self, f: F) -> Result<T, E>
+    where
+        F: FnOnce(&Tx<'_>) -> Result<T, E>,
+        E: From<StoreError>,
+    {
+        self.view(|tx| {
+            // Rolls back when it is dropped.
+            let snapshot = tx
+                .conn()
+                .unchecked_transaction()
+                .map_err(StoreError::from)?;
+            f(&Tx::new(&snapshot))
+        })
     }
 
     /// Run read-only `f` without taking the write lock.
@@ -295,8 +403,8 @@ impl Store {
         E: From<StoreError>,
     {
         if self.inner.in_memory {
-            let conn = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
-            return f(&Tx::new(&conn));
+            let writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            return f(&Tx::new(&writer.conn));
         }
         let conn = {
             let mut pool = self.inner.readers.lock().unwrap_or_else(|e| e.into_inner());
@@ -354,7 +462,8 @@ struct ReaderGuard<'a> {
 
 impl Drop for ReaderGuard<'_> {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
+        // One that is still inside a transaction would show the next reader old data.
+        if let Some(conn) = self.conn.take().filter(Connection::is_autocommit) {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             if pool.len() < MAX_READER_POOL {
                 pool.push(conn);
@@ -538,6 +647,46 @@ impl<'a> Tx<'a> {
         Ok(out)
     }
 
+    /// Every reading of `provider` taken from `from` to `until`, also the failed ones,
+    /// oldest first, with its windows and the login it names. In one query, for graphs.
+    pub(crate) fn readings_between(
+        &self,
+        provider: &str,
+        from: Timestamp,
+        until: Timestamp,
+    ) -> Result<Vec<Reading>, StoreError> {
+        let sql = readings_between_sql(has_table(self.conn, "reading_logins")?);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![provider, to_ms(from), to_ms(until)])?;
+        let mut out: Vec<Reading> = Vec::new();
+        let mut last = None;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if last != Some(id) {
+                last = Some(id);
+                let status: String = row.get(3)?;
+                out.push(Reading {
+                    provider: row.get(1)?,
+                    taken_at: from_ms(row.get(2)?)?,
+                    status: ReadingStatus::from_str(&status).map_err(StoreError::Invalid)?,
+                    err: String::new(),
+                    windows: Vec::new(),
+                    credits: Vec::new(),
+                    available_credits: 0,
+                    newer_err: String::new(),
+                    login: row.get(4)?,
+                    plan: String::new(),
+                });
+            }
+            if row.get(5)?
+                && let Some(reading) = out.last_mut()
+            {
+                reading.windows.push(window_at(row, 6)?);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn pending(&self) -> Result<Vec<Pending>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT provider, quota, pct, created_at, model, cell FROM pending ORDER BY id",
@@ -638,18 +787,22 @@ fn check_version(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-const ADDED_SQL: [&str; 4] = [
+const ADDED_SQL: [&str; 5] = [
     SWARM_SCHEMA_SQL,
     USAGE_SCHEMA_SQL,
     LIVE_SCHEMA_SQL,
     STATE_SCHEMA_SQL,
+    STATS_SCHEMA_SQL,
 ];
 
-/// The tables a script creates, so that no list of them can fall behind.
-fn table_names(sql: &str) -> impl Iterator<Item = &str> {
-    sql.split("CREATE TABLE IF NOT EXISTS ")
-        .skip(1)
-        .filter_map(|rest| rest.split([' ', '(']).next())
+/// The tables or indexes a script creates, so that no list of them can fall behind.
+fn created(kind: &'static str, sql: &'static str) -> impl Iterator<Item = &'static str> {
+    sql.split(match kind {
+        "index" => "CREATE INDEX IF NOT EXISTS ",
+        _ => "CREATE TABLE IF NOT EXISTS ",
+    })
+    .skip(1)
+    .filter_map(|rest| rest.split([' ', '(']).next())
 }
 
 fn has_login(conn: &Connection, reading: i64) -> Result<bool, StoreError> {
@@ -669,15 +822,17 @@ fn has_advice_note(conn: &Connection) -> Result<bool, StoreError> {
     column.exists([]).map_err(StoreError::from)
 }
 
-/// The tables and columns that came after version 1. They are added without
+/// The tables, indexes and columns that came after version 1. They are added without
 /// raising `user_version`, so an older Swarmyard can still open the file.
 fn ensure_added_schema(conn: &mut Connection) -> Result<(), StoreError> {
     let complete = {
         let mut exists =
-            conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?;
+            conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = ?1 AND name = ?2")?;
         let mut complete = true;
-        for name in ADDED_SQL.iter().flat_map(|sql| table_names(sql)) {
-            complete &= exists.exists([name])?;
+        for kind in ["table", "index"] {
+            for name in ADDED_SQL.iter().flat_map(|sql| created(kind, sql)) {
+                complete &= exists.exists([kind, name])?;
+            }
         }
         complete && has_advice_note(conn)?
     };
@@ -703,6 +858,26 @@ fn absolutize(path: &Path) -> Result<PathBuf, StoreError> {
     }
 }
 
+/// The index `readings_provider_taken` finds and orders these rows, so the time it
+/// takes does not grow with the history.
+fn readings_between_sql(with_logins: bool) -> String {
+    let (login, logins) = if with_logins {
+        (
+            "COALESCE(l.login, '')",
+            "LEFT JOIN reading_logins l ON l.reading_id = r.id",
+        )
+    } else {
+        ("''", "")
+    };
+    format!(
+        "SELECT r.id, r.provider, r.taken_at, r.status, {login}, w.reading_id IS NOT NULL, \
+                w.quota, w.account, w.used_pct, w.resets_at, w.length_ms, w.read_at, w.ok, w.active \
+         FROM readings r {logins} LEFT JOIN windows w ON w.reading_id = r.id \
+         WHERE r.provider = ?1 AND r.taken_at BETWEEN ?2 AND ?3 \
+         ORDER BY r.taken_at, r.id, w.rowid"
+    )
+}
+
 fn windows_of(conn: &Connection, id: i64) -> Result<Vec<Window>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT quota, account, used_pct, resets_at, length_ms, read_at, ok, active \
@@ -711,23 +886,25 @@ fn windows_of(conn: &Connection, id: i64) -> Result<Vec<Window>, StoreError> {
     let mut rows = stmt.query(params![id])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let resets: i64 = row.get(3)?;
-        let length_ms: i64 = row.get(4)?;
-        let read_at: i64 = row.get(5)?;
-        let ok: i32 = row.get(6)?;
-        let active: i32 = row.get(7)?;
-        out.push(Window {
-            quota: row.get(0)?,
-            account: row.get(1)?,
-            used_pct: row.get(2)?,
-            resets_at: from_ms(resets)?,
-            length: SignedDuration::from_millis(length_ms),
-            read_at: from_ms(read_at)?,
-            ok: ok == 1,
-            active: active == 1,
-        });
+        out.push(window_at(row, 0)?);
     }
     Ok(out)
+}
+
+/// The window in the columns from `first` on, in the order of [`windows_of`].
+fn window_at(row: &Row<'_>, first: usize) -> Result<Window, StoreError> {
+    let ok: i32 = row.get(first + 6)?;
+    let active: i32 = row.get(first + 7)?;
+    Ok(Window {
+        quota: row.get(first)?,
+        account: row.get(first + 1)?,
+        used_pct: row.get(first + 2)?,
+        resets_at: from_ms(row.get(first + 3)?)?,
+        length: SignedDuration::from_millis(row.get(first + 4)?),
+        read_at: from_ms(row.get(first + 5)?)?,
+        ok: ok == 1,
+        active: active == 1,
+    })
 }
 
 fn credits_of(conn: &Connection, id: i64) -> Result<Vec<Credit>, StoreError> {
@@ -875,6 +1052,28 @@ mod tests {
     }
 
     #[test]
+    fn readings_for_graphs_are_found_and_ordered_by_the_index() {
+        let store = Store::open_memory().unwrap();
+        for with_logins in [true, false] {
+            let sql = format!("EXPLAIN QUERY PLAN {}", readings_between_sql(with_logins));
+            let steps = store
+                .read_tx(|tx| {
+                    let mut stmt = tx.conn().prepare(&sql)?;
+                    let mut rows = stmt.raw_query();
+                    let mut steps = String::new();
+                    while let Some(row) = rows.next()? {
+                        steps += &(row.get::<_, String>(3)? + "\n");
+                    }
+                    Ok::<_, StoreError>(steps)
+                })
+                .unwrap();
+            let range = "readings_provider_taken (provider=? AND taken_at>? AND taken_at<?)";
+            assert!(steps.contains(range), "{steps}");
+            assert!(!steps.contains("TEMP B-TREE"), "{steps}");
+        }
+    }
+
+    #[test]
     fn bounded_wait_gives_up_on_a_held_lock() {
         let (dir, _s) = open_temp();
         let path = dir.path().join("swarmyard.db");
@@ -895,6 +1094,67 @@ mod tests {
             started.elapsed()
         );
         holder.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn a_short_write_gives_up_on_a_lock_of_another_process_or_thread() {
+        let (dir, s) = open_temp();
+        let wait = Duration::from_millis(250);
+        let write = || s.write_tx_within::<_, _, StoreError>(wait, |tx| tx.set_cursor("c", "m"));
+        let gives_up = || {
+            let started = Instant::now();
+            assert!(write().is_err());
+            // Far below the usual 10 seconds, with room for a busy computer.
+            assert!(started.elapsed() < Duration::from_secs(4));
+        };
+        let holder = Connection::open(dir.path().join("swarmyard.db")).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        gives_up();
+        holder.execute_batch("ROLLBACK").unwrap();
+        let writer = s.inner.writer.lock().unwrap();
+        gives_up();
+        drop(writer);
+        write().unwrap();
+        // Other writes wait as long as before.
+        let usual: i64 = (s.inner.writer.lock().unwrap().conn)
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(usual as u128, BUSY_TIMEOUT.as_millis());
+    }
+
+    #[test]
+    fn a_read_transaction_sees_one_state_and_leaves_the_reader_usable() {
+        let (_dir, s) = open_temp();
+        for s in [&s, &Store::open_memory().unwrap()] {
+            let set = |v: &str| s.write_tx::<_, _, StoreError>(|tx| tx.set_cursor("c", v));
+            set("1").unwrap();
+            let failed = s.read_tx::<_, (), StoreError>(|tx| {
+                tx.cursor("c")?;
+                Err(StoreError::Invalid("a section failed".into()))
+            });
+            assert!(failed.is_err());
+            set("2").unwrap();
+            let seen = s.read_tx::<_, _, StoreError>(|tx| tx.cursor("c")).unwrap();
+            assert_eq!(seen.as_deref(), Some("2"));
+        }
+        s.read_tx::<_, _, StoreError>(|tx| {
+            assert_eq!(tx.cursor("c")?.as_deref(), Some("2"));
+            s.write_tx::<_, _, StoreError>(|tx| tx.set_cursor("c", "3"))?;
+            assert_eq!(tx.cursor("c")?.as_deref(), Some("2"));
+            Ok(())
+        })
+        .unwrap();
+        // A transaction that somebody left open never reaches the next reader.
+        s.view::<_, _, StoreError>(|tx| {
+            tx.conn().execute_batch("BEGIN")?;
+            tx.cursor("c")?;
+            Ok(())
+        })
+        .unwrap();
+        s.write_tx::<_, _, StoreError>(|tx| tx.set_cursor("c", "4"))
+            .unwrap();
+        let seen = s.view::<_, _, StoreError>(|tx| tx.cursor("c")).unwrap();
+        assert_eq!(seen.as_deref(), Some("4"));
     }
 
     #[test]
@@ -1464,24 +1724,31 @@ mod tests {
     }
 
     #[test]
-    fn any_one_missing_table_is_added_to_an_existing_database() {
+    fn any_one_missing_table_or_index_is_added_to_an_existing_database() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("swarmyard.db");
         drop(Store::open(&path).unwrap());
-        let names: Vec<&str> = ADDED_SQL.iter().flat_map(|sql| table_names(sql)).collect();
-        assert!(
-            names.contains(&"swarms") && names.contains(&"run_task"),
-            "{names:?}"
-        );
-        for name in names {
+        let all = |kind| ADDED_SQL.iter().flat_map(move |sql| created(kind, sql));
+        let names: Vec<_> = (all("table").map(|n| ("table", n)))
+            .chain(all("index").map(|n| ("index", n)))
+            .collect();
+        for known in [
+            ("table", "swarms"),
+            ("table", "run_task"),
+            ("index", "run_task_name"),
+        ] {
+            assert!(names.contains(&known), "{names:?}");
+        }
+        for (kind, name) in names {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; DROP TABLE {name};"))
+            conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; DROP {kind} {name};"))
                 .unwrap();
             drop(conn);
             drop(Store::open(&path).unwrap());
             let conn = Connection::open(&path).unwrap();
             let sql = "SELECT 1 FROM sqlite_schema WHERE name = ?1";
             assert!(conn.prepare(sql).unwrap().exists([name]).unwrap(), "{name}");
+            assert_eq!(read_user_version(&conn).unwrap(), SCHEMA_VERSION);
         }
     }
 

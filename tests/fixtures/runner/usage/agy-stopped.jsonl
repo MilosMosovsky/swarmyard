@@ -1,0 +1,12 @@
+{"event": "init", "init": {"model": "gemini-helium-medium"}}
+{"event": "step_update", "step_update": {"usage": {"input_tokens": 29823, "output_tokens": 284, "thinking_tokens": 242, "cache_read_tokens": 0, "total_tokens": 30107}}}
+{"event": "step_update", "step_update": {"usage": {"input_tokens": 2564, "output_tokens": 113, "thinking_tokens": 48, "cache_read_tokens": 27774, "total_tokens": 2677}}}
+{"event": "step_update", "step_update": {"usage": {"input_tokens": 2197, "output_tokens": 81, "thinking_tokens": 16, "cache_read_tokens": 28289, "total_tokens": 2278}}}
+{"event": "step_update", "step_update": {"usage": {"input_tokens": 2163, "output_tokens": 1183, "thinking_tokens": 524, "cache_read_tokens": 28437, "total_tokens": 3346}}}
+{"event": "step_update", "step_update": {"usage": {"input_tokens": 2503, "output_tokens": 300, "thinking_tokens": 75, "cache_read_tokens": 29303, "total_tokens": 2803}}}
+{"event": "step_update", "step_update": {"usage": {"input_tokens": 2443, "output_tokens": 805, "thinking_tokens": 59, "cache_read_tokens": 29816, "total_tokens": 3248}}}
+{"event": "step_update", "step_update": {"usage": {"input_tokens": 3271, "output_tokens": 249, "thinking_tokens": 24, "cache_read_tokens": 29816, "total_tokens": 3520}}}
+{"event": "step_update", "step_update": {"usage": {"input_tokens": 2451, "output_tokens": 789, "thinking_tokens": 52, "cache_read_tokens": 31038, "total_tokens": 3240}}}
+{"event": "step_update", "step_update": {"usage": {"input_tokens": 2861, "output_tokens": 248, "thinking_tokens": 23, "cache_read_tokens": 31440, "total_tokens": 3109}}}
+{"event": "step_update", "step_update": {"usage": {"input_tokens": 2451, "output_tokens": 783, "thinking_tokens": 53, "cache_read_tokens": 32252, "total_tokens": 3234}}}
+{"event": "result", "result": {"status": "ERROR", "response": "answer", "usage": {"input_tokens": 52727, "output_tokens": 4835, "thinking_tokens": 1116, "cache_read_tokens": 268165, "total_tokens": 57562}}}
