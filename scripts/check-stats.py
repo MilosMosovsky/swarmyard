@@ -239,6 +239,13 @@ def other_peak():
     return report
 
 
+def only_five_hours():
+    """The weekly quota of Claude could not be read, only the 5-hour one."""
+    report = example()
+    report["limits"][0]["lines"] = []
+    return report
+
+
 def late_today(zone, now):
     """A week whose last reading is from 15 minutes ago, shortly before midnight."""
     report = example()
@@ -666,9 +673,18 @@ def check_edges(context, mode):
     expect(page.locator(".stats-peak").first).to_have_text("Highest 5-hour use")
     page.close()
 
+    page = open_stats(context, only_five_hours())
+    claude = page.locator(".stats-provider").first
+    peak = EXAMPLE["limits"][0]["five_hour_peak"]
+    expect(claude.locator(".stats-values")).to_contain_text(f"Highest 5-hour use, {peak['account']}{peak['used']:g}%")
+    expect(claude).not_to_contain_text("No readings")
+    expect(claude).not_to_contain_text("Weekly")
+    shoot(page, "only-five-hours", mode)
+    page.close()
+
     page = open_stats(context, new_reasons())
     rows = page.locator(".stats-run")
-    expect(rows.nth(0)).to_contain_text("Claude had the last try, which was cut off")
+    expect(rows.nth(0)).to_contain_text("Claude had the previous try")
     for i, texts in ((1, ["Codex did not have priority"]),
                      (2, ["All were ahead of pace, this one had the most quota left for its time", "Codex was 15% ahead of pace",
                           "Claude was 10% ahead of pace"])):
@@ -732,6 +748,69 @@ def check_edges(context, mode):
     page.close()
 
 
+def check_pages(context, _):
+    """How many pages are open changes only with an answer that has them."""
+    open_pages = "[statsPage.pages, statsPage.report.work.page.runs.length]"
+    # Ends with a plain value, or evaluate() would wait for the promise.
+    wait = "window.wait = new Promise(resolve => { window.go = resolve; }); null;"
+    page = open_stats(context, many())
+    more = page.locator('[data-key="stats-earlier"]')
+    # Asked twice before the answer, which is an error.
+    more.focus()
+    page.evaluate(wait + "window.failing = 'stats_report'")
+    more.press("Enter")
+    more.press("Enter")
+    page.evaluate("window.wait = null; go()")
+    expect(page.locator(".edit-error")).to_be_visible()
+    assert page.evaluate(open_pages) == [1, 50]
+    page.evaluate("window.failing = null")
+    # The same with an answer opens one page.
+    page.evaluate(wait)
+    more.press("Enter")
+    more.press("Enter")
+    page.evaluate("window.wait = null; go()")
+    page.wait_for_function("!statsPage.loading")
+    assert page.evaluate(open_pages) == [2, 100]
+    # A refresh that overtakes the question answers it too.
+    page.evaluate(wait)
+    more.press("Enter")
+    page.evaluate("loadStats(); window.wait = null; go()")
+    page.wait_for_function("!statsPage.loading")
+    assert page.evaluate(open_pages) == [3, 150]
+    # Another choice begins with one page, also while the question is open.
+    page.evaluate(wait)
+    more.press("Enter")
+    page.evaluate("changeStats({ provider: 'codex' }); window.wait = null; go()")
+    page.wait_for_function("!statsPage.loading")
+    assert page.evaluate(open_pages) == [1, 50]
+    page.close()
+
+    # Newer runs push the opened one away, and the read that looks for it fails.
+    page = open_stats(context, many())
+    page.locator('[data-key="stats-run-951"]').click()
+    page.evaluate("""async () => {
+        const { runs } = data.reports.day.work.page;
+        runs.unshift({ ...runs[0], id: 1001 });
+        const { invoke } = window.__TAURI__.core;
+        window.__TAURI__.core.invoke = (name, args) => {
+            if (args?.pages === 2) window.failing = name;
+            return invoke(name, args);
+        };
+        await loadStats();
+    }""")
+    expect(page.locator("#content .alert")).to_be_visible()
+    assert page.evaluate(open_pages) == [1, 50]
+    page.close()
+
+    # The last listed run and all before it leave the period while the user asks for more.
+    page = open_stats(context, many())
+    page.evaluate("data.reports.day.work.page.runs.splice(49)")
+    page.locator('[data-key="stats-earlier"]').press("Enter")
+    expect(page.locator(".stats-run")).to_have_count(49)
+    expect(page.locator(".stats-run").last).to_be_focused()
+    page.close()
+
+
 def plum(context, mode):
     check_pictures(context, ("plum", mode))
     check_failures(context, ("plum", mode))
@@ -765,6 +844,6 @@ def run(job):
 
 if __name__ == "__main__":
     pictures["settings"]()  # built once, before the parts start
-    parts = (plum, blue, behaviour, check_keyboard, check_runs, check_edges)
+    parts = (plum, blue, behaviour, check_keyboard, check_runs, check_edges, check_pages)
     with ProcessPoolExecutor(3) as pool:
         list(pool.map(run, [("dark", check_dates)] + [(mode, part) for part in parts for mode in ("light", "dark")]))

@@ -9,7 +9,8 @@ const statsPage = {
   provider: null, // limits the runs
   report: null,
   asked: null, // the period and provider that the report answers
-  pages: 1, // of runs
+  pages: 1, // of runs, in the report
+  asking: 0, // for so many pages, while a read is under way
   open: null, // the run whose details show
   cursors: {}, // the bucket that the keyboard chose in each graph
   loading: false,
@@ -23,29 +24,29 @@ const statsOutdated = () => statsPage.version !== statsPage.drawn;
 const statsChoice = () => ({ period: statsPage.period, provider: statsPage.provider });
 
 function resetStats() {
-  Object.assign(statsPage, { provider: null, pages: 1, open: null, cursors: {}, loading: false, turn: statsPage.turn + 1 });
+  Object.assign(statsPage, { provider: null, pages: 1, asking: 0, open: null, cursors: {}, loading: false, turn: statsPage.turn + 1 });
   delete statsPage.issue;
 }
 
 // Reads the open pages of runs again too, because their runs go on. All come in one
-// answer, so none is there twice or missing. `failed` can show an error where the
-// user asked.
-async function loadStats(failed) {
+// answer, so none is there twice or missing. A read that overtakes another one asks
+// for its pages. `failed` can show an error where the user asked.
+async function loadStats({ pages = statsPage.asking || statsPage.pages, failed } = {}) {
   const turn = ++statsPage.turn;
   const choice = statsChoice();
   const stale = () => turn !== statsPage.turn;
-  statsPage.loading = true;
+  Object.assign(statsPage, { loading: true, asking: pages });
   try {
-    const read = () => bridge.core.invoke('stats_report', { ...choice, pages: statsPage.pages });
+    const read = () => bridge.core.invoke('stats_report', { ...choice, pages });
     const hasOpen = () => report.work?.page.runs.some(run => run.id === statsPage.open);
     let report = await read();
     // Newer runs can push the opened one to the next page.
     if (!stale() && statsPage.open !== null && !hasOpen() && report.work?.page.more) {
-      statsPage.pages++;
+      pages++;
       report = await read();
     }
     if (stale()) return;
-    Object.assign(statsPage, { report, asked: choice, error: '' });
+    Object.assign(statsPage, { report, pages, asked: choice, error: '' });
     // It can also be older than the period by now.
     if (!hasOpen()) statsPage.open = null;
   } catch (error) {
@@ -55,13 +56,13 @@ async function loadStats(failed) {
     if (failed && statsPage.report) failed(String(error));
     else statsPage.error = String(error);
   }
-  statsPage.loading = false;
+  Object.assign(statsPage, { loading: false, asking: 0 });
   statsPage.version++;
   if (view === 'stats') catchUp();
 }
 
 function changeStats(change) {
-  Object.assign(statsPage, { pages: 1, open: null, cursors: {} }, change);
+  Object.assign(statsPage, { pages: 1, asking: 0, open: null, cursors: {} }, change);
   delete statsPage.issue;
   loadStats();
   render();
@@ -81,14 +82,15 @@ async function compareStatsWith(model) {
 async function showEarlierRuns() {
   const last = statsPage.report.work.page.runs.at(-1).id;
   delete statsPage.issue;
-  statsPage.pages++;
-  await loadStats(message => {
-    statsPage.pages--;
-    statsPage.issue = { key: 'stats-earlier', message };
+  await loadStats({
+    pages: statsPage.pages + 1,
+    failed: message => { statsPage.issue = { key: 'stats-earlier', message }; },
   });
   // Without more to show, the button is gone. Go on where it was.
   const { page } = statsPage.report?.work || {};
-  const next = page?.runs[page.runs.findIndex(run => run.id === last) + 1];
+  const before = page ? page.runs.findIndex(run => run.id === last) : -1;
+  // The runs from there on can be older than the period by now.
+  const next = (before >= 0 && page.runs[before + 1]) || page?.runs.at(-1);
   if (view === 'stats' && next && !page.more && document.activeElement === main) {
     controlFor('stats-run-' + next.id)?.focus({ preventScroll: true });
   }
@@ -156,7 +158,7 @@ const statsReasons = {
   chooser_picked_other: name => name + ' was equal, but Pacer AI picked another',
   found_it: name => name + ' found what this run checks',
   failed_before: name => name + ' failed the try before',
-  used_last_time: name => name + ' had the last try, which was cut off',
+  used_last_time: name => name + ' had the previous try',
   did_not_start: name => name + ' did not start',
   askers_company: name => name + ' is from the company of the model that asked',
   askers_model: name => name + ' has only the model that asked',
@@ -368,18 +370,27 @@ function statsLimit({ provider, lines: all, five_hour_peak: peak }) {
   const plan = snapshot.status?.providers?.find(p => p.provider === provider);
   const name = providerName(provider, 'h3');
   const quota = plan && usagePlan(plan).period;
-  if (quota) name.append(el('span', 'stats-quiet', quota));
+  // That is the quota of the graph, not of a 5-hour reading alone.
+  if (quota && (lines.length || !peak)) name.append(el('span', 'stats-quiet', quota));
   const heading = el('span', 'stats-time');
   box.append(group('stats-head', name, heading));
+  const several = lines.length > 1;
+  const table = group('stats-values');
+  const addPeak = () => {
+    const named = several || peak.account !== (lines[0]?.account ?? '');
+    table.append(el('span', 'stats-peak', 'Highest 5-hour use' + (named ? ', ' + (peak.account || 'Default') : '')),
+      el('strong', '', percent.format(peak.used) + '%'), el('span', 'stats-at', statsWhen(Date.parse(peak.at))));
+  };
   if (!lines.length) {
-    heading.textContent = 'No readings';
+    if (peak) {
+      addPeak();
+      box.append(table);
+    } else heading.textContent = 'No readings';
     return box;
   }
-  const several = lines.length > 1;
   const paths = [];
   const dots = [];
   const latest = Math.max(...lines.map(line => Date.parse(line.points.at(-1).at)));
-  const table = group('stats-values');
   const rows = lines.map(({ account, points }, index) => {
     const kind = 'stats-account-' + index % 4;
     const placed = points.map(p => ({ ...p, ...statsPlace(Date.parse(p.at)) }));
@@ -408,10 +419,7 @@ function statsLimit({ provider, lines: all, five_hour_peak: peak }) {
     return heading.textContent + ': ' + texts.join('. ');
   };
   box.append(statsGraph({ key: 'stats-limit-' + provider, name: label(provider) + ' limit', top: '100%', lines: paths, dots, show }), table);
-  if (peak) {
-    const text = el('span', 'stats-peak', 'Highest 5-hour use' + (several || peak.account !== lines[0].account ? ', ' + (peak.account || 'Default') : ''));
-    table.append(text, el('strong', '', percent.format(peak.used) + '%'), el('span', 'stats-at', statsWhen(Date.parse(peak.at))));
-  }
+  if (peak) addPeak();
   return box;
 }
 
