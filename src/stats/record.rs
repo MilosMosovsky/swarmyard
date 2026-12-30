@@ -283,23 +283,30 @@ pub fn newest_native(tx: &Tx<'_>, agent: i64) -> Option<Native> {
     row.ok()
 }
 
-/// The agents of a swarm whose last try failed by itself. One that was cut off, or
-/// whose end is not known, is not among them. A refused start is no try.
-pub fn failed_last(tx: &Tx<'_>, run: i64) -> HashSet<i64> {
-    let read = || -> rusqlite::Result<HashSet<i64>> {
+/// Whether an agent has a row of its own, started or not. An advice row names the
+/// agent that asked, so it is none.
+pub fn has_row(tx: &Tx<'_>, agent: i64) -> bool {
+    let sql = "SELECT EXISTS(SELECT 1 FROM attempts WHERE agent_id = ?1 AND source != ?2)";
+    let row = (tx.conn()).query_row(sql, params![agent, Source::Advice.as_str()], |r| r.get(0));
+    row.unwrap_or_default()
+}
+
+/// The tries of a swarm that failed by themselves, as agent and number. One that
+/// was cut off, or whose end is not known, is not among them.
+pub fn failed_tries(tx: &Tx<'_>, run: i64) -> HashSet<(i64, u32)> {
+    let read = || -> rusqlite::Result<HashSet<(i64, u32)>> {
         let mut stmt = tx.conn().prepare_cached(
-            "SELECT agent_id FROM attempts WHERE outcome IN (?4, ?5) AND id IN \
-             (SELECT MAX(id) FROM attempts WHERE run_id = ?1 AND source = ?2 \
-              AND outcome IS NOT ?3 GROUP BY agent_id)",
+            "SELECT agent_id, number FROM attempts \
+             WHERE run_id = ?1 AND source = ?2 AND outcome IN (?3, ?4)",
         )?;
         let words = params![
             run,
             Source::Swarm.as_str(),
-            Outcome::Refused.as_str(),
             Outcome::Failed.as_str(),
             Outcome::TimedOut.as_str(),
         ];
-        stmt.query_map(words, |r| r.get(0))?.collect()
+        stmt.query_map(words, |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
     };
     read().unwrap_or_default()
 }
@@ -422,7 +429,7 @@ pub fn set_comparison_model(tx: &Tx<'_>, model: &str) -> Result<(), StoreError> 
 }
 
 /// Runs `f` so that a failure takes back only what `f` did. When SQLite took back
-/// everything, the caller's transaction fails as a whole.
+/// everything, the caller's transaction fails as a whole; see `Store::write_tx`.
 fn apart<T: Default>(tx: &Tx<'_>, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> T {
     let conn = tx.conn();
     let done = conn.execute_batch("SAVEPOINT stats").and_then(|()| {
@@ -432,10 +439,7 @@ fn apart<T: Default>(tx: &Tx<'_>, f: impl FnOnce(&Connection) -> rusqlite::Resul
         }
         done
     });
-    done.unwrap_or_else(|_| {
-        tx.passed_over_a_failure();
-        T::default()
-    })
+    done.unwrap_or_default()
 }
 
 /// A model ID as it is, if it is short and has no character of a path or a text.

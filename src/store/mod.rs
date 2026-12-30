@@ -5,12 +5,12 @@ use jiff::{SignedDuration, Timestamp};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -60,11 +60,64 @@ pub struct Store {
 
 struct StoreInner {
     path: PathBuf,
-    writer: Mutex<Connection>,
+    writer: Mutex<Writer>,
     readers: Mutex<Vec<Connection>>,
     in_memory: bool,
     /// How long a statement waits for another process's lock.
     busy_timeout: Duration,
+}
+
+/// The one connection of a store that writes. SQLite itself refuses every commit
+/// on it but the one at the end of [`Writer::run`]. Some failures, such as a full
+/// disk, end the whole transaction; whoever passes over one would otherwise save
+/// each later write on its own.
+struct Writer {
+    conn: Connection,
+    may_commit: Arc<AtomicBool>,
+    /// The transaction is over before its end, whatever was begun after it.
+    lost: Arc<AtomicBool>,
+}
+
+impl Writer {
+    fn new(mut conn: Connection) -> Result<Self, StoreError> {
+        let may_commit = Arc::new(AtomicBool::new(false));
+        let lost = Arc::new(AtomicBool::new(false));
+        let (allowed, refused) = (Arc::clone(&may_commit), Arc::clone(&lost));
+        conn.commit_hook(Some(move || {
+            let refuse = !allowed.load(Relaxed);
+            refused.fetch_or(refuse, Relaxed);
+            refuse
+        }))?;
+        let ended = Arc::clone(&lost);
+        conn.rollback_hook(Some(move || ended.store(true, Relaxed)))?;
+        Ok(Self {
+            conn,
+            may_commit,
+            lost,
+        })
+    }
+
+    /// Runs `f` in `tx`, a transaction of this connection that just began. Rolls
+    /// back when `f` fails, and also when a failure that `f` passed over took the
+    /// transaction with it. That one is told first: whatever `f` says went wrong
+    /// may only follow from it.
+    fn run<F, T, E>(&self, tx: Transaction<'_>, f: F) -> Result<T, E>
+    where
+        F: FnOnce(&Tx<'_>) -> Result<T, E>,
+        E: From<StoreError>,
+    {
+        self.lost.store(false, Relaxed);
+        let res = f(&Tx::new(&tx));
+        if self.lost.load(Relaxed) {
+            return Err(StoreError::Lost.into());
+        }
+        let res = res?;
+        self.may_commit.store(true, Relaxed);
+        let committed = tx.commit();
+        self.may_commit.store(false, Relaxed);
+        committed.map_err(StoreError::from)?;
+        Ok(res)
+    }
 }
 
 impl Store {
@@ -109,7 +162,7 @@ impl Store {
         Ok(Self {
             inner: Arc::new(StoreInner {
                 path: abs,
-                writer: Mutex::new(conn),
+                writer: Mutex::new(Writer::new(conn)?),
                 readers: Mutex::new(Vec::new()),
                 in_memory: false,
                 busy_timeout: BUSY_TIMEOUT,
@@ -127,7 +180,7 @@ impl Store {
         Ok(Self {
             inner: Arc::new(StoreInner {
                 path: PathBuf::from(":memory:"),
-                writer: Mutex::new(conn),
+                writer: Mutex::new(Writer::new(conn)?),
                 readers: Mutex::new(Vec::new()),
                 in_memory: true,
                 busy_timeout: BUSY_TIMEOUT,
@@ -154,7 +207,7 @@ impl Store {
         Ok(Self {
             inner: Arc::new(StoreInner {
                 path: abs,
-                writer: Mutex::new(conn),
+                writer: Mutex::new(Writer::new(conn)?),
                 readers: Mutex::new(Vec::new()),
                 in_memory: false,
                 busy_timeout: wait,
@@ -188,7 +241,7 @@ impl Store {
         Ok(Self {
             inner: Arc::new(StoreInner {
                 path: abs,
-                writer: Mutex::new(conn),
+                writer: Mutex::new(Writer::new(conn)?),
                 readers: Mutex::new(Vec::new()),
                 in_memory: false,
                 busy_timeout: BUSY_TIMEOUT,
@@ -282,16 +335,16 @@ impl Store {
     }
 
     /// Run `f` in an immediate write transaction that serializes concurrent writers.
+    /// All that `f` writes is saved, or nothing, also when it passes over a failure.
     pub fn write_tx<F, T, E>(&self, f: F) -> Result<T, E>
     where
         F: FnOnce(&Tx<'_>) -> Result<T, E>,
         E: From<StoreError>,
     {
-        let mut conn = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        let writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = Transaction::new_unchecked(&writer.conn, TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
-        run_and_commit(tx, f)
+        writer.run(tx, f)
     }
 
     /// Like `write_tx`, but gives up when it cannot begin within `wait`, whether
@@ -302,9 +355,9 @@ impl Store {
         E: From<StoreError>,
     {
         let deadline = Instant::now() + wait;
-        let conn = loop {
+        let writer = loop {
             match self.inner.writer.try_lock() {
-                Ok(conn) => break conn,
+                Ok(writer) => break writer,
                 Err(TryLockError::Poisoned(e)) => break e.into_inner(),
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     std::thread::sleep(WRITER_TURN);
@@ -314,15 +367,16 @@ impl Store {
                 }
             }
         };
+        let conn = &writer.conn;
         let usual = self.inner.busy_timeout;
         let left = deadline.saturating_duration_since(Instant::now());
         conn.busy_timeout(left.min(usual))
             .map_err(StoreError::from)?;
         // Only the beginning waits for others.
-        let begun = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate);
+        let begun = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
         conn.busy_timeout(usual).map_err(StoreError::from)?;
         let tx = begun.map_err(StoreError::from)?;
-        run_and_commit(tx, f)
+        writer.run(tx, f)
     }
 
     /// Run read-only `f` on one state of the database, however many statements it
@@ -349,8 +403,8 @@ impl Store {
         E: From<StoreError>,
     {
         if self.inner.in_memory {
-            let conn = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
-            return f(&Tx::new(&conn));
+            let writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            return f(&Tx::new(&writer.conn));
         }
         let conn = {
             let mut pool = self.inner.readers.lock().unwrap_or_else(|e| e.into_inner());
@@ -401,22 +455,6 @@ impl Store {
     }
 }
 
-/// Rolls back when `f` fails, and also when a failure that `f` passed over took
-/// the transaction with it.
-fn run_and_commit<F, T, E>(tx: Transaction<'_>, f: F) -> Result<T, E>
-where
-    F: FnOnce(&Tx<'_>) -> Result<T, E>,
-    E: From<StoreError>,
-{
-    let handle = Tx::new(&tx);
-    let res = f(&handle)?;
-    if handle.lost.get() {
-        return Err(StoreError::Lost.into());
-    }
-    tx.commit().map_err(StoreError::from)?;
-    Ok(res)
-}
-
 struct ReaderGuard<'a> {
     pool: &'a Mutex<Vec<Connection>>,
     conn: Option<Connection>,
@@ -437,27 +475,11 @@ impl Drop for ReaderGuard<'_> {
 /// Scoped SQLite connection handle passed to `write_tx` and `view` closures.
 pub struct Tx<'a> {
     conn: &'a Connection,
-    /// What was written before is gone, and what comes now is not kept either.
-    lost: Cell<bool>,
 }
 
 impl<'a> Tx<'a> {
     pub fn new(conn: &'a Connection) -> Self {
-        Self {
-            conn,
-            lost: Cell::new(false),
-        }
-    }
-
-    /// For whoever goes on after a failed write. SQLite ends the whole transaction
-    /// for some failures, such as a full disk, and each later write would then be
-    /// saved on its own. So those get a transaction that is never committed.
-    pub(crate) fn passed_over_a_failure(&self) {
-        if self.conn.is_autocommit() {
-            self.lost.set(true);
-            // Takes no lock and writes nothing, so it does not fail for the same reason.
-            let _ = self.conn.execute_batch("BEGIN");
-        }
+        Self { conn }
     }
 
     pub fn conn(&self) -> &Connection {
@@ -1089,7 +1111,7 @@ mod tests {
         drop(writer);
         write().unwrap();
         // Other writes wait as long as before.
-        let usual: i64 = (s.inner.writer.lock().unwrap())
+        let usual: i64 = (s.inner.writer.lock().unwrap().conn)
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
             .unwrap();
         assert_eq!(usual as u128, BUSY_TIMEOUT.as_millis());

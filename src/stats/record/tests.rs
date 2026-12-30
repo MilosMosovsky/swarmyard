@@ -577,14 +577,22 @@ fn when_sqlite_ends_the_transaction_nothing_of_the_caller_is_saved() {
     let work = |tx: &Tx<'_>| {
         note(tx, "before")?;
         end(tx, id, Outcome::Done, at(1));
-        note(tx, "after")?;
-        // Again, now in the transaction that took its place.
+        // A caller that goes on whatever happens.
+        let _ = note(tx, "after");
         end(tx, id, Outcome::Done, at(1));
-        note(tx, "last")
+        let _ = tx.conn().execute_batch("BEGIN");
+        let _ = note(tx, "last");
+        Ok::<_, StoreError>(())
     };
     assert!(matches!(store.write_tx(work), Err(StoreError::Lost)));
     let within = store.write_tx_within(Duration::from_secs(5), work);
     assert!(matches!(within, Err(StoreError::Lost)));
+    // What the caller says went wrong only follows from it.
+    let fails = store.write_tx(|tx| {
+        work(tx)?;
+        Err::<(), _>(StoreError::Invalid("not found".into()))
+    });
+    assert!(matches!(fails, Err(StoreError::Lost)));
     let kept = "SELECT COUNT(*) FROM app_state WHERE key IN ('before', 'after', 'last')";
     assert_eq!(one::<i64>(&store, kept), 0);
     assert_eq!(state(&store, id), is("swarm", None, None, None));

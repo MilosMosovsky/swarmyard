@@ -112,8 +112,8 @@ struct Engine<'a> {
     not_starting: NotStarting,
     /// Tasks whose last try ran out of time, as stored.
     timed_out: BTreeSet<i64>,
-    /// Agents whose last try failed by itself, for the reason of the next one.
-    failed_last: HashSet<i64>,
+    /// Agent and number of each try that failed by itself, for the reason of the next.
+    failed_tries: HashSet<(i64, u32)>,
     /// After a refusal, so that the chooser is not asked at every turn.
     choose_again: Instant,
     queue_again: Instant,
@@ -259,7 +259,7 @@ impl<'a> Engine<'a> {
             active: Vec::new(),
             not_starting: NotStarting::new(),
             timed_out: BTreeSet::new(),
-            failed_last: HashSet::new(),
+            failed_tries: HashSet::new(),
             choose_again: Instant::now(),
             queue_again: Instant::now(),
             count_again: Instant::now(),
@@ -522,8 +522,8 @@ impl<'a> Engine<'a> {
             local::refresh(&self.deps.store, &self.cfg, now)?;
         }
         self.others = (self.deps.store).view(|tx| store::spent_by_others(tx, swarm))?;
-        (self.timed_out, self.failed_last) = (self.deps.store).view(|tx| {
-            let failed = record::failed_last(tx, swarm.id);
+        (self.timed_out, self.failed_tries) = (self.deps.store).view(|tx| {
+            let failed = record::failed_tries(tx, swarm.id);
             Ok::<_, StoreError>((store::timed_out(tx, swarm.id)?, failed))
         })?;
         let input = self.input()?;
@@ -637,7 +637,8 @@ impl<'a> Engine<'a> {
                 .is_ok_and(|cell| crate::priority::provider(&self.cfg, &cell) == Some(provider));
         let failed = (task.attempt > 0 && task.conflicts == 0 && !keeps).then_some(provider);
         // Another provider is worth a try too when the last one was cut off.
-        let itself = (task.agent_id).is_some_and(|agent| self.failed_last.contains(&agent));
+        let itself =
+            (task.agent_id).is_some_and(|agent| self.failed_tries.contains(&(agent, task.attempt)));
         let failed = failed.map(|p| match itself {
             true => (p, Reason::FailedBefore),
             false => (p, Reason::UsedLastTime),
