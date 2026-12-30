@@ -381,7 +381,8 @@ The largest prompt comes from the message usage of Claude and the step usage of 
 - **Approach:** Sum all attempts of every run in the group before failed or replaced ones are hidden from the card. Show the number, "at least" the number, "Counted at end", or nothing when no count can come.
   - An open native row, and an open Codex row of `exec`, promise no count: native agents never have one, and Codex has one only if the caller passed `--json`, which the row does not say. A count that comes is shown.
   - Advice that a worker asked for counts for the swarm of that worker.
-  - A swarm or planned run that is started again under the same name in the same project keeps the tokens of the earlier ones, also when they are no longer on the card. The pause that starts a new job of `agent_run` also starts a new number here.
+  - A swarm or planned run that is started again under the same name in the same project keeps the tokens of the earlier ones, also when they are no longer on the card. The pause that starts a new job of `agent_run` also starts a new number here. Runs that began more than a day before the last start are not added, because the card reads every second and a name can have a long history.
+  - A number is exact only when the group has ended and the tries that are counted in full are as many as the tries that were made. The engine counts those of a swarm and `advise_jobs` holds the advice. Nobody counts the tries of a planned step, so the number of a planned run always says "at least".
 - **Test scenarios:**
   - Covers AE2. A hidden failed run still adds its tokens.
   - A swarm with only a running Codex worker shows "Counted at end".

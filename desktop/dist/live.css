@@ -24,7 +24,7 @@
   overscroll-behavior: contain;
 }
 /* The native window can be shorter than requested on smaller screens. */
-.live .frame:not(.measuring) .sheet {
+.live .frame:not(.measuring, .sizing) .sheet {
   max-width: calc(100vw - 28px);
   max-height: min(868px, 100vh - 32px);
 }
@@ -95,6 +95,7 @@
 .live .name { gap: 12px; }
 .live .name-text { flex: 1; min-width: 0; }
 .live .tokens { color: var(--secondary); white-space: nowrap; }
+.live .tokens:empty { display: none; }
 .live .summary .tokens { margin-left: auto; }
 .live .name .tokens { flex: none; font-weight: 400; }
 .live :is(.summary, .name) .tokens { font-size: 12px; }

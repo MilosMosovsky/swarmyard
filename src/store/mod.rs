@@ -795,11 +795,14 @@ const ADDED_SQL: [&str; 5] = [
     STATS_SCHEMA_SQL,
 ];
 
-/// The tables a script creates, so that no list of them can fall behind.
-fn table_names(sql: &str) -> impl Iterator<Item = &str> {
-    sql.split("CREATE TABLE IF NOT EXISTS ")
-        .skip(1)
-        .filter_map(|rest| rest.split([' ', '(']).next())
+/// The tables or indexes a script creates, so that no list of them can fall behind.
+fn created(kind: &'static str, sql: &'static str) -> impl Iterator<Item = &'static str> {
+    sql.split(match kind {
+        "index" => "CREATE INDEX IF NOT EXISTS ",
+        _ => "CREATE TABLE IF NOT EXISTS ",
+    })
+    .skip(1)
+    .filter_map(|rest| rest.split([' ', '(']).next())
 }
 
 fn has_login(conn: &Connection, reading: i64) -> Result<bool, StoreError> {
@@ -819,15 +822,17 @@ fn has_advice_note(conn: &Connection) -> Result<bool, StoreError> {
     column.exists([]).map_err(StoreError::from)
 }
 
-/// The tables and columns that came after version 1. They are added without
+/// The tables, indexes and columns that came after version 1. They are added without
 /// raising `user_version`, so an older Swarmyard can still open the file.
 fn ensure_added_schema(conn: &mut Connection) -> Result<(), StoreError> {
     let complete = {
         let mut exists =
-            conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?;
+            conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = ?1 AND name = ?2")?;
         let mut complete = true;
-        for name in ADDED_SQL.iter().flat_map(|sql| table_names(sql)) {
-            complete &= exists.exists([name])?;
+        for kind in ["table", "index"] {
+            for name in ADDED_SQL.iter().flat_map(|sql| created(kind, sql)) {
+                complete &= exists.exists([kind, name])?;
+            }
         }
         complete && has_advice_note(conn)?
     };
@@ -1719,24 +1724,31 @@ mod tests {
     }
 
     #[test]
-    fn any_one_missing_table_is_added_to_an_existing_database() {
+    fn any_one_missing_table_or_index_is_added_to_an_existing_database() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("swarmyard.db");
         drop(Store::open(&path).unwrap());
-        let names: Vec<&str> = ADDED_SQL.iter().flat_map(|sql| table_names(sql)).collect();
-        assert!(
-            names.contains(&"swarms") && names.contains(&"run_task"),
-            "{names:?}"
-        );
-        for name in names {
+        let all = |kind| ADDED_SQL.iter().flat_map(move |sql| created(kind, sql));
+        let names: Vec<_> = (all("table").map(|n| ("table", n)))
+            .chain(all("index").map(|n| ("index", n)))
+            .collect();
+        for known in [
+            ("table", "swarms"),
+            ("table", "run_task"),
+            ("index", "run_task_name"),
+        ] {
+            assert!(names.contains(&known), "{names:?}");
+        }
+        for (kind, name) in names {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; DROP TABLE {name};"))
+            conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; DROP {kind} {name};"))
                 .unwrap();
             drop(conn);
             drop(Store::open(&path).unwrap());
             let conn = Connection::open(&path).unwrap();
             let sql = "SELECT 1 FROM sqlite_schema WHERE name = ?1";
             assert!(conn.prepare(sql).unwrap().exists([name]).unwrap(), "{name}");
+            assert_eq!(read_user_version(&conn).unwrap(), SCHEMA_VERSION);
         }
     }
 

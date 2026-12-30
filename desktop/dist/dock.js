@@ -309,7 +309,7 @@ function patchList(parent, next) {
     // The pointer's mark is the page's own, not a change to the button.
     if (current.classList.contains('pointed')) child.classList.add('pointed');
     if (current.isEqualNode(child)) continue;
-    if (child.matches('section:not(.notice), header, .goal, .tasks, .work, .project-head, .project-bar, .project-branch, .agent, .foot')) {
+    if (child.matches('section:not(.notice), header, .goal, .tasks, .work, .project-head, .project-bar, .project-place, .project-branch, .agent, .foot')) {
       if (child.matches('.foot, .work')) current.className = child.className;
       if (child.matches('.goal')) current.title = child.title;
       if (child.matches('.agent')) {
@@ -320,7 +320,8 @@ function patchList(parent, next) {
         else current.removeAttribute('aria-describedby');
       }
       patchList(current, child);
-    } else if (child.matches('.pin, .more, .group-toggle, .fold, .queue-total')) {
+    } else if (child.matches('.tokens')) copyTokens(current, child);
+    else if (child.matches('.pin, .more, .group-toggle, .fold, .queue-total')) {
       if (child.matches('.group-toggle')) patchList(current, child);
       else current.replaceChildren(...child.childNodes);
       for (const name of ['aria-expanded', 'aria-pressed', 'aria-label', 'aria-description', 'title', 'disabled']) {
