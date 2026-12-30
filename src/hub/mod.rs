@@ -610,6 +610,8 @@ impl Hub {
             live::resumed(tx, agent.id)?;
             if let Some(row) = row(tx) {
                 record::start(tx, row.id, now);
+            }
+            if by == StartedBy::Session {
                 // Otherwise the next look finds it forgotten again.
                 saw(tx, agent.id, now.as_millisecond())?;
             }
@@ -1346,6 +1348,28 @@ mod tests {
             rows(&h, zero)[0],
             is("native", Some(0), Some(4 * 3600), "done")
         );
+    }
+
+    #[test]
+    fn a_native_agent_that_goes_on_is_seen_although_its_end_was_not_recorded() {
+        let (h, run, clock) = planned(1);
+        let zero = h.now();
+        let agent = h.resolve(&run.step_tokens[0]).unwrap();
+        h.mark_joined(&agent, StartedBy::Session).unwrap();
+        let sql = |sql: &str| {
+            h.write_tx(|tx| Ok::<_, StoreError>(tx.conn().execute_batch(sql)?))
+                .unwrap();
+        };
+        sql("CREATE TRIGGER broken BEFORE UPDATE ON attempts \
+             BEGIN SELECT RAISE(ABORT, 'broken'); END");
+        h.mark_done(&agent, StartedBy::Session).unwrap();
+        sql("DROP TRIGGER broken");
+        let open = is("native", Some(0), None, "");
+        assert_eq!(rows(&h, zero), std::slice::from_ref(&open));
+        *clock.lock().unwrap() = zero + jiff::SignedDuration::from_hours(4);
+        h.mark_resumed(&agent, StartedBy::Session).unwrap();
+        h.expire().unwrap();
+        assert_eq!(rows(&h, zero), [open]);
     }
 
     #[test]

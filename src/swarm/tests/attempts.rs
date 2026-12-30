@@ -340,6 +340,29 @@ fn a_stopped_worker_keeps_its_counts_and_a_resume_is_a_new_try() {
 }
 
 #[test]
+fn a_failure_is_not_blamed_on_a_later_try_without_a_record() {
+    let env = TestEnv::new(|_, _| end("ok"));
+    let (by_user, config) = (env.deps(), Arc::clone(&env.config));
+    let id = env.begin(vec![step("a")]);
+    env.on(move |n, _| match n {
+        0 => {
+            config.lock().unwrap().usage.enabled = false;
+            fail("broken")
+        }
+        1 => cut_off(&by_user, id),
+        _ => end("ok"),
+    });
+    assert_eq!(finish(&env, id).state, SwarmState::Stopped);
+    env.config.lock().unwrap().usage.enabled = true;
+    control(&env.deps(), id, Action::Resume).unwrap();
+    assert_eq!(finish(&env, id).state, SwarmState::Done);
+    let all = tries(&env, id);
+    let numbers: Vec<_> = all.iter().map(|t| (t.number, t.end().2)).collect();
+    assert_eq!(numbers, [(1, "failed"), (3, "done")]);
+    assert_eq!(all[1].passed_over()[0].1, Reason::UsedLastTime);
+}
+
+#[test]
 fn a_killed_engine_keeps_the_counts_it_saved() {
     let env = TestEnv::new(|n, _| match n {
         0 => Fake::Runs(Arc::default()),

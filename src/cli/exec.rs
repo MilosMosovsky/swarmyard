@@ -21,12 +21,25 @@ struct Noted {
     hub: Hub,
     log: UsageConfig,
     agent: Agent,
+    /// Whether the agent had a row before the spawn.
+    had_row: bool,
     /// Its row, once the process started. Without one then there is none later
     /// either: the user may have cleared the records meanwhile.
     row: OnceLock<AttemptId>,
 }
 
 impl Noted {
+    fn before_spawn(hub: Hub, log: UsageConfig, agent: Agent) -> Self {
+        let had_row = hub.view(|tx| Ok::<_, HubError>(record::has_row(tx, agent.id)));
+        Self {
+            hub,
+            log,
+            agent,
+            had_row: had_row.unwrap_or_default(),
+            row: OnceLock::new(),
+        }
+    }
+
     fn started(&self) {
         let at = self.hub.now();
         if let Some(row) = record::briefly(self.hub.store(), |tx| self.open_row(tx, at)).flatten() {
@@ -34,9 +47,13 @@ impl Noted {
         }
     }
 
-    /// The row of the planned step, or another one when the step ran before.
+    /// The row of the planned step, or another one when the step ran before. None
+    /// when the user cleared the records since the spawn.
     fn open_row(&self, tx: &Tx<'_>, at: Timestamp) -> Option<AttemptId> {
         let agent = &self.agent;
+        if self.had_row && !record::has_row(tx, agent.id) {
+            return None;
+        }
         record::start_planned(tx, agent.id, Starter::Exec, at).or_else(|| {
             let effort = live::effort_of(tx, agent.id).ok().flatten();
             let again = ExecAgain {
@@ -164,12 +181,8 @@ where
     let noted = (Store::open_existing(&runner.db_path).ok())
         .zip(Config::load_or_builtin(&runner.config_path).ok())
         .map(|(store, cfg)| {
-            Arc::new(Noted {
-                hub: Hub::new(store, Arc::clone(&env.now)),
-                log: cfg.usage,
-                agent: agent.clone(),
-                row: OnceLock::new(),
-            })
+            let hub = Hub::new(store, Arc::clone(&env.now));
+            Arc::new(Noted::before_spawn(hub, cfg.usage, agent.clone()))
         });
     if let Some(noted) = &noted {
         let _ = noted.hub.mark_joined(&agent, StartedBy::Swarmyard);
@@ -652,18 +665,48 @@ done
         let who = Participant::default();
         let run = hub.create_run(&who, std::slice::from_ref(&who)).unwrap();
         let agent = hub.resolve(&run.step_tokens[0]).unwrap();
-        let noted = Noted {
-            hub,
-            log: UsageConfig::default(),
-            agent,
-            row: OnceLock::new(),
-        };
+        let noted = Noted::before_spawn(hub, UsageConfig::default(), agent);
         let busy = rusqlite::Connection::open(&db).unwrap();
         busy.execute_batch("BEGIN IMMEDIATE").unwrap();
         noted.started();
         busy.execute_batch("COMMIT").unwrap();
         noted.ended(&Ok(()), &Tokens::default());
         assert!(store.view(attempts).unwrap().is_empty());
+    }
+
+    #[test]
+    fn records_cleared_between_spawn_and_start_stay_cleared() {
+        let store = Store::open_memory().unwrap();
+        let hub = Hub::new(store.clone(), Arc::new(Timestamp::now));
+        let who = Participant::default();
+        let run = hub.create_run(&who, std::slice::from_ref(&who)).unwrap();
+        let agent = hub.resolve(&run.step_tokens[0]).unwrap();
+        let exec = || Noted::before_spawn(hub.clone(), UsageConfig::default(), agent.clone());
+        let rows = || store.view(attempts).unwrap().len();
+        let plan = || {
+            let (run, agent) = (agent.run_id, agent.id);
+            store
+                .write_tx(|tx| {
+                    add_attempt(tx, record::Owner::Plan { run, agent });
+                    Ok::<_, crate::store::StoreError>(())
+                })
+                .unwrap();
+        };
+        // The first exec of a planned step, and then one more.
+        for earlier in 0..2 {
+            plan();
+            (0..earlier).for_each(|_| exec().started());
+            let noted = exec();
+            crate::usage::clear(&store).unwrap();
+            noted.started();
+            noted.ended(&Ok(()), &Tokens::default());
+            assert_eq!(rows(), 0);
+        }
+        // Without a row before the spawn, as when recording was off, it adds one.
+        exec().started();
+        assert_eq!(rows(), 1);
+        exec().started();
+        assert_eq!(rows(), 2);
     }
 
     #[test]
