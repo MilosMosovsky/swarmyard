@@ -557,7 +557,7 @@ mod tests {
             codex: Arc::new(NoopCodex),
             notifier: Arc::new(NoopNotifier),
             now: Arc::new(move || now),
-            guard_online: Arc::new(|_| Arc::new(|| Ok(true))),
+            guard_online: Arc::new(|_| Arc::new(|| Ok(crate::guard::Server::Session))),
             missing: Arc::new(Default::default),
         };
         let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
@@ -1193,7 +1193,7 @@ mod tests {
             codex: Arc::new(NoopCodex),
             notifier: Arc::new(NoopNotifier),
             now: Arc::new(|| Timestamp::UNIX_EPOCH),
-            guard_online: Arc::new(|_| Arc::new(|| Ok(true))),
+            guard_online: Arc::new(|_| Arc::new(|| Ok(crate::guard::Server::Session))),
             missing: Arc::new(Default::default),
         };
         let adapters = test_adapters();

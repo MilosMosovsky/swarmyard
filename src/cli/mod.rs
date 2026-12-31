@@ -640,7 +640,7 @@ pub(crate) mod test_support {
             codex: Arc::new(DummyCodex),
             notifier: Arc::new(DummyNotifier),
             now: Arc::new(Timestamp::now),
-            guard_online: Arc::new(|_| Arc::new(|| Ok(true))),
+            guard_online: Arc::new(|_| Arc::new(|| Ok(crate::guard::Server::Session))),
             missing: Arc::new(BTreeSet::new),
         };
         (env, out, err)

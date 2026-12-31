@@ -36,7 +36,21 @@ const PLAN_SUFFIXES: [&str; 4] = [
 
 const OFFLINE_NOTE: &str = "The swarmyard MCP server is not running in this session, so this subagent started without pacing. Tell the user pacing was skipped and that `/mcp reconnect swarmyard` restores it.";
 
-pub type OnlineCheck = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
+/// The process table does not say for which session a server above it runs, so this
+/// neither refuses nor claims that the server is missing.
+const HOST_APP_NOTE: &str = "A program above this session runs the swarmyard MCP server, so this session may have it. This subagent started without a plan. If you have the swarmyard `plan` tool, call it before the next subagent.";
+
+/// Where the session's `swarmyard serve` runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Server {
+    /// Under the session itself.
+    Session,
+    /// Under the app that started the session, such as a desktop app.
+    HostApp,
+    Missing,
+}
+
+pub type OnlineCheck = Arc<dyn Fn() -> Result<Server, String> + Send + Sync>;
 
 /// Evaluates PreToolUse payloads and fails open on unreadable or non-session calls.
 pub struct Guard {
@@ -48,6 +62,7 @@ pub struct Guard {
 enum Outcome {
     Allow,
     Offline,
+    HostApp,
     Deny,
     /// The user's message asked for a swarm and the model reached for a native subagent.
     DenySwarm,
@@ -182,8 +197,9 @@ impl Guard {
             return Outcome::Allow;
         }
         match check() {
-            Ok(true) => Outcome::Deny,
-            Ok(false) => Outcome::Offline,
+            Ok(Server::Session) => Outcome::Deny,
+            Ok(Server::HostApp) => Outcome::HostApp,
+            Ok(Server::Missing) => Outcome::Offline,
             Err(_) => Outcome::Allow,
         }
     }
@@ -228,7 +244,7 @@ impl Guard {
         }
         let marks = state.join(MARK_DIR);
         let marker = marks.join(mark_name(host.proc, &seen.session, user));
-        if marker.exists() || !matches!(online(), Ok(true)) {
+        if marker.exists() || !matches!(online(), Ok(Server::Session)) {
             return false;
         }
         // If the marker cannot be written the refusal would repeat for ever: allow.
@@ -310,12 +326,12 @@ fn render_outcome(kind: HostKind, outcome: Outcome, reason: &str) -> serde_json:
         HostKind::Codex => hook_specific_render(outcome, reason, false),
         HostKind::Agy => match outcome {
             Outcome::Deny | Outcome::DenySwarm => json!({ "decision": "deny", "reason": reason }),
-            Outcome::Offline | Outcome::Allow => json!({ "decision": "allow" }),
+            Outcome::Offline | Outcome::HostApp | Outcome::Allow => json!({ "decision": "allow" }),
         },
     }
 }
 
-fn hook_specific_render(outcome: Outcome, reason: &str, note_offline: bool) -> serde_json::Value {
+fn hook_specific_render(outcome: Outcome, reason: &str, notes: bool) -> serde_json::Value {
     match outcome {
         Outcome::Deny | Outcome::DenySwarm => json!({
             "hookSpecificOutput": {
@@ -324,13 +340,13 @@ fn hook_specific_render(outcome: Outcome, reason: &str, note_offline: bool) -> s
                 "permissionDecisionReason": reason,
             }
         }),
-        Outcome::Offline if note_offline => json!({
+        Outcome::Offline | Outcome::HostApp if notes => json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
-                "additionalContext": OFFLINE_NOTE,
+                "additionalContext": if outcome == Outcome::HostApp { HOST_APP_NOTE } else { OFFLINE_NOTE },
             }
         }),
-        Outcome::Offline | Outcome::Allow => json!({}),
+        Outcome::Offline | Outcome::HostApp | Outcome::Allow => json!({}),
     }
 }
 
@@ -886,7 +902,7 @@ fn output_within(
     }
 }
 
-/// Checks whether a `swarmyard serve` process belongs to the nearest ancestor `cli` session.
+/// Finds the `swarmyard serve` process of the nearest ancestor `cli` session.
 pub fn host_online(cli: &str) -> OnlineCheck {
     let cli = cli.to_string();
     Arc::new(move || {
@@ -902,7 +918,7 @@ pub fn host_online(cli: &str) -> OnlineCheck {
     })
 }
 
-/// Checks whether a `swarmyard serve` process belongs to the nearest ancestor `claude` session.
+/// Finds the `swarmyard serve` process of the nearest ancestor `claude` session.
 pub fn session_online() -> OnlineCheck {
     host_online("claude")
 }
@@ -926,7 +942,9 @@ fn serve_command_regex() -> &'static Regex {
     })
 }
 
-fn online(table: &str, mut pid: i32, cli: &str) -> Result<bool, String> {
+const HOST_CLIS: [&str; 3] = ["claude", "codex", "agy"];
+
+fn online(table: &str, mut pid: i32, cli: &str) -> Result<Server, String> {
     let mut parent = HashMap::new();
     let mut args: HashMap<i32, Vec<String>> = HashMap::new();
     let mut serves = HashSet::new();
@@ -948,6 +966,7 @@ fn online(table: &str, mut pid: i32, cli: &str) -> Result<bool, String> {
     }
 
     let mut found = false;
+    let mut in_session = true;
     for _ in 0..parent.len() {
         let Some(a) = args.get(&pid) else {
             break;
@@ -955,18 +974,32 @@ fn online(table: &str, mut pid: i32, cli: &str) -> Result<bool, String> {
         if pid <= 1 {
             break;
         }
-        if serves.contains(&pid) {
-            found = true;
-        }
-        if is_cli(a, cli) {
-            return Ok(found);
+        if !in_session {
+            // A session above this one has its own server, not this one's.
+            if HOST_CLIS.iter().any(|c| is_cli(a, c)) {
+                break;
+            }
+            if serves.contains(&pid) {
+                return Ok(Server::HostApp);
+            }
+        } else {
+            found |= serves.contains(&pid);
+            if is_cli(a, cli) {
+                if found {
+                    return Ok(Server::Session);
+                }
+                in_session = false;
+            }
         }
         let Some(&pp) = parent.get(&pid) else {
             break;
         };
         pid = pp;
     }
-    Err(format!("no {cli} session among the parent processes"))
+    if in_session {
+        return Err(format!("no {cli} session among the parent processes"));
+    }
+    Ok(Server::Missing)
 }
 
 fn base_name(s: &str) -> &str {
@@ -1051,7 +1084,11 @@ mod tests {
             host: host.to_string(),
             online: Some(Arc::new(move || match &err {
                 Some(e) => Err(e.clone()),
-                None => Ok(online),
+                None => Ok(if online {
+                    Server::Session
+                } else {
+                    Server::Missing
+                }),
             })),
         }
     }
@@ -1277,6 +1314,17 @@ mod tests {
 
         let r = respond(&state(false, Some("ps failed")), &[HUMAN]);
         assert!(r.is_empty(), "undetermined: {r:?}");
+
+        let above = Guard {
+            host: String::new(),
+            online: Some(Arc::new(|| Ok(Server::HostApp))),
+        };
+        let r = respond(&above, &[HUMAN]);
+        assert!(!r.contains_key("permissionDecision"));
+        assert_eq!(
+            r.get("additionalContext").map(String::as_str),
+            Some(HOST_APP_NOTE)
+        );
 
         for input in [
             "",
@@ -2041,14 +2089,14 @@ mod tests {
  64 63 /bin/zsh -c swarmyard guard agy
 ";
         for (cli, pid, want) in [
-            ("claude", 12, true),
-            ("claude", 10, true),
-            ("claude", 21, false),
-            ("codex", 43, true),
-            ("codex", 46, false),
-            ("codex", 52, true),
-            ("agy", 62, true),
-            ("agy", 64, false),
+            ("claude", 12, Server::Session),
+            ("claude", 10, Server::Session),
+            ("claude", 21, Server::Missing),
+            ("codex", 43, Server::Session),
+            ("codex", 46, Server::Missing),
+            ("codex", 52, Server::Session),
+            ("agy", 62, Server::Session),
+            ("agy", 64, Server::Missing),
         ] {
             let got = online(table, pid, cli).expect("online");
             assert_eq!(got, want, "{cli} pid {pid}");
@@ -2063,11 +2111,37 @@ mod tests {
     }
 
     #[test]
+    fn online_finds_the_server_of_the_app_above_the_session() {
+        let table = "
+  1 0 /sbin/launchd
+ 10 1 /Applications/Desk.app/Contents/MacOS/Desk
+ 11 10 /Users/x/.local/bin/swarmyard serve
+ 12 10 /Users/x/.local/bin/claude --output-format stream-json
+ 13 12 /bin/sh -c swarmyard guard
+ 14 12 /opt/bin/claude -p nested
+ 15 14 /bin/sh -c swarmyard guard
+ 20 1 /Applications/Term.app/Contents/MacOS/Term
+ 21 20 claude
+ 22 21 /bin/sh -c swarmyard guard
+";
+        for (pid, want) in [
+            (13, Server::HostApp),
+            (15, Server::Missing),
+            (22, Server::Missing),
+        ] {
+            assert_eq!(online(table, pid, "claude"), Ok(want), "pid {pid}");
+        }
+    }
+
+    #[test]
     fn online_handles_spaces_in_the_pacers_path() {
         for (row, want) in [
-            ("102 100 /Users/A B/.local/bin/swarmyard serve", true),
-            ("102 100 swarmyard serve", true),
-            ("102 100 vim notes about swarmyard serve", false),
+            (
+                "102 100 /Users/A B/.local/bin/swarmyard serve",
+                Server::Session,
+            ),
+            ("102 100 swarmyard serve", Server::Session),
+            ("102 100 vim notes about swarmyard serve", Server::Missing),
         ] {
             let table = format!("100 1 codex\n101 100 /bin/sh -c guard\n{row}\n");
             let got = online(&table, 101, "codex").expect("online");

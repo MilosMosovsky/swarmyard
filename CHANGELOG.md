@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A desktop app that runs Swarmyard for its sessions no longer gets “not running in this session”.** The guard looked for the server only under Claude Code itself. It now also sees one that the app above it runs, and asks for a plan before the next subagent.
+
+## Unreleased
+
 ### Added
 
 - **Stats shows how your agents worked.** The new tab has running and waiting agents, limits and pace, and tokens by model for the last hour, day, 7 or 30 days. An estimate compares your runs with one model that you choose.
