@@ -1,12 +1,6 @@
 # Changelog
 
-## Unreleased
-
-### Fixed
-
-- **A desktop app that runs Swarmyard for its sessions no longer gets “not running in this session”.** The guard looked for the server only under Claude Code itself. It now also sees one that the app above it runs, and asks for a plan before the next subagent.
-
-## Unreleased
+## 0.8.6
 
 ### Added
 
@@ -17,6 +11,7 @@
 ### Fixed
 
 - **A step that ran out of time stays with the provider you put first.** Its second try went to another provider, as if the first one had failed.
+- **A desktop app that runs Swarmyard for its sessions no longer gets “not running in this session”.** The guard looked for the server only under Claude Code itself. It now also sees one that the app above it runs, and asks for a plan before the next subagent.
 
 ## 0.8.5
 
