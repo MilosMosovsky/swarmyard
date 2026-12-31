@@ -70,7 +70,7 @@ mod tests {
     use crate::BoxFuture;
     use crate::advice::AdviceError;
     use crate::advice::Notifier;
-    use crate::guard::OnlineCheck;
+    use crate::guard::{OnlineCheck, Server};
     use crate::provider::Reading;
     use crate::provider::codex::{CodexApi, CodexError};
     use jiff::Timestamp;
@@ -122,7 +122,14 @@ mod tests {
             codex: Arc::new(NoopCodex),
             notifier: Arc::new(NoopNotifier),
             now: Arc::new(Timestamp::now),
-            guard_online: Arc::new(move |_| -> OnlineCheck { Arc::new(move || Ok(online)) }),
+            guard_online: Arc::new(move |_| -> OnlineCheck {
+                let server = if online {
+                    Server::Session
+                } else {
+                    Server::Missing
+                };
+                Arc::new(move || Ok(server))
+            }),
             missing: std::sync::Arc::new(Default::default),
         };
         let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();

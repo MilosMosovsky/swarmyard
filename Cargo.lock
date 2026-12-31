@@ -3803,7 +3803,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swarmyard"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "base64 0.23.1",
  "cap-std",
@@ -3834,7 +3834,7 @@ dependencies = [
 
 [[package]]
 name = "swarmyard-desktop"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "block2",
  "jiff 0.2.46",
