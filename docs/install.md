@@ -97,9 +97,21 @@ No CLI reads `~/.agents/INSTRUCTIONS.md` on its own, so `swarmyard install` also
   - **Codex**, which cannot import files, gets the section between `<!-- swarmyard dispatch -->` marks. Later syncs keep it up to date.
 - **A symlink that leads elsewhere:** never changed or followed. Swarmyard prints what to add and where.
 
+#### Reviewing a change to the Swarmyard section
+
+Both `swarmyard sync` and `swarmyard install` compare the marked section with the last version Swarmyard wrote. If you changed a line or an older installation has no record of that section, Swarmyard leaves any unfamiliar wording in place until you approve a replacement. Files linked to the shared instructions get one review together.
+
+When a section needs updating or an app starts importing it, Swarmyard looks for rules about agents, delegation and dispatch tools. If it finds relevant rules or a customised section, it sends the full instruction text, including files that import the shared section, to the cheapest available model in your settings. The model runs without tools and can suggest small edits only within the new section. Your own rules take priority. If the check fails, Swarmyard leaves the affected section and any new imports pending for the next sync.
+
+In a terminal, review the current and proposed sections and the reasons for the changes. Type **yes** to apply them together, **keep** to retain your sections until they or the bundled instructions change, or press **Enter** to decide later. If a reviewed file changes meanwhile, run sync again for a fresh review.
+
+When a command runs without a terminal, Swarmyard leaves proposals pending and continues setting up skills, hooks and tools. Run `swarmyard sync` in a terminal to review them. Use `swarmyard sync --check` for a quick status check without a model. The install record stores the bundled instructions and a hash of the chosen section. Uninstall removes even a customised marked section.
+
 If the setup is missing or broken but the MCP server is connected, the agent can call the `instructions` tool: it returns the same instructions and says what the setup lacks. The server mentions this tool when a session connects.
 
-The app shows a card in the corner when it starts and a coding agent is not set up, or not any more. **Set up** does it all; closing the card puts that problem aside.
+In the desktop app, **Update your coding apps** names the model and provider before a check. Choose **What changes?** for details or **Update** to start. If a change needs review, the app waits before updating your apps. **Apply** accepts all the proposed sections. **Keep mine** leaves those sections alone. Closing the review keeps it available in **Connected apps** while Swarmyard is running. After quitting, choose **Update** to check again.
+
+In the welcome window, **Check instructions** lets you review separate suggestions for your own rules. Only changes you select are saved with your settings. When you choose **Finish setup**, Swarmyard checks its own section and pauses for any proposals.
 
 ## Keep usage fresh
 

@@ -7,6 +7,7 @@
 
 use crate::chooser::{self, Runners};
 use crate::config::{ChooserConfig, Config};
+use crate::install::manifest::sha256_hex;
 use crate::install::originals::{GLOBAL_INSTRUCTIONS, strip_dispatch_blocks};
 use crate::install::{
     self, DISPATCH_END, DISPATCH_IMPORT_LINE, DISPATCH_START, format_utc_stamp, random_token,
@@ -23,14 +24,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Bigger files are left alone.
-const MAX_BYTES: u64 = 200 * 1024;
-const MAX_EDITS: usize = 8;
-const MAX_GROWTH: usize = 400;
-const MAX_WHY: usize = 300;
-const TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const MAX_BYTES: u64 = 200 * 1024;
+pub(crate) const MAX_EDITS: usize = 8;
+pub(crate) const MAX_GROWTH: usize = 400;
+pub(crate) const MAX_WHY: usize = 300;
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(60);
 /// Words that say a file may have something to do with Swarmyard. A cheap filter,
 /// so that most people never wait for a model.
-const WORDS: [&str; 5] = ["agent", "workflow", "delegat", "parallel", "model"];
+const WORDS: &[&str] = &["agent", "workflow", "delegat", "parallel", "model", "swarm"];
 
 const SCHEMA: &str = r#"{"type":"object","properties":{"edits":{"type":"array","items":{"type":"object","properties":{"file":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"why":{"type":"string"}},"required":["file","old","new","why"],"additionalProperties":false}}},"required":["edits"],"additionalProperties":false}"#;
 
@@ -65,6 +66,9 @@ pub struct Check {
     pub by: String,
     pub message: String,
     pub edits: Vec<Edit>,
+    /// Canonical path and content digest at preview time. Never sent to the page.
+    #[serde(skip)]
+    sources: BTreeMap<String, (PathBuf, String)>,
 }
 
 impl Check {
@@ -74,7 +78,20 @@ impl Check {
             by: by.to_string(),
             message: message.to_string(),
             edits,
+            sources: BTreeMap::new(),
         }
+    }
+
+    fn bind(mut self, sources: &[Source]) -> Self {
+        for s in sources {
+            if self.edits.iter().any(|e| e.file == s.shown) {
+                self.sources.insert(
+                    s.shown.clone(),
+                    (s.real.clone(), sha256_hex(s.text.as_bytes())),
+                );
+            }
+        }
+        self
     }
 
     fn clean() -> Self {
@@ -89,6 +106,7 @@ impl Check {
 
 /// A file that was read: what the user wrote, once.
 struct Source {
+    real: PathBuf,
     /// The name it is shown with, `~/...`.
     shown: String,
     text: String,
@@ -143,6 +161,7 @@ fn gather(home: &Path) -> Vec<Source> {
         };
         let visible = install::without_dispatch(rel, &rest);
         out.push(Source {
+            real,
             shown: format!("~/{rel}"),
             text,
             visible,
@@ -152,9 +171,12 @@ fn gather(home: &Path) -> Vec<Source> {
 }
 
 /// Whether a text says something about agents, workflows, delegating, parallel work or models.
-fn may_matter(text: &str) -> bool {
+pub(crate) fn may_matter(text: &str) -> bool {
     let low = text.to_lowercase();
     WORDS.iter().any(|w| low.contains(w))
+        || low
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| matches!(word, "plan" | "advise"))
 }
 
 /// The byte ranges of what Swarmyard added: its sections with their markers, and
@@ -184,7 +206,7 @@ fn sections(text: &str) -> Vec<(usize, usize)> {
 }
 
 /// Where `old` is in `text`: the one place, outside Swarmyard's sections.
-fn locate(text: &str, edit: &Edit) -> Result<(usize, usize), String> {
+pub(crate) fn locate(text: &str, edit: &Edit) -> Result<(usize, usize), String> {
     let old = edit.old.as_str();
     if old.is_empty() {
         return Err("an edit has nothing to replace".to_string());
@@ -233,41 +255,23 @@ fn locate(text: &str, edit: &Edit) -> Result<(usize, usize), String> {
 }
 
 #[derive(Deserialize)]
-struct RawEdit {
-    #[serde(default)]
-    file: String,
-    #[serde(default)]
-    old: String,
-    #[serde(default)]
-    new: String,
-    #[serde(default)]
-    why: String,
-}
-
-#[derive(Deserialize)]
 struct Answer {
-    #[serde(default)]
-    edits: Vec<RawEdit>,
+    edits: Vec<Edit>,
 }
 
 /// The edits of the answer that hold up: a file that was given, a unique `old`
 /// outside Swarmyard's section, a `new` that is not much longer, and no overlap.
-fn accepted(sources: &[Source], raw: Vec<RawEdit>) -> Vec<Edit> {
+fn accepted(sources: &[Source], raw: Vec<Edit>) -> Vec<Edit> {
     let mut out: Vec<Edit> = Vec::new();
     let mut spans: Vec<(usize, (usize, usize))> = Vec::new();
-    for r in raw {
+    for mut edit in raw {
         if out.len() == MAX_EDITS {
             break;
         }
-        let Some(which) = sources.iter().position(|s| s.shown == r.file) else {
+        let Some(which) = sources.iter().position(|s| s.shown == edit.file) else {
             continue;
         };
-        let edit = Edit {
-            file: r.file,
-            old: r.old,
-            new: r.new,
-            why: r.why.trim().chars().take(MAX_WHY).collect(),
-        };
+        edit.why = edit.why.trim().chars().take(MAX_WHY).collect();
         let Ok(span) = locate(&sources[which].text, &edit) else {
             continue;
         };
@@ -325,12 +329,15 @@ async fn ask(
     let Ok(answer) = serde_json::from_value::<Answer>(raw) else {
         return failed("the answer could not be read".to_string());
     };
-    let edits = accepted(sources, answer.edits);
-    if edits.is_empty() {
+    if answer.edits.is_empty() {
         return Check {
             by: label.to_string(),
             ..Check::clean()
         };
+    }
+    let edits = accepted(sources, answer.edits);
+    if edits.is_empty() {
+        return failed("none of the proposed changes could be verified".into());
     }
     Check::new(
         "conflicts",
@@ -338,6 +345,7 @@ async fn ask(
         "Some of your instructions may get in Swarmyard's way. These small changes would fix that.",
         edits,
     )
+    .bind(sources)
 }
 
 /// The whole check, with the model and the way to run it given.
@@ -399,21 +407,13 @@ pub fn picker(
 /// Looks at the global instruction files and proposes edits where they contradict
 /// Swarmyard. Slow when a model is asked (up to a minute): call it off the main thread.
 pub fn find(home: &Path, cfg: &Config, readings: &BTreeMap<String, Reading>) -> Check {
-    let resolve = || picker(cfg, readings);
-    // Its own thread and runtime, so that it also works from inside another runtime.
-    let done = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()?;
-                Some(rt.block_on(check_with(home, resolve, &Runners::real(), TIMEOUT)))
-            })
-            .join()
-            .ok()
-            .flatten()
-    });
+    find_using(home, picker(cfg, readings))
+}
+
+/// Checks with the exact reader already shown in setup.
+pub fn find_using(home: &Path, reader: Option<(ChooserConfig, String)>) -> Check {
+    let resolve = || reader;
+    let done = run_check(|rt| rt.block_on(check_with(home, resolve, &Runners::real(), TIMEOUT)));
     done.unwrap_or_else(|| {
         Check::new(
             "failed",
@@ -421,6 +421,25 @@ pub fn find(home: &Path, cfg: &Config, readings: &BTreeMap<String, Reading>) -> 
             "Your instructions could not be checked.",
             Vec::new(),
         )
+    })
+}
+
+/// A private runtime also works when called inside another runtime.
+pub(crate) fn run_check<T: Send>(
+    check: impl FnOnce(tokio::runtime::Runtime) -> T + Send,
+) -> Option<T> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()?;
+                Some(check(rt))
+            })
+            .join()
+            .ok()
+            .flatten()
     })
 }
 
@@ -436,7 +455,7 @@ struct Plan {
 }
 
 /// Checks every edit again and plans the files. Nothing is written.
-fn plan(home: &Path, edits: &[Edit]) -> Result<Vec<Plan>, String> {
+fn plan(home: &Path, edits: &[Edit], check: &Check) -> Result<Vec<Plan>, String> {
     if edits.len() > MAX_EDITS {
         return Err(format!("At most {MAX_EDITS} changes can be made at once."));
     }
@@ -456,6 +475,14 @@ fn plan(home: &Path, edits: &[Edit]) -> Result<Vec<Plan>, String> {
             by_file.insert(real.clone(), (text, mode, Vec::new()));
         }
         let (text, _, list) = by_file.get_mut(&real).expect("just inserted");
+        if !check.sources.get(&e.file).is_some_and(|(path, original)| {
+            path == &real && *original == sha256_hex(text.as_bytes())
+        }) {
+            return Err(format!(
+                "{} changed. Check your instructions again.",
+                e.file
+            ));
+        }
         let (start, end) = locate(text, e)?;
         if list.iter().any(|&(s, t, _)| start < t && s < end) {
             return Err(format!("two changes in {} overlap", e.file));
@@ -499,19 +526,19 @@ fn plan(home: &Path, edits: &[Edit]) -> Result<Vec<Plan>, String> {
 /// through to its real file, and the mode stays. The files as they were before
 /// Swarmyard are kept first, so that `uninstall --reset-instructions` can bring
 /// them back.
-pub fn apply(home: &Path, db: &Path, edits: &[Edit]) -> Result<(), String> {
+pub fn apply(home: &Path, db: &Path, check: &Check, edits: &[Edit]) -> Result<(), String> {
     if edits.is_empty() {
         return Ok(());
     }
+    if edits.iter().any(|e| !check.edits.contains(e)) {
+        return Err("Check your instructions again before applying changes.".into());
+    }
+    let plans = plan(home, edits, check)?;
     install::keep_originals(home, db, Timestamp::now()).map_err(|e| e.to_string())?;
-    change(home, edits)
+    publish(plans)
 }
 
-fn change(home: &Path, edits: &[Edit]) -> Result<(), String> {
-    if edits.is_empty() {
-        return Ok(());
-    }
-    let plans = plan(home, edits)?;
+fn publish(plans: Vec<Plan>) -> Result<(), String> {
     let temp_of = |p: &Plan| {
         format!(
             ".swarmyard-{}.tmp",
@@ -570,7 +597,7 @@ fn change(home: &Path, edits: &[Edit]) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::BoxFuture;
     use crate::chooser::ChooserError;
@@ -588,7 +615,7 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    fn who(provider: &str) -> Option<(ChooserConfig, String)> {
+    pub(crate) fn who(provider: &str) -> Option<(ChooserConfig, String)> {
         Some((
             ChooserConfig {
                 enabled: true,
@@ -600,10 +627,10 @@ mod tests {
         ))
     }
 
-    type Seen = Arc<Mutex<Vec<(crate::runner::CommandSpec, String)>>>;
+    pub(crate) type Seen = Arc<Mutex<Vec<(crate::runner::CommandSpec, String)>>>;
 
     /// A fake `claude` that answers with `answer` as its result text.
-    fn fake(answer: Result<String, ChooserError>, seen: &Seen) -> Runners {
+    pub(crate) fn fake(answer: Result<String, ChooserError>, seen: &Seen) -> Runners {
         let seen = Arc::clone(seen);
         let answer = Arc::new(Mutex::new(Some(answer)));
         Runners {
@@ -787,6 +814,16 @@ mod tests {
         let c = run(h.path(), &fake(Ok("{\"edits\":5}".to_string()), &seen)).await;
         assert_eq!(c.status, "failed");
 
+        for bad in [
+            Ok("{}".into()),
+            answer(&[edit("~/.claude/CLAUDE.md", "missing", "x")]),
+        ] {
+            assert_eq!(run(h.path(), &fake(bad, &seen)).await.status, "failed");
+        }
+        assert_eq!(
+            run(h.path(), &fake(answer(&[]), &seen)).await.status,
+            "clean"
+        );
         let slow = Runners {
             spec: Box::new(|_, _, _| -> BoxFuture<'static, _> {
                 Box::pin(async {
@@ -826,6 +863,11 @@ mod tests {
         )
         .await;
         assert_eq!((c.status.as_str(), c.by.as_str()), ("clean", "Small"));
+    }
+
+    fn change(home: &Path, edits: &[Edit]) -> Result<(), String> {
+        let check = Check::new("conflicts", "", "", edits.to_vec()).bind(&gather(home));
+        publish(plan(home, edits, &check)?)
     }
 
     fn real_edit(file: &str, old: &str, new: &str) -> Edit {
@@ -980,18 +1022,56 @@ mod tests {
         assert!(c.edits.is_empty());
     }
 
-    #[test]
-    fn the_originals_are_kept_before_the_first_change() {
+    #[tokio::test]
+    async fn stale_preview_rejects_repointed_links_and_changed_contents() {
+        let h = home();
+        let db = h.path().join("state/db");
+        for name in ["one", "two"] {
+            put(h.path(), name, RULE);
+        }
+        let link = h.path().join(".claude/CLAUDE.md");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../one", &link).unwrap();
+        let check = run(
+            h.path(),
+            &fake(
+                answer(&[edit("~/.claude/CLAUDE.md", RULE, "Other")]),
+                &Arc::default(),
+            ),
+        )
+        .await;
+        assert_eq!(check.edits.len(), 1);
+        assert!(!serde_json::to_string(&check).unwrap().contains("sources"));
+        for name in ["two", "one"] {
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(format!("../{name}"), &link).unwrap();
+            if name == "one" {
+                put(h.path(), name, &format!("Extra. {RULE}"));
+            }
+            let before = std::fs::read(&link).unwrap();
+            assert!(
+                apply(h.path(), &db, &check, &check.edits)
+                    .unwrap_err()
+                    .contains("changed")
+            );
+            assert_eq!(std::fs::read(&link).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_originals_are_kept_before_the_first_change() {
         let h = home();
         let db = h.path().join(".local/state/swarmyard/swarmyard.db");
         put(h.path(), ".claude/CLAUDE.md", "Never run agents.\n");
-        let edit = Edit {
-            file: "~/.claude/CLAUDE.md".to_string(),
-            old: "Never".to_string(),
-            new: "Always".to_string(),
-            why: String::new(),
-        };
-        apply(h.path(), &db, &[edit]).unwrap();
+        let check = run(
+            h.path(),
+            &fake(
+                answer(&[edit("~/.claude/CLAUDE.md", "Never", "Always")]),
+                &Arc::default(),
+            ),
+        )
+        .await;
+        apply(h.path(), &db, &check, &check.edits).unwrap();
         let now = std::fs::read_to_string(h.path().join(".claude/CLAUDE.md")).unwrap();
         assert_eq!(now, "Always run agents.\n");
         let kept = db.parent().unwrap().join("originals");

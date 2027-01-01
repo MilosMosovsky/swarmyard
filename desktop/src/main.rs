@@ -17,6 +17,7 @@ mod popup;
 mod pressure;
 mod provider_offer;
 mod refresh;
+mod setup;
 mod single;
 mod stats_view;
 mod summary;

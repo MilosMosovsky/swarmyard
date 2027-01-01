@@ -29,6 +29,17 @@ impl Change {
             }
         };
         let path = home.join(&self.path);
+        // Even three lines of diff context can disclose private instructions
+        // when a dry run is redirected to a log.
+        if before.is_some() && super::originals::GLOBAL_INSTRUCTIONS.contains(&self.path.as_str()) {
+            writeln!(out, "Update Swarmyard's instructions in {}", path.display())?;
+            if let Some(added) = after.strip_prefix(before.unwrap_or_default())
+                && added.trim_ascii() == super::DISPATCH_IMPORT_LINE.as_bytes()
+            {
+                writeln!(out, "+{}", super::DISPATCH_IMPORT_LINE)?;
+            }
+            return Ok(());
+        }
         let path_str = path.display().to_string();
         let source = if before.is_none() {
             "/dev/null"

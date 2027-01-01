@@ -31,12 +31,13 @@ let picked = false; // the user chose it, so a new suggestion leaves it alone
 let adjusted = {}; // profile -> what the user changed in it
 let check = { status: 'waiting', edits: [] };
 // The checker can reorder its results, or fail between two successful checks.
-const skipped = new Set();
+const accepted = new Set();
 const providerChoices = new Map();
 let pickedLocal;
 const editKey = edit => JSON.stringify([edit.file, edit.old, edit.new]);
-const selectedEdits = () => check.edits.flatMap((edit, i) => skipped.has(editKey(edit)) ? [] : [i]);
+const selectedEdits = () => check.edits.flatMap((edit, i) => accepted.has(editKey(edit)) ? [i] : []);
 const opened = new Set(); // the rows that are unfolded
+let setupNotes = [];
 let finishing = ''; // '', 'working', 'failed', 'done'
 let problem = '';
 
@@ -260,21 +261,17 @@ function providerSections() {
 }
 
 function changeItem(edit, index) {
-  const tick = input('checkbox', 'edit-' + index, !skipped.has(editKey(edit)), on => {
-    if (on) skipped.delete(editKey(edit));
-    else skipped.add(editKey(edit));
+  const tick = input('checkbox', 'edit-' + index, accepted.has(editKey(edit)), on => {
+    if (on) accepted.add(editKey(edit));
+    else accepted.delete(editKey(edit));
     render();
   });
   tick.setAttribute('role', 'switch');
   const label = el('label', 'row');
   label.append(el('strong', 'grow path', edit.file),
     el('span', 'value', tick.checked ? 'Selected' : 'Skipped'), tick);
-  const texts = el('dl');
-  texts.append(el('dt', '', 'Current rule'), el('dd', '', edit.old),
-    el('dt', '', 'After setup'), el('dd', '', edit.new?.trim() ? edit.new : 'Remove this rule. Other instructions stay unchanged.'));
-  const change = group('change', label, texts);
-  if (edit.why && check.edits.length > 1) change.append(el('p', 'hint said', edit.why));
-  return change;
+  return instructionChange({ file: edit.file, before: edit.old, after: edit.new,
+    reasons: edit.why && check.edits.length > 1 ? [edit.why] : [] }, label);
 }
 
 function reviewPage() {
@@ -285,8 +282,8 @@ function reviewPage() {
   return [
     hero('Review your instructions', lead),
     section(n === 1 ? 'Proposed change' : 'Proposed changes', ...check.edits.map(changeItem)),
-    el('p', 'hint backup', 'Selected changes apply when you finish. Swarmyard keeps a backup of each file.' +
-      (check.by ? ' Checked by ' + check.by + '.' : '')),
+    el('p', 'hint backup', 'Only changes you select apply when you finish. Swarmyard keeps a backup of each file.'),
+    el('p', 'hint', instructionReader(snapshot.picker)),
   ];
 }
 
@@ -301,6 +298,10 @@ function checkResult() {
   const { status: state, message, by } = check;
   const heading = el('h2', 'grow', 'Agent instructions');
   const said = text => el('p', 'hint said', text + (by ? ' Checked by ' + by + '.' : ''));
+  if (state === 'waiting' && snapshot) {
+    return group('check', group('row', heading), said(instructionReader(snapshot.picker)),
+      button('check-instructions', 'link', 'Check instructions', runCheck));
+  }
   if (state === 'conflicts') return group('check', reviewButton(), said('Review rules that prevent model selection.'));
   if (state === 'clean') {
     return group('check', group('row', heading, el('span', 'value', 'No changes'), icon('check')),
@@ -310,10 +311,10 @@ function checkResult() {
     const failed = state === 'failed';
     return group('check', group('row', heading, status(failed ? ['you', 'attention', 'Check failed'] : ['remove', 'quiet', 'Not checked'])),
       said([message, failed && 'You can continue without checking.'].filter(Boolean).join(' ')),
-      button('check-again', 'link', failed ? 'Try again' : 'Check again', runCheck));
+      said(instructionReader(snapshot.picker)), button('check-again', 'link', failed ? 'Try again' : 'Check again', runCheck));
   }
   return group('check', group('row', heading, atWork('Checking…')),
-    said((snapshot?.picker?.label || 'Swarmyard') + ' is checking for rules that prevent model selection. You can continue while it checks.'));
+    said(snapshot ? instructionReader(snapshot.picker) : 'Looking for a model…'));
 }
 
 function welcomePage() {
@@ -551,8 +552,8 @@ function agentRow(cli) {
 function instructionsRow() {
   if (check.status === 'conflicts') return reviewButton();
   const name = group('grow', el('strong', '', 'Instructions'));
-  const busy = check.status === 'working' || check.status === 'waiting';
-  if (busy) name.append(el('span', 'small', 'If you finish now, they stay as they are.'));
+  const busy = check.status === 'working';
+  if (busy) name.append(el('span', 'small', 'If you finish now, Swarmyard skips this check.'));
   const result = check.status === 'clean' ? 'No changes' : 'Not checked';
   return group('row', name, busy ? atWork('Checking…') : el('span', 'value', result));
 }
@@ -581,7 +582,8 @@ function setupPage() {
   jobs.append(el('strong', 'grow', 'Task assignments'),
     el('span', 'value', count(Object.keys(profile().kinds).length, 'task', 'tasks')), icon('next'));
   return [
-    hero('Review your setup', profile().name + ' mode. Change any setting before connecting your apps.'),
+    hero('Review your setup', profile().name + ' mode. ' + (there.length
+      ? instructionReader(snapshot.picker) : 'Change any setting before connecting your apps.')),
     cardPicker(chosenCard || snapshot.card || {}, card => {
       chosenCard = card;
       render();
@@ -626,16 +628,22 @@ function exampleRow(text, index) {
   return row;
 }
 
+function updatePage() {
+  return [hero('Review your instructions', 'Your settings are saved. Swarmyard will wait for your choice before connecting your apps.'),
+    section('Proposed changes', instructionReview(snapshot.review))];
+}
+
 function donePage() {
   const there = agents();
   const ready = there.filter(c => c.state === 'ready');
   const open = there.filter(c => c.state !== 'ready');
   if (!there.length) {
     return [hero('Your choices are saved', 'To start a swarm from a coding app, install ' + list(Object.values(hosts).map(h => h.name), 'or') +
-      ', then choose “Run setup again” in Swarmyard’s settings.')];
+      ', then choose “Run setup again” in Swarmyard’s settings.'), ...updateNotes(setupNotes)];
   }
   const parts = [hero(open.length ? 'Almost ready' : 'Your apps are connected',
     ready.length ? 'Restart open sessions so they pick up Swarmyard.' : 'Check the remaining steps for each app.')];
+  parts.push(...updateNotes(setupNotes));
   parts.push(section(open.length ? 'Your apps' : 'Connected apps', group('rows', ...there.map(cli => {
     const isReady = cli.state === 'ready';
     const name = group('grow', el('strong', '', agentName(cli)));
@@ -660,10 +668,10 @@ function find(key) {
 function render(focus) {
   const from = focus || document.activeElement?.dataset?.key;
   const scroll = main.scrollTop;
-  const view = finishing === 'done' ? 'done' : detail || page;
+  const view = finishing === 'done' ? 'done' : snapshot?.review ? 'update' : detail || page;
   const isNew = view !== shownPage;
   shownPage = view;
-  const draw = { 0: welcomePage, 1: profilePage, 2: setupPage, review: reviewPage, jobs: jobsTable, done: donePage }[view];
+  const draw = { 0: welcomePage, 1: profilePage, 2: setupPage, review: reviewPage, jobs: jobsTable, update: updatePage, done: donePage }[view];
   document.body.classList.toggle('assigning', view === 'jobs');
   content.replaceChildren(group(isNew ? 'page enter' : 'page', ...draw()));
   content.inert = finishing === 'working';
@@ -677,12 +685,14 @@ function render(focus) {
 function renderFrame() {
   const working = finishing === 'working';
   const done = finishing === 'done';
-  backButton.hidden = !page || done || !!detail;
+  const reviewing = !!snapshot?.review && !done;
+  $('#keep').hidden = !reviewing || working;
+  backButton.hidden = !page || done || !!detail || reviewing;
   backButton.disabled = working;
   recheckButton.hidden = detail !== 'review';
   recheckButton.disabled = check.status === 'working';
-  $('#where').textContent = done ? '' : working ? 'Saving your choices…' : page + 1 + ' of 3';
-  const next = done ? 'Done' : detail === 'jobs' || (detail && page === 2) ? 'Back to setup'
+  $('#where').textContent = working ? 'Saving your choices…' : done || reviewing ? '' : page + 1 + ' of 3';
+  const next = done ? 'Done' : reviewing ? 'Apply' : detail === 'jobs' || (detail && page === 2) ? 'Back to setup'
     : problem && (!snapshot || finishing === 'failed') ? 'Try again' : page === 2 ? 'Finish setup' : 'Continue';
   nextButton.replaceChildren(...(working ? [el('span', 'ring'), 'Setting up…'] : [next]));
   nextButton.setAttribute('aria-disabled', String(working || (!snapshot && !problem)
@@ -723,6 +733,7 @@ async function load() {
     if (mine !== loads) return;
     if (!got?.profiles?.length) throw 'The profiles could not be read.';
     snapshot = got;
+    if (got.review) { page = 2; detail = ''; }
     applyTheme(got.theme);
     if (!picked || !profile()) {
       chosen = got.profiles.some(p => p.id === got.suggested) ? got.suggested : got.profiles[0].id;
@@ -735,15 +746,16 @@ async function load() {
 }
 
 async function runCheck() {
-  if (check.status === 'working') return;
+  if (!snapshot || check.status === 'working') return;
   check = { status: 'working', edits: [] };
   redraw();
   try {
-    const got = await call('onboarding_check');
+    const got = await call('onboarding_check', { picker: snapshot.picker || null });
     check = { ...got, edits: got.edits || [] };
     if (check.status === 'conflicts' && !check.edits.length) check.status = 'skipped';
   } catch (error) {
     check = { status: 'failed', message: String(error), edits: [] };
+    await load();
   }
   if (detail === 'review' && check.status !== 'conflicts') detail = '';
   announce({
@@ -754,16 +766,31 @@ async function runCheck() {
   redraw();
 }
 
-async function finish() {
+async function finish(choice) {
+  if (finishing === 'working') return;
+  const action = updateAction(snapshot, choice);
   finishing = 'working';
   problem = '';
   render();
+  announce(choice ? 'Saving your choice…' : 'Checking your apps…');
   nextButton.focus({ preventScroll: true }); // the page itself is locked now
   const limits = Object.fromEntries(limitRows.map(row => [row.key, valueOf('limits', row.key)]));
   try {
-    await call('onboarding_finish', { profile: chosen, providers: choices(), card: chosenCard, limits, kinds: { ...changesOf('kinds') },
-      edits: check.status === 'conflicts' ? selectedEdits() : [] });
+    const result = await call('onboarding_finish', { profile: chosen, providers: choices(), card: chosenCard, limits,
+      kinds: { ...changesOf('kinds') }, instructions: { action, edits: check.status === 'conflicts' ? selectedEdits() : [] } });
+    setupNotes = result?.notices || [];
+    snapshot.review = result?.review;
+    if (snapshot.review) {
+      finishing = '';
+      return redraw();
+    }
   } catch (error) {
+    const current = await call('onboarding_snapshot').catch(() => null);
+    snapshot.review = current?.review;
+    if (current) {
+      snapshot.picker = current.picker;
+      snapshot.clis = current.clis;
+    }
     finishing = 'failed';
     problem = String(error);
     return redraw();
@@ -778,7 +805,7 @@ async function finish() {
 async function close() {
   try {
     await call('onboarding_close');
-    if (finishing === 'done') return; // a new start follows when it is opened again
+    if (finishing === 'done' || snapshot?.review) return; // a new start follows when it is opened again
     page = 0;
     detail = '';
     leaveProblem();
@@ -798,6 +825,7 @@ function leaveProblem() {
 function forward() {
   if (nextButton.getAttribute('aria-disabled') === 'true') return;
   if (finishing === 'done') return close();
+  if (snapshot?.review) return finish('apply');
   if (detail === 'jobs' || (detail && page === 2)) return backToPage();
   detail = '';
   if (!snapshot) return load();
@@ -809,7 +837,7 @@ function forward() {
 
 // The window was opened again: what was chosen stays, unless it was finished.
 function reopened() {
-  if (finishing === 'working') return;
+  if (finishing === 'working' || snapshot?.review) return;
   if (finishing === 'done') {
     finishing = '';
     page = 0;
@@ -818,22 +846,16 @@ function reopened() {
     chosenCard = null;
     adjusted = {};
     opened.clear();
-    skipped.clear();
+    accepted.clear();
     providerChoices.clear();
     pickedLocal = undefined;
-    if (check.status !== 'working') check = { status: 'waiting', edits: [] };
   }
   leaveProblem();
+  if (check.status !== 'working') check = { status: 'waiting', edits: [] };
   load();
-  // The files may have changed since.
-  if (check.status !== 'working') runCheck();
 }
 
-// The check costs a little, so it waits until the window is seen.
-function seen() {
-  if (!document.hidden && check.status === 'waiting' && finishing !== 'done') runCheck();
-}
-
+$('#keep').addEventListener('click', () => finish('keep'));
 nextButton.addEventListener('click', forward);
 recheckButton.addEventListener('click', runCheck);
 backButton.addEventListener('click', () => {
@@ -846,19 +868,17 @@ main.addEventListener('scroll', () => document.body.classList.toggle('scrolled',
 document.addEventListener('mousedown', event => { pressed = !!event.target.closest('button, label, input, select'); });
 document.addEventListener('mouseup', released);
 window.addEventListener('blur', released);
-document.addEventListener('visibilitychange', seen);
 // Return is the main action, except on a control that uses it itself.
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && detail) return backToPage();
   if (event.key !== 'Enter' || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
-  if (event.target.closest?.('button, select')) return;
+  if (snapshot?.review || event.target.closest?.('button, select')) return;
   event.preventDefault();
   forward();
 });
 
 async function start() {
   load();
-  seen();
   try {
     await bridge.event.listen('theme-changed', event => applyTheme(event.payload));
     await bridge.event.listen('onboarding', reopened);

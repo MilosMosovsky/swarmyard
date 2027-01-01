@@ -530,7 +530,7 @@ fn judge(
         planned
             .notices
             .iter()
-            .filter(|n| n.host == Some(host))
+            .filter(|n| n.host.is_none_or(|h| h == host))
             .map(|n| n.text.clone()),
     );
 

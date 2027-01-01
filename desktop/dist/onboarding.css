@@ -135,10 +135,6 @@
 .onboarding input[role="switch"]:checked { background: var(--accent); }
 .onboarding input[role="switch"]::after { content: ''; display: block; width: 13px; height: 13px; background: white; border-radius: 50%; }
 .onboarding input[role="switch"]:checked::after { margin-left: auto; }
-.onboarding .change + .change { border-top: 1px solid var(--hairline); margin-top: 14px; padding-top: 6px; }
-.onboarding dl { border-top: 1px solid var(--hairline); margin: 6px 0; }
-.onboarding dt { margin-top: 17px; }
-.onboarding dd { margin: 7px 0; white-space: pre-wrap; }
 .onboarding .hint.backup { margin-top: 16px; padding-top: 9px; }
 .onboarding .card { min-height: 78px; }
 .onboarding .facts { display: flex; flex-wrap: wrap; gap: 3px 9px; }

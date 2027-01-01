@@ -163,6 +163,8 @@ Restart the sessions you have open, then ask for a swarm. Your settings files ar
 
 Swarmyard then keeps itself up to date from signed releases. You can turn that off.
 
+When **Update your coding apps** appears, choose **What changes?** to see the details. The card names the model and provider that may read your global instructions. If Swarmyard proposes replacing customised wording or adapting its section to your rules, review the changes and choose **Apply** or **Keep mine**. You can close the review and return to it in **Swarm → Swarm settings → Connected apps**.
+
 [Downloads, updates, building it yourself, uninstall →](docs/install.md)
 
 ## Good to know

@@ -3,6 +3,11 @@
 pub mod agy;
 pub mod codex;
 pub mod diff;
+mod dispatch;
+pub use dispatch::{
+    DispatchDecision, DispatchProposal, PreparedSync, apply_sync, prepare_sync, prepare_sync_if,
+};
+pub(crate) use dispatch::{sync_review, unsafe_char};
 pub mod hooks;
 pub mod json;
 pub(crate) mod manifest;
@@ -280,6 +285,7 @@ pub(crate) enum McpState {
 #[derive(Default)]
 pub(crate) struct Planned {
     pub(crate) changes: Vec<Change>,
+    dispatch: dispatch::Inputs,
     /// What each changed path does, in plain words.
     pub(crate) says: Vec<(String, Vec<String>)>,
     pub(crate) notices: Vec<Notice>,
@@ -379,15 +385,8 @@ pub fn sync(
     diff: Option<&mut dyn Write>,
     opts: SyncOptions,
 ) -> Result<InstallReport, InstallError> {
-    let path_dirs = crate::installed::path_dirs();
-    let state_dir = db
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    // A preview writes nothing, not even the cache of answers it had to ask Codex for.
-    let save_cache = diff.is_none();
-    with_real_adapters(&path_dirs, &state_dir, save_cache, |adapters| {
-        apply_with(home, binary, db, now, diff, adapters, opts)
+    dispatch::sync_review(home, binary, db, now, diff, opts, |_| {
+        DispatchDecision::Defer
     })
 }
 
@@ -571,6 +570,7 @@ pub fn set_ultracode(
     publish_all(&changes)
 }
 
+#[cfg(test)]
 pub(crate) fn install_with(
     home: &Path,
     binary: &Path,
@@ -662,6 +662,7 @@ fn missing_dirs(c: &Change) -> Vec<PathBuf> {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn apply_with(
     home: &Path,
     binary: &Path,
@@ -671,6 +672,36 @@ pub(crate) fn apply_with(
     adapters: &InstallAdapters<'_>,
     opts: SyncOptions,
 ) -> Result<InstallReport, InstallError> {
+    apply_reviewed(
+        &SyncEnv {
+            home: home.into(),
+            binary: binary.into(),
+            db: db.into(),
+            opts,
+            path_dirs: vec![],
+        },
+        now,
+        diff,
+        adapters,
+        None,
+    )
+}
+
+fn apply_reviewed(
+    env: &SyncEnv,
+    now: Timestamp,
+    diff: Option<&mut dyn Write>,
+    adapters: &InstallAdapters<'_>,
+    review: Option<(dispatch::Review, DispatchDecision)>,
+) -> Result<InstallReport, InstallError> {
+    let SyncEnv {
+        home,
+        binary,
+        db,
+        opts,
+        ..
+    } = env;
+    let opts = *opts;
     let home = abs_path(home)?;
     let dry = diff.is_some();
     let root = install_root(&home, dry)?;
@@ -690,6 +721,7 @@ pub(crate) fn apply_with(
         prior.as_ref(),
         false,
     )?;
+    let records = dispatch::resolve(&mut planned, review)?;
     let mut changes = std::mem::take(&mut planned.changes);
     for c in &mut changes {
         c.root = root.clone();
@@ -804,6 +836,8 @@ pub(crate) fn apply_with(
         version: 1,
         ..Manifest::default()
     });
+    manifest.dispatch.extend(records);
+    let dispatch_changed = prior.as_ref().map(|m| &m.dispatch) != Some(&manifest.dispatch);
     manifest.binary = binary_str.to_string();
     for (c, backup) in changes.iter().zip(&backups) {
         match &c.kind {
@@ -832,7 +866,7 @@ pub(crate) fn apply_with(
         }
     }
     manifest.claude_keeps_ultracode = keeps_claude;
-    if !changes.is_empty() || choice_changed {
+    if !changes.is_empty() || choice_changed || dispatch_changed {
         let manifest_full = state_dir.join(manifest::MANIFEST_FILE);
         let mut change = state_change(&home, &root, &manifest_full, false)?;
         change.read()?;
@@ -1003,7 +1037,7 @@ pub(crate) fn npx_skill(root: &Dir, home: &Path, path: &str) -> Option<Vec<u8>> 
 pub(crate) fn install_paths(root: Option<&Dir>) -> Result<Vec<String>, InstallError> {
     let mut paths = skill_paths(".claude");
     paths.push(CLAUDE_SETTINGS.to_string());
-    paths.push(DISPATCH.to_string());
+
     let Some(root) = root else {
         return Ok(paths);
     };
@@ -1137,14 +1171,6 @@ pub(crate) fn plan(
         let host_name = owner(&path).map_or("Swarmyard", Host::display);
 
         let merged: Result<(Vec<u8>, Vec<String>), InstallError> = (|| match path.as_str() {
-            DISPATCH => Ok((
-                merge_dispatch(before_opt),
-                vec![add_or_update(
-                    before_opt,
-                    "Add Swarmyard's run instructions to ~/.agents/INSTRUCTIONS.md",
-                    "Update Swarmyard's run instructions in ~/.agents/INSTRUCTIONS.md",
-                )],
-            )),
             CLAUDE_SETTINGS => {
                 let r = hooks::merge_claude_settings(
                     before,
@@ -1279,11 +1305,12 @@ pub(crate) fn plan(
     if adapters.sets_up(opts, Host::Claude) {
         planned.claude_mcp = Some(mcp_entry_state(root));
     }
-    plan_instructions_links(root, home, adapters, opts, lenient, &mut planned)?;
+    plan_instructions(root, home, adapters, opts, lenient, &mut planned)?;
+    planned.check_sections(prior);
     Ok(planned)
 }
 
-fn plan_instructions_links(
+fn plan_instructions(
     root: Option<&Dir>,
     home: &Path,
     adapters: &InstallAdapters<'_>,
@@ -1291,8 +1318,38 @@ fn plan_instructions_links(
     lenient: bool,
     planned: &mut Planned,
 ) -> Result<(), InstallError> {
+    let mut shared = Change {
+        root: None,
+        base: PathBuf::new(),
+        path: DISPATCH.into(),
+        kind: ChangeKind::File {
+            before: None,
+            after: Vec::new(),
+            mode: 0o600,
+        },
+    };
+    if let Some(r) = root
+        && let Err(e) = shared.read_from(r)
+    {
+        planned.fail(lenient, DISPATCH, format!("read {DISPATCH}: {e}"))?;
+    } else if let ChangeKind::File { before, mode, .. } = shared.kind {
+        planned
+            .dispatch
+            .add(DISPATCH, before, mode, &mut planned.notices);
+    }
     for target in INSTRUCTIONS_TARGETS {
         if !adapters.sets_up(opts, target.host) {
+            // A shared update also changes what existing importers read.
+            if matches!(target.style, InstructionsStyle::Import)
+                && let Some(r) = root
+                && check_parent_dirs(r, target.path).is_ok()
+                && r.symlink_metadata(target.path).is_ok_and(|m| m.is_file())
+            {
+                let data = r.read(target.path)?;
+                if imports_dispatch(&String::from_utf8_lossy(&data)) {
+                    planned.dispatch.imports.insert(target.path, data);
+                }
+            }
             continue;
         }
         let mut notices: Vec<String> = Vec::new();
@@ -1357,7 +1414,7 @@ fn plan_instructions_links(
                             if !file_already_loads_dispatch(&data, target.style) {
                                 notices.push(instructions_notice(home, target));
                             }
-                        } else if let Some((after, says)) = with_dispatch(&data, target) {
+                        } else {
                             #[cfg(unix)]
                             let mode = {
                                 use cap_std::fs::PermissionsExt;
@@ -1365,17 +1422,40 @@ fn plan_instructions_links(
                             };
                             #[cfg(not(unix))]
                             let mode = 0o600;
-                            let change = Change {
-                                root: None,
-                                base: PathBuf::new(),
-                                path: target.path.to_string(),
-                                kind: ChangeKind::File {
-                                    before: Some(data),
-                                    after,
+                            if originals::has_dispatch_block(&data)
+                                || (matches!(target.style, InstructionsStyle::Manual)
+                                    && !file_already_loads_dispatch(&data, target.style))
+                            {
+                                planned.dispatch.add(
+                                    target.path,
+                                    Some(data),
                                     mode,
-                                },
-                            };
-                            text_change = Some((change, says));
+                                    &mut planned.notices,
+                                );
+                            } else if matches!(target.style, InstructionsStyle::Import)
+                                && !String::from_utf8_lossy(&data).contains(DISPATCH_START)
+                            {
+                                planned.dispatch.imports.insert(target.path, data.clone());
+                                if let Some((after, says)) = with_import(&data, target) {
+                                    planned.dispatch.review_import |=
+                                        crate::instructions_check::may_matter(
+                                            &String::from_utf8_lossy(&data),
+                                        );
+                                    text_change = Some((
+                                        Change {
+                                            root: None,
+                                            base: PathBuf::new(),
+                                            path: target.path.into(),
+                                            kind: ChangeKind::File {
+                                                before: Some(data),
+                                                after,
+                                                mode,
+                                            },
+                                        },
+                                        says,
+                                    ));
+                                }
+                            }
                         }
                     }
                     Ok(_) => notices.push(instructions_notice(home, target)),
@@ -1450,46 +1530,33 @@ fn file_already_loads_dispatch(data: &[u8], style: InstructionsStyle) -> bool {
     if text.contains(DISPATCH_START) || text.lines().any(|l| l.trim() == DISPATCH_HEADING) {
         return true;
     }
-    matches!(style, InstructionsStyle::Import)
-        && text
-            .split_whitespace()
-            .any(|word| word.starts_with('@') && word.contains(DISPATCH))
+    matches!(style, InstructionsStyle::Import) && imports_dispatch(&text)
+}
+
+fn imports_dispatch(text: &str) -> bool {
+    text.split_whitespace()
+        .any(|word| word.starts_with('@') && word.contains(DISPATCH))
 }
 
 /// The user's own instructions file with what makes its CLI read Swarmyard's
 /// instructions, and the words for it. None when it has that already.
-fn with_dispatch(data: &[u8], target: &InstructionsTarget) -> Option<(Vec<u8>, String)> {
+fn with_import(data: &[u8], target: &InstructionsTarget) -> Option<(Vec<u8>, String)> {
     let (path, name) = (target.path, target.host.display());
-    if originals::has_dispatch_block(data) {
-        let after = merge_dispatch(Some(data));
-        let says = format!("Update Swarmyard's run instructions in ~/{path}");
-        return (after != data).then_some((after, says));
-    }
     if file_already_loads_dispatch(data, target.style) {
         return None;
     }
-    Some(match target.style {
-        InstructionsStyle::Import => {
-            let mut after = data.to_vec();
-            if !data.is_empty() {
-                after.extend(if data.ends_with(b"\n") { "\n" } else { "\n\n" }.bytes());
-            }
-            after.extend(format!("{DISPATCH_IMPORT_LINE}\n").bytes());
-            let says = format!(
-                "Add one line to ~/{path}, so {name} reads ~/{DISPATCH} too. The rest stays as it is"
-            );
-            (after, says)
-        }
-        InstructionsStyle::Manual => (
-            merge_dispatch(Some(data)),
-            format!(
-                "Add Swarmyard's run instructions at the end of ~/{path}. The rest stays as it is"
-            ),
-        ),
-    })
+    let mut after = data.to_vec();
+    if !data.is_empty() {
+        after.extend(if data.ends_with(b"\n") { "\n" } else { "\n\n" }.bytes());
+    }
+    after.extend(format!("{DISPATCH_IMPORT_LINE}\n").bytes());
+    let says = format!(
+        "Add one line to ~/{path}, so {name} reads ~/{DISPATCH} too. The rest stays as it is"
+    );
+    Some((after, says))
 }
 
-/// Takes out what `with_dispatch` added to the file at `path`: the marked section,
+/// Takes out what setup added to the file at `path`: the marked section,
 /// or else the import line, and that only where sync writes one. Another such line
 /// is the user's own.
 pub(crate) fn without_dispatch(path: &str, text: &str) -> String {
@@ -1765,29 +1832,6 @@ pub(crate) fn write_new(
         return Err(e.into());
     }
     Ok(())
-}
-
-fn merge_dispatch(before: Option<&[u8]>) -> Vec<u8> {
-    // A delimited section lets upgrades preserve the surrounding routing rules.
-    let section = format!(
-        "{DISPATCH_START}\n{DISPATCH_HEADING}\n\n{}\n{DISPATCH_END}",
-        skills::dispatch_summary()
-    );
-    let mut text = before
-        .map(|b| String::from_utf8_lossy(b).into_owned())
-        .unwrap_or_default();
-    if let Some((start, tail)) = text.split_once(DISPATCH_START)
-        && let Some((_, end)) = tail.split_once(DISPATCH_END)
-    {
-        return format!("{start}{section}{end}").into_bytes();
-    }
-    if !text.is_empty() && !text.ends_with("\n\n") {
-        text.push('\n');
-        if !text.ends_with("\n\n") {
-            text.push('\n');
-        }
-    }
-    format!("{text}{section}\n").into_bytes()
 }
 
 pub(crate) fn abs_path(path: &Path) -> Result<PathBuf, std::io::Error> {

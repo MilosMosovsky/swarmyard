@@ -3,6 +3,7 @@
 //! All disk and process work runs off the main thread; `Tray` caches the
 //! latest `CliCheck` and `SwarmView` list and mutates them on the main thread.
 
+use crate::setup::{self, Picker, Review};
 use jiff::Timestamp;
 use serde::Serialize;
 use std::io;
@@ -22,6 +23,8 @@ const SWARM_LIST_LIMIT: usize = 20;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SwarmSnapshot {
     pub clis: Vec<CliSync>,
+    pub picker: Option<Picker>,
+    pub review: Option<Review>,
     pub ultracode: Option<String>,
     pub limits: Option<swarmyard::config::SwarmLimitConfig>,
     pub capacity: Option<usize>,
@@ -37,6 +40,8 @@ pub struct SwarmSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CliCheck {
     pub clis: Vec<CliSync>,
+    pub picker: Option<Picker>,
+    pub review: Option<Review>,
     pub ultracode: Option<String>,
 }
 
@@ -111,7 +116,10 @@ pub fn check_clis() -> CliCheck {
     };
     let db_path = default_db_path();
     let dirs = installed::path_dirs();
-    check_clis_in(&home, &db_path, &dirs)
+    let mut check = check_clis_in(&home, &db_path, &dirs);
+    check.picker = setup::current_picker();
+    check.review = setup::APPS.review();
+    check
 }
 
 pub fn check_clis_in(home: &Path, db_path: &Path, dirs: &[PathBuf]) -> CliCheck {
@@ -129,6 +137,7 @@ pub fn check_clis_in(home: &Path, db_path: &Path, dirs: &[PathBuf]) -> CliCheck 
     CliCheck {
         clis: install::check(&env),
         ultracode: install::current_ultracode(home).map(String::from),
+        ..CliCheck::default()
     }
 }
 
@@ -173,14 +182,6 @@ pub fn revive_and_load_swarms_at(
         }
     }
     Ok(views)
-}
-
-pub fn sync_clis(cli: Option<&str>) -> Result<(), String> {
-    let home = home_dir()?;
-    let db_path = default_db_path();
-    let mut dirs = installed::path_dirs();
-    ensure_command(&home, &db_path, &mut dirs)?;
-    sync_clis_in(&home, &db_path, &dirs, cli)
 }
 
 /// The same command that sync records, even before a first setup has run.
@@ -231,6 +232,8 @@ pub struct SetupCard {
     /// Nothing was ever set up here.
     pub fresh: bool,
     pub clis: Vec<CliSync>,
+    pub picker: Option<Picker>,
+    pub review: Option<Review>,
 }
 
 /// The card for `check`, unless all is well or the user closed the same one.
@@ -245,7 +248,7 @@ fn setup_card_in(store: &Store, check: &CliCheck, fresh: bool) -> Option<SetupCa
         .filter(|c| c.state.needs_attention())
         .cloned()
         .collect();
-    if clis.is_empty() {
+    if clis.is_empty() && check.review.is_none() {
         return None;
     }
     let told: Vec<_> = (clis.iter())
@@ -257,7 +260,13 @@ fn setup_card_in(store: &Store, check: &CliCheck, fresh: bool) -> Option<SetupCa
         serde_json::to_string(&told).ok()?
     );
     match store.is_claimed(&key) {
-        Ok(false) => Some(SetupCard { key, fresh, clis }),
+        Ok(claimed) if !claimed || check.review.is_some() => Some(SetupCard {
+            key,
+            fresh,
+            clis,
+            picker: check.picker.clone(),
+            review: check.review.clone(),
+        }),
         _ => None,
     }
 }
@@ -269,34 +278,29 @@ pub fn close_setup(key: &str) {
     }
 }
 
-pub fn sync_clis_in(
-    home: &Path,
-    db_path: &Path,
-    dirs: &[PathBuf],
+pub fn prepare_clis(
     cli: Option<&str>,
-) -> Result<(), String> {
+    picker: Option<&Picker>,
+) -> Result<install::PreparedSync, String> {
+    let home = home_dir()?;
+    let db_path = default_db_path();
     let only = match cli {
         None => None,
         Some(name) => {
             Some(Host::parse(name).ok_or_else(|| format!("Unknown coding agent: {name}."))?)
         }
     };
-    let state_dir = state_dir_for(db_path)?;
-    let binary = resolve_swarmyard_binary(&state_dir, dirs).ok_or_else(|| {
-        "The swarmyard command-line program could not be found. Install swarmyard in your PATH and try again.".to_string()
-    })?;
-    install::sync(
-        home,
+    let binary = ensure_command(&home, &db_path, &mut installed::path_dirs())?;
+    install::prepare_sync_if(
+        &home,
         &binary,
-        db_path,
-        Timestamp::now(),
-        None,
+        &db_path,
         SyncOptions {
             ultracode: UltracodeChoice::Auto,
             only,
         },
+        |who, label| Picker::disclosed(picker, who, label),
     )
-    .map(|_| ())
     .map_err(plain_error)
 }
 
@@ -608,6 +612,8 @@ mod tests {
         let swarms = load_swarms_at(&db).unwrap();
         let snap = SwarmSnapshot {
             clis: cli_check.clis,
+            picker: None,
+            review: None,
             ultracode: cli_check.ultracode,
             limits: Some(Default::default()),
             capacity: Some(4),
@@ -727,7 +733,7 @@ mod tests {
                     notes: Vec::new(),
                 })
                 .collect(),
-            ultracode: None,
+            ..CliCheck::default()
         };
         use SyncState::{NeedsYou, NotInstalled, OutOfDate, Ready};
         let card = |states: &[SyncState]| setup_card_in(&store, &check(states), true);

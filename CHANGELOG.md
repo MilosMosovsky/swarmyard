@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Sync and install now ask before replacing a customised Swarmyard section or applying a change to resolve a conflict with your own rules. You can keep your wording without being asked again for the same update.
+- Unattended updates leave those decisions for you and still update skills, hooks and tools. Run `swarmyard sync` in a terminal to review them.
+
 ## 0.8.7
 
 ### Changed

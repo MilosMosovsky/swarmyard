@@ -56,6 +56,8 @@ let received = false;
 let setup = null;
 let setupStep = 'asked';
 let setupError = '';
+let setupNotes = [];
+let focusSetup = false;
 // The question about a new provider or model, and how far the answer is.
 let offer = null;
 let offerStep = 'asked';
@@ -128,30 +130,40 @@ function accept(data) {
 }
 
 function acceptSetup(card) {
-  // What comes while setting up is told when that has ended.
-  setup = card || (setupStep !== 'asked' && setup ? { ...setup, clis: [] } : null);
+  // A cleared card can arrive before the result of our own command.
+  setup = card || (setupStep !== 'asked' && setup ? { ...setup, clis: [], review: null } : null);
   refresh();
 }
 
-async function runSetup() {
+async function runSetup(choice) {
+  if (!setup || setupStep === 'running') return;
+  const action = updateAction(setup, choice);
+  const keyboard = !!document.activeElement.closest('.setup');
   setupStep = 'running';
+  setupNotes = [];
   setupError = '';
   refresh();
   try {
-    await bridge.core.invoke('sync_clis', { cli: null });
-    setupStep = 'done';
+    const result = await bridge.core.invoke('sync_clis', { cli: null, action });
+    if (!setup) return;
+    setup.review = result.review;
+    setupNotes = result.notices;
+    setupStep = result.review ? 'asked' : 'done';
   } catch (error) {
     setupError = String(error);
     setupStep = 'failed';
   }
+  focusSetup = keyboard;
   refresh();
 }
 
 async function closeSetup() {
-  // What was set up is not put aside: it may go out of date again.
-  if (setup) await invoke('setup_close', { key: setup.clis.length ? setup.key : null });
+  // A hidden review is still available in Connected apps. Never mark it read.
+  const key = setup?.clis.length && !setup.review && setupStep === 'asked' ? setup.key : null;
+  if (setup) await invoke('setup_close', { key });
   setup = null;
   setupStep = 'asked';
+  setupNotes = [];
   setupError = '';
   refresh();
 }
@@ -185,35 +197,47 @@ function failure(text) {
 }
 
 function setupSection() {
-  const { fresh, clis } = setup;
+  const { fresh, clis, review, picker } = setup;
   const names = list => list.map(c => hosts[c.cli].name).join(', ').replace(/, ([^,]*)$/, ' and $1');
   const open = clis.filter(c => c.state === 'out_of_date' || c.changes.length);
   const yours = clis.filter(c => c.state === 'needs_you');
   const done = setupStep === 'done';
   const running = setupStep === 'running';
-  const title = done ? (yours.length ? 'Almost ready' : 'Swarmyard is ready')
+  const failed = setupStep === 'failed';
+  const title = review ? 'Review your instructions'
+    : done ? (clis.length ? 'Almost ready' : 'Swarmyard is ready')
     : fresh ? 'Connect your coding apps'
-    : open.length ? 'Update your coding apps' : 'Swarmyard needs your help';
+    : open.length || failed ? 'Update your coding apps' : 'Swarmyard needs your help';
   const body = group('setup');
-  if (done) body.append(el('p', '', 'Restart your open sessions. Then end a request with “just swarm it”.'));
-  else if (fresh) body.append(el('p', '', 'Connect ' + names(clis) + ' to start a swarm.'));
-  else if (open.length) body.append(el('p', '', names(open) + (open.length > 1 ? ' need' : ' needs') + ' an update to work with this version.'));
-  for (const cli of yours) if (cli.reason) body.append(el('p', '', hosts[cli.cli].name + ' — ' + cli.reason));
-  if (setupError) body.append(failure(setupError));
   const buttons = group('buttons');
-  if (!done && open.length) {
-    const label = running ? 'Setting up…' : setupStep === 'failed' ? 'Try again' : fresh ? 'Connect apps' : 'Update';
-    const go = choice('primary', label, runSetup);
-    go.disabled = running;
-    if (running) go.prepend(el('span', 'ring'));
-    buttons.append(go);
+  if (review) {
+    body.append(el('p', '', reviewLead(review)), instructionReview(review));
+    if (!running) buttons.append(choice('primary', 'Apply', () => runSetup('apply')),
+      choice('secondary', 'Keep mine', () => runSetup('keep')));
+  } else {
+    if (done) {
+      body.setAttribute('role', 'status');
+      body.append(...updateNotes(setupNotes));
+      if (!open.length) body.append(el('p', '', 'Restart your open sessions. Then end a request with “just swarm it”.'));
+    } else if (fresh) body.append(el('p', '', 'Connect ' + names(clis) + ' to start a swarm.'));
+    else if (open.length) body.append(el('p', '', names(open) + (open.length > 1 ? ' need' : ' needs') + ' an update to work with this version.'));
+    for (const cli of yours) if (cli.reason) body.append(el('p', '', hosts[cli.cli].name + ' — ' + cli.reason));
+    if (open.length || failed) {
+      if (!done || picker) body.append(el('p', '', instructionReader(picker)));
+      if (!running) buttons.append(choice('primary', failed || done ? 'Try again' : fresh ? 'Connect apps' : 'Update', () => runSetup()));
+    }
+    if (done && !open.length) buttons.append(choice('primary', 'Got it', closeSetup));
+    if (!running && (!done || clis.length)) {
+      buttons.append(choice('secondary', fresh || !open.length ? 'Open setup' : 'What changes?', () => invoke('setup_open')));
+    }
   }
-  if (done) buttons.append(choice('primary', 'Got it', closeSetup));
-  if (!running && (!done || yours.length)) {
-    buttons.append(choice('secondary', fresh || !open.length ? 'Open setup' : 'What changes?', () => invoke('setup_open')));
-  }
-  body.append(buttons);
-  return nudge(title, body, !running && closeAction(closeSetup));
+  if (setupError) body.append(failure(setupError));
+  if (running) {
+    const progress = group('setup-progress', el('span', 'ring'), review ? 'Saving your choice…' : 'Checking your apps…');
+    progress.setAttribute('role', 'status');
+    body.append(progress);
+  } else body.append(buttons);
+  return nudge(title, body, !running && closeAction(closeSetup, review ? 'Review later in Connected apps' : 'Close'));
 }
 
 function acceptOffer(next) {
@@ -917,7 +941,7 @@ let pressed = null;
 let moved = false;
 content.addEventListener('pointerdown', event => {
   moved = false;
-  pressed = event.button === 0 && !event.target.closest('select') ? [event.screenX, event.screenY] : null;
+  pressed = event.button === 0 && !event.target.closest('select, .instruction-review') ? [event.screenX, event.screenY] : null;
 });
 content.addEventListener('pointermove', event => {
   if (!pressed || !(event.buttons & 1)) return;
@@ -1020,12 +1044,18 @@ async function change(face) {
     document.body.append(old);
   }
   const focused = document.activeElement;
+  const oldReview = previous?.querySelector('.instruction-review');
+  const newReview = face.querySelector('.instruction-review');
   const position = previous ? [...previous.querySelectorAll('button, select')].indexOf(focused) : -1;
   content.replaceChildren(next);
   next.classList.remove('measuring');
   if (previous && !changedMode) face.scrollTop = previous.scrollTop;
   const offerId = node => node?.querySelector('[data-offer]')?.dataset.offer;
-  if (position >= 0 && offerId(previous) === offerId(face)) {
+  if (newReview && oldReview?.dataset.review === newReview.dataset.review) {
+    newReview.scrollTop = oldReview.scrollTop;
+    if (focused === oldReview) newReview.focus({ preventScroll: true });
+  }
+  if (position >= 0 && offerId(previous) === offerId(face) && !!oldReview === !!newReview) {
     const buttons = face.querySelectorAll('button, select');
     const target = buttons[position] || face.querySelector('.primary');
     if (target && !target.disabled) target.focus();
@@ -1069,6 +1099,10 @@ async function present(face) {
     }
   } finally {
     drawing = false;
+    if (focusSetup) {
+      focusSetup = false;
+      content.querySelector('.instruction-review, .setup .primary')?.focus();
+    }
     if (focusQuestion) {
       focusQuestion = false;
       content.querySelector('[data-offer] button:not(:disabled)')?.focus();

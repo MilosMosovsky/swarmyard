@@ -13,6 +13,8 @@ const setupStates = {
 
 let place = { page: 'overview' };
 let restart = []; // the agents just set up, until the user has read the note
+let syncNotes = [];
+let retrySetup;
 const busy = new Map(); // commands under way: what they change -> what they do
 const stopping = new Set(); // told to stop, and still winding down
 
@@ -52,10 +54,14 @@ async function send(key, doing, command, args, done) {
   if (messageView === tab) feedback('');
   render();
   try {
-    await bridge.core.invoke(command, args);
-    done?.();
+    const result = await bridge.core.invoke(command, args);
+    done?.(result);
     await readLatest();
   } catch (error) {
+    if (command === 'sync_clis') {
+      retrySetup = args.cli;
+      await readLatest();
+    }
     feedback(String(error), true, tab);
   }
   busy.delete(key);
@@ -65,7 +71,10 @@ async function send(key, doing, command, args, done) {
   // took the place of the pressed control, unless the user went elsewhere.
   const here = document.activeElement;
   const waiting = here === document.body || here === main || [from, ...heirs(from || '')].includes(here.dataset.key);
-  render(from && waiting ? from : here.dataset.key);
+  if (command === 'sync_clis' && waiting && snapshot.swarm?.review) {
+    render('instructions');
+    content.querySelector('.run-setup')?.scrollIntoView({ block: 'start' });
+  } else render(from && waiting ? from : here.dataset.key);
 }
 
 function commandButton(key, classes, text, waiting, click) {
@@ -80,8 +89,15 @@ function working(data) {
   return data.syncing || busy.has('setup');
 }
 
-function sync(clis, cli = null) {
-  send('setup', 'sync', 'sync_clis', { cli }, () => { restart.push(...clis.map(c => c.cli)); });
+function sync(data, clis, cli = null, choice) {
+  const action = updateAction(data, choice);
+  send('setup', 'sync', 'sync_clis', { cli, action }, result => {
+    retrySetup = undefined;
+    syncNotes = result.notices;
+    // The command can return before the tray refresh reaches this page.
+    if (snapshot?.swarm) snapshot.swarm.review = result.review;
+    if (!result.review) restart.push(...clis.filter(c => c.state !== 'ready').map(c => c.cli));
+  });
 }
 
 function control(swarm, action) {
@@ -180,8 +196,8 @@ function setupRow(data, cli, states, settable, verb) {
   if (notes.length) panel.append(el('h4', '', 'Good to know'), bullets(notes));
   const stuck = cli.state === 'needs_you' && !changes.length;
   if (stuck || (changes.length && settable.length > 1)) {
-    panel.append(commandButton('sync-' + cli.cli, 'run-button', stuck ? 'Try again' : verb + ' only ' + name,
-      working(data) && 'One moment…', () => sync([cli], cli.cli)));
+    panel.append(commandButton('sync-' + cli.cli, 'run-button', stuck || retrySetup === cli.cli ? 'Try again' : verb + ' only ' + name,
+      working(data) && 'One moment…', () => sync(data, [cli], cli.cli)));
   }
   return group('', row, panel);
 }
@@ -193,6 +209,21 @@ function bullets(texts) {
 }
 
 function renderSetup(data, fresh) {
+  if (data.review) {
+    const { review } = data;
+    const target = data.clis.filter(c => !review.cli || c.cli === review.cli);
+    const box = group('run-setup', el('h3', '', 'Review your instructions'),
+      el('p', 'run-note', reviewLead(review)), instructionReview(review));
+    if (working(data)) {
+      const progress = el('p', 'run-note', 'Saving your choice…');
+      progress.setAttribute('role', 'status');
+      box.append(progress);
+    } else box.append(group('run-actions',
+      button('keep', 'run-button', 'Keep mine', () => sync(data, target, review.cli, 'keep')),
+      button('apply', 'run-button primary', 'Apply', () => sync(data, target, review.cli, 'apply'))));
+    content.append(box);
+    return;
+  }
   const settable = data.clis.filter(c => c.state === 'out_of_date' || (c.state === 'needs_you' && c.changes?.length));
   const states = fresh ? { ...setupStates, out_of_date: ['update', 'attention', 'Not set up'] } : setupStates;
   const ready = data.clis.every(c => c.state === 'ready');
@@ -200,24 +231,28 @@ function renderSetup(data, fresh) {
   const box = group('run-setup', el('h3', '', title));
   if (fresh) box.append(el('p', 'run-note', 'Connect the coding apps on this Mac to share work between agents.'));
   const verb = fresh ? 'Set up' : 'Update';
+  if (!ready) box.append(el('p', 'run-note', instructionReader(data.picker)));
   box.append(...data.clis.map(cli => setupRow(data, cli, states, settable, verb)));
   if (settable.length) {
     const waiting = working(data) && (busy.get('setup') === 'remove' ? 'Disconnecting…' : 'Setting up…');
-    const all = commandButton('sync', 'primary run-button', verb + ' ' + together(settable), waiting, () => sync(settable));
+    const all = commandButton('sync', 'primary run-button', retrySetup === null ? 'Try again' : verb + ' ' + together(settable), waiting, () => sync(data, settable));
     if (waiting) all.prepend(icon('wait'));
-    box.append(all, el('p', 'run-note', waiting ? 'This can take up to 30 seconds.'
-      : (fresh ? 'Swarmyard backs up your settings before changing them. ' : '') + 'Select an app to see what changes.'));
+    const hint = el('p', 'run-note', waiting ? 'Checking your apps…'
+      : (fresh ? 'Swarmyard backs up your settings before changing them. ' : '') + 'Select an app to see what changes.');
+    if (waiting) hint.setAttribute('role', 'status');
+    box.append(all, hint);
   }
   content.append(box);
 }
 
 function renderRestart(data) {
   const done = data.clis.filter(c => restart.includes(c.cli) && c.state === 'ready');
-  if (!done.length || working(data)) return;
-  const note = group('run-restart', el('strong', '', label(together(done)) + (done.length > 1 ? ' are ready' : ' is ready')),
-    el('p', '', 'Restart any open sessions to use Swarmyard.'),
+  if ((!done.length && !syncNotes.length) || working(data) || data.review) return;
+  const note = group('run-restart', el('strong', '', done.length ? label(together(done)) + (done.length > 1 ? ' are ready' : ' is ready') : 'Check your apps'),
+    ...updateNotes(syncNotes), ...(done.length ? [el('p', '', 'Restart any open sessions to use Swarmyard.')] : []),
     button('restarted', 'run-back', 'Got it', () => {
       restart = [];
+      syncNotes = [];
       render('setup');
     }));
   note.setAttribute('role', 'status');
@@ -226,11 +261,11 @@ function renderRestart(data) {
 }
 
 function renderApps(data) {
-  if (!data.clis.length) return content.append(installHint());
+  if (!data.clis.length && !data.review) return content.append(installHint());
   const fresh = isFresh(data);
   renderRestart(data);
   renderSetup(data, fresh);
-  if (fresh) return;
+  if (fresh || data.review) return;
   const count = data.clis.length;
   const scope = count === 3 ? 'all three apps' : count === 2 ? 'both apps' : names(data.clis);
   const action = count === 1 ? 'Disconnect' : 'Disconnect all';
@@ -240,7 +275,7 @@ function renderApps(data) {
       description: 'Swarmyard will remove its tools, instructions and keywords from ' + names(data.clis)
         + '. Your settings, runs and results stay on this Mac.',
       action,
-      onConfirm: () => send('setup', 'remove', 'remove_from_clis', {}, () => { restart = []; }),
+      onConfirm: () => send('setup', 'remove', 'remove_from_clis', {}, () => { restart = []; syncNotes = []; }),
     }));
   content.append(group('run-disconnect', el('h3', '', 'Disconnect Swarmyard'),
     el('p', 'run-note', 'Remove the tools and instructions from ' + scope + '. Your swarms and results stay on this Mac.'), remove));
@@ -783,7 +818,7 @@ function heirs(key) {
     return ['resume-', 'pause-', 'stop-', 'result-', 'swarm-'].map(start => start + name).concat('back', 'swarm-settings');
   }
   if (place.page === 'keywords') return ['keyword', 'back'];
-  return ['restarted', 'sync', 'setup', 'swarm-settings', 'back'];
+  return ['instructions', 'restarted', 'sync', 'setup', 'swarm-settings', 'back'];
 }
 
 function closeRow() {
