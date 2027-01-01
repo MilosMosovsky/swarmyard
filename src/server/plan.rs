@@ -5,7 +5,6 @@ use crate::chooser::{self, ChooserStep};
 use crate::config::{self, Cell, Config, UsageConfig};
 use crate::hub::{Participant, agent_by_token, create_run_tx};
 use crate::pace::{self, Assignment, Choice, Input, Output, Step, Use};
-use crate::provider::claude::QUOTA_FIVE_HOUR;
 use crate::provider::{Credit, Reading};
 use crate::server::{Deps, ServerError};
 use crate::stats::record::{self, NewAttempt, Owner};
@@ -536,78 +535,6 @@ pub(crate) fn advice_for(
     out
 }
 
-/// Sorts providers the way the planner prefers them: the highest needed speed first,
-/// and the least used first among those the planner counts as equal. Providers that
-/// get no work now follow, the ones without a usable reading last.
-fn sort_by_priority(cfg: &Config, providers: &mut [ProviderStatus]) {
-    struct Rank {
-        class: u8,
-        speed: f64,
-        used: f64,
-    }
-    let rank = |p: &ProviderStatus| {
-        // An on-request model's own quota says nothing about the provider's other models.
-        let counts = |quota: &str| {
-            cfg.models.values().any(|m| {
-                m.provider == p.provider
-                    && m.model_use == config::ModelUse::Tasks
-                    && m.quotas.iter().any(|q| q == quota)
-            })
-        };
-        let tightest = p
-            .quotas
-            .iter()
-            .filter(|q| counts(&q.quota))
-            .filter_map(|q| Some((q, q.speed?)))
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        let stopped = p
-            .quotas
-            .iter()
-            .any(|q| q.stopped_until.is_some() && (q.quota == QUOTA_FIVE_HOUR || counts(&q.quota)));
-        let class = match (p.state.as_str(), tightest) {
-            ("fresh", Some((q, _))) if !stopped && !q.depleted => 0,
-            ("no_quota", _) | ("fresh", Some(_)) if !stopped => 1,
-            ("fresh", _) if stopped => 2,
-            ("unavailable", _) => 4,
-            _ => 3,
-        };
-        Rank {
-            class,
-            speed: tightest.map_or(0.0, |(_, speed)| speed),
-            used: tightest
-                .into_iter()
-                .flat_map(|(q, _)| &q.accounts)
-                .filter(|a| !a.inactive)
-                .map(|a| a.used_pct)
-                .reduce(f64::min)
-                .unwrap_or(100.0),
-        }
-    };
-    providers.sort_by(|a, b| {
-        let (a, b) = (rank(a), rank(b));
-        a.class.cmp(&b.class).then(b.speed.total_cmp(&a.speed))
-    });
-    let mut start = 0;
-    while start < providers.len() {
-        let first = rank(&providers[start]);
-        let equal = providers[start..]
-            .iter()
-            .map(&rank)
-            .take_while(|r| {
-                r.class == first.class && pace::select::in_speed_tie(r.speed, first.speed)
-            })
-            .count();
-        providers[start..start + equal].sort_by(|a, b| rank(a).used.total_cmp(&rank(b).used));
-        start += equal;
-    }
-    if let Some(first) = providers
-        .iter()
-        .position(|p| cfg.prioritized.as_deref() == Some(&p.provider))
-    {
-        providers[..=first].rotate_right(1);
-    }
-}
-
 pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
     let original = (deps.config)()?;
     let now = (deps.now)();
@@ -709,38 +636,44 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
             providers.push(ps);
         }
 
-        sort_by_priority(&cfg, &mut providers);
+        let priority_state = cfg.prioritized.as_deref().map(|name| {
+            if (monitor && name == crate::provider::GROK)
+                || as_p.providers.get(name) == Some(&pace::ProviderState::Unavailable)
+            {
+                return PriorityState::Unavailable;
+            }
+            // A local server is checked when work for it starts.
+            let unchecked = crate::providers::is_local(name)
+                && matches!(
+                    as_p.providers.get(name),
+                    None | Some(pace::ProviderState::Unknown)
+                );
+            let hold = cfg
+                .models
+                .iter()
+                .filter(|(_, m)| m.provider == name && m.model_use == config::ModelUse::Tasks)
+                .filter(|(id, _)| {
+                    unchecked
+                        || pace::select::unread_backup(&as_p, &cfg, id).is_none()
+                        || pace::select::may_run_unread(&cfg, &in_p.readings, name)
+                })
+                .map(|(id, _)| pace::select::priority_hold(&as_p, &cfg, id).is_some())
+                .min();
+            match hold {
+                None => PriorityState::Unavailable,
+                Some(false) => PriorityState::Active,
+                Some(true) => PriorityState::Spent,
+            }
+        });
+        // A spent or unavailable priority sends nothing here.
+        let first =
+            (cfg.prioritized.as_deref()).filter(|_| priority_state == Some(PriorityState::Active));
+        pace::select::sort_by_next_work(&as_p, &cfg, &in_p.readings, first, &mut providers, |p| {
+            (&p.provider, p.monitor_only)
+        });
         Ok(StatusResult {
             now,
-            priority_state: cfg.prioritized.as_deref().map(|name| {
-                if (monitor && name == crate::provider::GROK)
-                    || as_p.providers.get(name) == Some(&pace::ProviderState::Unavailable)
-                {
-                    return PriorityState::Unavailable;
-                }
-                // A local server is checked when work for it starts.
-                let unchecked = crate::providers::is_local(name)
-                    && matches!(
-                        as_p.providers.get(name),
-                        None | Some(pace::ProviderState::Unknown)
-                    );
-                let hold = cfg
-                    .models
-                    .iter()
-                    .filter(|(_, m)| m.provider == name && m.model_use == config::ModelUse::Tasks)
-                    .filter(|(id, _)| {
-                        unchecked
-                            || pace::select::unread_backup(&as_p, &cfg, id).is_none()
-                            || pace::select::may_run_unread(&cfg, &in_p.readings, name)
-                    })
-                    .map(|(id, _)| pace::select::priority_hold(&as_p, &cfg, id).is_some())
-                    .min();
-                match hold {
-                    None => PriorityState::Unavailable,
-                    Some(false) => PriorityState::Active,
-                    Some(true) => PriorityState::Spent,
-                }
-            }),
+            priority_state,
             prioritized: cfg.prioritized.clone(),
             providers,
             reset_advice,
@@ -753,6 +686,7 @@ mod tests {
     use super::*;
     use crate::BoxFuture;
     use crate::chooser::{Chooser, ChooserError, ChooserStep};
+    use crate::provider::claude::QUOTA_FIVE_HOUR;
     use crate::provider::{QUOTA_WEEKLY, ReadingStatus, Window};
     use crate::server::{ToolMode, fixed_config};
     use crate::store::Store;
@@ -1058,11 +992,205 @@ mod tests {
         assert!(claude.quotas.is_empty());
     }
 
+    /// A week of `provider` with `used` percent gone, `ahead` points past the pace
+    /// line of a quota that may be used up to `target`.
+    fn paced(provider: &str, used: f64, ahead: f64, target: f64, now: Timestamp) -> Reading {
+        let quota = if provider == "antigravity" {
+            "gemini"
+        } else {
+            QUOTA_WEEKLY
+        };
+        let elapsed = (used - ahead) / target;
+        week_reading(provider, quota, used, 7.0 * (1.0 - elapsed), now)
+    }
+
+    fn with_five_hours(mut reading: Reading, used: f64, now: Timestamp) -> Reading {
+        let mut short = reading.windows[0].clone();
+        short.quota = QUOTA_FIVE_HOUR.into();
+        short.used_pct = used;
+        short.length = SignedDuration::from_hours(5);
+        short.resets_at = now + SignedDuration::from_hours(4);
+        reading.windows.push(short);
+        reading
+    }
+
+    /// The order of `status`, after checking it against routing: the first gets the
+    /// next step, the second gets it when the first is gone, and so on.
+    fn line(cfg: &Config, readings: Vec<Reading>, now: Timestamp) -> Vec<String> {
+        let deps = test_deps(cfg.clone(), now, readings, None);
+        let order: Vec<String> = (status(&deps).unwrap().providers.into_iter())
+            .map(|p| p.provider)
+            .collect();
+        let step = [Step {
+            kind: "implementation".into(),
+            difficulty: "low".into(),
+            ..Step::default()
+        }];
+        let mut gone = BTreeSet::new();
+        for next in &order {
+            let mut input = deps.store.view(|tx| load_input(tx, cfg, now)).unwrap();
+            input.exclude = gone.clone();
+            let Ok(picked) = pace::plan(&input, &step) else {
+                break;
+            };
+            // Providers never read are displayed separately at the end.
+            if picked.assignments[0].fallback
+                && !input.readings.contains_key(&picked.assignments[0].provider)
+            {
+                break;
+            }
+            assert_eq!(&picked.assignments[0].provider, next, "{order:?}");
+            gone.insert(next.clone());
+        }
+        order
+    }
+
+    #[test]
+    fn the_one_with_room_leads_however_soon_its_five_hours_may_fill() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let cfg = crate::providers::test_support::added(config::DEFAULT_YAML, "grok");
+        let readings = vec![
+            paced("codex", 26.0, 14.6, 100.0, now),
+            paced("antigravity", 30.0, 16.5, 100.0, now),
+            with_five_hours(paced("claude", 19.0, -12.3, 90.0, now), 31.0, now),
+        ];
+        let order = line(&cfg, readings, now);
+        assert_eq!(order[0], "claude", "{order:?}");
+        assert_eq!(order[3], "grok");
+    }
+
+    #[test]
+    fn all_ahead_of_pace_stand_as_routing_falls_back_to_them() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let cfg = crate::providers::test_support::added(config::DEFAULT_YAML, "grok");
+        let readings = vec![
+            paced("claude", 70.0, 20.0, 90.0, now),
+            paced("codex", 30.0, 15.0, 100.0, now),
+            paced("antigravity", 60.0, 15.0, 100.0, now),
+            // A backup with room goes before a main provider without.
+            paced("grok", 20.0, -20.0, 100.0, now),
+        ];
+        assert_eq!(
+            line(&cfg, readings.clone(), now),
+            ["grok", "codex", "antigravity", "claude"]
+        );
+        let ahead = (readings.into_iter().take(3))
+            .chain([paced("grok", 20.0, 10.0, 100.0, now)])
+            .collect();
+        assert_eq!(
+            line(&cfg, ahead, now),
+            ["codex", "antigravity", "claude", "grok"]
+        );
+    }
+
+    #[test]
+    fn room_comes_before_ahead_of_pace_and_that_before_the_limit() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let cfg = Config::from_yaml(config::DEFAULT_YAML, "default").unwrap();
+        let mut codex = paced("codex", 100.0, 40.0, 100.0, now);
+        let mut claude = with_five_hours(paced("claude", 10.0, -40.0, 90.0, now), 100.0, now);
+        let antigravity = paced("antigravity", 60.0, 20.0, 100.0, now);
+        assert_eq!(
+            line(
+                &cfg,
+                vec![codex.clone(), claude.clone(), antigravity.clone()],
+                now
+            ),
+            // The five hours of Claude are full, and they reset before the week of Codex.
+            ["antigravity", "claude", "codex"]
+        );
+
+        // An old reading still paces a main provider, so it keeps its place.
+        claude.windows.pop();
+        let old = now - SignedDuration::from_hours(3);
+        claude.taken_at = old;
+        claude.windows[0].read_at = old;
+        codex.status = ReadingStatus::Failed;
+        codex.err = "timeout".into();
+        codex.windows.clear();
+        assert_eq!(
+            line(&cfg, vec![codex, claude, antigravity], now),
+            ["claude", "antigravity", "codex"]
+        );
+    }
+
+    #[test]
+    fn a_priority_leads_only_while_it_sends_work() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let cfg = Config::from_yaml(config::DEFAULT_YAML, "default").unwrap();
+        let cfg = crate::priority::applied(&cfg, "claude");
+        let others = [
+            paced("codex", 20.0, -20.0, 100.0, now),
+            paced("antigravity", 60.0, 20.0, 100.0, now),
+        ];
+        let with = |claude: Option<Reading>| {
+            let readings = others.iter().cloned().chain(claude).collect();
+            line(&cfg, readings, now)
+        };
+        // It need not keep to the pace.
+        let ahead = paced("claude", 70.0, 30.0, 90.0, now);
+        assert_eq!(
+            with(Some(ahead.clone())),
+            ["claude", "codex", "antigravity"]
+        );
+        let full = with_five_hours(ahead, 100.0, now);
+        assert_eq!(with(Some(full)), ["codex", "antigravity", "claude"]);
+        assert_eq!(with(None), ["codex", "antigravity", "claude"]);
+    }
+
+    #[test]
+    fn spent_star_cannot_lead_even_within_pace_slack() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let cfg = Config::from_yaml(config::DEFAULT_YAML, "default").unwrap();
+        let cfg = crate::priority::applied(&cfg, "claude");
+        let readings = vec![
+            paced("claude", 90.0, 0.9, 90.0, now),
+            paced("codex", 60.0, 10.0, 100.0, now),
+            paced("antigravity", 100.0, 40.0, 100.0, now),
+        ];
+        assert_eq!(line(&cfg, readings, now)[0], "codex");
+    }
+
+    #[test]
+    fn level_priority_can_lead_even_ahead_of_pace() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let mut cfg = Config::from_yaml(config::DEFAULT_YAML, "default").unwrap();
+        for entry in cfg.levels.values_mut().flatten() {
+            entry.prioritize = cfg.models[&entry.model].provider == "claude";
+        }
+        let readings = vec![
+            paced("claude", 70.0, 30.0, 90.0, now),
+            paced("codex", 20.0, -20.0, 100.0, now),
+            paced("antigravity", 60.0, 20.0, 100.0, now),
+        ];
+        assert_eq!(line(&cfg, readings, now)[0], "claude");
+    }
+
+    #[test]
+    fn runnable_fallback_precedes_a_hard_limit() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let cfg = Config::from_yaml(config::DEFAULT_YAML, "default")
+            .unwrap()
+            .with_missing(["antigravity".into()].into());
+        let mut failed = paced("codex", 20.0, -20.0, 100.0, now);
+        failed.status = ReadingStatus::Failed;
+        failed.err = "timeout".into();
+        failed.windows.clear();
+        let readings = vec![paced("claude", 95.0, 40.0, 90.0, now), failed];
+        assert_eq!(
+            line(&cfg, readings, now),
+            ["codex", "claude", "antigravity"]
+        );
+    }
+
     #[test]
     fn status_puts_the_users_provider_first_and_names_it() {
         let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
         let now = Timestamp::now();
-        let readings = vec![week_reading("codex", QUOTA_WEEKLY, 20.0, 3.0, now)];
+        let readings = vec![
+            week_reading("codex", QUOTA_WEEKLY, 20.0, 3.0, now),
+            week_reading("claude", QUOTA_WEEKLY, 80.0, 3.0, now),
+        ];
         let cfg = crate::priority::applied(&cfg, "claude");
         let st = status(&test_deps(cfg, now, readings, None)).unwrap();
         assert_eq!(st.providers[0].provider, "claude");
@@ -1180,10 +1308,13 @@ mod tests {
         for cfg in [off, cfg.with_missing(["claude".into()].into())] {
             let cfg = crate::priority::applied(&cfg, "claude");
             assert_eq!(cfg.prioritized(), None);
-            let st = status(&test_deps(cfg, Timestamp::now(), vec![], None)).unwrap();
+            let now = Timestamp::now();
+            let codex = week_reading("codex", QUOTA_WEEKLY, 20.0, 3.0, now);
+            let st = status(&test_deps(cfg, now, vec![codex], None)).unwrap();
             assert_eq!(st.prioritized.as_deref(), Some("claude"));
             assert_eq!(st.priority_state, Some(PriorityState::Unavailable));
-            assert_eq!(st.providers[0].provider, "claude");
+            // A priority that sends no work does not lead the list.
+            assert_eq!(st.providers[0].provider, "codex");
         }
     }
 
@@ -1278,6 +1409,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn backups_without_a_current_reading_and_monitored_ones_stand_low() {
+        let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
+        let mut cfg = crate::providers::test_support::added(config::DEFAULT_YAML, "grok");
+        let codex = paced("codex", 100.0, 40.0, 100.0, now);
+        let mut grok = paced("grok", 20.0, -20.0, 100.0, now);
+        let old = now - SignedDuration::from_hours(3);
+        (grok.taken_at, grok.windows[0].read_at) = (old, old);
+        // Routing takes an old reading of a backup for none.
+        assert_eq!(
+            line(&cfg, vec![codex.clone(), grok], now),
+            ["codex", "grok", "antigravity", "claude"]
+        );
+
+        cfg.providers.get_mut("grok").unwrap().enabled = Some(false);
+        let grok = paced("grok", 20.0, -20.0, 100.0, now);
+        assert_eq!(
+            line(&cfg, vec![codex, grok], now),
+            ["codex", "grok", "antigravity", "claude"]
+        );
+    }
+
     #[tokio::test]
     async fn a_planned_step_has_a_row_with_its_reason_and_is_no_run_until_it_starts() {
         use crate::hub::test_support::attempts;
@@ -1330,8 +1483,11 @@ mod tests {
     fn a_starred_local_model_that_was_not_checked_yet_is_not_paused() {
         let (cfg, _server) = crate::providers::test_support::with_local_server();
         let cfg = crate::priority::applied(&cfg, "opencode");
-        let st = status(&test_deps(cfg, Timestamp::now(), vec![], None)).unwrap();
+        let now = Timestamp::now();
+        let codex = week_reading("codex", QUOTA_WEEKLY, 20.0, 3.0, now);
+        let st = status(&test_deps(cfg, now, vec![codex], None)).unwrap();
         assert_eq!(st.priority_state, Some(PriorityState::Active));
+        assert_eq!(st.providers[0].provider, "opencode");
     }
 
     #[tokio::test]

@@ -118,6 +118,17 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard update [--check]` | Install the latest release, or only look for it |
 | `swarmyard version` | Print the version (also `--version`) |
 
+The `status` tool, `swarmyard status` and the app list `providers` in the order they get the next work:
+
+1. The starred provider, while `priority_state` is `active`. It is passed over while its usage is unknown and another provider's is known, except for a local model, which is checked when work starts.
+2. Eligible models marked `prioritize` in a level, then providers with room. Main providers come before backups and local models. The highest needed speed leads. Within 0.10 the list puts the least used first.
+3. Providers ahead of pace, with main providers first, then the highest needed speed, then the fewest points ahead.
+4. Providers with a failed or incomplete reading that routing can still use as a fallback.
+5. Providers at a limit, including a starred provider down to its reserve. The first to reset leads this group.
+6. Backups held for unread usage, then unavailable providers, monitored providers and those with no reading yet.
+
+The list uses each provider’s best standing across ordinary levels. A particular step can request a different level, rotate among tied models using its own cursor or use a custom list under `cells`. Ordinary routing keeps the last known numbers for a main provider. Individual swarms also apply their own usage limits and reading freshness checks.
+
 The `status` tool and `swarmyard status --json` show the starred provider in `prioritized`. Its `priority_state` is `active`, `spent` when all its task models have reached a limit or reserve, or `unavailable` when the provider is disabled, missing or, while a main provider is in use, a backup with no readable quota. Both fields are absent when priority is off.
 
 ### Found tools

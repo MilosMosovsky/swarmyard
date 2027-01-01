@@ -135,7 +135,7 @@ Open **Usage** to see whether you’ll have AI access over the next seven days. 
 
 **Check the reset time.** On five-hour and seven-day plans, the dot marks where you are in the current window. The timeline shows the estimated start on the left, time remaining in the middle and the scheduled reset on the right. All times are local.
 
-The menu bar follows the same provider order as Usage. An icon changes color when a provider hits a limit or may run out before its next reset, including a five-hour reset.
+Usage lists your providers in the order they get the next work, so the preferred one is at the top: your **Priority** while it can take work, then those with room, those ahead of pace and those at their limit. The menu bar follows the same order. An icon changes color when a provider hits a limit or may run out before its next reset, including a five-hour reset.
 
 **Choose who goes first.** Set **Priority** to a provider to prefer it until it reaches your reserve. Return to **Automatic** to let Swarmyard choose. Explicit model and provider requests still take precedence.
 

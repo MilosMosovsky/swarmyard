@@ -1,14 +1,15 @@
 //! Routing cell resolution and step-by-step model selection.
 
-use crate::config::{Cell, CellSource, Config, ConfigError, Entry, PRIORITY_WEIGHT};
+use crate::config::{Cell, CellSource, Config, ConfigError, Entry, ModelUse, PRIORITY_WEIGHT};
 use crate::pace::why::{Cause, Pace, PassedOver, Reason, Scope, Why};
 use crate::pace::{Assessment, Choice, Input, ProviderState, Use, assess};
 use crate::priority;
 use crate::provider::{Reading, grok, product_name};
-use crate::providers::is_main;
+use crate::providers::{Rank, is_local, is_main, rank};
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use thiserror::Error;
 
@@ -138,8 +139,8 @@ impl ModelState {
     }
 
     /// A prioritized model need not keep to the pace, only to its quota.
-    fn eligible(&self, entry: &Entry) -> bool {
-        let ahead = if entry.prioritize {
+    fn eligible(&self, prioritized: bool) -> bool {
+        let ahead = if prioritized {
             self.reserve_until.is_some()
         } else {
             self.depleted
@@ -281,6 +282,209 @@ pub fn cells(cfg: &Config, steps: &[Step]) -> Result<Vec<Cell>, PaceError> {
         out.push(c);
     }
     Ok(out)
+}
+
+/// Which of two that are ahead of pace gets the work first, each as its needed
+/// speed and its points ahead: the higher speed, then the one less ahead.
+fn by_need(a: (f64, f64), b: (f64, f64)) -> Ordering {
+    b.0.total_cmp(&a.0).then(a.1.total_cmp(&b.1))
+}
+
+/// Where a provider stands in line for the next work, the first in line first.
+#[derive(Debug, Clone, Copy)]
+enum Standing {
+    /// A model may run. `used` orders those the planner counts as equal.
+    Room {
+        // A prioritized level entry precedes all ordinary ranks.
+        rank: Option<Rank>,
+        speed: f64,
+        used: f64,
+    },
+    /// Work comes here only when every model is ahead of pace.
+    Ahead {
+        rank: Rank,
+        speed: f64,
+        ahead: f64,
+    },
+    /// Usage is unknown but routing may still assign work here.
+    Fallback,
+    AtLimit {
+        until: Timestamp,
+    },
+    /// Routing cannot go by its usage.
+    Unread,
+    Unavailable,
+    /// Its usage is tracked, but no work is sent here.
+    MonitorOnly,
+    NoReading,
+}
+
+impl Standing {
+    fn class(&self) -> u8 {
+        match self {
+            Self::Room { .. } => 0,
+            Self::Ahead { .. } => 1,
+            Self::Fallback => 2,
+            Self::AtLimit { .. } => 3,
+            Self::Unread => 4,
+            Self::Unavailable => 5,
+            Self::MonitorOnly => 6,
+            Self::NoReading => 7,
+        }
+    }
+
+    fn known(&self) -> bool {
+        matches!(self, Self::Room { .. } | Self::Ahead { .. })
+    }
+
+    /// Main providers go before backups, and those before local models.
+    fn order(&self, other: &Self) -> Ordering {
+        use Standing::{Ahead, AtLimit, Room};
+        match (*self, *other) {
+            (
+                Room { rank, speed, .. },
+                Room {
+                    rank: r, speed: s, ..
+                },
+            ) => rank.cmp(&r).then(s.total_cmp(&speed)),
+            (
+                Ahead { rank, speed, ahead },
+                Ahead {
+                    rank: r,
+                    speed: s,
+                    ahead: a,
+                },
+            ) => rank.cmp(&r).then_with(|| by_need((speed, ahead), (s, a))),
+            (AtLimit { until }, AtLimit { until: other }) => until.cmp(&other),
+            _ => self.class().cmp(&other.class()),
+        }
+    }
+}
+
+/// Where one model puts its provider, by the rules that [`pick`] goes by.
+fn model_standing(
+    state: &Assessment,
+    cfg: &Config,
+    readings: &BTreeMap<String, Reading>,
+    id: &str,
+) -> Standing {
+    let model = &cfg.models[id];
+    let provider = &model.provider;
+    let st = eval_model(state, cfg, id);
+    let cannot_run = provider == crate::provider::GROK
+        && readings.get(provider).and_then(grok::cannot_run).is_some();
+    if cannot_run || st.state == ProviderState::Unavailable {
+        return Standing::Unavailable;
+    }
+    let held = unread_backup_in(state, provider, &st).is_some()
+        && !may_run_unread(cfg, readings, provider);
+    if held {
+        return Standing::Unread;
+    }
+    if let Some(until) = st.limit {
+        return Standing::AtLimit { until };
+    }
+    if cfg.prioritized() == Some(provider.as_str())
+        && let Some(until) = st.reserve_until
+    {
+        return Standing::AtLimit { until };
+    }
+    if !st.known() {
+        return Standing::Fallback;
+    }
+    let (rank, speed, ahead) = (rank(provider), st.speed, st.ahead);
+    let prioritized = cfg
+        .levels
+        .values()
+        .flatten()
+        .any(|e| e.model == id && e.prioritize);
+    if !st.eligible(prioritized) {
+        return Standing::Ahead { rank, speed, ahead };
+    }
+    let rank = (!prioritized).then_some(rank);
+    // Of the quota that sets the speed.
+    let used = (model.quotas.iter())
+        .filter_map(|quota| state.quota(provider, quota))
+        .min_by(|a, b| a.speed.total_cmp(&b.speed))
+        .into_iter()
+        .flat_map(|q| &q.accounts)
+        .filter(|a| a.pooled)
+        .map(|a| a.used)
+        .reduce(f64::min)
+        .unwrap_or(100.0);
+    Standing::Room { rank, speed, used }
+}
+
+/// Sorts providers by who gets the next work, the preferred one first. This is the
+/// one order that every list of providers shows.
+///
+/// `first` is the provider the user put first, while that sends it work. Then come
+/// those with room, by the highest needed speed, and the least used first among
+/// those the planner counts as equal; those ahead of pace, in the order routing
+/// falls back to; runnable unknowns; those at their limit, the first one back first; and those routing
+/// cannot go by. A provider stands where its best model for tasks does. A task kind
+/// with a list of its own can go by another order.
+///
+/// `of` names the provider, and says whether its usage is only monitored.
+pub(crate) fn sort_by_next_work<T>(
+    state: &Assessment,
+    cfg: &Config,
+    readings: &BTreeMap<String, Reading>,
+    first: Option<&str>,
+    providers: &mut [T],
+    of: impl Fn(&T) -> (&str, bool),
+) {
+    let standing = |p: &T| {
+        let (name, monitor_only) = of(p);
+        if monitor_only {
+            return Standing::MonitorOnly;
+        }
+        if state.providers.get(name) == Some(&ProviderState::Unknown)
+            && !readings.contains_key(name)
+        {
+            return Standing::NoReading;
+        }
+        (cfg.models.iter())
+            .filter(|(_, m)| m.provider == name && m.model_use == ModelUse::Tasks)
+            .map(|(id, _)| model_standing(state, cfg, readings, id))
+            .min_by(Standing::order)
+            .unwrap_or(Standing::Unread)
+    };
+    providers.sort_by(|a, b| standing(a).order(&standing(b)));
+
+    let mut start = 0;
+    while start < providers.len() {
+        let Standing::Room { rank, speed, .. } = standing(&providers[start]) else {
+            start += 1;
+            continue;
+        };
+        let level = |s: Standing| matches!(s, Standing::Room { rank: r, speed: v, .. } if r == rank && in_speed_tie(v, speed));
+        let equal = providers[start..]
+            .iter()
+            .take_while(|p| level(standing(p)))
+            .count();
+        let used = |p: &T| match standing(p) {
+            Standing::Room { used, .. } => used,
+            _ => 100.0,
+        };
+        providers[start..start + equal].sort_by(|a, b| used(a).total_cmp(&used(b)));
+        start += equal;
+    }
+
+    let Some(at) = first.and_then(|first| providers.iter().position(|p| of(p).0 == first)) else {
+        return;
+    };
+    // Routing passes over unknown usage while any other is known. A local model
+    // is checked only when work for it starts.
+    let passed_over = !is_local(of(&providers[at]).0)
+        && matches!(
+            standing(&providers[at]),
+            Standing::Fallback | Standing::Unread | Standing::NoReading
+        )
+        && providers.iter().any(|p| standing(p).known());
+    if !passed_over {
+        providers[..=at].rotate_right(1);
+    }
 }
 
 /// Until when a model of the prioritized provider gets no work, and why.
@@ -478,7 +682,7 @@ impl Field<'_> {
     }
 
     fn eligible(&self, e: &Entry) -> bool {
-        self.states[&e.model].eligible(e)
+        self.states[&e.model].eligible(e.prioritize)
     }
 
     /// `by_chooser` when the chooser model had more than one option and picked this one.
@@ -603,7 +807,7 @@ fn options(
     let eligible = avail
         .iter()
         .copied()
-        .filter(|e| states[&e.model].eligible(e) && e.weight > 0);
+        .filter(|e| states[&e.model].eligible(e.prioritize) && e.weight > 0);
     let Some(band) = eligible.clone().map(|e| e.weight).max() else {
         return Vec::new();
     };
@@ -886,14 +1090,10 @@ fn pick(
     if cell.source == CellSource::Levels && known.iter().any(main) {
         known.retain(main);
     }
-    let mut best = known[0];
-    for &e in &known[1..] {
-        let es = &states[&e.model];
-        let bs = &states[&best.model];
-        if es.speed > bs.speed || (es.speed == bs.speed && es.ahead < bs.ahead) {
-            best = e;
-        }
-    }
+    let need = |e: &Entry| (states[&e.model].speed, states[&e.model].ahead);
+    let best = (known.iter().copied())
+        .min_by(|a, b| by_need(need(a), need(b)))
+        .unwrap_or(known[0]);
     let st = &states[&best.model];
     let mut a = empty_assignment();
     a.reason = note(
@@ -925,7 +1125,7 @@ fn format_rfc3339_utc(ts: Option<Timestamp>) -> String {
 /// The highest needed speed among the models that may run.
 fn max_speed(band: &[&Entry], states: &HashMap<String, ModelState>) -> Option<f64> {
     (band.iter())
-        .filter(|e| states[&e.model].eligible(e))
+        .filter(|e| states[&e.model].eligible(e.prioritize))
         .map(|e| states[&e.model].speed)
         .reduce(f64::max)
 }
@@ -945,7 +1145,7 @@ fn next_eligible<'a>(
     for k in 0..band.len() {
         let e = band[(start + k) % band.len()];
         let st = &states[&e.model];
-        if st.eligible(e) && in_speed_tie(st.speed, max_speed) {
+        if st.eligible(e.prioritize) && in_speed_tie(st.speed, max_speed) {
             return Some(e);
         }
     }
