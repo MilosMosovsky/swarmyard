@@ -1,7 +1,7 @@
 //! What a sync changed, remembered for uninstall.
 //!
-//! The manifest never decides whether something is up to date (`plan` does that
-//! from the files themselves). Uninstall reads it to know what was created
+//! Dispatch decisions are tied to the exact section and bundled default.
+//! Uninstall reads the manifest to know what was created
 //! rather than found, which earlier value a setting had, and which backup holds
 //! a file's content from before Swarmyard touched it.
 
@@ -54,11 +54,20 @@ pub(crate) struct SwitchRecord {
     pub(crate) set: SwitchValue,
 }
 
+/// Only bundled text and hashes. Never store the user's version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DispatchRecord {
+    pub(crate) section_sha: String,
+    pub(crate) bundled: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(crate) struct Manifest {
     pub(crate) version: u32,
     pub(crate) binary: String,
     pub(crate) files: Vec<FileRecord>,
+    #[serde(default)]
+    pub(crate) dispatch: std::collections::BTreeMap<String, DispatchRecord>,
     pub(crate) links: Vec<LinkRecord>,
     /// Folders that did not exist before the first sync (absolute), removed when empty.
     #[serde(default)]

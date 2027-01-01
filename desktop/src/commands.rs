@@ -7,6 +7,7 @@ use crate::model_offer;
 use crate::onboarding;
 use crate::popup;
 use crate::provider_offer;
+use crate::setup;
 use crate::stats_view;
 use crate::swarm_view::{self, SetupCard};
 use crate::tray::{self, Snapshot};
@@ -111,12 +112,12 @@ pub fn undo_config(app: AppHandle) -> Result<(), String> {
 
 /// Sets up Swarmyard in one CLI or all installed CLIs, then refreshes the cached CLI check.
 #[tauri::command(async)]
-pub fn sync_clis(app: AppHandle, cli: Option<String>) -> Result<(), String> {
-    tray::begin_sync(&app)?;
-    let res = swarm_view::sync_clis(cli.as_deref());
-    let check = swarm_view::check_clis();
-    tray::finish_sync(&app, check);
-    res
+pub fn sync_clis(
+    app: AppHandle,
+    cli: Option<String>,
+    action: setup::Action,
+) -> Result<setup::Outcome, String> {
+    setup::APPS.run(&app, cli, action)
 }
 
 /// Removes Swarmyard from all CLIs, then refreshes the cached CLI check.
@@ -124,6 +125,9 @@ pub fn sync_clis(app: AppHandle, cli: Option<String>) -> Result<(), String> {
 pub fn remove_from_clis(app: AppHandle) -> Result<(), String> {
     tray::begin_sync(&app)?;
     let res = swarm_view::remove_from_clis();
+    if res.is_ok() {
+        setup::APPS.clear();
+    }
     let check = swarm_view::check_clis();
     tray::finish_sync(&app, check);
     res
@@ -289,8 +293,8 @@ pub fn onboarding_snapshot() -> Result<onboarding::Snapshot, String> {
 
 /// Reads the user's global instructions for what gets in Swarmyard's way. Slow.
 #[tauri::command(async)]
-pub fn onboarding_check() -> Result<Check, String> {
-    onboarding::check()
+pub fn onboarding_check(picker: Option<setup::Picker>) -> Result<Check, String> {
+    onboarding::check(picker)
 }
 
 /// Makes the accepted changes, saves the profile, sets up the coding agents.
@@ -302,10 +306,18 @@ pub fn onboarding_finish(
     limits: Option<Limits>,
     kinds: Option<BTreeMap<String, String>>,
     card: Option<swarmyard::config::CardPreferences>,
-    edits: Vec<usize>,
+    instructions: onboarding::Instructions,
     providers: provider_offer::Choices,
-) -> Result<(), String> {
-    onboarding::finish(&app, &profile, limits, kinds, card, &edits, &providers)
+) -> Result<setup::Outcome, String> {
+    onboarding::finish(
+        &app,
+        &profile,
+        limits,
+        kinds,
+        card,
+        instructions,
+        &providers,
+    )
 }
 
 /// Hides the welcome window and remembers that it was shown.

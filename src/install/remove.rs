@@ -9,9 +9,9 @@ use crate::install::manifest::{Area, FileRecord, Manifest, sha256_hex};
 use crate::install::originals;
 use crate::install::{
     AGY_HOOKS, AGY_PROMPT_KEY, AGY_SERVER, AGY_SETTINGS, CLAUDE_SETTINGS, CODEX_CONFIG, Change,
-    ChangeKind, DISPATCH, DISPATCH_END, DISPATCH_START, InstallError, InstallReport, USER_CONFIG,
-    UninstallOptions, agy, codex, format_utc_stamp, hooks, manifest, publish_all, random_token,
-    read_manifest, skills, state_change, write_new,
+    ChangeKind, DISPATCH, InstallError, InstallReport, USER_CONFIG, UninstallOptions, agy, codex,
+    format_utc_stamp, hooks, manifest, publish_all, random_token, read_manifest, skills,
+    state_change, write_new,
 };
 use crate::install::{check_parent_dirs, npx_skill, skill_name, skill_paths};
 use crate::runner::codex::TRUST_FILE;
@@ -180,12 +180,10 @@ fn json_outcome(cur: &[u8], data: Vec<u8>, created_by_us: bool) -> Outcome {
 }
 
 pub(crate) fn remove_dispatch_block(text: &str, created_by_us: bool) -> Outcome {
-    let Some((head, tail)) = text.split_once(DISPATCH_START) else {
+    let Some(block) = super::dispatch::section(text).filter(|s| !s.is_empty()) else {
         return Outcome::Keep;
     };
-    let Some((_, after)) = tail.split_once(DISPATCH_END) else {
-        return Outcome::Keep;
-    };
+    let (head, after) = text.split_once(block).expect("section came from text");
     let after = after.trim_start_matches('\n');
     let head_blank = head.trim().is_empty();
     let tail_blank = after.trim().is_empty();
@@ -278,7 +276,16 @@ pub(crate) fn uninstall_with(
 
     // The user's own instructions, where sync added to them.
     for target in crate::install::INSTRUCTIONS_TARGETS {
-        if ctx.record(target.path).is_some() {
+        // An older installation may have no file record. Remove a marked
+        // section in that case, but never claim an unrecorded import line.
+        let recorded = ctx.record(target.path).is_some();
+        if recorded
+            || (check_parent_dirs(&ctx.root, target.path).is_ok()
+                && ctx
+                    .root
+                    .symlink_metadata(target.path)
+                    .is_ok_and(|m| m.is_file()))
+        {
             ctx.handle(
                 target.path,
                 &format!("Take Swarmyard's lines out of ~/{}", target.path),
@@ -286,6 +293,9 @@ pub(crate) fn uninstall_with(
                     let Ok(text) = std::str::from_utf8(cur) else {
                         return Ok(Outcome::Keep);
                     };
+                    if !recorded && !originals::has_dispatch_block(cur) {
+                        return Ok(Outcome::Keep);
+                    }
                     let rest = crate::install::without_dispatch(target.path, text);
                     Ok(match rest == text {
                         true => Outcome::Keep,

@@ -41,6 +41,49 @@ function group(classes, ...children) {
   return node;
 }
 
+// Setup, Connected apps and the live card show the same text and send only
+// the decision back. The file contents never go through the Markdown renderer.
+function instructionReader(picker) {
+  if (!picker) return 'No model is free. Updates that need a check will wait until you run sync again.';
+  const { provider, cli_model_id, label: model } = picker;
+  const company = providerFact(provider)?.company;
+  const via = toolName(provider) + (company ? ' (' + company + ')' : '');
+  return (model || cli_model_id) + ' via ' + via + ' will read your global instructions if a check is needed.';
+}
+
+function instructionChange({ file, before, after, reasons }, heading) {
+  const title = heading || el('strong', 'path', file);
+  const texts = el('dl');
+  texts.append(el('dt', '', 'Before'), el('dd', '', before || 'No Swarmyard section yet.'),
+    el('dt', '', 'After'), el('dd', '', after?.trim() ? after : 'Remove this rule. Other instructions stay unchanged.'));
+  return group('change', title, ...reasons.map(reason => el('p', 'hint said', reason)), texts);
+}
+
+function reviewLead(review) {
+  const target = hosts[review.cli]?.name || 'your apps';
+  return 'Your instructions haven’t changed. Choose how to finish updating ' + target + '.';
+}
+
+function instructionReview(review) {
+  const changes = group('instruction-review', ...review.proposals.map(item => instructionChange(item)));
+  changes.dataset.review = review.id;
+  changes.setAttribute('role', 'region');
+  changes.setAttribute('aria-label', 'Proposed changes');
+  changes.dataset.key = 'instructions';
+  changes.tabIndex = 0;
+  if (review.plain?.length) changes.append(el('p', 'hint',
+    'Either choice also updates the standard section in ' + review.plain.join(', ') + '.'));
+  return changes;
+}
+
+function updateAction(source, choice) {
+  return choice ? { kind: choice, id: source.review.id } : { kind: 'prepare', picker: source.picker || null };
+}
+
+function updateNotes(notes) {
+  return (notes || []).map(text => el('p', 'hint said', text));
+}
+
 function svg(tag, attributes) {
   const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
   for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);

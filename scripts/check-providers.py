@@ -380,6 +380,149 @@ def local_editor(context):
     page.close()
 
 
+reader = dict(provider="codex", label="Example <model>", cli_model_id="example")
+needs_update = dict(cli="codex", state="out_of_date", changes=["Update skills"], notes=[])
+proposal = dict(file="~/.codex/AGENTS.md", before="Keep <b>my rule</b>.",
+                after="Keep <i>my rule</i>.\nAsk first.", reasons=["Respect your <em>approval</em> rule."])
+pending = dict(id=19, proposals=[proposal, dict(proposal, file="~/.agents/INSTRUCTIONS.md",
+                                               before="", after="A" * 550)], plain=[])
+review_result = dict(review=pending, notices=[])
+unchanged = "Left your customised section unchanged because it could not be checked."
+done_result = dict(review=None, notices=["Kept your instructions in the sections you reviewed."])
+
+
+def check_changes(page):
+    changes = page.get_by_role("region", name="Proposed changes")
+    expect(changes).to_be_visible()
+    expect(changes.locator(".change")).to_have_count(2)
+    expect(changes.locator("dd").first).to_have_text(proposal["before"])
+    expect(changes.locator("dd").nth(1)).to_have_text(proposal["after"])
+    expect(changes.locator(".change").first).to_contain_text(proposal["reasons"][0])
+    expect(changes.locator("b, i, em")).to_have_count(0)
+    expect(changes).to_contain_text("No Swarmyard section yet.")
+    assert changes.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    return changes
+
+
+def live_update(context):
+    card = dict(key="update", fresh=False, clis=[needs_update], picker=reader)
+    live = dict(now=pictures["NOW"], groups=[])
+    page = page_for(context, "live.html", dict(setup_snapshot=card, live_snapshot=live), (436, 600))
+    expect(page.locator(".setup")).to_contain_text("Example <model> via Codex (OpenAI)")
+    expect(page.locator(".setup model")).to_have_count(0)
+    assert not page.evaluate("sent.some(([name]) => name === 'sync_clis')")
+    capture(page, "live-update")
+    page.get_by_text("What changes?").click()
+    assert page.evaluate("sent.some(([name]) => name === 'setup_open')")
+    page.evaluate("""() => {
+      const invoke = bridge.core.invoke;
+      bridge.core.invoke = (name, args) => {
+        if (name !== 'sync_clis') return invoke(name, args);
+        sent.push([name, args]);
+        return new Promise((ok, fail) => { window.complete = ok; window.fail = fail; });
+      };
+    }""")
+    page.get_by_role("button", name="Update", exact=True).press("Enter")
+    expect(page.get_by_text("Checking your apps…")).to_be_visible()
+    assert page.evaluate("sent.find(([name]) => name === 'sync_clis')[1].action") == dict(kind="prepare", picker=reader)
+    page.evaluate("fail('Could not read the file.')")
+    expect(page.get_by_role("alert")).to_have_text("Could not read the file.")
+    page.get_by_text("Try again").press("Enter")
+    page.evaluate("value => complete(value)", review_result)
+    changes = check_changes(page)
+    expect(changes).to_be_focused()
+    capture(page, "live-review")
+    page.get_by_role("button", name="Review later in Connected apps").click()
+    assert page.evaluate("sent.find(([name]) => name === 'setup_close')[1].key") is None
+    assert page.evaluate("sent.filter(([name]) => name === 'sync_clis').length") == 2
+    page.evaluate("card => listeners.setup({payload:card})", dict(card, review=pending))
+    check_changes(page)
+    page.get_by_text("Apply", exact=True).press("Enter")
+    expect(page.get_by_text("Saving your choice…")).to_be_visible()
+    assert page.evaluate("sent.filter(([name]) => name === 'sync_clis').at(-1)[1].action") == dict(kind="apply", id=19)
+    page.evaluate("""() => {
+        listeners.setup({payload:{...setup, review:null}});
+        fail("The instructions changed. Review them again.");
+    }""")
+    expect(page.get_by_text("Try again")).to_be_visible()
+    expect(page.get_by_role("region", name="Proposed changes")).to_have_count(0)
+    page.get_by_text("Try again").press("Enter")
+    assert page.evaluate("sent.filter(([name]) => name === 'sync_clis').at(-1)[1].action.kind") == "prepare"
+    page.evaluate("listeners.setup({payload:null}); complete({review:null, notices:[]})")
+    expect(page.get_by_text("Swarmyard is ready")).to_be_visible()
+    page.close()
+
+    page = page_for(context, "live.html", dict(setup_snapshot=dict(card, picker=None), live_snapshot=live,
+                    sync_clis=dict(review=None, notices=[unchanged])), (436, 600))
+    expect(page.locator(".setup")).to_contain_text("No model is free")
+    page.get_by_role("button", name="Update", exact=True).press("Enter")
+    expect(page.get_by_text(unchanged)).to_be_visible()
+    expect(page.get_by_text("Try again")).to_be_visible()
+    capture(page, "live-unchecked")
+    page.close()
+
+
+def connected_update(context):
+    snap = pictures["popup"](config)
+    snap["swarm"].update(picker=reader, clis=[needs_update, dict(needs_update, cli="claude")])
+    result = dict(review_result, review=dict(pending, cli="codex"))
+    page = page_for(context, "index.html", dict(snapshot=snap, sync_clis=result), (408, 600))
+    page.wait_for_function("listeners['open-setup'] && !!snapshot")
+    page.evaluate("listeners['open-setup']()")
+    expect(page.locator(".run-setup")).to_contain_text("Example <model> via Codex (OpenAI)")
+    page.locator('[data-key="cli-codex"]').click()
+    page.locator('[data-key="sync-codex"]').press("Enter")
+    changes = check_changes(page)
+    expect(changes).to_be_focused()
+    assert page.evaluate("sent.find(([name]) => name === 'sync_clis')[1].cli") == "codex"
+    expect(page.get_by_text("Review your instructions", exact=True)).to_be_in_viewport()
+    capture(page, "connected-review")
+    page.evaluate("value => {data.sync_clis = value}", done_result)
+    page.get_by_text("Keep mine", exact=True).press("Enter")
+    expect(page.get_by_text(done_result["notices"][0])).to_be_visible()
+    assert page.evaluate("sent.filter(([name]) => name === 'sync_clis').at(-1)[1].action") == dict(kind="keep", id=19)
+    page.close()
+
+
+def welcome_update(context):
+    page = setup_page(context, [codex])
+    page.evaluate("""([cli, reader, result]) => {
+        Object.assign(data.onboarding_snapshot, {picker:reader, clis:[cli]});
+        data.onboarding_finish = result;
+        data.onboarding_check = {status:"conflicts", edits:[
+            {file:"~/rules", old:"Old <rule>", new:"New <rule>", why:"Honour the user's choice."}]};
+        return load();
+    }""", [needs_update, reader, review_result])
+    expect(page.locator(".check")).to_contain_text("Example <model> via Codex (OpenAI)")
+    assert not page.evaluate("sent.some(([name]) => name === 'onboarding_check')")
+    page.get_by_text("Check instructions", exact=True).click()
+    assert page.evaluate("sent.find(([name]) => name === 'onboarding_check')[1].picker") == reader
+    expect(page.locator(".check")).to_contain_text("0 of 1 change selected")
+    page.locator('[data-key="review"]').press("Enter")
+    expect(page.get_by_role("switch")).not_to_be_checked()
+    expect(page.locator(".change dd").first).to_have_text("Old <rule>")
+    expect(page.locator(".change rule")).to_have_count(0)
+    expect(page.locator(".backup + .hint")).to_contain_text("Example <model> via Codex (OpenAI)")
+    page.keyboard.press("Escape")
+    for _ in range(2):
+        page.locator("#next").press("Enter")
+    expect(page.locator(".hero")).to_contain_text("Example <model> via Codex (OpenAI)")
+    page.locator("#next").press("Enter")
+    check_changes(page)
+    assert page.evaluate("sent.find(([name]) => name === 'onboarding_finish')[1].instructions.edits") == []
+    expect(page.locator("#next")).to_have_text("Apply")
+    page.evaluate("listeners.onboarding()")
+    page.locator(".instruction-review").press("Enter")
+    assert page.evaluate("sent.filter(([name]) => name === 'onboarding_finish').length") == 1
+    capture(page, "welcome-review")
+    page.evaluate("value => {data.onboarding_finish = value}", done_result)
+    page.get_by_role("button", name="Keep mine").press("Enter")
+    expect(page.locator("#next")).to_have_text("Done")
+    expect(page.get_by_text(done_result["notices"][0])).to_be_visible()
+    assert page.evaluate("sent.filter(([name]) => name === 'onboarding_finish').at(-1)[1].instructions.action") == dict(kind="keep", id=19)
+    page.close()
+
+
 def queued_offer(context):
     news = dict(kind="model", id="news", name="New model", company="Company", why="Now available.", changes=[])
     group = pictures["swarm"](config, 1, "running")
@@ -414,6 +557,9 @@ if __name__ == "__main__":
         browser = playwright.chromium.launch(channel="chrome", args=["--allow-file-access-from-files"])
         for scheme in ("light", "dark"):
             context = browser.new_context(color_scheme=scheme, reduced_motion="reduce")
+            live_update(context)
+            connected_update(context)
+            welcome_update(context)
             setup(context, [codex, unsupported], False)
             setup(context, [codex, grok], True)
             setup(context, [grok], True)

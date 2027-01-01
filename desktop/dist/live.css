@@ -203,6 +203,8 @@
 
 .live h2 { margin-top: 14px; }
 .live .setup { padding-bottom: 8px; }
+.live .setup-progress { display: flex; align-items: center; gap: 8px; margin-top: 16px; }
+.live .instruction-review { max-height: 300px; overflow: hidden auto; }
 .live .setup p { margin-top: 6px; color: var(--secondary); font-size: 13px; line-height: 16px; }
 .live .setup b { font-weight: 600; color: var(--ink); }
 .live .setup .warm { color: var(--warning); }

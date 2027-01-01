@@ -12,6 +12,7 @@
 //! disk or another function that takes it. The work of one Finish has a lock of
 //! its own (`WORK`), never held while anything slow runs.
 
+use crate::setup::{self, Picker};
 use crate::swarm_view::{self, CliCheck};
 use crate::{live, model_offer, popup, provider_offer, refresh, tray};
 use jiff::Timestamp;
@@ -23,7 +24,6 @@ use std::time::{Duration, Instant};
 use swarmyard::config::{CardPreferences, Config, PROVIDER_ORDER, TIERS};
 use swarmyard::config_edit::{self, ConfigEdit};
 use swarmyard::install::CliSync;
-use swarmyard::installed;
 use swarmyard::instructions_check::{self, Check, Edit};
 use swarmyard::profiles::{self, Limits, Profile};
 use swarmyard::provider::{Reading, plan_size};
@@ -84,7 +84,7 @@ impl OnboardingState {
 /// change a file twice. `busy` keeps two runs apart.
 struct Work {
     /// The changes of the last check, as the page was told them.
-    found: Vec<Edit>,
+    found: Option<Check>,
     /// Indexes into `found` that are in the files already.
     applied: BTreeSet<usize>,
     /// The settings that were saved already, as text.
@@ -93,7 +93,7 @@ struct Work {
 }
 
 static WORK: Mutex<Work> = Mutex::new(Work {
-    found: Vec::new(),
+    found: None,
     applied: BTreeSet::new(),
     saved: None,
     busy: false,
@@ -279,13 +279,6 @@ pub struct Current {
 }
 
 #[derive(Debug, Serialize)]
-pub struct Picker {
-    pub provider: String,
-    pub cli_model_id: String,
-    pub label: String,
-}
-
-#[derive(Debug, Serialize)]
 pub struct Snapshot {
     pub version: &'static str,
     /// Never closed or finished before on this computer.
@@ -302,6 +295,7 @@ pub struct Snapshot {
     /// Empty: no installed app can do the job.
     pub own: BTreeMap<String, Vec<OwnModel>>,
     pub picker: Option<Picker>,
+    pub review: Option<setup::Review>,
     pub clis: Vec<CliSync>,
 }
 
@@ -434,11 +428,8 @@ fn snapshot_of(
         },
         levels,
         own: own_models(cfg),
-        picker: instructions_check::picker(cfg, readings).map(|(who, label)| Picker {
-            provider: who.provider,
-            cli_model_id: who.cli_model_id,
-            label,
-        }),
+        picker: Picker::chosen(cfg, readings),
+        review: setup::WELCOME.review(),
         clis,
     }
 }
@@ -448,19 +439,6 @@ fn home() -> Result<PathBuf, String> {
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| "Your home folder could not be found.".to_string())
-}
-
-/// The settings as they are now, and the last readings of the providers.
-fn load() -> Result<(Config, BTreeMap<String, Reading>), String> {
-    let path = swarmyard::config::default_path();
-    let cfg = Config::load_or_builtin(&path)
-        .map(|cfg| cfg.with_missing(installed::missing()))
-        .map_err(|e| format!("Your settings could not be read: {e}"))?;
-    // No database yet is no readings, not an error.
-    let readings = Store::open_read_only_or_empty(default_db_path())
-        .and_then(|store| store.view(|tx| tx.latest_readings()))
-        .unwrap_or_default();
-    Ok((cfg, readings))
 }
 
 /// When the plans were last asked for, so that nobody asks twice in a row.
@@ -481,7 +459,7 @@ fn plans_missing(cfg: &Config, readings: &BTreeMap<String, Reading>) -> bool {
 /// computer nothing was read so far. Others who need the same wait for it.
 fn load_with_plans() -> Result<(Config, BTreeMap<String, Reading>), String> {
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-    let (cfg, readings) = load()?;
+    let (cfg, readings) = setup::load()?;
     let again = asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN);
     if !again || !plans_missing(&cfg, &readings) {
         return Ok((cfg, readings));
@@ -490,7 +468,7 @@ fn load_with_plans() -> Result<(Config, BTreeMap<String, Reading>), String> {
         eprintln!("swarmyard-desktop: ask the providers for their plans: {err}");
     }
     *asked = Some(Instant::now());
-    load()
+    setup::load()
 }
 
 /// Everything the page shows. Reads the disk, and may ask the providers: not on
@@ -508,11 +486,18 @@ pub fn snapshot() -> Result<Snapshot, String> {
 }
 
 /// Looks at the instructions. Up to a minute: not on the main thread.
-pub fn check() -> Result<Check, String> {
+pub fn check(picker: Option<Picker>) -> Result<Check, String> {
     let (cfg, readings) = load_with_plans()?;
-    let found = instructions_check::find(&home()?, &cfg, &readings);
+    let reader = instructions_check::picker(&cfg, &readings);
+    if reader
+        .as_ref()
+        .is_some_and(|(who, label)| !Picker::disclosed(picker.as_ref(), who, label))
+    {
+        return Err("The model for this check changed. Check its name and try again.".into());
+    }
+    let found = instructions_check::find_using(&home()?, reader);
     let mut work = work();
-    work.found.clone_from(&found.edits);
+    work.found = Some(found.clone());
     work.applied.clear();
     Ok(found)
 }
@@ -554,16 +539,18 @@ fn problems_text(problems: &[String]) -> Option<String> {
 }
 
 fn apply_instructions(wanted: &[usize]) -> Result<(), String> {
-    let todo = {
-        let work = work();
-        pending(&work.found, &work.applied, wanted)?
-    };
-    if todo.is_empty() {
+    if wanted.is_empty() {
         return Ok(());
     }
+    let mut work = work();
+    let check = work
+        .found
+        .as_ref()
+        .ok_or("Check your instructions again.")?;
+    let todo = pending(&check.edits, &work.applied, wanted)?;
     let edits: Vec<Edit> = todo.iter().map(|(_, e)| e.clone()).collect();
-    instructions_check::apply(&home()?, &default_db_path(), &edits)?;
-    work().applied.extend(todo.iter().map(|(i, _)| *i));
+    instructions_check::apply(&home()?, &default_db_path(), check, &edits)?;
+    work.applied.extend(todo.iter().map(|(i, _)| *i));
     Ok(())
 }
 
@@ -597,56 +584,59 @@ fn needs_setup(check: &CliCheck) -> bool {
     check.clis.iter().any(|c| c.state.needs_attention())
 }
 
-/// Sets up the installed coding agents that are not set up, as the popup does.
-fn setup_agents(app: &AppHandle) -> Result<(), String> {
-    if !needs_setup(&swarm_view::check_clis()) {
-        return Ok(());
-    }
-    tray::begin_sync(app)?;
-    let res = swarm_view::sync_clis(None);
-    tray::finish_sync(app, swarm_view::check_clis());
-    res
+#[derive(serde::Deserialize)]
+pub struct Instructions {
+    edits: Vec<usize>,
+    action: setup::Action,
 }
 
 /// Provider compatibility must be settled before any file changes. After
-/// that, do what Finish asks, part by part. A part that fails does not stop the
-/// others, and a part that is done is not done again on the next try. The
-/// answer is a sentence when any part failed; then it is not remembered as done.
+/// that, save the selected edits and settings before checking the resulting
+/// instructions. A review answer only resumes app setup, never the earlier edits.
 pub fn finish(
     app: &AppHandle,
     profile: &str,
     limits: Option<Limits>,
     kinds: Option<BTreeMap<String, String>>,
     card: Option<CardPreferences>,
-    edits: &[usize],
+    instructions: Instructions,
     providers: &provider_offer::Choices,
-) -> Result<(), String> {
+) -> Result<setup::Outcome, String> {
     let _busy = Busy::take()?;
-    provider_offer::apply(providers)?;
-    let mut problems = Vec::new();
-    if let Err(err) = apply_instructions(edits) {
-        problems.push(sentence("Your instructions were left as they are", &err));
+    let preparing = matches!(instructions.action, setup::Action::Prepare { .. });
+    if preparing {
+        provider_offer::apply(providers)?;
+        let mut problems = Vec::new();
+        // These are the separately selected edits outside Swarmyard's section.
+        if let Err(err) = apply_instructions(&instructions.edits) {
+            problems.push(sentence("Your instructions were left as they are", &err));
+        }
+        if let Err(err) = apply_settings(app, profile, limits, kinds, card) {
+            problems.push(sentence("Your settings could not be saved", &err));
+        }
+        if let Some(text) = problems_text(&problems) {
+            return Err(text);
+        }
     }
-    if let Err(err) = apply_settings(app, profile, limits, kinds, card) {
-        problems.push(sentence("Your settings could not be saved", &err));
-    }
-    if let Err(err) = setup_agents(app) {
-        problems.push(sentence("The coding agents could not be set up", &err));
-    }
-    if let Some(text) = problems_text(&problems) {
-        return Err(text);
+    let result = if preparing && !needs_setup(&swarm_view::check_clis()) {
+        setup::Outcome::default()
+    } else {
+        setup::WELCOME.run(app, None, instructions.action)?
+    };
+    if result.review.is_some() {
+        return Ok(result);
     }
     remember();
     {
         // Done: the next run starts from nothing.
         let mut work = work();
-        work.found.clear();
+        work.found = None;
         work.applied.clear();
         work.saved = None;
     }
     // The window stays open until the user closes it; it is no longer due.
     tray::on_main(app, |app| tray::lock(app).onboarding.remembered());
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(test)]

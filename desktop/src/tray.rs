@@ -240,6 +240,8 @@ impl Tray {
             has_offer: self.can_review_offer(),
             swarm: SwarmSnapshot {
                 clis: self.cli_check.clis.clone(),
+                picker: self.cli_check.picker.clone(),
+                review: self.cli_check.review.clone(),
                 ultracode: self.cli_check.ultracode.clone(),
                 limits: self.reading.swarm_limits,
                 capacity: self.swarm_capacity(),

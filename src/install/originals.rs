@@ -183,22 +183,15 @@ pub(crate) fn has_dispatch_block(data: &[u8]) -> bool {
         .is_some_and(|(_, tail)| tail.contains(DISPATCH_END))
 }
 
-/// Strips every Swarmyard dispatch marker block from `data`.
-/// Returns `None` when the file held only our block and nothing else.
+/// Remove only a single unambiguous section. Preserve malformed or non-text files.
 pub(crate) fn strip_dispatch_blocks(data: &[u8], created_by_us: bool) -> Option<Vec<u8>> {
-    let mut cur = data.to_vec();
-    loop {
-        let text = String::from_utf8_lossy(&cur).into_owned();
-        match remove_dispatch_block(&text, created_by_us) {
-            Outcome::Keep => return Some(cur),
-            Outcome::Delete => return None,
-            Outcome::Write(next) => {
-                if next == cur {
-                    return Some(cur);
-                }
-                cur = next;
-            }
-        }
+    match std::str::from_utf8(data)
+        .ok()
+        .map(|text| remove_dispatch_block(text, created_by_us))
+    {
+        Some(Outcome::Delete) => None,
+        Some(Outcome::Write(rest)) => Some(rest),
+        _ => Some(data.to_vec()),
     }
 }
 

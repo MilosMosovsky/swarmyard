@@ -466,3 +466,14 @@ input.agent-number {
 .agent-slots i.taken { background: var(--accent); }
 .agent-slots.continuous { background: var(--track); border-radius: 3px; }
 .agent-slots.continuous i { flex: none; }
+
+/* The same proposed edit appears in all three setup surfaces. */
+.change, .instruction-review, .setup p, .run-setup p, .run-restart p, .onboarding .hint { overflow-wrap: anywhere; }
+.change, .instruction-review { -webkit-user-select: text; user-select: text; }
+.change + .change { border-top: 1px solid var(--hairline); margin-top: 14px; padding-top: 12px; }
+.change dl { border-top: 1px solid var(--hairline); margin: 6px 0; }
+.change dt { margin-top: 12px; font-weight: 600; }
+.change dd { margin: 7px 0; white-space: pre-wrap; color: var(--secondary); }
+.instruction-review { margin-top: 14px; }
+.instruction-review p { margin-top: 6px; color: var(--secondary); }
+.instruction-review:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }

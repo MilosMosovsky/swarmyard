@@ -1,10 +1,10 @@
 //! `swarmyard install [--home DIR] [--db PATH] [--dry-run]` command.
 
 use crate::cli::{CliEnv, CliError};
+#[cfg(test)]
+use crate::install::InstallAdapters;
 use crate::install::sync::{CliSync, SyncEnv};
-use crate::install::{
-    self, InstallAdapters, InstallError, InstallReport, SyncOptions, UltracodeChoice,
-};
+use crate::install::{self, InstallError, InstallReport, SyncOptions, UltracodeChoice};
 use crate::trigger::Host;
 use jiff::Timestamp;
 use std::io::Write;
@@ -26,10 +26,70 @@ pub(crate) struct CliInstallDeps<'a> {
     pub(crate) run_install: RunInstallFn<'a>,
 }
 
+fn terminal_review(proposals: &[install::DispatchProposal]) -> install::DispatchDecision {
+    use std::io::IsTerminal;
+    let (input, output) = (std::io::stdin(), std::io::stderr());
+    if !input.is_terminal() || !output.is_terminal() {
+        return install::DispatchDecision::Defer;
+    }
+    review_in(proposals, input.lock(), output.lock()).unwrap_or(install::DispatchDecision::Defer)
+}
+
+fn review_in(
+    proposals: &[install::DispatchProposal],
+    mut input: impl std::io::BufRead,
+    mut output: impl Write,
+) -> std::io::Result<install::DispatchDecision> {
+    // Don't interpret escape sequences from the file or model in the terminal.
+    fn safe(s: &str) -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            if install::unsafe_char(c) {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+    for p in proposals {
+        writeln!(
+            output,
+            "{}\nCurrent section\n{}\nProposed section\n{}",
+            p.file,
+            safe(&p.before),
+            safe(&p.after)
+        )?;
+        for why in &p.reasons {
+            writeln!(output, "- {}", safe(why))?;
+        }
+    }
+    write!(
+        output,
+        "Apply all proposed sections? Type yes to apply, keep to keep yours for this version, or press Enter to decide later. "
+    )?;
+    output.flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    Ok(match line.trim().to_ascii_lowercase().as_str() {
+        "yes" => install::DispatchDecision::Accept,
+        "keep" | "no" => install::DispatchDecision::Keep,
+        _ => install::DispatchDecision::Defer,
+    })
+}
+
 pub fn run(env: &mut CliEnv, args: &[String]) -> i32 {
     let run_install =
         |home: &Path, binary: &Path, db: &Path, now: Timestamp, diff: Option<&mut dyn Write>| {
-            install::install(home, binary, db, now, diff)
+            install::sync_review(
+                home,
+                binary,
+                db,
+                now,
+                diff,
+                SyncOptions::default(),
+                terminal_review,
+            )
         };
     let user_home = || {
         std::env::var_os("HOME")
@@ -208,7 +268,7 @@ pub(crate) fn run_with(env: &mut CliEnv, args: &[String], deps: &CliInstallDeps<
 }
 
 /// Helper used by `install_test` to wire `install_with` without calling unported `runner` functions.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn run_with_adapters(
     env: &mut CliEnv,
     args: &[String],
@@ -262,13 +322,14 @@ pub fn run_sync(env: &mut CliEnv, args: &[String]) -> i32 {
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
     };
-    let apply =
-        |home: &Path,
-         bin: &Path,
-         db: &Path,
-         now: Timestamp,
-         diff: Option<&mut dyn Write>,
-         opts: SyncOptions| { install::sync(home, bin, db, now, diff, opts) };
+    let apply = |home: &Path,
+                 bin: &Path,
+                 db: &Path,
+                 now: Timestamp,
+                 diff: Option<&mut dyn Write>,
+                 opts: SyncOptions| {
+        install::sync_review(home, bin, db, now, diff, opts, terminal_review)
+    };
     let deps = SyncDeps {
         executable_path: &crate::cli::executable_path,
         default_db_path: &crate::store::default_db_path,
@@ -639,6 +700,33 @@ mod tests {
             walk(root, root, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn proposals_require_an_explicit_answer_and_escape_control_codes() {
+        use install::DispatchDecision::*;
+        for (line, decision) in [
+            ("yes\n", Accept),
+            ("keep\n", Keep),
+            ("no\n", Keep),
+            ("\n", Defer),
+            ("", Defer),
+            ("maybe\n", Defer),
+        ] {
+            let mut shown = Vec::new();
+            let proposal = install::DispatchProposal {
+                file: "~/rules".into(),
+                before: "old\x1b[2J".into(),
+                after: "new".into(),
+                reasons: vec!["Keep your wording.".into()],
+            };
+            assert!(review_in(&[proposal], line.as_bytes(), &mut shown).unwrap() == decision);
+            let out = String::from_utf8(shown).unwrap();
+            assert!(
+                out.contains("old") && out.contains("new") && out.contains("Keep your wording.")
+            );
+            assert!(!out.contains('\x1b'));
+        }
     }
 
     #[test]
