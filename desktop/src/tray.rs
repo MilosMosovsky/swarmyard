@@ -214,11 +214,7 @@ impl Tray {
 
     pub fn snapshot(&self) -> Snapshot {
         let (status, error) = match &self.reading.status {
-            Ok(res) => {
-                let mut res = res.clone();
-                summary::best_first(&mut res, &self.reading.forecasts);
-                (Some(res), None)
-            }
+            Ok(res) => (Some(res.clone()), None),
             Err(err) => (None, Some(err.clone())),
         };
         let (swarms, swarm_error) = match &self.swarms {

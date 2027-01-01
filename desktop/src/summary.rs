@@ -56,7 +56,7 @@ impl Brand {
     }
 }
 
-/// Forecast severity for ordering and identifying individual limits.
+/// Forecast severity, for identifying individual limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Heat {
@@ -204,31 +204,6 @@ pub fn assess(p: &ProviderStatus, forecasts: &[Forecast], now: Timestamp) -> Ass
 pub fn resets_at(p: &ProviderStatus, quota: &str) -> Option<Timestamp> {
     let q = p.quotas.iter().find(|q| q.quota == quota)?;
     Some(primary_account(q)?.resets_at)
-}
-
-/// The user's choice goes first, then providers that last, those likely to run
-/// out, those at their limit, and those with nothing to go by. Equal ones keep
-/// the order in which they get work.
-pub fn best_first(status: &mut StatusResult, forecasts: &[Forecast]) {
-    let now = status.now;
-    status.providers.sort_by_cached_key(|p| {
-        if status.prioritized.as_deref() == Some(&p.provider) {
-            return 0;
-        }
-        if p.monitor_only {
-            return 5;
-        }
-        // The list names these below all others.
-        if p.state == "unknown" && p.reason == "no reading yet" {
-            return 6;
-        }
-        match assess(p, forecasts, now).outlook.heat() {
-            Heat::Fine => 1,
-            Heat::Warm => 2,
-            Heat::Hot => 3,
-            Heat::Dim => 4,
-        }
-    });
 }
 
 fn forecast_of<'f>(
@@ -477,7 +452,7 @@ pub struct Mark {
     pub used_pct: Option<f64>,
 }
 
-/// The verdict that orders the list and writes the tooltip decides here too. `ahead`
+/// The verdict that writes the tooltip decides here too. `ahead`
 /// is the colour of the main bar while it is ahead of pace.
 fn tone(outlook: Outlook, ahead: impl Fn() -> Option<PaceColor>) -> Tone {
     match outlook {
@@ -525,10 +500,8 @@ pub fn view(
 
     let mut marks = Vec::new();
     let mut sentences = Vec::new();
-    // The popup lists them in this order too.
-    let mut sorted = res.clone();
-    best_first(&mut sorted, forecasts);
-    for p in &sorted.providers {
+    // The status has them in the order of routing, which the popup keeps too.
+    for p in &res.providers {
         let Some(brand) = Brand::of(&p.provider) else {
             continue;
         };
@@ -978,67 +951,19 @@ mod tests {
     #[test]
     fn the_marks_stand_in_the_order_of_the_popup_and_leave_out_what_is_off() {
         let (mut res, forecasts) = real_day();
-        for priority in [None, Some("codex"), Some("antigravity")] {
-            res.prioritized = priority.map(String::from);
+        // The popup shows the status as it came, whoever is likely to run out.
+        for order in ["codex antigravity claude", "claude codex antigravity"] {
+            res.providers.sort_by_key(|p| order.find(&p.provider));
             let v = view(&Ok(res.clone()), &forecasts, &TimeZone::UTC, AppTheme::Plum);
             let marks: Vec<_> = v.marks.iter().map(|m| m.brand.key()).collect();
-            let mut popup = res.clone();
-            best_first(&mut popup, &forecasts);
-            assert_eq!(marks.join(" "), names(&popup));
-            // Codex runs out before its reset, so it stands last unless it has priority.
-            assert_eq!(marks[2] == "codex", priority != Some("codex"));
+            assert_eq!(marks.join(" "), order);
         }
 
-        let (mut res, forecasts) = real_day();
         res.providers[2].state = "unavailable".to_string();
         res.providers.remove(0);
         let v = view(&Ok(res), &forecasts, &TimeZone::UTC, AppTheme::Plum);
         let brands: Vec<_> = v.marks.iter().map(|m| m.brand).collect();
         assert_eq!(brands, [Brand::Codex]);
-    }
-
-    fn names(s: &StatusResult) -> String {
-        let names: Vec<_> = s.providers.iter().map(|p| p.provider.as_str()).collect();
-        names.join(" ")
-    }
-
-    #[test]
-    fn priority_beats_heat_until_switched_off() {
-        let (mut res, forecasts) = real_day();
-        res.providers[1].quotas[0].accounts[0].used_pct = 100.0;
-        res.providers[2].state = "stale".into();
-        res.prioritized = Some("codex".into());
-        best_first(&mut res, &forecasts);
-        assert_eq!(names(&res), "codex claude antigravity");
-        res.prioritized = Some("antigravity".into());
-        best_first(&mut res, &forecasts);
-        assert_eq!(names(&res), "antigravity claude codex");
-        res.prioritized = None;
-        best_first(&mut res, &forecasts);
-        assert_eq!(names(&res), "claude codex antigravity");
-    }
-
-    #[test]
-    fn providers_that_last_come_first() {
-        let runs_out = |p, q| forecast(p, q, "", Some("2026-12-21T10:58:00Z"));
-        // Work goes to the first two first, but only the last one is likely to last.
-        let (mut res, _) = real_day();
-        res.providers.swap(1, 2);
-        assert_eq!(names(&res), "claude antigravity codex");
-        let day = [
-            runs_out("claude", "weekly"),
-            runs_out("antigravity", "gemini"),
-        ];
-        let mut sorted = res.clone();
-        sorted.providers[2].quotas[0].accounts[0].used_pct = 50.0;
-        sorted.providers[2].quotas[0].accounts[0].line_pct = 50.0;
-        best_first(&mut sorted, &day);
-        assert_eq!(names(&sorted), "codex claude antigravity");
-        // At its limit, then without a fresh reading.
-        res.providers[0].quotas[1].accounts[0].used_pct = 100.0;
-        res.providers[1].state = "stale".to_string();
-        best_first(&mut res, &[runs_out("codex", "weekly")]);
-        assert_eq!(names(&res), "codex claude antigravity");
     }
 
     #[test]
@@ -1126,16 +1051,13 @@ mod tests {
         let v = view(&Ok(res), &forecasts, &TimeZone::UTC, AppTheme::Plum);
         assert_eq!(
             v.words,
-            "Claude: 8% used, fine. Antigravity: 37% used, fine. \
-             Codex: 54% used, likely to run out Mon 10:58."
+            "Claude: 8% used, fine. Codex: 54% used, likely to run out Mon 10:58. \
+             Antigravity: 37% used, fine."
         );
-        assert_eq!(
-            v.marks[..2].iter().map(|m| m.tone).collect::<Vec<_>>(),
-            [Tone::Calm; 2]
-        );
-        assert!(matches!(v.marks[2].tone, Tone::Alert(_)));
+        assert_eq!([v.marks[0].tone, v.marks[2].tone], [Tone::Calm; 2]);
+        assert!(matches!(v.marks[1].tone, Tone::Alert(_)));
         let used: Vec<_> = v.marks.iter().map(|m| m.used_pct).collect();
-        assert_eq!(used, [Some(8.0), Some(37.0), Some(54.0)]);
+        assert_eq!(used, [Some(8.0), Some(54.0), Some(37.0)]);
     }
 
     #[test]
