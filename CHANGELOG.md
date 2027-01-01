@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.7
+
+### Changed
 
 - **The provider that gets the next work is at the top.** The app, the menu bar icons and `swarmyard status` list providers in the order they get work, not by how likely each is to run out.
 
