@@ -312,7 +312,7 @@ fn refresh_from(
     let choice = reader.choice();
     let reading = block(choice.read()).unwrap_or_else(|why| reading(Err(why)));
     store.save_reading(&reading)?;
-    request.finish(store, &reading, &[], false, now)
+    request.finish(store, &reading)
 }
 
 #[derive(Debug, Clone, Default)]

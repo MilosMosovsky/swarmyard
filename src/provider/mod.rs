@@ -3,7 +3,6 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
-pub mod fallback;
 pub mod grok;
 pub mod local;
 
@@ -117,24 +116,6 @@ pub struct Reading {
     pub login: String,
 }
 
-impl Reading {
-    /// The stored error is also the only signal in databases from older versions.
-    /// Keep a real error visible if one account failed for a different reason.
-    pub(crate) fn usage_limited(&self) -> bool {
-        let err = match self.status {
-            ReadingStatus::Failed => &self.err,
-            ReadingStatus::Ok => &self.newer_err,
-            _ => return false,
-        };
-        self.provider == "claude"
-            && err.split("; ").all(|message| {
-                message
-                    .split_once(" returned HTTP ")
-                    .is_some_and(|(_, status)| status.split_whitespace().next() == Some("429"))
-            })
-    }
-}
-
 /// A child process may start helpers of its own; they end with it.
 pub(crate) struct KillGroup(Option<i32>);
 
@@ -148,10 +129,6 @@ impl KillGroup {
             // SAFETY: a plain signal to a group whose leader is not collected yet.
             unsafe { libc::kill(-pgid, libc::SIGKILL) };
         }
-    }
-
-    pub fn disarm(&mut self) {
-        self.0 = None;
     }
 }
 
@@ -193,22 +170,6 @@ pub trait ProviderReader: Send + Sync {
     fn read(&self) -> BoxFuture<'_, Reading>;
     /// Applies the loaded config before a read. Readers without settings ignore it.
     fn configure(&self, _cfg: &crate::config::Config) {}
-    /// Account refusals belong to this particular read, including partial successes.
-    /// `allow_raw` is false while a recent 429 delays raw usage endpoint fallback.
-    fn read_with_limits(&self, _allow_raw: bool) -> BoxFuture<'_, (Reading, Vec<Limited>)> {
-        Box::pin(async move { (self.read().await, Vec::new()) })
-    }
-}
-
-/// A provider wants to be asked less often.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Limited {
-    /// As long as the provider says, when it says so.
-    pub retry_after: Option<jiff::SignedDuration>,
-    /// Optional response hints. Do not infer a time window from the counts.
-    pub request_limit: Option<u32>,
-    pub requests_remaining: Option<u32>,
-    pub requests_reset: Option<Timestamp>,
 }
 
 #[cfg(test)]
@@ -244,5 +205,58 @@ mod tests {
             assert_eq!(status.as_str().parse::<ReadingStatus>().unwrap(), status);
         }
         assert!("bogus".parse::<ReadingStatus>().is_err());
+    }
+
+    /// Usage comes only from the providers' own CLIs. Code outside the test modules
+    /// must not name a usage endpoint, the Keychain lookup or a credential file.
+    #[test]
+    fn shipped_code_never_reads_provider_tokens_or_calls_usage_endpoints() {
+        const FORBIDDEN: [&str; 7] = [
+            "api.anthropic.com",
+            "chatgpt.com",
+            "/usr/bin/security",
+            "find-generic-password",
+            "claude code-credentials",
+            ".credentials.json",
+            "auth.json",
+        ];
+        // It names secret files only to keep them out of the workers' copies.
+        const NAMES_SECRETS: &str = "src/swarm/git.rs";
+
+        /// Clippy refuses code after a test module, so nothing shipped is cut off.
+        fn shipped(text: &str) -> &str {
+            text.split("\n#[cfg(test)]\nmod ").next().unwrap_or(text)
+        }
+
+        fn scan(path: &std::path::Path, seen: &mut usize, hits: &mut Vec<String>) {
+            if path.is_dir() {
+                if !path.ends_with("tests") {
+                    for entry in std::fs::read_dir(path).unwrap() {
+                        scan(&entry.unwrap().path(), seen, hits);
+                    }
+                }
+                return;
+            }
+            let name = path.file_name().unwrap().to_string_lossy();
+            if !name.ends_with(".rs") || name.ends_with("tests.rs") || path.ends_with(NAMES_SECRETS)
+            {
+                return;
+            }
+            *seen += 1;
+            let text = std::fs::read_to_string(path).unwrap();
+            let code = shipped(&text).to_lowercase();
+            for word in FORBIDDEN.iter().filter(|word| code.contains(**word)) {
+                hits.push(format!("{}: {word}", path.display()));
+            }
+        }
+
+        assert!(shipped("a\n#[cfg(test)]\nmod tests {\n b").ends_with('a'));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut seen, mut hits) = (0, Vec::new());
+        for dir in ["src", "desktop/src"] {
+            scan(&root.join(dir), &mut seen, &mut hits);
+        }
+        assert!(seen > 50, "only {seen} files were read");
+        assert!(hits.is_empty(), "{hits:#?}");
     }
 }

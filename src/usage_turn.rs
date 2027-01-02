@@ -2,7 +2,7 @@
 //! swarm share one reading in the database, so that ten swarms do not ask ten times.
 
 use crate::modes;
-use crate::provider::{Limited, Reading, ReadingStatus};
+use crate::provider::{Reading, ReadingStatus};
 use crate::providers::is_local;
 use crate::store::{Store, StoreError};
 use jiff::{SignedDuration, Timestamp};
@@ -27,19 +27,6 @@ pub enum Need {
 }
 
 impl Need {
-    fn source(self) -> &'static str {
-        match self {
-            Self::Schedule => "app_timer",
-            Self::ScheduledJob => "scheduled_job",
-            Self::AppRefresh => "app_refresh",
-            Self::Setup => "app_setup",
-            Self::Collect => "cli_collect",
-            Self::AgentFailed => "agent_failed",
-            Self::SwarmStart => "swarm_start",
-            Self::Swarm => "swarm",
-        }
-    }
-
     fn age(self, good: bool, provider: &str) -> SignedDuration {
         // Check local availability more often than subscription usage.
         if is_local(provider) {
@@ -70,10 +57,6 @@ impl Need {
     }
 }
 
-const FIRST_WAIT: SignedDuration = SignedDuration::from_mins(15);
-const LONGEST_WAIT: SignedDuration = SignedDuration::from_hours(1);
-/// Longer than a provider says is more likely a mistake than a wish.
-const LONGEST_ASKED: SignedDuration = SignedDuration::from_hours(24);
 /// Longer than any reader takes. After that, its process has ended.
 const READING_TAKES: SignedDuration = SignedDuration::from_secs(150);
 
@@ -84,11 +67,6 @@ struct Turn {
     done: bool,
     /// It answered with numbers.
     good: bool,
-    /// The raw usage endpoint refused to answer before this. Never blocks the CLI check.
-    #[serde(default, alias = "until")]
-    raw_until: Option<Timestamp>,
-    #[serde(default, alias = "refusals")]
-    raw_refusals: u32,
 }
 
 impl Turn {
@@ -104,17 +82,6 @@ impl Turn {
         // A clock that was set back must not stop the readings.
         self.at > now || now.duration_since(self.at) >= self.delay(need, provider)
     }
-
-    fn raw_wait(&self, now: Timestamp) -> Option<Timestamp> {
-        self.raw_until.filter(|until| *until > now)
-    }
-}
-
-/// One provider claimed for reading, and whether raw fallback is allowed now.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Claim {
-    pub name: String,
-    pub allow_raw: bool,
 }
 
 fn key(provider: &str) -> String {
@@ -136,7 +103,7 @@ impl Request {
 
     /// Those of `names` that the caller has to read now. Nobody else gets them
     /// meanwhile, and the caller tells `finish` what came of it.
-    pub fn take(self, store: &Store, names: &[String]) -> Result<Vec<Claim>, StoreError> {
+    pub fn take(self, store: &Store, names: &[String]) -> Result<Vec<String>, StoreError> {
         let Request { need, at: now } = self;
         store.write_tx(|tx| {
             let mut mine = Vec::new();
@@ -148,20 +115,13 @@ impl Request {
                 {
                     continue;
                 }
-                let raw_until = last.as_ref().and_then(|turn| turn.raw_wait(now));
-                let allow_raw = raw_until.is_none();
                 let turn = Turn {
                     at: now,
                     done: false,
                     good: false,
-                    raw_until,
-                    raw_refusals: last.map_or(0, |turn| turn.raw_refusals),
                 };
                 modes::write(tx, &key(name), &turn)?;
-                mine.push(Claim {
-                    name: name.clone(),
-                    allow_raw,
-                });
+                mine.push(name.clone());
             }
             Ok(mine)
         })
@@ -171,97 +131,41 @@ impl Request {
     pub fn give_back_missing(
         self,
         store: &Store,
-        claims: &[Claim],
-        readings: &[(Reading, Vec<Limited>)],
+        names: &[String],
+        readings: &[Reading],
     ) -> Result<(), StoreError> {
-        for claim in claims
+        for name in names
             .iter()
-            .filter(|claim| !readings.iter().any(|(r, _)| r.provider == claim.name))
+            .filter(|name| !readings.iter().any(|r| r.provider == **name))
         {
             store.write_tx(|tx| {
-                let Some(turn) = modes::read::<Turn>(tx, &key(&claim.name))? else {
+                let Some(turn) = modes::read::<Turn>(tx, &key(name))? else {
                     return Ok(());
                 };
                 if turn.at != self.at || turn.done {
                     return Ok(());
                 }
-                modes::write(tx, &key(&claim.name), &Turn { done: true, ..turn })
+                modes::write(tx, &key(name), &Turn { done: true, ..turn })
             })?;
         }
         Ok(())
     }
 
-    pub fn finish(
-        self,
-        store: &Store,
-        reading: &Reading,
-        limits: &[Limited],
-        log_enabled: bool,
-        now: Timestamp,
-    ) -> Result<(), StoreError> {
+    pub fn finish(self, store: &Store, reading: &Reading) -> Result<(), StoreError> {
         let key = key(&reading.provider);
         store.write_tx(|tx| {
             let Some(mut turn) = modes::read::<Turn>(tx, &key)? else {
                 return Ok(());
             };
-            // A late refusal still extends the raw wait, but must never
-            // close a replacement's turn or shorten an existing cooldown.
+            // A slow reader must never close a replacement's turn.
             if self.at == turn.at && !turn.done {
                 turn.done = true;
                 turn.good = reading.status == ReadingStatus::Ok
                     && (reading.windows.iter().any(|w| w.ok) || is_local(&reading.provider));
-                if limits.is_empty() && turn.good && turn.raw_wait(now).is_none() {
-                    turn.raw_until = None;
-                    turn.raw_refusals = 0;
-                }
+                modes::write(tx, &key, &turn)?;
             }
-            if !limits.is_empty() {
-                // Several accounts can refuse in a single turn. Keep every hint,
-                // but advance the backoff just once and honor the longest wait.
-                turn.raw_refusals = turn.raw_refusals.saturating_add(1);
-                turn.raw_until = limits
-                    .iter()
-                    .map(|limit| {
-                        let until = now + wait(*limit, turn.raw_refusals);
-                        match (limit.requests_remaining, limit.requests_reset) {
-                            (Some(0), Some(reset)) => until.max(reset.min(now + LONGEST_ASKED)),
-                            _ => until,
-                        }
-                    })
-                    .chain(turn.raw_until)
-                    .max();
-                if log_enabled {
-                    for limit in limits {
-                        tx.conn().execute(
-                            "INSERT INTO usage_refusals(provider, at, source, retry_after_s, retry_at,
-                                request_limit, requests_remaining, requests_reset)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                            rusqlite::params![
-                                reading.provider,
-                                now.as_millisecond(),
-                                self.need.source(),
-                                limit.retry_after.map(|d| d.as_secs()),
-                                turn.raw_until.map(|t| t.as_millisecond()),
-                                limit.request_limit,
-                                limit.requests_remaining,
-                                limit.requests_reset.map(|t| t.as_millisecond())
-                            ],
-                        )?;
-                    }
-                }
-            }
-            modes::write(tx, &key, &turn)
+            Ok(())
         })
-    }
-}
-
-fn wait(limited: Limited, refusals: u32) -> SignedDuration {
-    match limited
-        .retry_after
-        .filter(|delay| *delay > SignedDuration::ZERO)
-    {
-        Some(asked) => asked.clamp(Need::Schedule.age(true, ""), LONGEST_ASKED),
-        None => (FIRST_WAIT * 2_i32.pow(refusals.saturating_sub(1).min(2))).min(LONGEST_WAIT),
     }
 }
 
@@ -277,16 +181,6 @@ pub fn due(store: &Store, names: &[String], now: Timestamp) -> Result<bool, Stor
         }
         Ok(false)
     })
-}
-
-/// When the provider's raw usage endpoint may be asked again, after it refused.
-pub fn raw_refused_until(
-    store: &Store,
-    name: &str,
-    now: Timestamp,
-) -> Result<Option<Timestamp>, StoreError> {
-    let turn: Option<Turn> = store.view(|tx| modes::read(tx, &key(name)))?;
-    Ok(turn.and_then(|turn| turn.raw_wait(now)))
 }
 
 /// Waits while somebody else reads any of `names`, but not for long.
@@ -357,24 +251,12 @@ mod tests {
         }
     }
 
-    fn claim(store: &Store, need: Need, now: Timestamp) -> Option<Claim> {
-        Request::new(need, now)
+    fn may(store: &Store, need: Need, now: Timestamp) -> bool {
+        !Request::new(need, now)
             .take(store, &["claude".into()])
             .unwrap()
-            .into_iter()
-            .next()
+            .is_empty()
     }
-
-    fn may(store: &Store, need: Need, now: Timestamp) -> bool {
-        claim(store, need, now).is_some()
-    }
-
-    const REFUSED: &[Limited] = &[Limited {
-        retry_after: None,
-        request_limit: None,
-        requests_remaining: None,
-        requests_reset: None,
-    }];
 
     #[test]
     fn another_provider_being_due_does_not_refresh_claude() {
@@ -382,16 +264,13 @@ mod tests {
         let names = ["codex".to_owned(), "claude".to_owned()];
         assert!(may(&store, Need::AppRefresh, t(0)));
         Request::new(Need::AppRefresh, t(0))
-            .finish(&store, &reading(true), &[], true, t(0))
+            .finish(&store, &reading(true))
             .unwrap();
         assert!(due(&store, &names, t(3)).unwrap());
         assert_eq!(
             Request::new(Need::Schedule, t(3))
                 .take(&store, &names)
-                .unwrap()
-                .into_iter()
-                .map(|c| c.name)
-                .collect::<Vec<_>>(),
+                .unwrap(),
             ["codex"]
         );
         assert!(!may(&store, Need::ScheduledJob, t(4)));
@@ -400,341 +279,63 @@ mod tests {
     }
 
     #[test]
-    fn every_refusal_keeps_its_source_and_hint_but_the_longest_wait_wins() {
-        let (_dir, store) = store();
-        let limits = [
-            Limited {
-                retry_after: Some(SignedDuration::from_secs(1800)),
-                ..Default::default()
-            },
-            REFUSED[0],
-        ];
-        for (i, need) in [
-            Need::Schedule,
-            Need::ScheduledJob,
-            Need::Setup,
-            Need::AppRefresh,
-            Need::Collect,
-            Need::SwarmStart,
-            Need::Swarm,
-            Need::AgentFailed,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let at = t(120 * i as i64);
-            assert_eq!(
-                claim(&store, need, at),
-                Some(Claim {
-                    name: "claude".into(),
-                    allow_raw: true
-                })
-            );
-            Request::new(need, at)
-                .finish(&store, &reading(true), &limits, true, at)
-                .unwrap();
-            let until = at + SignedDuration::from_mins(30);
-            assert_eq!(
-                raw_refused_until(&store, "claude", at).unwrap(),
-                Some(until)
-            );
-            let hints = store
-                .view(|tx| -> Result<Vec<Option<i64>>, StoreError> {
-                    let mut stmt = tx.conn().prepare(
-                        "SELECT retry_after_s FROM usage_refusals WHERE provider='claude'
-                     AND source=?1 AND at=?2 AND retry_at=?3 ORDER BY rowid",
-                    )?;
-                    let rows = stmt.query_map(
-                        rusqlite::params![
-                            need.source(),
-                            at.as_millisecond(),
-                            until.as_millisecond()
-                        ],
-                        |row| row.get(0),
-                    )?;
-                    Ok(rows.collect::<Result<_, _>>()?)
-                })
-                .unwrap();
-            assert_eq!(hints, [Some(1800), None]);
-            assert_eq!(
-                claim(&store, Need::AppRefresh, until),
-                Some(Claim {
-                    name: "claude".into(),
-                    allow_raw: true
-                })
-            );
-            Request::new(Need::AppRefresh, until)
-                .finish(&store, &reading(true), &[], true, until)
-                .unwrap();
-        }
-        let count = || {
-            store
-                .view(|tx| -> Result<i64, StoreError> {
-                    Ok(tx
-                        .conn()
-                        .query_row("SELECT count(*) FROM usage_refusals", [], |row| row.get(0))?)
-                })
-                .unwrap()
-        };
-        assert_eq!(count(), 16);
-        crate::usage::prune(&store, t(1441), 1).unwrap();
-        assert_eq!(count(), 14);
-        crate::usage::clear(&store).unwrap();
-        assert!(may(&store, Need::Schedule, t(1500)));
-        Request::new(Need::Schedule, t(1500))
-            .finish(&store, &reading(false), REFUSED, false, t(1500))
-            .unwrap();
-        assert_eq!(count(), 0);
-        // Raw is delayed, while the CLI check stays available on normal cadence.
-        assert_eq!(
-            claim(&store, Need::AppRefresh, t(1501)),
-            Some(Claim {
-                name: "claude".into(),
-                allow_raw: false
-            })
-        );
-    }
-
-    #[test]
-    fn a_late_429_keeps_its_source_and_cannot_finish_the_replacement() {
+    fn a_late_finish_cannot_close_the_replacement() {
         let (_dir, store) = store();
         let slow = Request::new(Need::Collect, t(0));
         let timer = Request::new(Need::Schedule, t(3));
         let names = ["claude".to_owned()];
-        let claims = slow.take(&store, &names).unwrap();
-        assert_eq!(claims[0].name, "claude");
-        assert_eq!(timer.take(&store, &names).unwrap()[0].name, "claude");
-        slow.finish(&store, &reading(false), REFUSED, true, t(4))
-            .unwrap();
-        slow.give_back_missing(&store, &claims, &[]).unwrap();
+        let taken = slow.take(&store, &names).unwrap();
+        assert_eq!(taken, ["claude"]);
+        assert_eq!(timer.take(&store, &names).unwrap(), ["claude"]);
+        slow.finish(&store, &reading(false)).unwrap();
+        slow.give_back_missing(&store, &taken, &[]).unwrap();
         let current = store
             .view(|tx| modes::read::<Turn>(tx, &key("claude")))
             .unwrap()
             .unwrap();
         assert_eq!(current.at, timer.at);
         assert!(!current.done);
-        let source = store
-            .view(|tx| -> Result<String, StoreError> {
-                Ok(tx
-                    .conn()
-                    .query_row("SELECT source FROM usage_refusals", [], |row| row.get(0))?)
-            })
-            .unwrap();
-        assert_eq!(source, "cli_collect");
-        timer
-            .finish(&store, &reading(true), &[], true, t(5))
-            .unwrap();
-        // Normal AppRefresh cadence (2m) allows CLI check with allow_raw = false.
-        assert_eq!(
-            claim(&store, Need::AppRefresh, t(18)),
-            Some(Claim {
-                name: "claude".into(),
-                allow_raw: false
-            })
-        );
-        assert_eq!(
-            raw_refused_until(&store, "claude", t(6)).unwrap(),
-            Some(t(19))
-        );
+        timer.finish(&store, &reading(true)).unwrap();
+        assert!(may(&store, Need::AppRefresh, t(18)));
     }
 
     #[test]
-    fn an_intervening_network_error_does_not_restart_the_refusal_count() {
+    fn older_app_state_json_with_removed_raw_fields_still_parses() {
         let (_dir, store) = store();
-        for (start, limits, want_after_raw) in [
-            (0, REFUSED, false),
-            (15, REFUSED, false),
-            (45, &[][..], true),
-            (47, REFUSED, false),
+        for (provider, json) in [
+            (
+                "claude",
+                serde_json::json!({
+                    "at": t(0).to_string(),
+                    "done": true,
+                    "good": false,
+                    "raw_until": t(30).to_string(),
+                    "raw_refusals": 2,
+                }),
+            ),
+            (
+                "codex",
+                serde_json::json!({
+                    "at": t(0).to_string(),
+                    "done": true,
+                    "good": false,
+                    "until": t(30).to_string(),
+                    "refusals": 2,
+                    "recovery": 2,
+                }),
+            ),
         ] {
-            let press = Request::new(Need::AppRefresh, t(start));
-            let got = press.take(&store, &["claude".into()]).unwrap();
-            assert_eq!(
-                got,
-                [Claim {
-                    name: "claude".into(),
-                    allow_raw: true
-                }]
-            );
-            press
-                .finish(&store, &reading(false), limits, true, t(start))
+            store
+                .write_tx(|tx| modes::write(tx, &key(provider), &json))
                 .unwrap();
-            // CLI retry is still allowed immediately after 15s (not blocked by raw 429).
+            assert!(due(&store, &[provider.into()], t(20)).unwrap());
             assert_eq!(
-                claim(&store, Need::AppRefresh, t(start + 1)),
-                Some(Claim {
-                    name: "claude".into(),
-                    allow_raw: want_after_raw
-                })
+                Request::new(Need::AppRefresh, t(1))
+                    .take(&store, &[provider.into()])
+                    .unwrap(),
+                [provider]
             );
-            Request::new(Need::AppRefresh, t(start + 1))
-                .finish(&store, &reading(false), &[], true, t(start + 1))
-                .unwrap();
         }
-        assert_eq!(
-            raw_refused_until(&store, "claude", t(48)).unwrap(),
-            Some(t(107))
-        );
-    }
-
-    #[test]
-    fn spent_request_budget_delays_only_raw_until_reset() {
-        let (_dir, store) = store();
-        let limits = [Limited {
-            request_limit: Some(17),
-            requests_remaining: Some(0),
-            requests_reset: Some(t(53)),
-            ..Default::default()
-        }];
-        assert!(may(&store, Need::Schedule, t(0)));
-        Request::new(Need::Schedule, t(0))
-            .finish(&store, &reading(false), &limits, true, t(0))
-            .unwrap();
-        assert_eq!(
-            claim(&store, Need::AppRefresh, t(52)),
-            Some(Claim {
-                name: "claude".into(),
-                allow_raw: false
-            })
-        );
-        Request::new(Need::AppRefresh, t(52))
-            .finish(&store, &reading(false), &[], true, t(52))
-            .unwrap();
-        assert_eq!(
-            claim(&store, Need::AppRefresh, t(53)),
-            Some(Claim {
-                name: "claude".into(),
-                allow_raw: true
-            })
-        );
-    }
-
-    #[test]
-    fn older_app_state_json_parses_and_delays_only_raw() {
-        let (_dir, store) = store();
-        let old = serde_json::json!({
-            "at": t(0).to_string(),
-            "done": true,
-            "good": false,
-            "until": t(30).to_string(),
-            "refusals": 2,
-            "recovery": 2
-        });
-        store
-            .write_tx(|tx| modes::write(tx, &key("claude"), &old))
-            .unwrap();
-        // CLI checks are not delayed by the legacy until/recovery fields.
-        assert!(due(&store, &["claude".into()], t(20)).unwrap());
-        assert_eq!(
-            claim(&store, Need::AppRefresh, t(10)),
-            Some(Claim {
-                name: "claude".into(),
-                allow_raw: false
-            })
-        );
-        assert_eq!(
-            raw_refused_until(&store, "claude", t(10)).unwrap(),
-            Some(t(30))
-        );
-        Request::new(Need::AppRefresh, t(10))
-            .finish(&store, &reading(true), &[], true, t(10))
-            .unwrap();
-        // Succeeding via CLI while raw cooldown is active keeps the cooldown and refusal count.
-        assert_eq!(
-            raw_refused_until(&store, "claude", t(12)).unwrap(),
-            Some(t(30))
-        );
-        assert_eq!(
-            claim(&store, Need::AppRefresh, t(30)),
-            Some(Claim {
-                name: "claude".into(),
-                allow_raw: true
-            })
-        );
-        // Even older JSON without recovery still parses.
-        let oldest = serde_json::json!({
-            "at": t(0).to_string(),
-            "done": true,
-            "good": false,
-            "until": null,
-            "refusals": 0
-        });
-        store
-            .write_tx(|tx| modes::write(tx, &key("codex"), &oldest))
-            .unwrap();
-        assert_eq!(
-            Request::new(Need::AppRefresh, t(1))
-                .take(&store, &["codex".into()])
-                .unwrap(),
-            [Claim {
-                name: "codex".into(),
-                allow_raw: true
-            }]
-        );
-    }
-
-    #[test]
-    fn raw_refusal_is_shared_across_processes_and_backs_off_exponentially() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("shared.db");
-        let proc_a = Store::open(&path).unwrap();
-        let proc_b = Store::open(&path).unwrap();
-
-        let mut now = t(0);
-        for mins in [15, 30, 60, 60] {
-            let taken = claim(&proc_a, Need::AppRefresh, now).unwrap();
-            assert!(taken.allow_raw);
-            Request::new(Need::AppRefresh, now)
-                .finish(&proc_a, &reading(false), REFUSED, true, now)
-                .unwrap();
-            let until = now + SignedDuration::from_mins(mins);
-            assert_eq!(
-                raw_refused_until(&proc_b, "claude", now).unwrap(),
-                Some(until)
-            );
-            // Process B can still run CLI checks on normal cadence, with raw disabled.
-            let before = until - SignedDuration::from_secs(20);
-            assert!(
-                due(
-                    &proc_b,
-                    &["claude".into()],
-                    now + SignedDuration::from_mins(20)
-                )
-                .unwrap()
-            );
-            assert_eq!(
-                claim(&proc_b, Need::AppRefresh, before),
-                Some(Claim {
-                    name: "claude".into(),
-                    allow_raw: false
-                })
-            );
-            Request::new(Need::AppRefresh, before)
-                .finish(&proc_b, &reading(false), &[], true, before)
-                .unwrap();
-            now = until;
-        }
-        assert_eq!(
-            claim(&proc_b, Need::AppRefresh, now),
-            Some(Claim {
-                name: "claude".into(),
-                allow_raw: true
-            })
-        );
-        Request::new(Need::AppRefresh, now)
-            .finish(&proc_b, &reading(true), &[], true, now)
-            .unwrap();
-        assert_eq!(raw_refused_until(&proc_a, "claude", now).unwrap(), None);
-        // After a good reading, backoff starts over at 15 minutes.
-        now += SignedDuration::from_mins(30);
-        assert!(claim(&proc_a, Need::Schedule, now).unwrap().allow_raw);
-        Request::new(Need::Schedule, now)
-            .finish(&proc_a, &reading(false), REFUSED, true, now)
-            .unwrap();
-        assert_eq!(
-            raw_refused_until(&proc_b, "claude", now).unwrap(),
-            Some(now + SignedDuration::from_mins(15))
-        );
     }
 
     #[test]
@@ -755,7 +356,7 @@ mod tests {
         for mins in [0, 20, 40] {
             assert!(may(&store, Need::Schedule, t(mins)));
             Request::new(Need::Schedule, t(mins))
-                .finish(&store, &reading(true), &[], true, t(mins))
+                .finish(&store, &reading(true))
                 .unwrap();
             assert!(!may(&store, Need::Schedule, t(mins + 9)));
             assert!(!may(&store, Need::Swarm, t(mins + 10)));
@@ -769,12 +370,12 @@ mod tests {
         let (_dir, store) = store();
         assert!(may(&store, Need::Collect, t(0)));
         Request::new(Need::Collect, t(0))
-            .finish(&store, &reading(true), &[], true, t(0))
+            .finish(&store, &reading(true))
             .unwrap();
         assert!(!may(&store, Need::AppRefresh, t(1)) && !may(&store, Need::AgentFailed, t(1)));
         assert!(may(&store, Need::AppRefresh, t(2)));
         Request::new(Need::AppRefresh, t(2))
-            .finish(&store, &reading(false), &[], true, t(2))
+            .finish(&store, &reading(false))
             .unwrap();
         assert!(!may(&store, Need::AgentFailed, t(3)));
         assert!(may(&store, Need::AppRefresh, t(3)));
@@ -791,19 +392,18 @@ mod tests {
             let (mut started, mut asked) = (Vec::new(), Vec::new());
             for secs in (0..45 * 60).step_by(15) {
                 let now = t(0) + SignedDuration::from_secs(secs);
-                let read = |mine: Vec<Claim>| {
-                    for claim in &mine {
-                        let provider = claim.name.clone();
+                let read = |mine: Vec<String>| {
+                    for provider in &mine {
                         let there = Reading {
-                            windows: match is_local(&provider) {
+                            windows: match is_local(provider) {
                                 true => Vec::new(),
                                 false => reading(true).windows,
                             },
-                            provider,
+                            provider: provider.clone(),
                             ..reading(true)
                         };
                         Request::new(Need::Schedule, now)
-                            .finish(&store, &there, &[], true, now)
+                            .finish(&store, &there)
                             .unwrap();
                     }
                     mine
@@ -816,10 +416,7 @@ mod tests {
                             Request::new(Need::Collect, now)
                                 .take(&store, alone)
                                 .unwrap()
-                        )
-                        .into_iter()
-                        .map(|c| c.name)
-                        .collect::<Vec<_>>(),
+                        ),
                         std::slice::from_ref(&local)
                     );
                 }
@@ -830,7 +427,7 @@ mod tests {
                             .take(&store, &names)
                             .unwrap(),
                     );
-                    if mine.iter().any(|c| c.name == "claude") {
+                    if mine.iter().any(|name| name == "claude") {
                         asked.push(secs);
                     }
                 }
@@ -842,25 +439,6 @@ mod tests {
         assert_eq!(without.0, without.1);
         assert_eq!(times(&["claude", providers::OPENCODE.name]), without);
         assert!(times(&[providers::OPENCODE.name]).0.is_empty());
-    }
-
-    #[test]
-    fn the_wait_a_provider_asks_for_counts() {
-        let asks = |secs| {
-            let retry_after = Some(SignedDuration::from_secs(secs));
-            wait(
-                Limited {
-                    retry_after,
-                    ..Default::default()
-                },
-                3,
-            )
-            .as_secs()
-        };
-        assert_eq!(asks(1200), 1200);
-        assert_eq!(asks(5), 600);
-        assert_eq!(asks(0), 3600);
-        assert_eq!(asks(i64::MAX), 24 * 3600);
     }
 
     #[test]

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+
+- **Direct usage requests and token reads.** Swarmyard now reads subscription usage only through each provider’s installed CLI and never reads sign-in tokens from Keychain or credential files.
+
 ## 0.8.7
 
 ### Changed

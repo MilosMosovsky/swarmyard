@@ -191,9 +191,6 @@ pub struct ProviderStatus {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reading_taken_at: Option<Timestamp>,
-    /// The latest usage request was rate limited. Cached quotas can still be shown.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub usage_limited: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotas: Vec<QuotaStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -574,14 +571,12 @@ pub fn status(deps: &Deps) -> Result<StatusResult, ServerError> {
                 provider: name.clone(),
                 state,
                 reason,
-                usage_limited: false,
                 reading_taken_at: None,
                 quotas: Vec::new(),
                 credits: Vec::new(),
                 available_credits: 0,
             };
             if let Some(r) = in_p.readings.get(name) {
-                ps.usage_limited = r.usage_limited();
                 ps.reading_taken_at = Some(r.taken_at);
                 ps.available_credits = r.available_credits;
                 ps.credits = r.credits.clone();
@@ -902,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_keeps_the_last_measurement_and_its_original_time() {
+    fn a_failed_check_keeps_the_last_measurement_and_its_original_time() {
         let now: Timestamp = "2026-12-07T17:30:00Z".parse().unwrap();
         let cfg = Config::from_yaml(crate::config::DEFAULT_YAML, "default").unwrap();
         let mut good = week_reading(
@@ -913,9 +908,9 @@ mod tests {
             now - SignedDuration::from_mins(14),
         );
         good.login = "a".into();
-        let refused = Reading {
+        let failed = Reading {
             status: ReadingStatus::Failed,
-            err: "GET example returned HTTP 429 Too Many Requests".into(),
+            err: "claude get_usage: no answer within 30s".into(),
             taken_at: now,
             windows: vec![],
             ..good.clone()
@@ -928,17 +923,20 @@ mod tests {
                 .find(|p| p.provider == "claude")
                 .unwrap()
         };
-        let cached = latest(vec![good.clone(), refused.clone()]);
-        assert!(cached.usage_limited);
+        let cached = latest(vec![good.clone(), failed.clone()]);
         assert_eq!(cached.reading_taken_at, Some(good.taken_at));
         assert_eq!(cached.quotas[0].accounts[0].used_pct, 51.0);
-        let cold = latest(vec![refused.clone()]);
-        assert!(cold.usage_limited && cold.quotas.is_empty());
-        let mixed = Reading {
-            err: format!("{}; account b: sign in again", refused.err),
-            ..refused
-        };
-        assert!(!latest(vec![good, mixed]).usage_limited);
+        assert!(
+            cached
+                .reason
+                .contains("claude get_usage: no answer within 30s")
+        );
+        let cold = latest(vec![failed]);
+        assert!(cold.quotas.is_empty());
+        assert!(
+            cold.reason
+                .contains("claude get_usage: no answer within 30s")
+        );
     }
 
     #[test]

@@ -255,7 +255,7 @@ fn a_swarm_that_waits_for_a_reset_does_not_ask_for_a_new_reading() {
     assert!(warned(SignedDuration::from_hours(25)));
 }
 
-/// One refused check used to stop every swarm on Claude until the next good one.
+/// One failed check used to stop every swarm on Claude until the next good one.
 #[test]
 fn the_last_reading_counts_for_a_day_while_new_ones_fail() {
     let run = |five_hour, age| {
@@ -266,7 +266,7 @@ fn the_last_reading_counts_for_a_day_while_new_ones_fail() {
         });
         let now = env.later(age);
         env.read(Reading {
-            err: "GET https://api.anthropic.com/api/oauth/usage returned HTTP 429".into(),
+            err: "claude get_usage: no answer within 30s".into(),
             login: "acct".into(),
             ..no_reading("claude", now, ReadingStatus::Failed)
         });

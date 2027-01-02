@@ -4,7 +4,7 @@ use crate::advice::{self, Claimer, Notifier};
 use crate::cli::{CliEnv, Flag, parse_flags};
 use crate::config::{Config, ResetAdviceConfig};
 use crate::hub::Hub;
-use crate::provider::{Limited, ProviderReader, Reading, ReadingStatus};
+use crate::provider::{ProviderReader, Reading, ReadingStatus};
 use crate::store::{Store, StoreError};
 use crate::usage_turn::{self, Need};
 use jiff::Timestamp;
@@ -15,19 +15,13 @@ use std::sync::Arc;
 
 trait CollectStore: Claimer {
     fn save_reading(&self, reading: &Reading) -> Result<i64, StoreError>;
-    fn finish_turn(
-        &self,
-        reading: &Reading,
-        limited: &[Limited],
-        now: Timestamp,
-    ) -> Result<(), StoreError>;
+    fn finish_turn(&self, reading: &Reading) -> Result<(), StoreError>;
     fn expire_hub(&self) -> Result<(), String>;
 }
 
 struct StoreAndHub<'a> {
     store: &'a Store,
     request: usage_turn::Request,
-    log_enabled: bool,
     now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
 
@@ -46,14 +40,8 @@ impl CollectStore for StoreAndHub<'_> {
         self.store.save_reading(reading)
     }
 
-    fn finish_turn(
-        &self,
-        reading: &Reading,
-        limited: &[Limited],
-        now: Timestamp,
-    ) -> Result<(), StoreError> {
-        self.request
-            .finish(self.store, reading, limited, self.log_enabled, now)
+    fn finish_turn(&self, reading: &Reading) -> Result<(), StoreError> {
+        self.request.finish(self.store, reading)
     }
 
     fn expire_hub(&self) -> Result<(), String> {
@@ -102,7 +90,6 @@ pub fn run_once(env: &mut CliEnv, need: Need) -> i32 {
     let backend = StoreAndHub {
         store: &store,
         request: usage_turn::Request::new(need, (env.now)()),
-        log_enabled: cfg.usage.enabled,
         now: Arc::clone(&env.now),
     };
     let names = names(&cfg);
@@ -113,10 +100,7 @@ pub fn run_once(env: &mut CliEnv, need: Need) -> i32 {
             return 1;
         }
     };
-    for name in names
-        .iter()
-        .filter(|name| !mine.iter().any(|claim| claim.name == **name))
-    {
+    for name in names.iter().filter(|name| !mine.contains(name)) {
         let now = (env.now)()
             .to_zoned(TimeZone::system())
             .strftime("%Y-%m-%d %H:%M");
@@ -162,7 +146,7 @@ pub fn names(cfg: &Config) -> Vec<String> {
 
 #[allow(clippy::too_many_arguments)]
 fn collect_with(
-    claims: Vec<usage_turn::Claim>,
+    names: Vec<String>,
     cfg: &Config,
     readers: &HashMap<String, Arc<dyn ProviderReader>>,
     store: &StoreAndHub<'_>,
@@ -172,10 +156,10 @@ fn collect_with(
     stderr: &mut dyn Write,
 ) -> Result<(), String> {
     let mut errs = Vec::new();
-    let readings = read_all_concurrent(&claims, readers, &mut errs);
+    let readings = read_all_concurrent(&names, readers, &mut errs);
     if let Err(e) = store.request.give_back_missing(
         store.store,
-        &claims,
+        &names,
         readings.as_deref().unwrap_or_default(),
     ) {
         errs.push(format!("return unused readings: {e}"));
@@ -206,28 +190,28 @@ fn collect_with(
 }
 
 pub(crate) fn read_all_concurrent(
-    claims: &[usage_turn::Claim],
+    names: &[String],
     readers: &HashMap<String, Arc<dyn ProviderReader>>,
     errs: &mut Vec<String>,
-) -> Result<Vec<(Reading, Vec<Limited>)>, String> {
+) -> Result<Vec<Reading>, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("create tokio runtime: {e}"))?;
 
-    let mut selected: Vec<(usize, Arc<dyn ProviderReader>, bool)> = Vec::new();
-    for (i, claim) in claims.iter().enumerate() {
-        match readers.get(&claim.name) {
-            Some(r) => selected.push((i, Arc::clone(r), claim.allow_raw)),
-            None => errs.push(format!("no adapter for provider {}", claim.name)),
+    let mut selected: Vec<(usize, Arc<dyn ProviderReader>)> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        match readers.get(name) {
+            Some(r) => selected.push((i, Arc::clone(r))),
+            None => errs.push(format!("no adapter for provider {name}")),
         }
     }
 
-    let mut ordered: Vec<Option<(Reading, Vec<Limited>)>> = vec![None; claims.len()];
+    let mut ordered: Vec<Option<Reading>> = vec![None; names.len()];
     rt.block_on(async {
         let mut set = tokio::task::JoinSet::new();
-        for (i, reader, allow_raw) in selected {
-            set.spawn(async move { (i, reader.read_with_limits(allow_raw).await) });
+        for (i, reader) in selected {
+            set.spawn(async move { (i, reader.read().await) });
         }
         while let Some(res) = set.join_next().await {
             match res {
@@ -243,7 +227,7 @@ pub(crate) fn read_all_concurrent(
 #[allow(clippy::too_many_arguments)]
 fn collect_readings(
     reset_advice: &ResetAdviceConfig,
-    readings: Vec<(Reading, Vec<Limited>)>,
+    readings: Vec<Reading>,
     store: &dyn CollectStore,
     notifier: &dyn Notifier,
     now: Timestamp,
@@ -251,9 +235,9 @@ fn collect_readings(
     stderr: &mut dyn Write,
     errs: &mut Vec<String>,
 ) {
-    for (r, limits) in readings {
+    for r in readings {
         let saved = store.save_reading(&r);
-        if let Err(e) = store.finish_turn(&r, &limits, now) {
+        if let Err(e) = store.finish_turn(&r) {
             errs.push(format!("note the {} reading: {e}", r.provider));
         }
         if let Err(e) = saved {
@@ -501,12 +485,7 @@ done
     }
 
     impl CollectStore for FakeCollectStore {
-        fn finish_turn(
-            &self,
-            _reading: &Reading,
-            _limited: &[Limited],
-            _now: Timestamp,
-        ) -> Result<(), StoreError> {
+        fn finish_turn(&self, _reading: &Reading) -> Result<(), StoreError> {
             Ok(())
         }
 
@@ -628,10 +607,7 @@ done
         let mut stderr = Vec::new();
 
         let mut errs = Vec::new();
-        let names = ["antigravity", "claude", "codex"].map(|name| usage_turn::Claim {
-            name: name.to_string(),
-            allow_raw: true,
-        });
+        let names = ["antigravity", "claude", "codex"].map(str::to_string);
         let readings = read_all_concurrent(&names, &readers, &mut errs).unwrap();
         collect_readings(
             &reset_advice_cfg(),
@@ -706,10 +682,7 @@ done
         let notifier = CountingNotifier::default();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let names = [usage_turn::Claim {
-            name: "codex".to_string(),
-            allow_raw: true,
-        }];
+        let names = ["codex".to_string()];
 
         for _ in 0..2 {
             let mut errs = Vec::new();

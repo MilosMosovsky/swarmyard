@@ -96,7 +96,7 @@ Two kinds of work can still go to another provider:
 
 Choose **Automatic** to turn priority off. If you disable the provider or uninstall its CLI, priority pauses until it’s available again. You can clear the priority while it’s paused.
 
-When a provider fails a usage check, planning and swarms go on with the last good reading. For Claude Code and Codex, that reading must come from the same login. If Codex keeps its login outside `auth.json`, Swarmyard cannot tell logins apart. It cannot for Antigravity and Grok either. They reuse their latest good reading. A swarm uses a last good reading for up to 24 hours, then waits for a new one. A limit that was reached stays reached until its reset.
+When a provider fails a usage check, planning and swarms go on with the last good reading. For Claude Code, that reading must come from the same login. Codex, Antigravity and Grok reuse their latest good reading. A swarm uses a last good reading for up to 24 hours, then waits for a new one. A limit that was reached stays reached until its reset.
 
 ## Multiple Claude Code logins
 
@@ -117,13 +117,13 @@ When omitted or empty, `swarmyard` reads the default login: `CLAUDE_CONFIG_DIR` 
 
 ## How provider usage is read
 
-Swarmyard asks each provider's CLI first. Only for Claude Code and Codex, if the CLI fails with a retryable error, Swarmyard falls back to a read-only HTTPS request to the provider's raw usage endpoint without following redirects. Tokens are never stored, refreshed or logged. Signed-out answers, API-key accounts, and mid-check Claude login changes never fall back. If a raw usage endpoint returns HTTP 429, only further raw fallback requests wait; the CLI check keeps running on its normal schedule.
+Swarmyard reads subscription usage only through each provider’s installed CLI. It never reads sign-in tokens and never calls a provider’s usage endpoint itself. If a CLI check fails, Swarmyard reports the CLI’s own reason, keeps using the last good reading (for Claude Code, only from the same login), and tries again on the normal schedule.
 
-- **Claude Code** — Asks `claude` for its usage over stdio (`get_usage`, as the Agent SDK does), once per login with that login’s `CLAUDE_CONFIG_DIR` (or `CLAUDE_CONFIG_DIR` / `~/.claude` when no accounts are configured). The check loads no settings, hooks or MCP servers, strips API-key and backend override variables, and sends no prompt. Claude Code renews its own sign-in when needed. A login without a subscription yields an unmeasured window and does not call the raw endpoint. On a retryable CLI failure where the login did not change, Swarmyard tries `GET https://api.anthropic.com/api/oauth/usage` with the OAuth access token read read-only from macOS Keychain (`Claude Code-credentials`, or `Claude Code-credentials-<first 8 hex of SHA-256(config_dir)>` for non-default folders) or, when the Keychain has no entry, from `<config_dir>/.credentials.json`. It skips expired tokens and folders without a known login.
-- **Codex CLI** — Runs `codex app-server` over stdio JSON-RPC (`account/rateLimits/read`), including available free reset credits. On a retryable CLI failure (not signed-out or API-key errors), Swarmyard tries `GET https://chatgpt.com/backend-api/wham/usage` with `tokens.access_token` (and `tokens.account_id` when present) read read-only from `$CODEX_HOME/auth.json` or `~/.codex/auth.json`. API-key sign-ins are skipped, and so is a login that `config.toml` keeps outside `auth.json`. Redeeming reset credits and reading hook hashes stay CLI-only.
-- **Antigravity** — CLI only. Runs `agy usage --json` and reads the `gemini-weekly` bucket (and `gemini-5h` when present). There is no raw usage endpoint fallback.
-- **Grok** — CLI only. Runs `grok agent stdio` and asks the CLI for the signed-in account and its weekly or monthly usage. This check opens no project and sends no prompt. There is no raw usage endpoint fallback, and Swarmyard never opens Grok's sign-in file.
-- **OpenCode** — Checks whether Ollama or LM Studio still serves your model over loopback HTTP. Sends no prompt, reads no quota, and has no raw usage endpoint.
+- **Claude Code** — Asks `claude` for its usage over stdio (`get_usage`, as the Agent SDK does), once per login with that login’s `CLAUDE_CONFIG_DIR` (or `CLAUDE_CONFIG_DIR` / `~/.claude` when no accounts are configured). The check loads no settings, hooks or MCP servers, strips API-key and backend override variables, and sends no prompt. Claude Code renews its own sign-in when needed. A login without a subscription yields an unmeasured window. To tell logins apart, Swarmyard reads only the non-secret account and organization IDs and plan from `.claude.json` and stores the IDs as a hash.
+- **Codex CLI** — Runs `codex app-server` over stdio JSON-RPC (`account/rateLimits/read`), including available free reset credits. Redeeming reset credits and reading hook hashes use `codex app-server` as well.
+- **Antigravity** — Runs `agy usage --json` and reads the `gemini-weekly` bucket (and `gemini-5h` when present).
+- **Grok** — Runs `grok agent stdio` and asks the CLI for the signed-in account and its weekly or monthly usage. This check opens no project and sends no prompt.
+- **OpenCode** — Checks whether Ollama or LM Studio still serves your model over loopback HTTP. Sends no prompt and reads no quota.
 
 ## Paid usage
 
@@ -205,8 +205,6 @@ Swarmyard logs every call of its MCP tools in its database on your Mac, so you c
 - **Always, while the log is on:** the tool, which CLI called it, the project folder, the run or swarm, whether it worked, how long it took, for `plan` the kind, difficulty, model and provider of each step, and any task kind a call named that your config does not have.
 - **With `text` on (the default):** what each call asked and answered, and its error, such as a plan's steps and prompts or a question to the advisor and its answer. Tokens are hidden before anything is written: values of keys such as `token` or `job_id`, and `token=` inside a text. A text longer than 100,000 characters is cut.
 - **Kept for `keep_days` days** (90 by default, 1 to 3650). Older calls, and finished questions to the advisor, are deleted when `swarmyard collect` runs. Swarms and their results are not part of this.
-
-With logging enabled, Swarmyard also records each refused usage check locally. It keeps the provider, time, caller, earliest retry and any wait, request count or reset time the provider supplied. Older jobs that run plain `swarmyard collect` appear as command-line checks. Use `swarmyard collect --scheduled` to identify scheduled jobs. These records follow the same retention and deletion settings and stay out of exports.
 
 For **Stats**, it also keeps one record per run of an agent: its kind of work, model, provider, times, result, the reason for its provider from a fixed list, and its token counts. It holds no prompt, answer, title or path. The export contains these records.
 

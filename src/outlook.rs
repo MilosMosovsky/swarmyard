@@ -203,7 +203,6 @@ mod tests {
                 provider: name.into(),
                 state: "fresh".into(),
                 reason: String::new(),
-                usage_limited: false,
                 reading_taken_at: Some(now()),
                 quotas: vec![quota_of(week_of(name), used, line, resets_in)],
                 credits: vec![],
