@@ -109,7 +109,7 @@ All commands accept `--config PATH` (`SWARMYARD_CONFIG`) and `--db PATH` (`SWARM
 | `swarmyard sync [--check] [--json] [--only claude\|codex\|agy] [--dry-run]` | Check or update every CLI's Swarmyard setup |
 | `swarmyard uninstall [--home DIR] [--db PATH] [--dry-run] [--reset-instructions]` | Remove Swarmyard from CLI files, optionally resetting global instructions to their saved originals |
 | `swarmyard install-codex-trust` | Cache the Codex `PostToolUse` hook trust hash |
-| `swarmyard collect [--scheduled]` | Check enabled providers and expire old messages. Use `--scheduled` for background jobs. Claude checks are at least 20 minutes apart. Other subscriptions reuse readings for 10 minutes on a schedule or 2 minutes on demand. All callers respect the provider’s wait. |
+| `swarmyard collect [--scheduled]` | Check enabled providers through their installed CLIs (Swarmyard never reads sign-in tokens) and expire old messages. Use `--scheduled` for background jobs. Claude checks are at least 20 minutes apart. Other subscriptions reuse readings for 10 minutes on a schedule or 2 minutes on demand. |
 | `swarmyard status [--json]` | Print pools, pace lines, credits, reset advice, and the [coding tools found](#found-tools) |
 | `swarmyard redeem codex [--credit ID]` | Redeem a free Codex quota reset credit |
 | `swarmyard usage [--days N] [--json] [--clear]` | Show the local log of the last days and the size of the database, or delete the log |

@@ -214,8 +214,8 @@ pub(super) fn ask_usage(
     if mine.is_empty() {
         return Ok(());
     }
-    for claim in &mine {
-        deps.readers[&claim.name].configure(cfg);
+    for name in &mine {
+        deps.readers[name].configure(cfg);
     }
     // On a thread of its own, because the caller may already be inside a runtime.
     let read = std::thread::scope(|s| {
@@ -224,16 +224,10 @@ pub(super) fn ask_usage(
     });
     let read = read.ok().and_then(Result::ok).unwrap_or_default();
     request.give_back_missing(&deps.store, &mine, &read)?;
-    for (reading, limits) in read {
+    for reading in read {
         // Waiters may use the saved reading as soon as the turn finishes.
         let saved = deps.store.save_reading(&reading);
-        request.finish(
-            &deps.store,
-            &reading,
-            &limits,
-            cfg.usage.enabled,
-            (deps.now)(),
-        )?;
+        request.finish(&deps.store, &reading)?;
         saved?;
     }
     Ok(())

@@ -1,29 +1,20 @@
-//! Asks the Claude Code CLI for the usage of its login (`get_usage`), falling back
-//! read-only to Anthropic's OAuth usage endpoint only when the CLI fails.
+//! Asks the Claude Code CLI for the usage of its login (`get_usage`).
 
 use crate::BoxFuture;
 use crate::config::ClaudeAccount;
-use crate::provider::fallback::{self, CliFailure, FallbackError, RawError};
 use crate::provider::{
-    KillGroup, Limited, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, login_hash,
-    plan_size,
+    KillGroup, ProviderReader, QUOTA_WEEKLY, Reading, ReadingStatus, Window, login_hash, plan_size,
 };
 use crate::runner::lockdown::exec_env_removals;
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fmt::{self, Write as _};
-use std::io::Read as _;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Take};
 use tokio::process::ChildStdout;
 
@@ -34,16 +25,6 @@ pub const QUOTA_FIVE_HOUR: &str = "five_hour";
 const CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LINE: u64 = 256 * 1024;
 const MAX_OUTPUT: u64 = 1024 * 1024;
-const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-const ANTHROPIC_BETA: &str = "oauth-2025-04-20";
-const RAW_LABEL: &str = "Claude OAuth usage";
-const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
-#[cfg(target_os = "macos")]
-const KEYCHAIN_PROGRAM: &str = "/usr/bin/security";
-#[cfg(target_os = "macos")]
-const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_KEYCHAIN_BYTES: usize = 256 * 1024;
-const MAX_CREDENTIALS_BYTES: u64 = 256 * 1024;
 const LOGIN_CHANGED: &str = "the login changed during the check";
 
 /// Variables that switch login or backend, besides those no worker gets.
@@ -91,16 +72,6 @@ pub trait UsageClient: Send + Sync {
         &'a self,
         config_dir: Option<&'a Path>,
     ) -> BoxFuture<'a, Result<CliUsage, String>>;
-}
-
-/// Fetches usage directly from Anthropic's OAuth usage endpoint when the CLI fails.
-trait RawUsageClient: Send + Sync {
-    fn fetch_raw<'a>(
-        &'a self,
-        config_dir: &'a Path,
-        is_home_default: bool,
-        now: Timestamp,
-    ) -> BoxFuture<'a, Result<CliUsage, RawError>>;
 }
 
 pub struct CliUsageClient {
@@ -222,433 +193,6 @@ impl UsageClient for CliUsageClient {
     }
 }
 
-/// Secret bearer token; never logged, stored, or formatted in diagnostics.
-struct AccessToken(String);
-
-impl fmt::Debug for AccessToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("AccessToken([redacted])")
-    }
-}
-
-#[derive(Debug)]
-struct OAuthToken {
-    access_token: AccessToken,
-    plan: Option<String>,
-}
-
-enum CredentialLoad {
-    Valid(OAuthToken),
-    Expired,
-    Missing,
-}
-
-#[derive(Clone)]
-struct KeychainConfig {
-    program: PathBuf,
-    timeout: Duration,
-    account: Option<String>,
-}
-
-impl KeychainConfig {
-    #[cfg(target_os = "macos")]
-    fn system() -> Option<Self> {
-        Some(Self {
-            program: PathBuf::from(KEYCHAIN_PROGRAM),
-            timeout: KEYCHAIN_TIMEOUT,
-            account: None,
-        })
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn system() -> Option<Self> {
-        None
-    }
-}
-
-struct OAuthRawClient {
-    usage_url: String,
-    keychain: Option<KeychainConfig>,
-}
-
-impl OAuthRawClient {
-    fn production() -> Self {
-        Self {
-            usage_url: USAGE_URL.to_string(),
-            keychain: KeychainConfig::system(),
-        }
-    }
-}
-
-impl RawUsageClient for OAuthRawClient {
-    fn fetch_raw<'a>(
-        &'a self,
-        config_dir: &'a Path,
-        is_home_default: bool,
-        now: Timestamp,
-    ) -> BoxFuture<'a, Result<CliUsage, RawError>> {
-        Box::pin(async move {
-            let token =
-                read_credentials(config_dir, is_home_default, self.keychain.as_ref(), now).await?;
-            let auth = format!("Bearer {}", token.access_token.0);
-            let bytes = fallback::get(
-                &self.usage_url,
-                RAW_LABEL,
-                &[
-                    ("Authorization", auth.as_str()),
-                    ("anthropic-beta", ANTHROPIC_BETA),
-                ],
-            )
-            .await?;
-            let limits: UsageResponse = fallback::parse_json(&bytes, RAW_LABEL)?;
-            if !(parse_usage_windows(&limits, "", now, false).iter()).any(|w| w.ok) {
-                return Err(RawError::Other(format!("{RAW_LABEL}: invalid response")));
-            }
-            Ok(CliUsage {
-                subscription_type: token.plan,
-                rate_limits_available: true,
-                rate_limits: Some(limits),
-            })
-        })
-    }
-}
-
-fn keychain_service_name(config_dir: &Path, is_home_default: bool) -> String {
-    if is_home_default {
-        return KEYCHAIN_SERVICE.to_string();
-    }
-    let digest = Sha256::digest(config_dir.to_string_lossy().as_bytes());
-    let mut suffix = String::with_capacity(8);
-    for b in &digest[..4] {
-        let _ = write!(suffix, "{b:02x}");
-    }
-    format!("{KEYCHAIN_SERVICE}-{suffix}")
-}
-
-/// Reads an OAuth bearer token read-only from Keychain (if enabled) or `<config_dir>/.credentials.json`.
-/// Never refreshes, writes, logs, or stores tokens; skips expired ones.
-async fn read_credentials(
-    config_dir: &Path,
-    is_home_default: bool,
-    keychain: Option<&KeychainConfig>,
-    now: Timestamp,
-) -> Result<OAuthToken, RawError> {
-    let failed = |why: &str| RawError::Other(format!("Claude OAuth credentials: {why}"));
-    if let Some(kc) = keychain {
-        let service = keychain_service_name(config_dir, is_home_default);
-        let account = kc
-            .account
-            .clone()
-            .or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty()));
-        match read_keychain_async(kc.program.clone(), service, account, kc.timeout).await {
-            Ok(Some(raw)) => match decode_keychain_credentials(&raw, now) {
-                CredentialLoad::Valid(token) => return Ok(token),
-                // The file may hold an older login than the Keychain.
-                CredentialLoad::Expired => return Err(failed("token expired")),
-                CredentialLoad::Missing => return Err(failed("no token in the Keychain")),
-            },
-            Ok(None) => {}
-            Err(err) => return Err(failed(&err)),
-        }
-    }
-
-    if let Some(bytes) = read_credentials_file(config_dir) {
-        match parse_credentials_bytes(&bytes, now) {
-            CredentialLoad::Valid(token) => return Ok(token),
-            CredentialLoad::Expired => return Err(failed("token expired")),
-            CredentialLoad::Missing => {}
-        }
-    }
-    Err(failed("not found"))
-}
-
-/// Runs `/usr/bin/security` on its own OS thread with a strict timeout.
-async fn read_keychain_async(
-    program: PathBuf,
-    service: String,
-    account: Option<String>,
-    timeout: Duration,
-) -> Result<Option<String>, String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("claude-keychain".into())
-        .spawn(move || {
-            let res = run_security(&program, &service, account.as_deref(), timeout, || {
-                tx.is_closed()
-            });
-            let _ = tx.send(res);
-        })
-        .map_err(|_| "start keychain reader thread".to_string())?;
-    match tokio::time::timeout(timeout + Duration::from_millis(500), rx).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(_)) => Err("keychain reader ended unexpectedly".into()),
-        Err(_) => Err("keychain read timed out".into()),
-    }
-}
-
-fn run_security(
-    program: &Path,
-    service: &str,
-    account: Option<&str>,
-    timeout: Duration,
-    cancelled: impl Fn() -> bool,
-) -> Result<Option<String>, String> {
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(["find-generic-password", "-s", service]);
-    if let Some(acct) = account.filter(|a| !a.is_empty()) {
-        cmd.args(["-a", acct]);
-    }
-    cmd.arg("-w")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
-
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("could not start security".into()),
-    };
-    let mut group = KillGroup::new(child.id() as i32);
-    let Some(mut stdout) = child.stdout.take() else {
-        group.kill_now();
-        let _ = child.wait();
-        return Err("could not read security output".into());
-    };
-
-    let deadline = Instant::now() + timeout;
-    let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
-    let fd = stdout.as_raw_fd();
-    loop {
-        if cancelled() {
-            drop(stdout);
-            group.kill_now();
-            let _ = child.wait();
-            return Err("keychain read cancelled".into());
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            drop(stdout);
-            group.kill_now();
-            let _ = child.wait();
-            return Err("keychain read timed out".into());
-        }
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let wait_ms = remaining
-            .min(Duration::from_millis(100))
-            .as_millis()
-            .clamp(1, i32::MAX as u128) as i32;
-        // SAFETY: `pfd` points to one valid `pollfd` holding `stdout`'s open descriptor.
-        let ready = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
-        if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            drop(stdout);
-            group.kill_now();
-            let _ = child.wait();
-            return Err("could not read security output".into());
-        }
-        if ready == 0 {
-            continue;
-        }
-        if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-            match stdout.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if out.len().saturating_add(n) > MAX_KEYCHAIN_BYTES {
-                        drop(stdout);
-                        group.kill_now();
-                        let _ = child.wait();
-                        return Err("keychain entry too large".into());
-                    }
-                    out.extend_from_slice(&buf[..n]);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    drop(stdout);
-                    group.kill_now();
-                    let _ = child.wait();
-                    return Err("could not read security output".into());
-                }
-            }
-        }
-    }
-    drop(stdout);
-
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                group.disarm();
-                break status;
-            }
-            Ok(None) => {
-                if cancelled() {
-                    group.kill_now();
-                    let _ = child.wait();
-                    return Err("keychain read cancelled".into());
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    group.kill_now();
-                    let _ = child.wait();
-                    return Err("keychain read timed out".into());
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
-            }
-            Err(_) => {
-                group.kill_now();
-                let _ = child.wait();
-                return Err("could not wait for security".into());
-            }
-        }
-    };
-
-    /// `errSecItemNotFound`, as the tool's exit code.
-    const NOT_FOUND: i32 = 44;
-    match status.code() {
-        Some(0) => {}
-        Some(NOT_FOUND) => return Ok(None),
-        _ => return Err("the Keychain could not be read".into()),
-    }
-    let text =
-        String::from_utf8(out).map_err(|_| "keychain entry is not valid UTF-8".to_string())?;
-    Ok(Some(text))
-}
-
-fn read_credentials_file(config_dir: &Path) -> Option<Vec<u8>> {
-    let path = config_dir.join(".credentials.json");
-    // Check file type before opening so a FIFO or device cannot block the reader.
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_CREDENTIALS_BYTES {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_CREDENTIALS_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    let n = file
-        .take(MAX_CREDENTIALS_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if n as u64 > MAX_CREDENTIALS_BYTES {
-        return None;
-    }
-    Some(bytes)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CredentialsFile {
-    claude_ai_oauth: Option<OAuthEntry>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OAuthEntry {
-    access_token: Option<String>,
-    expires_at: Option<Value>,
-    subscription_type: Option<String>,
-    rate_limit_tier: Option<String>,
-}
-
-fn parse_expires_at_ms(value: &Value) -> Option<i64> {
-    if let Some(n) = value.as_i64() {
-        return Some(n);
-    }
-    if let Some(u) = value.as_u64() {
-        return i64::try_from(u).ok();
-    }
-    if let Some(f) = value.as_f64().filter(|f| f.is_finite()) {
-        return Some(f as i64);
-    }
-    if let Some(s) = value.as_str() {
-        return s.parse::<Timestamp>().ok().map(Timestamp::as_millisecond);
-    }
-    None
-}
-
-fn parse_credentials_bytes(bytes: &[u8], now: Timestamp) -> CredentialLoad {
-    let Ok(file) = serde_json::from_slice::<CredentialsFile>(bytes) else {
-        return CredentialLoad::Missing;
-    };
-    let Some(oauth) = file.claude_ai_oauth else {
-        return CredentialLoad::Missing;
-    };
-    let Some(token) = oauth
-        .access_token
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
-        return CredentialLoad::Missing;
-    };
-    if let Some(raw_exp) = oauth.expires_at.as_ref().filter(|v| !v.is_null()) {
-        match parse_expires_at_ms(raw_exp) {
-            Some(exp_ms) if exp_ms <= now.as_millisecond() => return CredentialLoad::Expired,
-            None => return CredentialLoad::Missing,
-            Some(_) => {}
-        }
-    }
-    let plan = oauth
-        .rate_limit_tier
-        .or(oauth.subscription_type)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    CredentialLoad::Valid(OAuthToken {
-        access_token: AccessToken(token),
-        plan,
-    })
-}
-
-fn decode_keychain_credentials(raw: &str, now: Timestamp) -> CredentialLoad {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return CredentialLoad::Missing;
-    }
-    match parse_credentials_bytes(trimmed.as_bytes(), now) {
-        CredentialLoad::Missing => {}
-        other => return other,
-    }
-    let hex = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    let Some(bytes) = decode_hex(hex) else {
-        return CredentialLoad::Missing;
-    };
-    parse_credentials_bytes(&bytes, now)
-}
-
-fn decode_hex(hex: &str) -> Option<Vec<u8>> {
-    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
-    if pairs.is_empty() || !remainder.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(pairs.len());
-    for &[hi, lo] in pairs {
-        let hi = hex_nibble(hi)?;
-        let lo = hex_nibble(lo)?;
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Who is signed in, from the profile that Claude Code keeps beside its settings.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Login {
@@ -698,12 +242,11 @@ fn profile_path(account: &ResolvedAccount) -> PathBuf {
 pub struct ClaudeReader {
     /// Accounts from `providers.claude.accounts`; replaced by `configure`.
     accounts: RwLock<Vec<ClaudeAccount>>,
-    /// The standard `~/.claude` folder (profile `~/.claude.json`, default Keychain service).
+    /// The standard `~/.claude` folder (profile `~/.claude.json`).
     home_default_dir: PathBuf,
     /// The default login folder when no accounts are configured (`CLAUDE_CONFIG_DIR` or `~/.claude`).
     default_dir: PathBuf,
     client: Arc<dyn UsageClient>,
-    raw: Option<Arc<dyn RawUsageClient>>,
     now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
 
@@ -716,7 +259,6 @@ impl ClaudeReader {
             home_default_dir,
             default_dir,
             client: Arc::new(CliUsageClient::new("claude", CLI_TIMEOUT)),
-            raw: Some(Arc::new(OAuthRawClient::production())),
             now: Arc::new(Timestamp::now),
         }
     }
@@ -733,101 +275,40 @@ impl ClaudeReader {
             home_default_dir,
             default_dir,
             client,
-            raw: None,
             now,
         }
-    }
-
-    #[cfg(test)]
-    fn with_raw(mut self, raw: Arc<dyn RawUsageClient>) -> Self {
-        self.raw = Some(raw);
-        self
     }
 
     pub fn default_config_dir() -> PathBuf {
         env_claude_config_dir().unwrap_or_else(home_claude_dir)
     }
 
-    /// The usage of one account, whose it is, and any raw-endpoint rate-limit hints.
-    async fn read_account(
-        &self,
-        account: &ResolvedAccount,
-        allow_raw: bool,
-        now: Timestamp,
-    ) -> (Login, Result<CliUsage, String>, Option<Limited>) {
+    /// The usage of one account and whose it is.
+    async fn read_account(&self, account: &ResolvedAccount) -> (Login, Result<CliUsage, String>) {
         let login = Login::of(account);
         let dir = (!account.is_home_default).then_some(account.dir.as_path());
-        let login_changed = AtomicBool::new(false);
-
-        let cli = async {
-            let res = self.client.fetch_usage(dir).await;
-            // An account switcher may replace the login at any moment.
-            if Login::of(account).id != login.id {
-                login_changed.store(true, Ordering::SeqCst);
-                return Err(CliFailure::Final(LOGIN_CHANGED.to_string()));
-            }
-            match res {
-                Ok(usage) => {
-                    if usage.rate_limits_available && usage.rate_limits.is_none() {
-                        Err(CliFailure::Retryable(
-                            "claude get_usage: Claude Code could not get the usage".into(),
-                        ))
-                    } else {
-                        Ok(usage)
-                    }
-                }
-                Err(e) => Err(CliFailure::answered(format!("claude get_usage: {e}"))),
-            }
-        };
-
-        let raw_client = self.raw.as_ref();
-        // Without a known login nobody could tell whose usage the token reads.
-        let can_raw = allow_raw && raw_client.is_some() && !login.id.is_empty();
-        let res = fallback::cli_then_raw(can_raw, cli, || async {
-            if Login::of(account).id != login.id {
-                login_changed.store(true, Ordering::SeqCst);
-                return Err(RawError::Other(LOGIN_CHANGED.to_string()));
-            }
-            let raw = raw_client.expect("checked can_raw");
-            let out = raw
-                .fetch_raw(&account.dir, account.is_home_default, now)
-                .await;
-            if Login::of(account).id != login.id {
-                login_changed.store(true, Ordering::SeqCst);
-                return match out {
-                    Err(RawError::Limited(limit, _)) => {
-                        Err(RawError::Limited(limit, LOGIN_CHANGED.to_string()))
-                    }
-                    _ => Err(RawError::Other(LOGIN_CHANGED.to_string())),
-                };
-            }
-            out
-        })
-        .await;
-
-        if login_changed.load(Ordering::SeqCst) || Login::of(account).id != login.id {
-            let limited = res.as_ref().err().and_then(FallbackError::limited);
+        let res = self.client.fetch_usage(dir).await;
+        // An account switcher may replace the login at any moment.
+        if Login::of(account).id != login.id {
             return (
                 Login::default(),
                 Err(format!("claude get_usage: {LOGIN_CHANGED}")),
-                limited,
             );
         }
-
-        match res {
-            Ok(usage) => (login, Ok(usage), None),
-            Err(err) => {
-                let limited = err.limited();
-                (login, Err(err.to_string()), limited)
+        let usage = match res {
+            Ok(usage) => {
+                if usage.rate_limits_available && usage.rate_limits.is_none() {
+                    Err("claude get_usage: Claude Code could not get the usage".into())
+                } else {
+                    Ok(usage)
+                }
             }
-        }
+            Err(e) => Err(format!("claude get_usage: {e}")),
+        };
+        (login, usage)
     }
 
     pub async fn read_usage(&self) -> Reading {
-        self.read_usage_with_limits(true).await.0
-    }
-
-    pub async fn read_usage_with_limits(&self, allow_raw: bool) -> (Reading, Vec<Limited>) {
         let now = (self.now)();
         let accounts = self.resolve_accounts();
         let default_account = self.default_account();
@@ -838,14 +319,10 @@ impl ClaudeReader {
         let mut windows = Vec::new();
         let mut errors = Vec::new();
         let mut logins = Vec::new();
-        let mut limits_seen = Vec::new();
         let mut any_success = false;
         let mut plan = String::new();
         for account in &accounts {
-            let (login, usage, limited) = self.read_account(account, allow_raw, now).await;
-            if let Some(limit) = limited {
-                limits_seen.push(limit);
-            }
+            let (login, usage) = self.read_account(account).await;
             let active = account.is_default
                 || (!any_default && !login.id.is_empty() && login.id == active_login.id);
             let limits = match usage {
@@ -880,21 +357,18 @@ impl ClaudeReader {
         }
 
         if !any_default && accounts.len() > 1 && Login::of(&default_account).id != active_login.id {
-            return (
-                Reading {
-                    provider: self.name().to_string(),
-                    taken_at: now,
-                    status: ReadingStatus::Failed,
-                    err: format!("claude get_usage: {LOGIN_CHANGED}"),
-                    windows: Vec::new(),
-                    credits: Vec::new(),
-                    available_credits: 0,
-                    newer_err: String::new(),
-                    login: String::new(),
-                    plan: String::new(),
-                },
-                limits_seen,
-            );
+            return Reading {
+                provider: self.name().to_string(),
+                taken_at: now,
+                status: ReadingStatus::Failed,
+                err: format!("claude get_usage: {LOGIN_CHANGED}"),
+                windows: Vec::new(),
+                credits: Vec::new(),
+                available_credits: 0,
+                newer_err: String::new(),
+                login: String::new(),
+                plan: String::new(),
+            };
         }
 
         // A real error fails the reading unless some account was measured; an
@@ -913,25 +387,22 @@ impl ClaudeReader {
             }
             _ => String::new(),
         };
-        (
-            Reading {
-                provider: self.name().to_string(),
-                taken_at: now,
-                status: if failed {
-                    ReadingStatus::Failed
-                } else {
-                    ReadingStatus::Ok
-                },
-                err: errors.join("; "),
-                windows: if failed { Vec::new() } else { windows },
-                credits: Vec::new(),
-                available_credits: 0,
-                newer_err: String::new(),
-                login,
-                plan,
+        Reading {
+            provider: self.name().to_string(),
+            taken_at: now,
+            status: if failed {
+                ReadingStatus::Failed
+            } else {
+                ReadingStatus::Ok
             },
-            limits_seen,
-        )
+            err: errors.join("; "),
+            windows: if failed { Vec::new() } else { windows },
+            credits: Vec::new(),
+            available_credits: 0,
+            newer_err: String::new(),
+            login,
+            plan,
+        }
     }
 
     fn default_account(&self) -> ResolvedAccount {
@@ -997,10 +468,6 @@ impl ProviderReader for ClaudeReader {
         Box::pin(self.read_usage())
     }
 
-    fn read_with_limits(&self, allow_raw: bool) -> BoxFuture<'_, (Reading, Vec<Limited>)> {
-        Box::pin(self.read_usage_with_limits(allow_raw))
-    }
-
     fn configure(&self, cfg: &crate::config::Config) {
         *self.accounts.write().unwrap_or_else(|e| e.into_inner()) = cfg.claude_accounts();
     }
@@ -1010,7 +477,7 @@ struct ResolvedAccount {
     label: String,
     dir: PathBuf,
     /// True when this folder is the standard `~/.claude` login (profile beside the folder,
-    /// no `CLAUDE_CONFIG_DIR` passed to the child, unhashed Keychain service).
+    /// no `CLAUDE_CONFIG_DIR` passed to the child).
     is_home_default: bool,
     /// True when this folder is the active default login (`CLAUDE_CONFIG_DIR` or `~/.claude`).
     is_default: bool,
@@ -1304,9 +771,7 @@ mod tests {
     use std::collections::HashMap;
     use std::os::unix::fs::symlink;
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use std::time::Instant;
 
     type Answer = Result<CliUsage, String>;
 
@@ -1332,27 +797,6 @@ mod tests {
         }
     }
 
-    type RawAnswerFn =
-        Box<dyn Fn(&Path, bool, Timestamp) -> Result<CliUsage, RawError> + Send + Sync>;
-
-    struct CountingRawClient {
-        calls: AtomicUsize,
-        answer: RawAnswerFn,
-    }
-
-    impl RawUsageClient for CountingRawClient {
-        fn fetch_raw<'a>(
-            &'a self,
-            config_dir: &'a Path,
-            is_home_default: bool,
-            now: Timestamp,
-        ) -> BoxFuture<'a, Result<CliUsage, RawError>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let out = (self.answer)(config_dir, is_home_default, now);
-            Box::pin(async move { out })
-        }
-    }
-
     fn fixed_now() -> Timestamp {
         "2026-12-07T17:31:00Z".parse().unwrap()
     }
@@ -1371,61 +815,9 @@ mod tests {
         })
     }
 
-    fn encode_hex(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for b in bytes {
-            let _ = write!(out, "{b:02x}");
-        }
-        out
-    }
-
     fn write_executable(path: &Path, script: &str) {
         std::fs::write(path, script).unwrap();
         crate::runner::test_support::make_runnable(path);
-    }
-
-    fn credentials_json(token: &str, expires_at: Option<i64>, tier: Option<&str>) -> String {
-        let mut oauth = serde_json::Map::new();
-        oauth.insert("accessToken".into(), json!(token));
-        if let Some(exp) = expires_at {
-            oauth.insert("expiresAt".into(), json!(exp));
-        }
-        if let Some(tier) = tier {
-            oauth.insert("rateLimitTier".into(), json!(tier));
-        }
-        json!({ "claudeAiOauth": oauth }).to_string()
-    }
-
-    async fn serve_once(response: String) -> (String, tokio::task::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            let Ok(Ok((mut stream, _))) =
-                tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
-            else {
-                return String::new();
-            };
-            let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                let Ok(Ok(n)) =
-                    tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf)).await
-                else {
-                    break;
-                };
-                if n == 0 {
-                    break;
-                }
-                req.extend_from_slice(&buf[..n]);
-                if req.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let _ = stream.write_all(response.as_bytes()).await;
-            let _ = stream.shutdown().await;
-            String::from_utf8_lossy(&req).into_owned()
-        });
-        (format!("http://{addr}"), task)
     }
 
     fn wait_pid_dead(pid: i32) {
@@ -1589,42 +981,15 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(read("a").await, a);
 
-        let raw = Arc::new(CountingRawClient {
-            calls: AtomicUsize::new(0),
-            answer: Box::new(|_, _, _| Ok(fixture("usage-full.json").unwrap())),
-        });
         let switcher = Arc::clone(&home);
         let answers = [("default", fixture("usage-full.json"))];
         let (reader, _) = home.reader_with(&[], answers, move || switcher.sign_in("default", "b"));
-        let reader = reader.with_raw(Arc::clone(&raw) as Arc<dyn RawUsageClient>);
         let r = reader.read_usage().await;
         assert_eq!(r.status, ReadingStatus::Failed);
         assert!(r.err.contains("login changed"), "{}", r.err);
-        // Must never carry the previous login's hash or fall back to raw.
+        // Must never carry the previous login's hash.
         assert!(r.login.is_empty(), "got stale login {}", r.login);
         assert_ne!(r.login, a);
-        assert_eq!(raw.calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn login_change_during_raw_fallback_discards_usage_and_clears_login() {
-        let home = Arc::new(Home::new());
-        home.sign_in("default", "a");
-        let switcher = Arc::clone(&home);
-        let raw = Arc::new(CountingRawClient {
-            calls: AtomicUsize::new(0),
-            answer: Box::new(move |_, _, _| {
-                switcher.sign_in("default", "b");
-                Ok(fixture("usage-full.json").unwrap())
-            }),
-        });
-        let (reader, _) = home.reader(&[], [("default", Err("timed out".into()))]);
-        let reader = reader.with_raw(raw);
-        let r = reader.read_usage().await;
-        assert_eq!(r.status, ReadingStatus::Failed);
-        assert!(r.err.contains("login changed"), "{}", r.err);
-        assert!(r.login.is_empty(), "got stale login {}", r.login);
-        assert!(r.windows.is_empty());
     }
 
     #[tokio::test]
@@ -1693,439 +1058,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cli_first_and_raw_fallback_policy() {
+    async fn failing_cli_returns_failed_reading_with_cli_reason_and_keeps_last_good_reading() {
+        let mut guard = crate::runner::test_support::ProcessGuard::acquire();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        guard.set_env("HTTPS_PROXY", &proxy);
+        guard.set_env("HTTP_PROXY", &proxy);
+
         let home = Home::new();
         home.sign_in("default", "a");
-
-        // 1. CLI success never calls raw.
-        let raw = Arc::new(CountingRawClient {
-            calls: AtomicUsize::new(0),
-            answer: Box::new(|_, _, _| panic!("raw should not be called")),
-        });
-        let (reader, _) = home.reader(&[], [("default", fixture("usage-full.json"))]);
-        let reader = reader.with_raw(Arc::clone(&raw) as Arc<dyn RawUsageClient>);
-        let (r, limits) = reader.read_with_limits(true).await;
-        assert_eq!(r.status, ReadingStatus::Ok);
-        assert!(limits.is_empty());
-        assert_eq!(raw.calls.load(Ordering::SeqCst), 0);
-
-        // 2. Signed-out CLI answer never calls raw.
-        let (reader, _) = home.reader(&[], [("default", Ok(CliUsage::default()))]);
-        let reader = reader.with_raw(Arc::clone(&raw) as Arc<dyn RawUsageClient>);
-        let (r, limits) = reader.read_with_limits(true).await;
-        assert_eq!(r.status, ReadingStatus::Ok);
-        assert!(r.windows.iter().all(|w| !w.ok));
-        assert!(limits.is_empty());
-        assert_eq!(raw.calls.load(Ordering::SeqCst), 0);
-
-        // 3. Retryable CLI failure with allow_raw = false skips raw.
-        let (reader, _) = home.reader(&[], [("default", Err("unknown subtype".into()))]);
-        let reader = reader.with_raw(Arc::clone(&raw) as Arc<dyn RawUsageClient>);
-        let (r, limits) = reader.read_with_limits(false).await;
-        assert_eq!(r.status, ReadingStatus::Failed);
-        assert_eq!(r.err, "claude get_usage: unknown subtype");
-        assert!(limits.is_empty());
-        assert_eq!(raw.calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn loopback_raw_fallback_reads_credentials_and_handles_429_and_errors() {
-        let home = Home::new();
-        home.sign_in("default", "a");
+        // Even if a credentials file sits on disk, Swarmyard never reads it or makes a request.
         let default_dir = home.0.path().join(".claude");
         std::fs::create_dir_all(&default_dir).unwrap();
-        let invented_token = "invented-oauth-token-valid-001";
-        let future_ms = (fixed_now() + SignedDuration::from_hours(1)).as_millisecond();
-        let creds_path = default_dir.join(".credentials.json");
-        let creds_text = credentials_json(invented_token, Some(future_ms), Some("max_20x"));
-        std::fs::write(&creds_path, &creds_text).unwrap();
+        std::fs::write(
+            default_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"unused-token"}}"#,
+        )
+        .unwrap();
 
-        // 1. CLI fails, raw succeeds against loopback server; verifies headers and read-only file.
-        let body = String::from_utf8(fixture_bytes("usage-full.json")).unwrap();
-        let (url, server) = serve_once(format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ))
-        .await;
-        let raw = Arc::new(OAuthRawClient {
-            usage_url: url,
-            keychain: None,
+        let store = crate::store::Store::open_memory().unwrap();
+        let (ok_reader, _) = home.reader(&[], [("default", fixture("usage-full.json"))]);
+        let good = ok_reader.read_usage().await;
+        assert_eq!(good.status, ReadingStatus::Ok);
+        store.save_reading(&good).unwrap();
+
+        let later = fixed_now() + SignedDuration::from_mins(25);
+        let client = Arc::new(FakeClient {
+            answers: [("default", Err("unknown subtype".into()))]
+                .into_iter()
+                .collect(),
+            asked: Mutex::default(),
+            asked_dirs: Mutex::default(),
+            on_ask: Box::new(|| ()),
         });
-        let (reader, _) = home.reader(&[], [("default", Err("unknown subtype".into()))]);
-        let reader = reader.with_raw(raw);
-        let (r, limits) = reader.read_with_limits(true).await;
-        let req = server.await.unwrap();
-        assert_eq!(r.status, ReadingStatus::Ok, "{}", r.err);
-        assert!(r.err.is_empty(), "{}", r.err);
-        assert!(limits.is_empty());
-        assert_eq!(r.windows.len(), 3);
-        assert_eq!(r.windows[0].used_pct, 42.0);
-        assert!(req.starts_with("GET / HTTP/1.1"));
-        let lower = req.to_ascii_lowercase();
-        assert!(lower.contains(&format!("authorization: bearer {invented_token}")));
-        assert!(lower.contains("anthropic-beta: oauth-2025-04-20"));
-        assert_eq!(std::fs::read_to_string(&creds_path).unwrap(), creds_text);
-
-        // 2. CLI fails AND raw returns HTTP 429: reports CLI first, preserves Limited, leaks no token.
-        let secret_body = format!("token={invented_token} error=rate_limited");
-        let (url, server) = serve_once(format!(
-            "HTTP/1.1 429 Too Many Requests\r\n\
-             Retry-After: 120\r\n\
-             anthropic-ratelimit-requests-limit: 10\r\n\
-             anthropic-ratelimit-requests-remaining: 0\r\n\
-             anthropic-ratelimit-requests-reset: 2026-12-07T18:00:00Z\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{secret_body}",
-            secret_body.len()
-        ))
-        .await;
-        let raw = Arc::new(OAuthRawClient {
-            usage_url: url,
-            keychain: None,
-        });
-        let (reader, _) = home.reader(&[], [("default", Err("cli timeout".into()))]);
-        let reader = reader.with_raw(raw);
-        let (r, limits) = reader.read_with_limits(true).await;
-        let _ = server.await;
-        assert_eq!(r.status, ReadingStatus::Failed);
-        assert_eq!(
-            r.err,
-            "claude get_usage: cli timeout; GET Claude OAuth usage returned HTTP 429 Too Many Requests"
-        );
-        assert!(!r.err.contains(invented_token));
-        assert!(!r.err.contains("http://"));
-        assert_eq!(
-            limits,
-            [Limited {
-                retry_after: Some(SignedDuration::from_secs(120)),
-                request_limit: Some(10),
-                requests_remaining: Some(0),
-                requests_reset: Some("2026-12-07T18:00:00Z".parse().unwrap()),
-            }]
-        );
-
-        // 3. Empty JSON object from raw endpoint fails safely without leaking token.
-        let (url, server) = serve_once(
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
-        )
-        .await;
-        let raw = Arc::new(OAuthRawClient {
-            usage_url: url,
-            keychain: None,
-        });
-        let (reader, _) = home.reader(&[], [("default", Err("ended".into()))]);
-        let reader = reader.with_raw(raw);
-        let (r, limits) = reader.read_with_limits(true).await;
-        let _ = server.await;
-        assert_eq!(r.status, ReadingStatus::Failed);
-        assert_eq!(
-            r.err,
-            "claude get_usage: ended; Claude OAuth usage: invalid response"
-        );
-        assert!(limits.is_empty());
-        assert!(!r.err.contains(invented_token));
-
-        // 4. Redirects are refused without leaking the bearer token.
-        let (url, server) = serve_once(
-            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                .into(),
-        )
-        .await;
-        let raw = Arc::new(OAuthRawClient {
-            usage_url: url,
-            keychain: None,
-        });
-        let (reader, _) = home.reader(&[], [("default", Err("ended".into()))]);
-        let reader = reader.with_raw(raw);
-        let (r, limits) = reader.read_with_limits(true).await;
-        let _ = server.await;
-        assert_eq!(r.status, ReadingStatus::Failed);
-        assert_eq!(
-            r.err,
-            "claude get_usage: ended; GET Claude OAuth usage returned HTTP 302 Found"
-        );
-        assert!(limits.is_empty());
-        assert!(!r.err.contains(invented_token));
-
-        // 5. Partial multi-account success still reports the other account's 429 Limited hint,
-        //    and raw fallback supplies the plan tier when `.claude.json` omits it.
-        let one_dir = home.0.path().join("one");
-        let two_dir = home.0.path().join("two");
-        std::fs::create_dir_all(&one_dir).unwrap();
-        std::fs::create_dir_all(&two_dir).unwrap();
-        std::fs::write(
-            one_dir.join(".claude.json"),
-            json!({"oauthAccount": {"accountUuid": "a", "organizationUuid": "org"}}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            two_dir.join(".claude.json"),
-            json!({"oauthAccount": {"accountUuid": "b", "organizationUuid": "org"}}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            one_dir.join(".credentials.json"),
-            credentials_json(
-                "invented-one-token",
-                Some(future_ms),
-                Some("default_claude_max_20x"),
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            two_dir.join(".credentials.json"),
-            credentials_json("invented-two-token", Some(future_ms), None),
-        )
-        .unwrap();
-
-        let (url_ok, srv_ok) = serve_once(format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ))
-        .await;
-        let (url_429, srv_429) = serve_once(
-            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                .into(),
-        )
-        .await;
-        struct PerDirRaw {
-            one_url: String,
-            two_url: String,
-        }
-        impl RawUsageClient for PerDirRaw {
-            fn fetch_raw<'a>(
-                &'a self,
-                config_dir: &'a Path,
-                is_home_default: bool,
-                now: Timestamp,
-            ) -> BoxFuture<'a, Result<CliUsage, RawError>> {
-                let url = if config_dir.file_name() == Some(OsStr::new("one")) {
-                    self.one_url.clone()
-                } else {
-                    self.two_url.clone()
-                };
-                Box::pin(async move {
-                    OAuthRawClient {
-                        usage_url: url,
-                        keychain: None,
-                    }
-                    .fetch_raw(config_dir, is_home_default, now)
-                    .await
-                })
-            }
-        }
-        let (reader, _) = home.reader(
-            &["one", "two"],
-            [
-                ("one", Err("cli down".into())),
-                ("two", Err("cli down".into())),
-            ],
-        );
-        let reader = reader.with_raw(Arc::new(PerDirRaw {
-            one_url: url_ok,
-            two_url: url_429,
-        }));
-        let (r, limits) = reader.read_with_limits(true).await;
-        let _ = srv_ok.await;
-        let _ = srv_429.await;
-        assert_eq!(r.status, ReadingStatus::Ok);
-        assert_eq!(r.plan, "default_claude_max_20x");
-        assert!(r.err.contains(
-            "account two: claude get_usage: cli down; GET Claude OAuth usage returned HTTP 429"
-        ));
-        assert_eq!(
-            limits,
-            [Limited {
-                retry_after: Some(SignedDuration::from_secs(45)),
-                ..Default::default()
-            }]
-        );
-    }
-
-    #[test]
-    fn keychain_service_name_uses_default_or_sha256_prefix() {
-        assert_eq!(
-            keychain_service_name(Path::new("/Users/alice/.claude"), true),
-            "Claude Code-credentials"
-        );
-        let custom = Path::new("/Users/alice/.claude-work");
-        let digest = Sha256::digest(custom.to_string_lossy().as_bytes());
-        let expected = format!(
-            "Claude Code-credentials-{:02x}{:02x}{:02x}{:02x}",
-            digest[0], digest[1], digest[2], digest[3]
-        );
-        assert_eq!(keychain_service_name(custom, false), expected);
-    }
-
-    #[tokio::test]
-    async fn keychain_reads_plain_and_hex_and_skips_expired_tokens() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join("custom-claude");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        let args_log = dir.path().join("security.args");
-        let security = dir.path().join("security");
-        let now = fixed_now();
-        let future_ms = (now + SignedDuration::from_mins(30)).as_millisecond();
-        let past_ms = (now - SignedDuration::from_secs(1)).as_millisecond();
-
-        // Plain JSON from Keychain, verifying exact arguments (`-s <service> -a <user> -w`).
-        let token_plain = "invented-keychain-plain-token";
-        let payload_plain = credentials_json(token_plain, Some(future_ms), Some("pro"));
-        write_executable(
-            &security,
-            &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{}'\n",
-                args_log.display(),
-                payload_plain
-            ),
-        );
-        let kc = KeychainConfig {
-            program: security.clone(),
-            timeout: Duration::from_secs(5),
-            account: Some("alice".into()),
-        };
-        let got = read_credentials(&config_dir, false, Some(&kc), now)
-            .await
-            .unwrap();
-        assert_eq!(got.access_token.0, token_plain);
-        assert_eq!(got.plan.as_deref(), Some("pro"));
-        assert_eq!(format!("{:?}", got.access_token), "AccessToken([redacted])");
-        let expected_service = keychain_service_name(&config_dir, false);
-        let recorded: Vec<String> = std::fs::read_to_string(&args_log)
-            .unwrap()
-            .lines()
-            .map(String::from)
-            .collect();
-        assert_eq!(
-            recorded,
-            [
-                "find-generic-password",
-                "-s",
-                &expected_service,
-                "-a",
-                "alice",
-                "-w"
-            ]
-        );
-
-        // Hex-encoded Keychain payload (macOS security quirk).
-        let token_hex = "invented-keychain-hex-token";
-        let payload_hex = encode_hex(credentials_json(token_hex, Some(future_ms), None).as_bytes());
-        write_executable(
-            &security,
-            &format!("#!/bin/sh\nprintf '%s\\n' '{payload_hex}'\n"),
-        );
-        let got = read_credentials(&config_dir, false, Some(&kc), now)
-            .await
-            .unwrap();
-        assert_eq!(got.access_token.0, token_hex);
-
-        // The file may hold an older login. It counts only without a Keychain entry.
-        let file_token = "invented-file-fallback-token";
-        std::fs::write(
-            config_dir.join(".credentials.json"),
-            credentials_json(file_token, Some(future_ms), None),
-        )
-        .unwrap();
-        write_executable(&security, "#!/bin/sh\nexit 44\n");
-        let got = read_credentials(&config_dir, false, Some(&kc), now)
-            .await
-            .unwrap();
-        assert_eq!(got.access_token.0, file_token);
-        for unusable in ["exit 36", "echo damaged", "echo '{}'"] {
-            write_executable(&security, &format!("#!/bin/sh\n{unusable}\n"));
-            let read = read_credentials(&config_dir, false, Some(&kc), now).await;
-            assert!(read.is_err(), "{unusable}");
-        }
-        let expired_payload = credentials_json("invented-expired-kc", Some(past_ms), None);
-        write_executable(
-            &security,
-            &format!("#!/bin/sh\nprintf '%s\\n' '{expired_payload}'\n"),
-        );
-        let err = read_credentials(&config_dir, false, Some(&kc), now)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err,
-            RawError::Other("Claude OAuth credentials: token expired".into())
-        );
-
-        // An expired token never makes an HTTP request.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let raw = OAuthRawClient {
-            usage_url: format!("http://{addr}"),
-            keychain: Some(kc),
-        };
-        let err = raw.fetch_raw(&config_dir, false, now).await.unwrap_err();
-        assert_eq!(
-            err,
-            RawError::Other("Claude OAuth credentials: token expired".into())
-        );
+        let failing_reader =
+            ClaudeReader::with_deps(Vec::new(), default_dir, client, Arc::new(move || later));
+        let failed = failing_reader.read_usage().await;
+        assert_eq!(failed.status, ReadingStatus::Failed);
+        assert_eq!(failed.err, "claude get_usage: unknown subtype");
+        assert_eq!(failed.login, login_hash("a/org"));
+        assert!(failed.windows.is_empty());
         assert!(
             tokio::time::timeout(Duration::from_millis(50), listener.accept())
                 .await
-                .is_err()
+                .is_err(),
+            "failing Claude CLI must not trigger any HTTP request"
         );
-    }
 
-    #[tokio::test]
-    async fn keychain_runs_on_own_thread_with_timeout_and_kills_stalled_process() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join("acct");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        let helper_pid = dir.path().join("helper.pid");
-        let security = dir.path().join("security");
-        write_executable(
-            &security,
-            &format!(
-                "#!/bin/sh\nsleep 60 >/dev/null 2>&1 &\necho $! > \"{}\"\nexec sleep 60\n",
-                helper_pid.display()
-            ),
-        );
-        let kc = KeychainConfig {
-            program: security,
-            timeout: Duration::from_secs(3),
-            account: Some("alice".into()),
-        };
-
-        let start = Instant::now();
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let ticks_bg = Arc::clone(&ticks);
-        let ticker = tokio::spawn(async move {
-            for _ in 0..20 {
-                ticks_bg.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        });
-        let err = read_credentials(&config_dir, true, Some(&kc), fixed_now())
-            .await
-            .unwrap_err();
-        ticker.abort();
-        // Because the Keychain read runs on its own OS thread, the current-thread Tokio
-        // runtime kept driving other tasks while `security` was stalled.
-        assert!(ticks.load(Ordering::SeqCst) >= 3);
-        assert!(start.elapsed() < Duration::from_secs(20));
-        assert_eq!(
-            err,
-            RawError::Other("Claude OAuth credentials: keychain read timed out".into())
-        );
-        let pid: i32 = std::fs::read_to_string(&helper_pid)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        wait_pid_dead(pid);
-
-        // The file may hold another login, so a stalled Keychain does not lead to it.
-        let file_token = "invented-file-after-kc-timeout";
-        let future_ms = (fixed_now() + SignedDuration::from_mins(10)).as_millisecond();
-        std::fs::write(
-            config_dir.join(".credentials.json"),
-            credentials_json(file_token, Some(future_ms), None),
-        )
-        .unwrap();
-        let again = read_credentials(&config_dir, true, Some(&kc), fixed_now()).await;
-        assert!(again.is_err());
+        store.save_reading(&failed).unwrap();
+        let latest = store.view(|tx| tx.latest_readings()).unwrap();
+        let kept = &latest["claude"];
+        assert_eq!(kept.status, ReadingStatus::Ok);
+        assert_eq!(kept.taken_at, good.taken_at);
+        assert_eq!(kept.windows[0].used_pct, 42.0);
+        assert_eq!(kept.newer_err, "claude get_usage: unknown subtype");
     }
 
     #[tokio::test]
@@ -2262,7 +1248,7 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
     }
 
     #[tokio::test]
-    async fn env_claude_config_dir_is_default_login_for_profile_child_and_token() {
+    async fn env_claude_config_dir_is_default_login_for_profile_and_child() {
         let mut guard = crate::runner::test_support::ProcessGuard::acquire();
         let root = tempfile::tempdir().unwrap();
         let home_dir = root.path().join("home");
@@ -2281,13 +1267,6 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
             alt_dir.join(".claude.json"),
             json!({"oauthAccount": {"accountUuid": "alt-user", "organizationUuid": "org", "organizationRateLimitTier": "default_claude_max_5x"}})
                 .to_string(),
-        )
-        .unwrap();
-        let alt_token = "invented-env-config-dir-token";
-        let future_ms = (fixed_now() + SignedDuration::from_hours(1)).as_millisecond();
-        std::fs::write(
-            alt_dir.join(".credentials.json"),
-            credentials_json(alt_token, Some(future_ms), None),
         )
         .unwrap();
 
@@ -2322,76 +1301,7 @@ echo '{"type":"control_response","response":{"subtype":"success","request_id":"u
         assert_eq!(r.windows[0].used_pct, 33.0);
         assert!(r.windows[0].active);
 
-        // 2. CLI fails: raw fallback queries hashed Keychain service and `<alt>/.credentials.json`.
-        let args_log = root.path().join("security.args");
-        let security = root.path().join("security");
-        write_executable(
-            &security,
-            &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexit 44\n",
-                args_log.display()
-            ),
-        );
-        let body = String::from_utf8(fixture_bytes("usage-full.json")).unwrap();
-        let (url, server) = serve_once(format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ))
-        .await;
-        let failing_cli = Arc::new(FakeClient {
-            answers: [("alt-claude", Err("cli unavailable".into()))]
-                .into_iter()
-                .collect(),
-            asked: Mutex::default(),
-            asked_dirs: Mutex::default(),
-            on_ask: Box::new(|| ()),
-        });
-        let reader = ClaudeReader::with_deps(
-            Vec::new(),
-            ClaudeReader::default_config_dir(),
-            failing_cli.clone(),
-            Arc::new(fixed_now),
-        )
-        .with_raw(Arc::new(OAuthRawClient {
-            usage_url: url,
-            keychain: Some(KeychainConfig {
-                program: security,
-                timeout: Duration::from_secs(5),
-                account: None,
-            }),
-        }));
-        let (r, limits) = reader.read_with_limits(true).await;
-        let req = server.await.unwrap();
-        assert_eq!(r.status, ReadingStatus::Ok, "{}", r.err);
-        assert!(limits.is_empty());
-        assert_eq!(r.login, login_hash("alt-user/org"));
-        assert_eq!(
-            *failing_cli.asked_dirs.lock().unwrap(),
-            [Some(alt_dir.clone())]
-        );
-        assert!(
-            req.to_ascii_lowercase()
-                .contains(&format!("authorization: bearer {alt_token}"))
-        );
-        let expected_service = keychain_service_name(&alt_dir, false);
-        let recorded: Vec<String> = std::fs::read_to_string(&args_log)
-            .unwrap()
-            .lines()
-            .map(String::from)
-            .collect();
-        assert_eq!(
-            recorded,
-            [
-                "find-generic-password",
-                "-s",
-                &expected_service,
-                "-a",
-                "envtester",
-                "-w"
-            ]
-        );
-
-        // 3. Relative CLAUDE_CONFIG_DIR resolves consistently for profile, child, and token.
+        // 2. Relative CLAUDE_CONFIG_DIR resolves consistently for profile and child.
         guard.chdir(root.path());
         guard.set_env("CLAUDE_CONFIG_DIR", "./alt-claude");
         let resolved_alt = std::env::current_dir().unwrap().join("alt-claude");
@@ -2572,45 +1482,5 @@ exec sleep 60"#,
         assert!(ended.contains("without an answer"), "{ended}");
         let slow = ask("exec sleep 60", Duration::from_secs(1)).await;
         assert!(slow.unwrap_err().contains("no answer within"));
-    }
-
-    #[tokio::test]
-    async fn the_token_is_not_used_without_a_known_login() {
-        struct Never;
-        impl RawUsageClient for Never {
-            fn fetch_raw<'a>(
-                &'a self,
-                _: &'a Path,
-                _: bool,
-                _: Timestamp,
-            ) -> BoxFuture<'a, Result<CliUsage, RawError>> {
-                panic!("asked the raw endpoint")
-            }
-        }
-        struct Fails(&'static str);
-        impl UsageClient for Fails {
-            fn fetch_usage<'a>(
-                &'a self,
-                _: Option<&'a Path>,
-            ) -> BoxFuture<'a, Result<CliUsage, String>> {
-                Box::pin(async { Err(self.0.to_string()) })
-            }
-        }
-        let home = tempfile::tempdir().unwrap();
-        let read = async |why| {
-            let reader = ClaudeReader::with_deps(
-                Vec::new(),
-                home.path().join(".claude"),
-                Arc::new(Fails(why)),
-                Arc::new(fixed_now),
-            );
-            reader.with_raw(Arc::new(Never)).read_usage().await
-        };
-        assert_eq!(read("no answer").await.status, ReadingStatus::Failed);
-        let profile = json!({"oauthAccount": {"accountUuid": "a"}});
-        std::fs::write(home.path().join(".claude.json"), profile.to_string()).unwrap();
-        for signed_out in ["Please run /login", "Invalid API key"] {
-            assert_eq!(read(signed_out).await.status, ReadingStatus::Failed);
-        }
     }
 }

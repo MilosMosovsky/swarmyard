@@ -697,3 +697,64 @@ fn a_database_of_the_version_before_is_exported_pruned_and_cleared() {
     clear(&store).unwrap();
     assert_eq!(count(&store, "tool_calls"), 0);
 }
+
+#[test]
+fn new_databases_omit_usage_refusals_and_existing_ones_stay_open_and_cleanable() {
+    let dir = tempfile::tempdir().unwrap();
+    let fresh_path = dir.path().join("fresh.db");
+    let fresh = Store::open(&fresh_path).unwrap();
+    let has_table = |store: &Store| {
+        store
+            .view(|tx| -> Result<bool, StoreError> {
+                let mut stmt = tx.conn().prepare(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'usage_refusals'",
+                )?;
+                Ok(stmt.exists([])?)
+            })
+            .unwrap()
+    };
+    assert!(!has_table(&fresh));
+    prune(&fresh, now(), 30).unwrap();
+    clear(&fresh).unwrap();
+
+    // An older database with `usage_refusals` opens cleanly, keeps the table for
+    // older processes, and still lets `prune` and `clear` empty its rows.
+    let legacy_path = dir.path().join("legacy.db");
+    let legacy = Store::open(&legacy_path).unwrap();
+    legacy
+        .write_tx(|tx| -> Result<(), StoreError> {
+            tx.conn().execute_batch(
+                "CREATE TABLE usage_refusals (
+                    provider TEXT NOT NULL,
+                    at INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    retry_after_s INTEGER,
+                    retry_at INTEGER NOT NULL,
+                    request_limit INTEGER,
+                    requests_remaining INTEGER,
+                    requests_reset INTEGER
+                );",
+            )?;
+            let old_at = (now() - SignedDuration::from_hours(40 * 24)).as_millisecond();
+            let recent_at = (now() - SignedDuration::from_hours(2 * 24)).as_millisecond();
+            for at in [old_at, recent_at] {
+                tx.conn().execute(
+                    "INSERT INTO usage_refusals(provider, at, source, retry_at)
+                     VALUES ('claude', ?1, 'app_timer', ?1)",
+                    rusqlite::params![at],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(legacy);
+
+    let reopened = Store::open(&legacy_path).unwrap();
+    assert!(has_table(&reopened));
+    assert_eq!(count(&reopened, "usage_refusals"), 2);
+    prune(&reopened, now(), 30).unwrap();
+    assert_eq!(count(&reopened, "usage_refusals"), 1);
+    clear(&reopened).unwrap();
+    assert_eq!(count(&reopened, "usage_refusals"), 0);
+    assert!(has_table(&reopened));
+}

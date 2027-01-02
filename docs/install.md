@@ -110,7 +110,7 @@ swarmyard collect
 swarmyard status
 ```
 
-The macOS app checks Claude usage every 20 minutes and other subscriptions every 10 minutes. Swarms share these readings. Each check asks the provider's CLI first. For Claude Code and Codex only, if the CLI fails (not when signed out, on an API key, or when a Claude login changes mid-check), Swarmyard falls back to a read-only call to the provider's usage endpoint. It reads only the access token needed for that call (macOS Keychain or `.credentials.json` for Claude Code; `$CODEX_HOME/auth.json` or `~/.codex/auth.json` for Codex) and never stores, refreshes or logs tokens. A refusal (HTTP 429) from that endpoint delays only further fallback requests, not the CLI check. Antigravity and Grok stay CLI-only. If a check fails, Swarmyard goes on with the last good reading (for Claude, only from the same login) for up to 24 hours for swarms, and tries again at the next check. Without the app, run `swarmyard collect --scheduled` every 10 minutes. On macOS, save this as `~/Library/LaunchAgents/local.swarmyard.collect.plist` and run `launchctl load` on it:
+The macOS app checks Claude usage every 20 minutes and other subscriptions every 10 minutes. Swarms share these readings. Usage is read only through each provider’s installed CLI; Swarmyard never reads sign-in tokens and never calls a provider’s usage endpoint itself. If a check fails, Swarmyard goes on with the last good reading (for Claude, only from the same login) for up to 24 hours for swarms, and tries again at the next check. Without the app, run `swarmyard collect --scheduled` every 10 minutes. On macOS, save this as `~/Library/LaunchAgents/local.swarmyard.collect.plist` and run `launchctl load` on it:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>

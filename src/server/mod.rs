@@ -1381,7 +1381,6 @@ pub(crate) mod test_support {
                         provider: name.clone(),
                         state: "unknown".to_string(),
                         reason: String::new(),
-                        usage_limited: false,
                         reading_taken_at: None,
                         quotas: Vec::new(),
                         credits: Vec::new(),

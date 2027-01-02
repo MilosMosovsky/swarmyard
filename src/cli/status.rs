@@ -339,7 +339,6 @@ mod tests {
                 provider: "codex".to_string(),
                 state: "fresh".to_string(),
                 reason: String::new(),
-                usage_limited: false,
                 reading_taken_at: Some(now),
                 quotas: vec![QuotaStatus {
                     monthly: false,
